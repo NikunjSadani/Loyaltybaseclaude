@@ -5,6 +5,7 @@
  * use `problemsOf(result)` to show them all.
  */
 import { call, type FundResult } from '@/lib/fund';
+import type { ScratchMeasure } from '@/lib/scratch/measure';
 
 export type ScratchLiveState = 'LIVE' | 'MODULE_OFF' | 'SWITCHED_OFF' | 'NOT_STARTED' | 'ENDED';
 
@@ -64,6 +65,10 @@ export interface ScratchCampaign {
   outletIdFormatText: string;
   cardPrefix: string;
   settings: ScratchCampaignSettings;
+  /** What the campaign measures outlets by (owner 2026-12-17) — absent = CASES. Use `measureOf`. */
+  measure?: ScratchMeasure;
+  /** Locked once cards exist (the server refuses a change with 409). Absent from an older server. */
+  measureLocked?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -71,6 +76,7 @@ export interface ScratchCampaign {
 export interface ScratchCampaignListItem extends ScratchCampaign {
   clubCount: number;
   cardCount: number;
+  measureLocked?: boolean;
 }
 
 export interface ScratchBand {
@@ -102,6 +108,8 @@ export interface ScratchCampaignDetail {
   clubs: ScratchClub[];
   cardsExist: boolean;
   readiness: ScratchReadiness;
+  /** Locked once cards exist — may come at the top level or on `campaign`. */
+  measureLocked?: boolean;
 }
 
 export interface CampaignInput {
@@ -115,14 +123,15 @@ export interface CampaignInput {
   outletIdMaxLen?: number | null;
   outletIdSamples?: string[];
   settings?: ScratchCampaignSettings;
+  measure?: ScratchMeasure;
 }
 
 export interface ClubInput {
   name: string;
   sortOrder: number;
-  minCases: number;
+  minCases: number | string; // ₹ campaign: the typed text (the server parses it)
   capPerOutlet: number;
-  bands: Array<{ minCases: number; cards: number }>;
+  bands: Array<{ minCases: number | string; cards: number }>;
 }
 
 export interface ClubSaveResult {
@@ -188,9 +197,9 @@ export const scratchSetupApi = {
   updateClub: (clubId: string, input: Partial<Omit<ClubInput, 'bands'>>) =>
     call<ClubSaveResult>(`${BASE}/clubs/${id(clubId)}`, json('PATCH', input)),
   deleteClub: (clubId: string) => call<{ deleted: true; id: string }>(`${BASE}/clubs/${id(clubId)}`, json('DELETE')),
-  addBand: (clubId: string, band: { minCases: number; cards: number }) =>
+  addBand: (clubId: string, band: { minCases: number | string; cards: number }) =>
     call<ClubSaveResult>(`${BASE}/clubs/${id(clubId)}/bands`, json('POST', band)),
-  updateBand: (bandId: string, band: { minCases?: number; cards?: number }) =>
+  updateBand: (bandId: string, band: { minCases?: number | string; cards?: number }) =>
     call<ClubSaveResult>(`${BASE}/bands/${id(bandId)}`, json('PATCH', band)),
   deleteBand: (bandId: string) => call<ClubSaveResult>(`${BASE}/bands/${id(bandId)}`, json('DELETE')),
 };

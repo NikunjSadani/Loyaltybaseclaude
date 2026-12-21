@@ -406,6 +406,31 @@ While the change is being saved, the dialog cannot be closed (Escape or Close sh
 
 ---
 
+## 14E. Gifsy — measure outlets by sales value (₹) instead of cases — added 2026-12-17
+
+**Who:** Gifsy admin (setup), then a sales rep, head office and MIS. **Not yet on staging** — run this once it is pushed.
+
+**What it is:** a per-campaign setting **"Measure outlets by: Cases / Sales value (₹)"**. In ₹ mode the clubs,
+bands and cap use the outlet's total sales value in rupees instead of total cases. The rules are the same.
+
+1. **Set it** — on a **fresh** campaign (no cards yet), Setup → **Measure outlets by** → **Sales value (₹)** → save.
+2. **Thresholds in ₹** — set club minimums and bands in rupees (e.g. Silver ₹10,000; Gold ₹50,000). The screen shows
+   ₹ labels and help text; values show as ₹1,00,000 (Indian grouping).
+3. **Create and allocate cards** as usual (§2).
+4. **Rep redeems** — enter `15,000` → the right club and card count show; redeem a second time to the same outlet with
+   `₹ 40,000` → only the extra cards are given. Also try `Rs 15000` and `1,00,000.50` → accepted.
+5. **Errors in ₹** — enter a lower value than last time → the message talks about rupees, not cases. Try 3 decimals
+   (`1000.555`) or more than 8 digits before the point → refused with a clear message.
+6. **Everywhere in ₹** — Transactions, Summary, Unclaimed, Reports, Card history, and every Excel download: column
+   headers say rupees and the values are in ₹ (no "cases" anywhere for this campaign).
+7. **Locked once cards exist** — on this campaign (cards now created) try to change **Measure outlets by** → refused
+   with a clear message; the setting stays ₹.
+
+✅ Expect also: a **Cases** campaign (e.g. PLUAT1) looks and behaves exactly as before — "cases" labels, and `1,000`
+(with a comma) is still refused there.
+
+---
+
 ## 15. Things to try that should be refused
 
 - Rep redeems with no cards in hand → an amber note to ask the manager to allocate cards before redeeming.

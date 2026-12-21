@@ -1,5 +1,6 @@
 import { clubVariableErrors, scratchHideTierOn } from '../tier-visibility';
 import {
+  BadRequestException,
   ConflictException,
   Injectable,
   NotFoundException,
@@ -11,7 +12,8 @@ import type { JwtPayload } from '../../common/decorators/current-user.decorator'
 import { endOfIstDay, startOfIstDay } from '../../common/ist-date';
 import { campaignLiveState } from '../campaign-live';
 import { parseCampaignSettings, switchOnSettingsGaps, switchOnSettingsWarnings } from './campaign-settings';
-import { casesToHundredths, formatCases, unreachableBandWarnings, validateBands, validateCases, validateClubLadder } from './club-rules';
+import { casesToHundredths, formatCases, readThreshold, thresholdLabel, unreachableBandWarnings, validateBands, validateCases, validateClubLadder } from './club-rules';
+import { measureOf, type ScratchMeasure } from '../measure';
 import { cleanOutletIdSamples, describeOutletIdFormat, outletIdSamplesOf, validateOutletIdFormat } from './outlet-id-format';
 import type { ScratchCampaignSettings } from '../scratch.types';
 
@@ -23,6 +25,19 @@ function withOutletIdSamples(settings: unknown, samples: string[]): ScratchCampa
   const base = settings && typeof settings === 'object' && !Array.isArray(settings) ? { ...(settings as ScratchCampaignSettings) } : {};
   delete base.outletIdSamples;
   return samples.length ? { ...base, outletIdSamples: samples } : base;
+}
+
+/** "The measure can't be changed once cards exist" — 409 (the club minimums and every redemption are in that unit). */
+export const MEASURE_LOCKED_MESSAGE = "The measure can't be changed once cards exist for this campaign.";
+
+/**
+ * settings + the server-owned measure (scratch/measure.ts): any client copy is dropped (parseCampaignSettings ignores
+ * it) and the given measure is set — the key is left out for CASES (absent = CASES, exactly as every older campaign).
+ */
+function withMeasure(settings: unknown, measure: ScratchMeasure): ScratchCampaignSettings {
+  const base = settings && typeof settings === 'object' && !Array.isArray(settings) ? { ...(settings as ScratchCampaignSettings) } : {};
+  delete base.measure;
+  return measure === 'VALUE_INR' ? { ...base, measure } : base;
 }
 import { loadScratchLinkPrefix } from './link-prefix';
 import type {
@@ -43,6 +58,16 @@ type ClubWithBands = Prisma.ScratchClubGetPayload<{ include: { bands: true } }>;
 /** Throws a 422 listing EVERY problem (message joined for the toast; `details.problems` for lists). */
 function refuse(intro: string, problems: string[]): never {
   throw new UnprocessableEntityException({ message: `${intro} ${problems.join(' ')}`.trim(), details: { problems } });
+}
+
+/**
+ * CASES only (club-rules readThreshold): a threshold that isn't a number is refused EXACTLY as before this campaign
+ * measure existed — the ValidationPipe's 400 body `{ statusCode: 400, message: ["minCases must be a number conforming
+ * to the specified constraints", …], error: "Bad Request" }`, every offending path listed.
+ */
+function badRequestIfNotNumber(rs: Array<{ value: number } | { error: string; badRequest?: true }>): void {
+  const msgs = rs.flatMap((r) => ('error' in r && r.badRequest ? [r.error] : []));
+  if (msgs.length) throw new BadRequestException(msgs);
 }
 
 const dec = (v: Prisma.Decimal | number | string): string => formatCases(casesToHundredths(v));
@@ -79,6 +104,8 @@ export class ScratchSetupService {
         samples: outletIdSamplesOf(c.settings),
       }),
       cardPrefix: c.cardPrefix,
+      /** CASES = cumulative cases (default) · VALUE_INR = total sales value in rupees (scratch/measure.ts). */
+      measure: measureOf(c.settings),
       settings: c.settings,
       createdAt: c.createdAt.toISOString(),
       updatedAt: c.updatedAt.toISOString(),
@@ -139,17 +166,18 @@ export class ScratchSetupService {
 
   /** Switch-on readiness: `gaps` refuse switch-on; `warnings` are shown but do not block. */
   private readiness(c: CampaignRow, clubs: ClubWithBands[], linkPrefix: string, prefixNote: string | null, now = new Date()) {
+    const m = measureOf(c.settings);
     const gaps = switchOnSettingsGaps(c.settings, linkPrefix);
     if (clubs.length === 0) gaps.push('Add at least one club.');
-    gaps.push(...validateClubLadder(clubs.map((k) => ({ name: k.name, sortOrder: k.sortOrder, minCases: k.minCases, capPerOutlet: k.capPerOutlet }))));
+    gaps.push(...validateClubLadder(clubs.map((k) => ({ name: k.name, sortOrder: k.sortOrder, minCases: k.minCases, capPerOutlet: k.capPerOutlet })), m));
     for (const k of clubs) {
-      for (const e of validateBands(k, k.bands)) gaps.push(`Club "${k.name}": ${e}`);
+      for (const e of validateBands(k, k.bands, m)) gaps.push(`Club "${k.name}": ${e}`);
       if (!k.hasCards) gaps.push(`Club "${k.name}" has no cards yet — create its cards first.`);
     }
     if (c.endsAt.getTime() < now.getTime()) gaps.push('The campaign end date has passed — extend it first.');
     const warnings = [
       ...switchOnSettingsWarnings(c.settings),
-      ...unreachableBandWarnings(clubs.map((k) => ({ name: k.name, minCases: k.minCases, bands: k.bands }))),
+      ...unreachableBandWarnings(clubs.map((k) => ({ name: k.name, minCases: k.minCases, bands: k.bands })), m),
       ...(prefixNote ? [`Outlet link address: ${prefixNote}.`] : []),
     ];
     return { gaps, warnings, linkPrefix };
@@ -168,15 +196,19 @@ export class ScratchSetupService {
 
   async getCampaign(clientId: string, id: string, callerOrigin: string) {
     const c = await this.loadCampaign(this.prisma, clientId, id);
-    const [clubs, counts, link] = await Promise.all([
+    const [clubs, counts, link, cardRows] = await Promise.all([
       this.clubsOf(this.prisma, clientId, id),
       this.cardCounts(this.prisma, clientId, id),
       loadScratchLinkPrefix(this.prisma, clientId, callerOrigin),
+      // The same count updateCampaign locks the measure on (any card row of this campaign).
+      this.prisma.scratchCard.count({ where: { clientId, campaignId: id } }),
     ]);
     return {
       campaign: this.campaignView(c),
       clubs: clubs.map((k) => this.clubView(k, counts.get(k.id) ?? 0)),
       cardsExist: [...counts.values()].some((n) => n > 0),
+      /** true ⇒ the measure can no longer change (the campaign has cards) — updateCampaign refuses it with 409. */
+      measureLocked: (cardRows ?? 0) > 0,
       readiness: this.readiness(c, clubs, link.prefix, link.note),
     };
   }
@@ -220,7 +252,10 @@ export class ScratchSetupService {
             outletIdMinLen: fmt.minLen,
             outletIdMaxLen: fmt.maxLen,
             cardPrefix: dto.cardPrefix,
-            settings: withOutletIdSamples(parsed.settings, fmt.pattern ? cleanOutletIdSamples(dto.outletIdSamples) : []) as Prisma.InputJsonValue,
+            settings: withMeasure(
+              withOutletIdSamples(parsed.settings, fmt.pattern ? cleanOutletIdSamples(dto.outletIdSamples) : []),
+              dto.measure ?? 'CASES',
+            ) as Prisma.InputJsonValue,
             createdById: user.sub,
           },
         });
@@ -276,6 +311,15 @@ export class ScratchSetupService {
           data.outletIdMaxLen = fmt.maxLen;
           samples = fmt.pattern ? cleanOutletIdSamples(dto.outletIdSamples) : [];
         }
+        // The measure (scratch/measure.ts) — server-owned, locked once cards exist (the club minimums and every
+        // redemption are in that unit). The same value is a no-op; a settings save always keeps the stored measure.
+        const oldMeasure = measureOf(old.settings);
+        let measure = oldMeasure;
+        if (dto.measure !== undefined && dto.measure !== oldMeasure) {
+          if (cardCount > 0) throw new ConflictException(MEASURE_LOCKED_MESSAGE);
+          measure = dto.measure;
+        }
+        const measureChanged = measure !== oldMeasure;
         let newSettings: unknown = old.settings;
         if (dto.settings !== undefined) {
           const parsed = parseCampaignSettings(dto.settings);
@@ -283,8 +327,8 @@ export class ScratchSetupService {
           problems.push(...(await this.clubVariableProblems(user.clientId!, parsed.settings)));
           newSettings = parsed.settings;
         }
-        if (dto.settings !== undefined || fmtTouched) {
-          newSettings = withOutletIdSamples(newSettings, samples);
+        if (dto.settings !== undefined || fmtTouched || measureChanged) {
+          newSettings = withMeasure(withOutletIdSamples(newSettings, samples), measure);
           data.settings = newSettings as Prisma.InputJsonValue;
         }
         if (problems.length) refuse('Campaign not saved:', problems);
@@ -294,8 +338,18 @@ export class ScratchSetupService {
           if (gaps.length) refuse('This campaign is switched on — switch it off first, or keep these settings:', gaps);
         }
         const c = await tx.scratchCampaign.update({ where: { id: old.id }, data });
-        await this.audit(tx, user, AuditAction.UPDATE, 'ScratchCampaign', c.id, this.campaignView(old), this.campaignView(c));
-        return this.campaignView(c);
+        // A measure change with clubs already set up re-reads their minimums in the new unit — said loudly.
+        const clubCount = measureChanged ? await tx.scratchClub.count({ where: { clientId: user.clientId, campaignId: old.id } }) : 0;
+        const warnings =
+          measureChanged && clubCount > 0
+            ? [
+                measure === 'VALUE_INR'
+                  ? `The measure is now total sales value (₹). The ${clubCount} existing club(s) keep their minimum numbers, which are now read as rupees (e.g. 10 cases → ₹10) — check every club and band minimum.`
+                  : `The measure is now cumulative cases. The ${clubCount} existing club(s) keep their minimum numbers, which are now read as cases (e.g. ₹10 → 10 cases) — check every club and band minimum.`,
+              ]
+            : [];
+        await this.audit(tx, user, AuditAction.UPDATE, 'ScratchCampaign', c.id, this.campaignView(old), this.campaignView(c), measureChanged ? { measureFrom: oldMeasure, measureTo: measure } : undefined);
+        return warnings.length ? { ...this.campaignView(c), warnings } : this.campaignView(c);
       });
     } catch (e) {
       if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {
@@ -327,33 +381,46 @@ export class ScratchSetupService {
 
   // ─── clubs ─────────────────────────────────────────────────────────────────
 
-  private bandProblems(dtoBands: ScratchBandDto[]): string[] {
-    return dtoBands.map((b) => validateCases(b.minCases, 'Band minimum cases')).filter((x): x is string => !!x);
+  /**
+   * A threshold typed on the setup screen → a validated number in the campaign's measure (readThreshold: a VALUE_INR
+   * campaign also takes "1,00,000" / "₹ 15,000.50"), or the human reason.
+   */
+  private threshold(v: unknown, kind: 'club' | 'band', m: ScratchMeasure, path = 'minCases'): { value: number } | { error: string; badRequest?: true } {
+    const label = thresholdLabel(kind, m);
+    const r = readThreshold(v, label, m, path);
+    if ('error' in r) return r;
+    const e = validateCases(r.value, label);
+    return e ? { error: e } : r;
   }
 
-  private async ladderWarnings(tx: Tx, clientId: string, campaignId: string): Promise<string[]> {
+  private async ladderWarnings(tx: Tx, clientId: string, campaignId: string, m: ScratchMeasure): Promise<string[]> {
     const clubs = await this.clubsOf(tx, clientId, campaignId);
-    return unreachableBandWarnings(clubs.map((k) => ({ name: k.name, minCases: k.minCases, bands: k.bands })));
+    return unreachableBandWarnings(clubs.map((k) => ({ name: k.name, minCases: k.minCases, bands: k.bands })), m);
   }
 
   async createClub(user: JwtPayload, campaignId: string, dto: CreateScratchClubDto) {
     return this.prisma.$transaction(async (tx) => {
-      await this.lockCampaign(tx, user.clientId, campaignId);
+      const campaign = await this.lockCampaign(tx, user.clientId, campaignId);
+      const m = measureOf(campaign.settings);
       const existing = await this.clubsOf(tx, user.clientId, campaignId);
       const name = dto.name.trim();
-      const problems = [
-        ...[validateCases(dto.minCases, 'Club minimum cases')].filter((x): x is string => !!x),
-        ...this.bandProblems(dto.bands),
-      ];
-      if (!problems.length) {
-        problems.push(
-          ...validateClubLadder([
+      const clubMin = this.threshold(dto.minCases, 'club', m);
+      const bandMins = dto.bands.map((b, i) => this.threshold(b.minCases, 'band', m, `bands.${i}.minCases`));
+      badRequestIfNotNumber([clubMin, ...bandMins]);
+      const problems = [clubMin, ...bandMins].flatMap((r) => ('error' in r ? [r.error] : []));
+      if (problems.length) refuse('Club not saved:', problems);
+      const minCases = (clubMin as { value: number }).value;
+      const bandsIn = dto.bands.map((b, i) => ({ minCases: (bandMins[i] as { value: number }).value, cards: b.cards }));
+      problems.push(
+        ...validateClubLadder(
+          [
             ...existing.map((k) => ({ name: k.name, sortOrder: k.sortOrder, minCases: k.minCases })),
-            { name, sortOrder: dto.sortOrder, minCases: dto.minCases, capPerOutlet: dto.capPerOutlet },
-          ]),
-          ...validateBands({ minCases: dto.minCases, capPerOutlet: dto.capPerOutlet }, dto.bands),
-        );
-      }
+            { name, sortOrder: dto.sortOrder, minCases, capPerOutlet: dto.capPerOutlet },
+          ],
+          m,
+        ),
+        ...validateBands({ minCases, capPerOutlet: dto.capPerOutlet }, bandsIn, m),
+      );
       if (problems.length) refuse('Club not saved:', problems);
       const club = await tx.scratchClub.create({
         data: {
@@ -361,49 +428,53 @@ export class ScratchSetupService {
           campaignId,
           name,
           sortOrder: dto.sortOrder,
-          minCases: new Prisma.Decimal(dto.minCases.toFixed(2)),
+          minCases: new Prisma.Decimal(minCases.toFixed(2)),
           capPerOutlet: dto.capPerOutlet,
           bands: {
-            create: dto.bands.map((b) => ({ clientId: user.clientId, minCases: new Prisma.Decimal(b.minCases.toFixed(2)), cards: b.cards })),
+            create: bandsIn.map((b) => ({ clientId: user.clientId, minCases: new Prisma.Decimal(b.minCases.toFixed(2)), cards: b.cards })),
           },
         },
         include: { bands: true },
       });
       const view = this.clubView(club, 0);
       await this.audit(tx, user, AuditAction.CREATE, 'ScratchClub', club.id, null, view, { campaignId });
-      return { club: view, warnings: await this.ladderWarnings(tx, user.clientId, campaignId) };
+      return { club: view, warnings: await this.ladderWarnings(tx, user.clientId, campaignId, m) };
     });
   }
 
-  private async lockClub(tx: Tx, clientId: string, clubId: string): Promise<ClubWithBands> {
+  /** Locks the campaign + club rows; returns the club and its campaign's measure (scratch/measure.ts). */
+  private async lockClub(tx: Tx, clientId: string, clubId: string): Promise<ClubWithBands & { measure: ScratchMeasure }> {
     const head = await tx.scratchClub.findFirst({ where: { id: clubId, clientId }, select: { campaignId: true } });
     if (!head) throw new NotFoundException('Club not found.');
-    await this.lockCampaign(tx, clientId, head.campaignId);
+    const campaign = await this.lockCampaign(tx, clientId, head.campaignId);
     await tx.$queryRaw`SELECT id FROM scratch_clubs WHERE id = ${clubId} AND "clientId" = ${clientId} FOR UPDATE`;
     const club = await tx.scratchClub.findFirst({ where: { id: clubId, clientId }, include: { bands: true } });
     if (!club) throw new NotFoundException('Club not found.');
-    return club;
+    return Object.assign(club, { measure: measureOf(campaign?.settings) });
   }
 
   async updateClub(user: JwtPayload, clubId: string, dto: UpdateScratchClubDto) {
     return this.prisma.$transaction(async (tx) => {
       const old = await this.lockClub(tx, user.clientId, clubId);
+      const m = old.measure;
       const name = dto.name !== undefined ? dto.name.trim() : old.name;
       const sortOrder = dto.sortOrder ?? old.sortOrder;
-      const minCasesH = dto.minCases !== undefined ? casesToHundredths(dto.minCases) : casesToHundredths(old.minCases);
-      const cap = dto.capPerOutlet ?? old.capPerOutlet;
       const oldMinH = casesToHundredths(old.minCases);
+      const cap = dto.capPerOutlet ?? old.capPerOutlet;
 
       const problems: string[] = [];
+      let minCasesH = oldMinH;
       if (dto.minCases !== undefined) {
-        const e = validateCases(dto.minCases, 'Club minimum cases');
-        if (e) problems.push(e);
+        const r = this.threshold(dto.minCases, 'club', m);
+        badRequestIfNotNumber([r]);
+        if ('error' in r) problems.push(r.error);
+        else minCasesH = casesToHundredths(r.value);
       }
       if (old.hasCards) {
         const locked: string[] = [];
         if (name !== old.name) locked.push('name');
         if (sortOrder !== old.sortOrder) locked.push('sort order');
-        if (minCasesH !== oldMinH) locked.push('minimum cases');
+        if (minCasesH !== oldMinH) locked.push(m === 'VALUE_INR' ? 'minimum sales value' : 'minimum cases');
         if (locked.length) {
           throw new ConflictException(
             `Club "${old.name}" already has cards, so its ${locked.join(', ')} cannot change. Bands and the cap can still be edited.`,
@@ -419,11 +490,14 @@ export class ScratchSetupService {
       const others = (await this.clubsOf(tx, user.clientId, old.campaignId)).filter((k) => k.id !== old.id);
       if (!problems.length) {
         problems.push(
-          ...validateClubLadder([
-            ...others.map((k) => ({ name: k.name, sortOrder: k.sortOrder, minCases: k.minCases })),
-            { name, sortOrder, minCases: minCasesH / 100, capPerOutlet: cap },
-          ]),
-          ...validateBands({ minCases: minCasesH / 100, capPerOutlet: cap }, bands.map((b) => ({ minCases: b.h / 100, cards: b.cards }))),
+          ...validateClubLadder(
+            [
+              ...others.map((k) => ({ name: k.name, sortOrder: k.sortOrder, minCases: k.minCases })),
+              { name, sortOrder, minCases: minCasesH / 100, capPerOutlet: cap },
+            ],
+            m,
+          ),
+          ...validateBands({ minCases: minCasesH / 100, capPerOutlet: cap }, bands.map((b) => ({ minCases: b.h / 100, cards: b.cards })), m),
         );
       }
       if (problems.length) refuse('Club not saved:', problems);
@@ -455,7 +529,7 @@ export class ScratchSetupService {
         club: view,
         firstBandMoved: moved ? formatCases(moved.h) : null,
         outletsOverCap,
-        warnings: await this.ladderWarnings(tx, user.clientId, old.campaignId),
+        warnings: await this.ladderWarnings(tx, user.clientId, old.campaignId, m),
       };
     });
   }
@@ -480,14 +554,15 @@ export class ScratchSetupService {
   private async saveBands(
     user: JwtPayload,
     clubId: string,
-    change: (bands: Array<{ id: string | null; h: number; cards: number }>) => Array<{ id: string | null; h: number; cards: number }>,
+    /** Gets the current bands and the campaign's measure (a typed threshold is read in it). */
+    change: (bands: Array<{ id: string | null; h: number; cards: number }>, m: ScratchMeasure) => Array<{ id: string | null; h: number; cards: number }>,
     describe: string,
   ) {
     return this.prisma.$transaction(async (tx) => {
       const club = await this.lockClub(tx, user.clientId, clubId);
       const before = club.bands.map((b) => ({ id: b.id as string | null, h: casesToHundredths(b.minCases), cards: b.cards }));
-      const after = change(before.map((b) => ({ ...b })));
-      const problems = validateBands(club, after.map((b) => ({ minCases: b.h / 100, cards: b.cards })));
+      const after = change(before.map((b) => ({ ...b })), club.measure);
+      const problems = validateBands(club, after.map((b) => ({ minCases: b.h / 100, cards: b.cards })), club.measure);
       if (problems.length) refuse(`Bands of club "${club.name}" not saved:`, problems);
 
       // Apply: deletes first, then updates in two phases (temporary negative thresholds avoid the
@@ -521,30 +596,34 @@ export class ScratchSetupService {
         { bands: view.bands.map((b) => ({ minCases: b.minCases, cards: b.cards })) },
         { campaignId: club.campaignId, change: describe },
       );
-      return { club: view, warnings: await this.ladderWarnings(tx, user.clientId, club.campaignId) };
+      return { club: view, warnings: await this.ladderWarnings(tx, user.clientId, club.campaignId, club.measure) };
     });
   }
 
+  /** A typed band minimum read in the campaign's measure, or a 422 "Band not saved: …". */
+  private bandThresholdH(v: unknown, m: ScratchMeasure): number {
+    const r = this.threshold(v, 'band', m);
+    badRequestIfNotNumber([r]);
+    if ('error' in r) refuse('Band not saved:', [r.error]);
+    return casesToHundredths(r.value);
+  }
+
   async addBand(user: JwtPayload, clubId: string, dto: ScratchBandDto) {
-    const e = validateCases(dto.minCases, 'Band minimum cases');
-    if (e) refuse('Band not saved:', [e]);
-    return this.saveBands(user, clubId, (bands) => [...bands, { id: null, h: casesToHundredths(dto.minCases), cards: dto.cards }], 'add');
+    // The threshold is read + checked in the campaign's measure inside saveBands (under the club lock).
+    return this.saveBands(user, clubId, (bands, m) => [...bands, { id: null, h: this.bandThresholdH(dto.minCases, m), cards: dto.cards }], 'add');
   }
 
   async updateBand(user: JwtPayload, bandId: string, dto: UpdateScratchBandDto) {
-    if (dto.minCases !== undefined) {
-      const e = validateCases(dto.minCases, 'Band minimum cases');
-      if (e) refuse('Band not saved:', [e]);
-    }
+    // The threshold is read + checked in the campaign's measure inside saveBands (under the club lock).
     const band = await this.prisma.scratchBand.findFirst({ where: { id: bandId, clientId: user.clientId }, select: { clubId: true } });
     if (!band) throw new NotFoundException('Band not found.');
     return this.saveBands(
       user,
       band.clubId,
-      (bands) => {
+      (bands, m) => {
         const b = bands.find((x) => x.id === bandId);
         if (!b) throw new NotFoundException('Band not found.');
-        if (dto.minCases !== undefined) b.h = casesToHundredths(dto.minCases);
+        if (dto.minCases !== undefined) b.h = this.bandThresholdH(dto.minCases, m);
         if (dto.cards !== undefined) b.cards = dto.cards;
         return bands;
       },

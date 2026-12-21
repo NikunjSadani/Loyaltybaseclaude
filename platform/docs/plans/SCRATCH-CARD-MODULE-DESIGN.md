@@ -425,6 +425,28 @@ the name as text everywhere (no `dangerouslySetInnerHTML` in scratch screens), a
 long names (`break-words`). The rep form allows 100 characters when the campaigns payload carries
 `freeOutletName: true` (sent only when ON).
 
+### 4.3b Measure outlets by: Cases / Sales value (₹) (per campaign — owner 2026-12-17, Pladis; ⚠️ PLATFORM-WIDE, approved in-session)
+
+- **Wording (owner 2026-12-18):** in ₹ mode every STAFF screen/error/export says **"sales value"** (rep box "Total sales
+  value so far (₹)", heading "3. Sales value"); the OUTLET's own page says **"Purchase value added"** (it is the
+  outlet's purchase). Rep input examples use "e.g. 15000" (phone keypads have no comma).
+- **Setting:** campaign `settings.measure: 'CASES' | 'VALUE_INR'`; missing ⇒ `CASES`. Set by Gifsy in campaign Setup.
+  **Locked once the campaign has any cards** (same rule as club minimums) ⇒ 409 with a clear message.
+- **Maths unchanged:** the same single cumulative number drives everything — club = highest club whose minimum is
+  reached; entitlement = highest band ≤ value, capped at `capPerOutlet`; only the difference vs cards already issued
+  is given; the outlet stays locked to its first club (§4.3 step 7). In ₹ mode the number is cumulative purchase
+  value in INR instead of cumulative cases.
+- **Field names unchanged:** `cumulativeCases`, `casesBefore/After`, `minCases` keep their names in DB / JSON / API —
+  presentation and parsing only; no migration.
+- **Parsing (₹ mode):** accepts `100000`, `1,00,000`, `₹ 1,00,000.50`, `Rs 15000`; up to 2 decimals; up to 8
+  integer digits. Cases mode is byte-identical to before (commas still refused there).
+- **Display (₹ mode):** every label, help text, error message, column header, Excel export header and shown value is
+  in rupees with en-IN grouping (₹1,00,000).
+- **Scope:** shared scratch code (Bajaj also uses it); default CASES keeps Bajaj and every other client unchanged.
+  Deoleo doesn't use scratch.
+- **Open with Pladis (not blocking the build):** value incl. or excl. GST; invoice value vs MRP; whole rupees vs
+  paise; the ₹ minimum per club and card counts per band; denomination mix per club.
+
 ### 4.3 Submit — `POST …/redeem {idempotencyKey, outletCode, outletName?, mobile, otpRef, cumulativeCases}`
 Inside `prisma.$transaction(…, { isolationLevel: ReadCommitted, timeout: 15_000 })`:
 1. **Idempotency (fast path):** redemption with (campaignId, caller userId, idempotencyKey) ⇒ return it.

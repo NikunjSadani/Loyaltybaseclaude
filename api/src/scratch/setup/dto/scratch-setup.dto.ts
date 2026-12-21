@@ -4,8 +4,8 @@ import {
   ArrayMinSize,
   IsArray,
   IsBoolean,
+  IsIn,
   IsInt,
-  IsNumber,
   IsObject,
   IsOptional,
   IsString,
@@ -14,13 +14,43 @@ import {
   MaxLength,
   Min,
   MinLength,
+  ValidateBy,
   ValidateNested,
+  type ValidationOptions,
 } from 'class-validator';
+import { SCRATCH_MEASURES, type ScratchMeasure } from '../../measure';
 
 /** Shapes only — the business rules (ladder, bands, format, settings) live in club-rules / outlet-id-format /
  *  campaign-settings so they return every problem at once with human wording. */
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+const MEASURE_MESSAGE = 'Measure must be CASES (cumulative cases) or VALUE_INR (total sales value in rupees).';
+
+/**
+ * A club / band threshold. The DTO can't know the campaign's measure, so it only refuses what EVERY measure refuses,
+ * with the EXACT message the old `@IsNumber({ allowNaN: false, allowInfinity: false })` gave (CASES is live — Bajaj):
+ *  - a finite number, a string, or a boolean pass (the old implicit conversion turned a string / boolean into
+ *    `Number(x)`; the SERVICE now does that for CASES — and a non-numeric string becomes the same 400 there — or
+ *    reads a typed rupee amount such as "1,00,000" / "₹ 15,000.50" for VALUE_INR);
+ *  - anything else (null on a required field, an array, an object, a missing value) ⇒
+ *    "<path> must be a number conforming to the specified constraints", as before.
+ * Typed `number | string` on purpose: a `number` design type would make the implicit conversion turn "1,00,000"
+ * into NaN before the service could read it.
+ */
+function IsThreshold(options?: ValidationOptions): PropertyDecorator {
+  return ValidateBy(
+    {
+      name: 'isThreshold',
+      validator: {
+        validate: (v: unknown) =>
+          (typeof v === 'number' && Number.isFinite(v)) || typeof v === 'string' || typeof v === 'boolean',
+        defaultMessage: (args) => `${args?.property ?? 'minCases'} must be a number conforming to the specified constraints`,
+      },
+    },
+    options,
+  );
+}
 
 export class CreateScratchCampaignDto {
   @IsString() @Matches(/^[A-Z0-9]{2,12}$/, { message: 'Code must be 2–12 capital letters or digits (e.g. PL25).' })
@@ -52,6 +82,10 @@ export class CreateScratchCampaignDto {
 
   @IsOptional() @IsObject()
   settings?: Record<string, unknown>;
+
+  /** What the outlet's cumulative number measures (scratch/measure.ts). Absent ⇒ CASES. */
+  @IsOptional() @IsIn(SCRATCH_MEASURES as unknown as string[], { message: MEASURE_MESSAGE })
+  measure?: ScratchMeasure;
 }
 
 export class UpdateScratchCampaignDto {
@@ -86,11 +120,15 @@ export class UpdateScratchCampaignDto {
   /** Full replacement of the settings object (the templates page always sends the whole object). */
   @IsOptional() @IsObject()
   settings?: Record<string, unknown>;
+
+  /** Change the measure — refused (409) once the campaign has cards; the same value is a no-op. */
+  @IsOptional() @IsIn(SCRATCH_MEASURES as unknown as string[], { message: MEASURE_MESSAGE })
+  measure?: ScratchMeasure;
 }
 
 export class ScratchBandDto {
-  @IsNumber({ allowNaN: false, allowInfinity: false })
-  minCases!: number;
+  @IsThreshold()
+  minCases!: number | string;
 
   @IsInt() @Min(1) @Max(6)
   cards!: number;
@@ -103,8 +141,8 @@ export class CreateScratchClubDto {
   @IsInt() @Min(1) @Max(100)
   sortOrder!: number;
 
-  @IsNumber({ allowNaN: false, allowInfinity: false })
-  minCases!: number;
+  @IsThreshold()
+  minCases!: number | string;
 
   @IsInt() @Min(1) @Max(6)
   capPerOutlet!: number;
@@ -120,16 +158,16 @@ export class UpdateScratchClubDto {
   @IsOptional() @IsInt() @Min(1) @Max(100)
   sortOrder?: number;
 
-  @IsOptional() @IsNumber({ allowNaN: false, allowInfinity: false })
-  minCases?: number;
+  @IsOptional() @IsThreshold()
+  minCases?: number | string;
 
   @IsOptional() @IsInt() @Min(1) @Max(6)
   capPerOutlet?: number;
 }
 
 export class UpdateScratchBandDto {
-  @IsOptional() @IsNumber({ allowNaN: false, allowInfinity: false })
-  minCases?: number;
+  @IsOptional() @IsThreshold()
+  minCases?: number | string;
 
   @IsOptional() @IsInt() @Min(1) @Max(6)
   cards?: number;

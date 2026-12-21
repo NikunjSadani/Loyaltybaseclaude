@@ -27,6 +27,7 @@ import { gradientReadability, gradientStyle, DEFAULT_GRADIENT, TONE_TEXT } from 
 import { StatusScreen, type LinkProblem } from './StatusScreen';
 import { UpiStep, type UpiSubmit } from './UpiStep';
 import { ScratchCardModal, type RevealPhase } from './ScratchCardModal';
+import { formatMeasure, measureOf } from '@/lib/scratch/measure';
 import { confettiBurst } from './confetti';
 import {
   formatRupees,
@@ -272,7 +273,11 @@ function Details({ view }: { view: PublicView }) {
     ['Outlet ID', view.outletCode],
     ...(view.outletName ? ([['Outlet name', view.outletName]] as [string, string][]) : []),
     ['Mobile number', view.maskedMobile],
-    ['Cases bought', view.casesBought],
+    // Purchase-value campaigns (owner 2026-12-17): the figure is THIS redemption's increase in the outlet's purchase
+    // value, so it reads "Purchase value added"; CASES campaigns exactly as before.
+    measureOf(view.measure ?? view.campaign?.measure) === 'VALUE_INR'
+      ? ['Purchase value added', formatMeasure(view.casesBought, 'VALUE_INR')]
+      : ['Cases bought', view.casesBought],
     // "Hide the tier from reps and outlets" (owner 2026-12-07): no Club row when the server leaves it out.
     ...(view.club ? ([['Club', view.club]] as [string, string][]) : []),
     ['Scratch cards', String(view.cardCount)],

@@ -91,7 +91,6 @@ import {
   type OutletSearchSelection,
 } from "../_components/outlet-search-select";
 import {
-  casesProblem,
   channelsText,
   errorField,
   newRequestKey,
@@ -121,6 +120,14 @@ import {
   usePageCampaign,
 } from "../_components/scratch-shared";
 import { useRefreshScratchMe, useScratchMe } from "@/lib/scratch/me";
+import {
+  centsOfDecimal,
+  formatMeasure,
+  measureInputCents,
+  measureOf,
+  measureProblem,
+  normaliseMeasureInput,
+} from "@/lib/scratch/measure";
 
 /** "1 card" / "3 cards" (staging screen pass 2026-12-04: no more "card(s)"). */
 const cardsWord = (n: number) =>
@@ -419,6 +426,29 @@ function RedeemScreen() {
   }, [loadCampaigns]);
 
   const campaign = page.campaign;
+  // What the campaign measures outlets by (owner 2026-12-17, Pladis): cumulative CASES (default) or the total sales
+  // VALUE in rupees. Only the words, formats and the typed-value clean-up change — the API fields stay the same.
+  const measure = measureOf(campaign);
+  const valueMode = measure === "VALUE_INR";
+  /**
+   * The rep's typed value as sent to the server: trimmed only, in both modes. ₹: the rep's own text (₹ / Rs / grouping
+   * commas and all) — the server parses it; the phone only mirrors its rules (`measureProblem`).
+   */
+  const casesValue = normaliseMeasureInput(cases, measure);
+  /**
+   * What "the same value" means when answers / refusals are matched to the form: CASES the trimmed text (as before);
+   * ₹ the parsed paise, so "15,000" and "15000" are the same value.
+   */
+  const typedCents = valueMode ? measureInputCents(cases, measure) : null;
+  const casesKey = valueMode
+    ? typedCents !== null
+      ? `₹${typedCents}`
+      : `raw:${casesValue}`
+    : casesValue;
+  const casesProblemNow = (raw: string) => measureProblem(raw, measure);
+  const noCardsText = valueMode
+    ? "No cards can be given for this sales value."
+    : "No cards can be given for these cases.";
   // "Hide the tier from reps and outlets" (owner 2026-12-07): a tier-hidden rep gets no clubs — one combined total.
   const tierHidden = campaign?.tierHidden === true;
   const heldTotal = campaign
@@ -602,7 +632,7 @@ function RedeemScreen() {
   const otpKey = code && mobileOk ? `${code}|${mobileOk}` : "";
   const cooldownNow = cooldownFor && cooldownFor === otpKey ? cooldown : 0;
   /** "This outlet + number + cases" — a refused card check is not repeated by itself for it (M1). */
-  const quoteKey = otpKey ? `${otpKey}|${cases.trim()}` : "";
+  const quoteKey = otpKey ? `${otpKey}|${casesKey}` : "";
 
   // What the form says RIGHT NOW — read by an answer when it arrives (refs, not the render it was asked in).
   const current = useRef({
@@ -617,7 +647,7 @@ function RedeemScreen() {
     code,
     mobile: mobileOk,
     mobileRaw: mobile,
-    cases: cases.trim(),
+    cases: casesKey,
   };
   type Asked = {
     campaignId: string;
@@ -756,7 +786,7 @@ function RedeemScreen() {
   const checkCards = async (): Promise<
     { quote: RedeemQuote } | { box: Field; message: string } | null
   > => {
-    if (!campaign || !target || !outletReady || !mobileOk || casesProblem(cases))
+    if (!campaign || !target || !outletReady || !mobileOk || casesProblemNow(cases))
       return null;
     const askedKey = quoteKey;
     const req = beginQuote();
@@ -764,7 +794,7 @@ function RedeemScreen() {
       campaignId: campaign.id,
       code,
       mobile: mobileOk,
-      cases: cases.trim(),
+      cases: casesKey,
     };
     setQuoteBusy(true);
     setQuoteError(null);
@@ -772,7 +802,7 @@ function RedeemScreen() {
     const r = await scratchRedeemApi.quote(campaign.id, {
       ...target,
       mobile: mobileOk,
-      cumulativeCases: cases.trim(),
+      cumulativeCases: casesValue,
     });
     if (!req.isLatest()) return null; // a newer check (or a reset) started meanwhile
     setQuoteBusy(false);
@@ -817,15 +847,22 @@ function RedeemScreen() {
 
   // Cards: once the outlet + mobile are valid and the cases are a valid number above the outlet's known total
   // (typing "125" over 100 passes "1" and "12" without a red refusal — UI/UX audit 2026-12-07). No OTP needed.
-  const casesNow = cases.trim();
-  const aboveKnownTotal =
-    !lookup?.exists || Number(casesNow) > Number(lookup.cumulativeCases);
+  const casesNow = casesKey;
+  // ₹: compare paise (the typed "1,45,000" vs the server's "30000"); CASES exactly as before.
+  const knownCents = valueMode && lookup?.exists ? centsOfDecimal(lookup.cumulativeCases) : null;
+  const aboveKnownTotal = !lookup?.exists
+    ? true
+    : valueMode
+      ? typedCents !== null && knownCents !== null
+        ? typedCents > knownCents
+        : true // not a valid value yet — measureProblem says so; nothing to compare
+      : Number(casesValue) > Number(lookup.cumulativeCases);
   const autoQuoteDue =
     formOpen &&
     outletReady &&
     !!mobileOk &&
-    !!casesNow &&
-    !casesProblem(cases) &&
+    !!casesValue &&
+    !casesProblemNow(cases) &&
     aboveKnownTotal &&
     !quote &&
     !quoteError &&
@@ -874,12 +911,12 @@ function RedeemScreen() {
       e.otp = "Press Send OTP, then enter the OTP the outlet got.";
     else if (!/^\d{4,8}$/.test(otp.trim()))
       e.otp = "Enter the OTP the outlet got (4 to 8 digits).";
-    const cp = casesProblem(cases);
+    const cp = casesProblemNow(cases);
     if (cp) e.cases = cp;
     else if (lookup?.exists && !aboveKnownTotal)
-      e.cases = `Must be more than ${lookup.cumulativeCases} — the outlet's total so far.`;
+      e.cases = `Must be more than ${formatMeasure(lookup.cumulativeCases, measure)} — the outlet's total so far.`;
     else if (quote && !quote.ok)
-      e.cases = quote.message ?? "No cards can be given for these cases.";
+      e.cases = quote.message ?? noCardsText;
     else if (quoteError) e.cases = quoteError; // the card check failed — press Check cards first (m3)
     return e;
   };
@@ -911,7 +948,7 @@ function RedeemScreen() {
       if (!c.quote.ok)
         return placeError(
           "cases",
-          c.quote.message ?? "No cards can be given for these cases.",
+          c.quote.message ?? noCardsText,
           true,
         );
       setCheckFirstNote(true);
@@ -932,7 +969,7 @@ function RedeemScreen() {
         : {}),
       mobile: mobileOk,
       otp: otp.trim(),
-      cumulativeCases: cases.trim(),
+      cumulativeCases: casesValue,
     });
     submitting.current = false;
     setSubmitBusy(false);
@@ -1013,13 +1050,13 @@ function RedeemScreen() {
 
   // What each box shows under it right now: red = a real problem (after leaving the box, on Submit, or from the
   // server); grey = a hint while the rep is still typing (audit m5).
-  const casesLive = cases ? casesProblem(cases) : null;
+  const casesLive = cases ? casesProblemNow(cases) : null;
   const casesMsg =
     errors.cases ??
     (touched.cases ? casesLive : null) ??
     quoteError ??
     (quote && !quote.ok
-      ? (quote.message ?? "No cards can be given for these cases.")
+      ? (quote.message ?? noCardsText)
       : null);
   const casesHint = !casesMsg ? casesLive : null;
   const mobileLive =
@@ -1422,7 +1459,10 @@ function RedeemScreen() {
                     )}
                     {lookup.exists && (
                       <span className="text-gray-600">
-                        {lookup.cumulativeCases} cases so far ·{" "}
+                        {valueMode
+                          ? `Last recorded: ${formatMeasure(lookup.cumulativeCases, measure)}`
+                          : `${lookup.cumulativeCases} cases so far`}{" "}
+                        ·{" "}
                         {cardsWord(lookup.cardsIssued)} given
                         {lookup.capPerOutlet != null
                           ? ` of ${lookup.capPerOutlet}`
@@ -1583,15 +1623,20 @@ function RedeemScreen() {
                 id="step-cases"
                 className="text-sm font-semibold text-gray-900"
               >
-                3. Cases sold
+                {valueMode ? "3. Sales value" : "3. Cases sold"}
               </h2>
               <div className="space-y-1">
                 <div className="flex flex-wrap gap-2 items-end">
                   <div className="flex-1 min-w-[12rem]">
                     <Input
-                      label="Cumulative cases sold (this campaign)"
+                      label={
+                        valueMode
+                          ? "Total sales value so far (₹)"
+                          : "Cumulative cases sold (this campaign)"
+                      }
                       id={IDS.cases}
                       inputMode="decimal"
+                      placeholder={valueMode ? "e.g. 15000" : undefined}
                       autoComplete="off"
                       value={cases}
                       disabled={submitBusy}
@@ -1634,12 +1679,26 @@ function RedeemScreen() {
                   className="text-xs text-gray-600"
                   data-testid="cases-help"
                 >
-                  The outlet&apos;s total cases so far in this campaign
-                  {lookup?.exists
-                    ? ` — must be more than ${lookup.cumulativeCases}`
-                    : ""}
-                  . The cards are worked out once the outlet and mobile are
-                  filled.
+                  {valueMode ? (
+                    <>
+                      Enter this outlet&apos;s total sales value in this
+                      campaign so far, in rupees, e.g. 15000.
+                      {lookup?.exists
+                        ? ` Last recorded ${formatMeasure(lookup.cumulativeCases, measure)}, the new total must be more.`
+                        : ""}
+                      {" "}The cards are worked out once the outlet and mobile
+                      are filled.
+                    </>
+                  ) : (
+                    <>
+                      The outlet&apos;s total cases so far in this campaign
+                      {lookup?.exists
+                        ? ` — must be more than ${lookup.cumulativeCases}`
+                        : ""}
+                      . The cards are worked out once the outlet and mobile
+                      are filled.
+                    </>
+                  )}
                 </p>
                 <FieldError field="cases" message={casesMsg} />
                 {casesHint && (
@@ -1704,7 +1763,7 @@ function RedeemScreen() {
                       {tierHidden
                         ? // Tier hidden (owner 2026-12-07): only the cards now + the rep's TOTAL in hand.
                           `${cardsWord(quote.cardCount ?? 0)} for this outlet now · you have ${(quote.cardsInHand ?? heldTotal).toLocaleString("en-IN")} cards in hand`
-                        : `${cardsWord(quote.cardCount ?? 0)} for this outlet now · cases ${quote.casesBefore} → ${quote.casesAfter} · earns ${quote.entitlement} in total, ${quote.alreadyIssued} already given · you have ${quote.youHold} in hand`}
+                        : `${cardsWord(quote.cardCount ?? 0)} for this outlet now · ${valueMode ? "sales value" : "cases"} ${formatMeasure(quote.casesBefore, measure)} → ${formatMeasure(quote.casesAfter, measure)} · earns ${quote.entitlement} in total, ${quote.alreadyIssued} already given · you have ${quote.youHold} in hand`}
                     </p>
                     {quote.limitedBy === "OUTLET_CAP" && (
                       <p className="text-xs">

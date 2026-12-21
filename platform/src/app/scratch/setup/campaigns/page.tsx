@@ -21,6 +21,7 @@ import {
   type ScratchCampaignListItem,
 } from '@/lib/scratch/setup';
 import { CampaignForm } from './_components/campaign-form';
+import { measureOf } from '@/lib/scratch/measure';
 import { liveStateBadgeVariant, ProblemList, SuccessNote } from './_components/setup-ui';
 import { useRefreshScratchMe } from '@/lib/scratch/me';
 
@@ -118,6 +119,7 @@ export default function ScratchCampaignsPage() {
                     <p className="text-sm text-gray-500">
                       {istHumanDate(c.startsAt)} to {istHumanDate(c.endsAt)} (IST) · {countOf(c.clubCount, 'club')} ·{' '}
                       {countOf(c.cardCount, 'card')}
+                      {measureOf(c) === 'VALUE_INR' ? ' · measured by sales value (₹)' : ''}
                     </p>
                   </div>
                   <div className="flex items-center gap-2">

@@ -14,6 +14,7 @@
  *  - The status WORDS mirror platform/src/lib/scratch/redeem.ts STATUS_LABEL (the screens) so the server-built Excel
  *    reads exactly like the screen. Keep the two in step.
  */
+import { measureBeforeAfterHeaders, type ScratchMeasure } from '../measure';
 import { managerChainOf, type SalesUserEdge } from '../../sales/sales-hierarchy-access.helper';
 import { rungDisplayLabel } from '../../common/hierarchy-labels';
 import type { DeliveryOut } from './reports.rules';
@@ -253,8 +254,12 @@ export const HISTORY_INTERNAL_ONLY_HEADERS: readonly string[] = [
 ];
 
 /** The header list for this reader: SALES files leave out HISTORY_INTERNAL_ONLY_HEADERS; `mapping` adds Beat / ISR. */
-export function historyHeadersFor(internal: boolean, mapping = false): string[] {
-  const hs = HISTORY_HEADERS.filter((h) => internal || !HISTORY_INTERNAL_ONLY_HEADERS.includes(h));
+export function historyHeadersFor(internal: boolean, mapping = false, measure: ScratchMeasure = 'CASES'): string[] {
+  // The campaign's measure (scratch/measure.ts) names the before / after columns — same positions either way.
+  const [before, after] = measureBeforeAfterHeaders(measure);
+  const hs = HISTORY_HEADERS.filter((h) => internal || !HISTORY_INTERNAL_ONLY_HEADERS.includes(h)).map((h) =>
+    h === 'Cases before' ? before : h === 'Cases after' ? after : h,
+  );
   return mapping ? withMapping(hs, hs.indexOf('Outlet name'), [...MAPPING_HEADERS]) : hs;
 }
 
@@ -268,16 +273,19 @@ export function historyRows(
   clientId: string,
   r: SheetRedemption,
   extras: ReadonlyMap<string, CardExtra>,
-  opts: { internal: boolean; mapping?: boolean } = { internal: true },
+  /** `measure` VALUE_INR: the before / after cells are written as numbers (rupees) under "(₹)" headers. */
+  opts: { internal: boolean; mapping?: boolean; measure?: ScratchMeasure } = { internal: true },
 ): Array<Array<string | number>> {
-  const full = historyRowsAll(clientId, r, extras);
+  const full = historyRowsAll(clientId, r, extras, opts.measure ?? 'CASES');
   const rows = opts.internal ? full : full.map((row) => row.filter((_, i) => !HIDDEN_INDEXES.includes(i)));
   if (!opts.mapping) return rows;
   const at = historyHeadersFor(opts.internal).indexOf('Outlet name');
   return rows.map((row) => withMapping<string | number>(row, at, mappingCells(r)));
 }
 
-function historyRowsAll(clientId: string, r: SheetRedemption, extras: ReadonlyMap<string, CardExtra>): Array<Array<string | number>> {
+function historyRowsAll(clientId: string, r: SheetRedemption, extras: ReadonlyMap<string, CardExtra>, measure: ScratchMeasure): Array<Array<string | number>> {
+  // CASES: the text exactly as before. VALUE_INR: a real number so Excel can sum / format the rupees.
+  const measureCell = (v: string): string | number => (measure === 'VALUE_INR' && v !== '' && Number.isFinite(Number(v)) ? Number(v) : v);
   // SALES rows (delivery null) drop these cells via HISTORY_INTERNAL_ONLY_HEADERS — never a delivery word in their file.
   const wa = r.delivery?.find((d) => d.channel === 'WHATSAPP');
   const sms = r.delivery?.find((d) => d.channel === 'SMS');
@@ -295,8 +303,8 @@ function historyRowsAll(clientId: string, r: SheetRedemption, extras: ReadonlyMa
       r.inList ? 'Yes' : 'NOT IN LIST',
       r.outletMobile,
       r.club?.name ?? '',
-      r.casesBefore,
-      r.casesAfter,
+      measureCell(r.casesBefore),
+      measureCell(r.casesAfter),
       `${r.redeemedBy.name}${r.redeemedBy.removed ? ' (removed)' : ''}`,
       r.redeemedBy.employeeCode,
       levelText(clientId, r.redeemedBy.levelCode),

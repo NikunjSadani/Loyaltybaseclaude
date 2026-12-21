@@ -14,6 +14,7 @@
  *  - SALES_SO and above, head office, Gifsy and MIS see the tiers as today.
  */
 import type { EntitlementRefusal } from './redeem/redeem.rules';
+import type { ScratchMeasure } from './measure';
 
 export const SCRATCH_HIDE_TIER_FEATURE = 'scratchHideTier';
 
@@ -45,6 +46,20 @@ export const TIER_NEUTRAL_REFUSALS: Record<EntitlementRefusal | 'NOT_ENOUGH_CARD
 };
 
 /**
+ * The same tier-neutral refusals for a campaign that measures the outlet's total SALES VALUE in rupees
+ * (scratch/measure.ts `VALUE_INR`) — never "cases". Codes without a cases word are the same text.
+ */
+export const TIER_NEUTRAL_REFUSALS_VALUE: Record<keyof typeof TIER_NEUTRAL_REFUSALS, string> = {
+  ...TIER_NEUTRAL_REFUSALS,
+  CASES_DOWN: "The sales value can't go down from what this outlet already has — check the amount.",
+  BELOW_LOWEST_CLUB: 'This sales value is too low for any cards in this campaign.',
+  OTHER_CLUB: "You don't have the right cards for this outlet's sales value — ask your manager.",
+  NO_BAND: 'No cards are set up for this sales value — ask your manager to check with Gifsy.',
+  NOTHING_NEW: 'No new cards for this sales value yet — the outlet already has the cards it earns.',
+  NOT_ENOUGH_CARDS: "You don't have the right cards for this outlet's sales value — ask your manager to allocate more.",
+};
+
+/**
  * Refusal CODE for a tier-hidden caller — a code that names a club (BELOW_LOWEST_CLUB / OTHER_CLUB) is replaced by a
  * neutral one; every other code is kept.
  */
@@ -55,8 +70,9 @@ export function neutralCode<C extends string>(code: C): C | 'TOO_FEW_CASES' | 'W
 }
 
 /** The refusal text for this caller: the rule's own words, or the tier-neutral words when the tier is hidden. */
-export function refusalFor(code: keyof typeof TIER_NEUTRAL_REFUSALS, message: string, hideTier: boolean): string {
-  return hideTier ? TIER_NEUTRAL_REFUSALS[code] : message;
+export function refusalFor(code: keyof typeof TIER_NEUTRAL_REFUSALS, message: string, hideTier: boolean, measure: ScratchMeasure = 'CASES'): string {
+  if (!hideTier) return message;
+  return (measure === 'VALUE_INR' ? TIER_NEUTRAL_REFUSALS_VALUE : TIER_NEUTRAL_REFUSALS)[code];
 }
 
 /** Refusal when a template uses the `club` variable while the tier is hidden (setup + send time). */

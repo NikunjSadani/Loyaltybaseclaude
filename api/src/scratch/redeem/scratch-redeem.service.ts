@@ -32,6 +32,7 @@ import { LINK_MESSAGE_KINDS, ScratchMessageOutcome, ScratchMessengerService } fr
 import { carriesCurrentLink } from '../reports/reports.rules';
 import { hidesTierFor, neutralCode, refusalFor, TIER_HIDDEN_ROLE } from '../tier-visibility';
 import { fillOutletKeys } from '../outlets/outlet-keys';
+import { measureOf, parseMeasure, type ScratchMeasure } from '../measure';
 import {
   checkBeatName,
   mappingForNewOutlet,
@@ -73,7 +74,6 @@ import {
   maskMobile,
   normaliseOutletMobile,
   otpReferenceOf,
-  parseCases,
   phoneHashOf,
   redeemLockKeys,
   redemptionRef,
@@ -180,6 +180,8 @@ const RESULT_SELECT = {
   deletedAt: true,
   outlet: { select: { id: true, outletCode: true, outletCodeKey: true, name: true, inList: true, beatName: true } },
   club: { select: { id: true, name: true } },
+  // Only for the campaign's measure (scratch/measure.ts) — never put in the view.
+  campaign: { select: { settings: true } },
   messages: {
     // bodyVarsRef: only its linkTokenHash is read (current-link test) — never put in the view.
     select: { id: true, kind: true, channel: true, status: true, error: true, createdAt: true, sentAt: true, attemptedAt: true, receiptId: true, bodyVarsRef: true },
@@ -204,8 +206,11 @@ export interface ScratchRedemptionView {
   /** null when the tier is hidden from this caller (SALES_ISR + "Hide the tier", owner 2026-12-07). */
   club: { id: string; name: string } | null;
   cardCount: number;
+  /** Plain numbers in integer-hundredths precision ("14.5" / "100000.5") — shown in the campaign's `measure`. */
   casesBefore: string;
   casesAfter: string;
+  /** The campaign's measure (scratch/measure.ts): CASES ⇒ cases; VALUE_INR ⇒ total sales value in rupees. */
+  measure: ScratchMeasure;
   outletProgress: string;
   linkIssuedAt: Date;
   linkSendCount: number;
@@ -633,6 +638,8 @@ export class ScratchRedeemService {
           name: c.name,
           startsAt: c.startsAt,
           endsAt: c.endsAt,
+          /** What the rep types (scratch/measure.ts): CASES = cumulative cases; VALUE_INR = total sales value in ₹. */
+          measure: measureOf(c.settings),
           live: state === 'LIVE',
           closedReason: state === 'LIVE' ? null : CAMPAIGN_LIVE_MESSAGES[state],
           outletIdHint: hint,
@@ -888,7 +895,8 @@ export class ScratchRedeemService {
     const mobile = this.mobileOf(dto.mobile);
     const { mapping, once, free } = await this.switchesOf(this.prisma, clientId);
     const { code, key, newOutlet, byId } = await this.targetOf(this.prisma, clientId, campaignId, dto, mapping, free);
-    const cases = parseCases(dto.cumulativeCases);
+    const measure = measureOf(c.settings);
+    const cases = parseMeasure(dto.cumulativeCases, measure);
     if ('error' in cases) throw fieldError(BadRequestException, cases.error, 'cases');
     if ((mapping && newOutlet) || once) await this.ensureKeys(clientId, campaignId);
     const outlet = await this.findOutlet(this.prisma, clientId, campaignId, key);
@@ -903,10 +911,11 @@ export class ScratchRedeemService {
       outlet: outlet ? { clubId: outlet.clubId, casesCents: toCents(outlet.cumulativeCases), cardsIssued: outlet.cardsIssued } : null,
       casesCents: cases.cents,
       mobileIssuedByClub: await this.mobileIssued(this.prisma, clientId, campaignId, mobile),
+      measure,
     });
     const hideTier = await this.tierHidden(user, clientId);
     const clubView = e.club && !hideTier ? { id: e.club.id, name: e.club.name, capPerOutlet: e.club.capPerOutlet } : null;
-    if (!e.ok) return { ok: false as const, code: hideTier ? neutralCode(e.code) : e.code, message: refusalFor(e.code, e.message, hideTier), club: clubView };
+    if (!e.ok) return { ok: false as const, code: hideTier ? neutralCode(e.code) : e.code, message: refusalFor(e.code, e.message, hideTier, measure), club: clubView, measure };
     const youHold = await this.heldCount(this.prisma, clientId, campaignId, su.id, e.club.id);
     const short = youHold < e.net;
     if (hideTier) {
@@ -915,12 +924,13 @@ export class ScratchRedeemService {
       return {
         ok: !short,
         code: short ? ('NOT_ENOUGH_CARDS' as const) : null,
-        message: short ? refusalFor('NOT_ENOUGH_CARDS', '', true) : null,
+        message: short ? refusalFor('NOT_ENOUGH_CARDS', '', true, measure) : null,
         club: null,
         cardCount: e.net,
         limitedBy: e.limitedBy,
         casesBefore: centsToCases(outlet ? toCents(outlet.cumulativeCases) : 0),
         casesAfter: centsToCases(cases.cents),
+        measure,
         cardsInHand: await this.heldCount(this.prisma, clientId, campaignId, su.id),
       };
     }
@@ -938,6 +948,7 @@ export class ScratchRedeemService {
       limitedBy: e.limitedBy,
       casesBefore: centsToCases(outlet ? toCents(outlet.cumulativeCases) : 0),
       casesAfter: centsToCases(cases.cents),
+      measure,
       youHold,
     };
   }
@@ -968,7 +979,10 @@ export class ScratchRedeemService {
     const mobile = this.mobileOf(dto.mobile);
     const { mapping, once: onceAtStart, free } = await this.switchesOf(this.prisma, clientId);
     const { code, key, newOutlet, byId } = await this.targetOf(this.prisma, clientId, campaignId, dto, mapping, free);
-    const cases = parseCases(dto.cumulativeCases);
+    // The campaign's measure decides how the typed value is read (cases vs rupees) — tenant-scoped read (404 if not ours).
+    // It can't change under us: the measure is locked once the campaign has cards, and a redemption needs cards.
+    const measure = measureOf((await this.campaign(this.prisma, clientId, campaignId)).settings);
+    const cases = parseMeasure(dto.cumulativeCases, measure);
     if ('error' in cases) throw fieldError(BadRequestException, cases.error, 'cases');
     const named = checkOutletName(newOutlet ? newOutlet.name : dto.outletName, { free });
     if ('error' in named) throw fieldError(UnprocessableEntityException, named.error, 'newOutletName');
@@ -1099,6 +1113,7 @@ export class ScratchRedeemService {
     const c = await this.campaign(tx, clientId, campaignId);
     // The live check's own features read (no extra round trip) — "One redemption per outlet per campaign" is read from it.
     const once = scratchOneRedemptionPerOutletOn(await this.assertLive(tx, clientId, c));
+    const measure = measureOf(c.settings);
 
     // 3. Locks in a fixed order. First the campaign's outlet-upload lock in SHARED mode (owner decision
     //    2026-12-01, option B): an outlet-list upload confirm holds it EXCLUSIVELY, so a redemption waits the
@@ -1192,8 +1207,9 @@ export class ScratchRedeemService {
       outlet: outlet ? { clubId: outlet.clubId, casesCents: toCents(outlet.cumulativeCases), cardsIssued: outlet.cardsIssued } : null,
       casesCents: a.casesCents,
       mobileIssuedByClub: await this.mobileIssued(tx, clientId, campaignId, mobile),
+      measure,
     });
-    if (!e.ok) throw fieldError(UnprocessableEntityException, refusalFor(e.code, e.message, a.hideTier === true), ENTITLEMENT_FIELD[e.code] ?? null);
+    if (!e.ok) throw fieldError(UnprocessableEntityException, refusalFor(e.code, e.message, a.hideTier === true, measure), ENTITLEMENT_FIELD[e.code] ?? null);
     const club = e.club;
     const net = e.net;
 
@@ -1210,7 +1226,7 @@ export class ScratchRedeemService {
       throw new ConflictException(
         held < net
           ? a.hideTier === true
-            ? `${refusalFor('NOT_ENOUGH_CARDS', '', true)} Nothing was saved.`
+            ? `${refusalFor('NOT_ENOUGH_CARDS', '', true, measure)} Nothing was saved.`
             : `This outlet gets ${net} ${club.name} card(s) but you hold only ${held}. Nothing was saved — ask your manager for more cards.`
           : refusalFor('CARDS_MOVING', `Some of your ${club.name} cards are being moved right now. Nothing was saved — try again in a moment.`, a.hideTier === true),
       );
@@ -1461,7 +1477,10 @@ export class ScratchRedeemService {
     if (diff) {
       throw fieldError(
         ConflictException,
-        `This form was already submitted for redemption ${row.ref} with a different ${diff.join(', ')}. Nothing new was saved — reload the page and start a new redemption.`,
+        // A sales-value campaign (scratch/measure.ts) names the field in its own words, never "cases".
+        `This form was already submitted for redemption ${row.ref} with a different ${diff
+          .map((d) => (d === 'cases' && measureOf(row.campaign?.settings) === 'VALUE_INR' ? 'sales value' : d))
+          .join(', ')}. Nothing new was saved — reload the page and start a new redemption.`,
         null,
       );
     }
@@ -1504,6 +1523,7 @@ export class ScratchRedeemService {
       cardCount: r.cardCount,
       casesBefore: centsToCases(toCents(r.casesBefore)),
       casesAfter: centsToCases(toCents(r.casesAfter)),
+      measure: measureOf(r.campaign?.settings),
       outletProgress: r.outletProgress,
       linkIssuedAt: r.linkIssuedAt,
       linkSendCount: r.linkSendCount,

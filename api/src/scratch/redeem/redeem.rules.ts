@@ -4,6 +4,7 @@
  */
 import { createHash } from 'node:crypto';
 import { parsePhoneCell } from '../../off-portal-payments/off-portal-payments.parse';
+import { formatMeasure, measureAmountText, parseMeasure, type ScratchMeasure } from '../measure';
 
 /** OTP rules (§4.2): 10-minute code, 3 guesses, verified OTP usable for 15 minutes, per-phone cap + cooldown. */
 export const SCRATCH_OTP_TTL_MS = 10 * 60_000;
@@ -29,14 +30,12 @@ export function normaliseOutletMobile(raw: unknown): { mobile: string } | { erro
 export const maskMobile = (m: string): string => `••••${m.slice(-4)}`;
 export const phoneHashOf = (m: string): string => createHash('sha256').update(m).digest('hex');
 
-/** Cases as integer hundredths ("14.9" → 1490). Up to 2 decimals, 0 < cases ≤ 99,999,999.99. */
+/**
+ * Cases as integer hundredths ("14.9" → 1490). Up to 2 decimals, 0 < cases ≤ 99,999,999.99. CASES measure only —
+ * callers that know the campaign use {@link parseMeasure}(raw, measure) (scratch/measure.ts).
+ */
 export function parseCases(raw: unknown): { cents: number } | { error: string } {
-  const s = typeof raw === 'number' ? String(raw) : typeof raw === 'string' ? raw.trim() : '';
-  const m = /^(\d{1,8})(?:\.(\d{1,2}))?$/.exec(s);
-  if (!m) return { error: 'Enter the cumulative cases as a number (up to 2 decimals), e.g. 14.5.' };
-  const cents = Number(m[1]) * 100 + Number(((m[2] ?? '') + '00').slice(0, 2));
-  if (cents <= 0) return { error: 'Cumulative cases must be more than 0.' };
-  return { cents };
+  return parseMeasure(raw, 'CASES');
 }
 
 /** Decimal-ish (Prisma.Decimal / string / number) → integer hundredths. */
@@ -106,15 +105,23 @@ export function computeEntitlement(input: {
   casesCents: number;
   /** Cards already issued in each club to redemptions with THIS mobile (any outlet) in this campaign. */
   mobileIssuedByClub: Map<string, number>;
+  /** The campaign's measure — only the wording of the refusals follows it (absent ⇒ CASES). */
+  measure?: ScratchMeasure;
 }): Entitlement {
   const { outlet, casesCents } = input;
+  const m: ScratchMeasure = input.measure ?? 'CASES';
+  const inr = m === 'VALUE_INR';
+  /** The value inside a sentence: "14.5 cases" · "₹1,00,000". */
+  const amt = (c: number) => measureAmountText(c, m);
   const before = outlet?.casesCents ?? 0;
   if (casesCents < before) {
     return {
       ok: false,
       code: 'CASES_DOWN',
       club: null,
-      message: `Cumulative cases can't go down — this outlet is already at ${centsToCases(before)} cases. Enter the total sold so far (${centsToCases(before)} or more).`,
+      message: inr
+        ? `Total sales value can't go down — this outlet is already at ${formatMeasure(before, m)}. Enter the total sales value so far (${formatMeasure(before, m)} or more).`
+        : `Cumulative cases can't go down — this outlet is already at ${centsToCases(before)} cases. Enter the total sold so far (${centsToCases(before)} or more).`,
     };
   }
   const clubs = [...input.clubs].sort((a, b) => a.minCasesCents - b.minCasesCents);
@@ -125,7 +132,7 @@ export function computeEntitlement(input: {
       ok: false,
       code: 'BELOW_LOWEST_CLUB',
       club: null,
-      message: `${centsToCases(casesCents)} cases is below the lowest club (${clubs[0].name} starts at ${centsToCases(clubs[0].minCasesCents)} cases).`,
+      message: `${amt(casesCents)} is below the lowest club (${clubs[0].name} starts at ${amt(clubs[0].minCasesCents)}).`,
     };
   }
   if (outlet?.clubId && outlet.clubId !== club.id) {
@@ -134,12 +141,12 @@ export function computeEntitlement(input: {
       ok: false,
       code: 'OTHER_CLUB',
       club,
-      message: `This outlet is already in ${locked?.name ?? 'another club'} for this campaign (one club per outlet). ${centsToCases(casesCents)} cases falls in ${club.name}.`,
+      message: `This outlet is already in ${locked?.name ?? 'another club'} for this campaign (one club per outlet). ${amt(casesCents)} falls in ${club.name}.`,
     };
   }
   const band = [...club.bands].sort((a, b) => b.minCasesCents - a.minCasesCents).find((b) => b.minCasesCents <= casesCents);
   if (!band) {
-    return { ok: false, code: 'NO_BAND', club, message: `${club.name} has no card band for ${centsToCases(casesCents)} cases — ask Gifsy to fix the club setup.` };
+    return { ok: false, code: 'NO_BAND', club, message: `${club.name} has no card band for ${amt(casesCents)} — ask Gifsy to fix the club setup.` };
   }
   const entitlement = Math.min(band.cards, club.capPerOutlet);
   const outletIssued = outlet?.cardsIssued ?? 0;
@@ -157,7 +164,7 @@ export function computeEntitlement(input: {
       ok: false,
       code: 'NOTHING_NEW',
       club,
-      message: `${centsToCases(casesCents)} cases earns ${entitlement} card(s) in ${club.name} and this outlet already has ${outletIssued}. No new cards until it reaches the next band.`,
+      message: `${amt(casesCents)} earns ${entitlement} card(s) in ${club.name} and this outlet already has ${outletIssued}. No new cards until it reaches the next band.`,
     };
   }
   const net = Math.min(byOutlet, byMobile);

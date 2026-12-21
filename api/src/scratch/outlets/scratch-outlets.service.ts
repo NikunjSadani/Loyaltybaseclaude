@@ -21,6 +21,7 @@
  * shows them; the lookup refuses (no mobile) an outlet the rep may not redeem; `search` feeds the redeem dropdown with
  * ONLY the outlets the rep may redeem (mapped to them / their downline, plus unmapped ones).
  */
+import { measureOf } from '../measure';
 import { LIVE_REDEMPTION } from '../redemptions-admin/redemption-admin.rules';
 import { randomBytes } from 'node:crypto';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
@@ -792,7 +793,7 @@ export class ScratchOutletsService {
 
   async list(user: JwtPayload, campaignId: string, q: { q?: string; list?: 'ALL' | 'IN_LIST' | 'NOT_IN_LIST'; page?: number; pageSize?: number }) {
     const clientId = await this.setupClient(user);
-    await this.campaign(this.prisma, clientId, campaignId);
+    const campaign = await this.campaign(this.prisma, clientId, campaignId);
     const mapping = await this.mappingOn(clientId);
     const where: Prisma.ScratchOutletWhereInput = { clientId, campaignId };
     if (q.list === 'IN_LIST') where.inList = true;
@@ -846,6 +847,8 @@ export class ScratchOutletsService {
       total,
       page,
       pageSize,
+      /** How `cumulativeCases` reads (scratch/measure.ts): CASES = cases; VALUE_INR = total sales value in ₹. */
+      measure: measureOf(campaign.settings),
       ...(mapping ? { mappingEnabled: true } : {}),
       rows: rows.map((r) => ({
         id: r.id,
@@ -1133,6 +1136,8 @@ export class ScratchOutletsService {
       // The club's cap would hint at the tier too — left out with it.
       capPerOutlet: hideTier ? null : (o?.club?.capPerOutlet ?? null),
       cumulativeCases: o ? o.cumulativeCases.toString() : '0',
+      /** How `cumulativeCases` reads, and what the rep types (scratch/measure.ts). */
+      measure: measureOf(c.settings),
       cardsIssued: o?.cardsIssued ?? 0,
       format: { ok: reason === null, reason, hint },
       ...(mappingInfo
@@ -1165,7 +1170,8 @@ export class ScratchOutletsService {
    */
   async search(user: JwtPayload, campaignId: string, rawQ: string | undefined, rawLimit?: number) {
     const clientId = this.salesClient(user);
-    await this.campaign(this.prisma, clientId, campaignId);
+    const campaign = await this.campaign(this.prisma, clientId, campaignId);
+    const measure = measureOf(campaign.settings);
     const mapping = await this.mappingOn(clientId);
     // Switch ON: the rep's reach. Switch OFF: still an ACTIVE sales profile of this brand (same 403 as ON).
     const reach = mapping
@@ -1175,7 +1181,7 @@ export class ScratchOutletsService {
     const limit = Math.min(Math.max(Math.trunc(Number.isFinite(rawLimit) ? (rawLimit as number) : SCRATCH_OUTLET_SEARCH_DEFAULT_LIMIT), 1), SCRATCH_OUTLET_SEARCH_MAX_LIMIT);
     const qKey = outletTextKey(q);
     const qNameKey = outletNameKey(q);
-    if (!mapping && !q) return { q, mapping, hasMore: false, exactNameMatch: false, rows: [] };
+    if (!mapping && !q) return { q, mapping, measure, hasMore: false, exactNameMatch: false, rows: [] };
 
     const base: Prisma.ScratchOutletWhereInput = { clientId, campaignId, ...(mapping ? {} : { outletCode: { not: '' } }) };
     const matches: Prisma.ScratchOutletWhereInput[] = [];
@@ -1247,7 +1253,8 @@ export class ScratchOutletsService {
         cardsIssued: mapping ? o.cardsIssued : null,
       };
     });
-    return { q, mapping, hasMore: all.length > limit, exactNameMatch: rows.some((r) => r.exactNameMatch), rows };
+    // `measure`: how each row's `cumulativeCases` reads (scratch/measure.ts).
+    return { q, mapping, measure, hasMore: all.length > limit, exactNameMatch: rows.some((r) => r.exactNameMatch), rows };
   }
 
   /** An ACTIVE sales profile of this brand (switch-OFF search — the ON path gets it from callerDownline). */

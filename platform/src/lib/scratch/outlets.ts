@@ -9,6 +9,7 @@
  */
 import * as XLSX from 'xlsx';
 import { call, type FundResult } from '@/lib/fund';
+import type { ScratchMeasure } from '@/lib/scratch/measure';
 import { aoaToSheetSafe } from '@/lib/xlsx-safe';
 
 export type ScratchOutletRowKind = 'NEW' | 'UPDATE' | 'UNCHANGED' | 'CONFLICT';
@@ -155,6 +156,8 @@ export interface ScratchOutletListRow {
 }
 
 export interface ScratchOutletList {
+  /** What the campaign measures outlets by (owner 2026-12-17) — absent = CASES. Use `measureOf`. */
+  measure?: ScratchMeasure;
   total: number;
   page: number;
   pageSize: number;
@@ -190,6 +193,8 @@ export type ScratchOutletLookupResult = ScratchOutletLookup | ScratchOutletLooku
 export const isLookupRefused = (l: ScratchOutletLookupResult): l is ScratchOutletLookupRefused => !('exists' in l);
 
 export interface ScratchOutletLookup {
+  /** What the campaign measures outlets by (owner 2026-12-17) — absent = CASES. Use `measureOf`. */
+  measure?: ScratchMeasure;
   outletCode: string;
   exists: boolean;
   inList: boolean;
@@ -250,6 +255,8 @@ export interface ScratchOutletSearchResult {
 }
 
 export interface ScratchCampaignOption {
+  /** What the campaign measures outlets by (owner 2026-12-17) — absent = CASES. Use `measureOf`. */
+  measure?: ScratchMeasure;
   id: string;
   code: string;
   name: string;

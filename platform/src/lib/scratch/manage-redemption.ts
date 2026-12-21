@@ -8,11 +8,14 @@
  * idempotent on `requestId`) — this file never decides them. Never throws: every call returns a FundResult.
  */
 import { call, type FundResult } from '@/lib/fund';
+import type { ScratchMeasure } from '@/lib/scratch/measure';
 
 export const MANAGE_REASON_MIN = 5;
 export const MANAGE_REASON_MAX = 500;
 
 export interface ManageRedemption {
+  /** What the campaign measures outlets by (owner 2026-12-17) — absent = CASES. Use `measureOf`. */
+  measure?: ScratchMeasure;
   redemption: {
     id: string;
     ref: string;

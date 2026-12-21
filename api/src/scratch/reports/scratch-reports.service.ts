@@ -19,6 +19,7 @@
  * Self-dealing FLAGS (audit 2026-11-30, risk-flags.ts): HO / Gifsy / MIS only — per row (`flags`), `flagged=true`
  * filter on the list + export, and the dashboard "Needs attention" counts. SALES never receive them (`flags: null`).
  */
+import { measureOf } from '../measure';
 import { LIVE_REDEMPTION } from '../redemptions-admin/redemption-admin.rules';
 import { ForbiddenException, Injectable, NotFoundException, BadRequestException, UnprocessableEntityException } from '@nestjs/common';
 import { Prisma, ScratchOutletProgress, UserRole } from '@prisma/client';
@@ -183,7 +184,8 @@ export type RowIn = Prisma.ScratchRedemptionGetPayload<{ select: typeof ROW_SELE
   linkHandedOver?: boolean;
 };
 
-const CAMPAIGN_SELECT = { id: true, name: true, code: true, redemptionOn: true, startsAt: true, endsAt: true } as const;
+// `settings` only for the campaign's measure (scratch/measure.ts) — never returned as is.
+const CAMPAIGN_SELECT = { id: true, name: true, code: true, redemptionOn: true, startsAt: true, endsAt: true, settings: true } as const;
 export type CampaignRow = Prisma.ScratchCampaignGetPayload<{ select: typeof CAMPAIGN_SELECT }>;
 
 const num = (v: unknown): number => (typeof v === 'bigint' ? Number(v) : Number(v ?? 0));
@@ -357,6 +359,8 @@ export class ScratchReportsService {
         code: c.code,
         startsAt: c.startsAt,
         endsAt: c.endsAt,
+        /** How this campaign's casesBefore / casesAfter read (scratch/measure.ts): CASES or VALUE_INR (₹). */
+        measure: measureOf(c.settings),
         ...ScratchReportsService.liveOf(campaignLiveState(c, features)),
         clubs: v.hideTier ? [] : c.clubs.map((k) => ({ id: k.id, name: k.name, sortOrder: k.sortOrder, ...(v.sales ? { held: heldOf(c.id, k.id) } : {}) })),
         ...(v.sales ? { cardsInHand: c.clubs.reduce((n, k) => n + heldOf(c.id, k.id), 0) } : {}),
@@ -661,7 +665,8 @@ export class ScratchReportsService {
     const zoneLabel = await this.zoneLabeller(v.clientId, page.map((r) => r.zoneKey));
     const isrLabels = await this.isrLabelsFor(v.clientId, features, page);
     return {
-      campaign: { id: c.id, name: c.name, code: c.code, ...ScratchReportsService.liveOf(state) },
+      // `measure`: how every row's casesBefore / casesAfter read (scratch/measure.ts).
+      campaign: { id: c.id, name: c.name, code: c.code, measure: measureOf(c.settings), ...ScratchReportsService.liveOf(state) },
       scope,
       seesAmounts: seesAmounts(v.kind),
       canExport: canExport(v.kind, v.sales?.levelCode),
@@ -706,7 +711,9 @@ export class ScratchReportsService {
     const zoneLabel = await this.zoneLabeller(v.clientId, rows.map((r) => r.zoneKey));
     const isrLabels = await this.isrLabelsFor(v.clientId, features, rows);
     return {
-      campaign: { id: c.id, name: c.name, code: c.code },
+      // `measure`: the casesBefore / casesAfter columns are "Cases before / after" (CASES) or "Sales value before /
+      // after (₹)" (VALUE_INR) — scratch/measure.ts measureBeforeAfterHeaders.
+      campaign: { id: c.id, name: c.name, code: c.code, measure: measureOf(c.settings) },
       scope,
       seesAmounts: seesAmounts(v.kind),
       generatedAt: new Date(now),

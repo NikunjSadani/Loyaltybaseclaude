@@ -31,6 +31,7 @@
  * /reveal and /opened per link (always on) and, when the trusted edge stamps the client IP, wrong-token lookups and
  * total writes per client IP. A REPLACED (old) link resolves by the indexed scratch_link_tokens.hash.
  */
+import { measureOf, type ScratchMeasure } from '../measure';
 import { scratchHideTierOn } from '../tier-visibility';
 import {
   BadRequestException,
@@ -107,6 +108,8 @@ export interface PublicView {
   /** null when the client hides the tier from outlets ("Hide the tier from reps and outlets", owner 2026-12-07). */
   club: string | null;
   casesBought: string;
+  /** How `casesBought` reads (scratch/measure.ts): CASES = cases; VALUE_INR = sales value in rupees. */
+  measure: ScratchMeasure;
   cardCount: number;
   gridSize: number;
   progress: string;
@@ -371,6 +374,7 @@ export class ScratchPublicService {
       maskedMobile: maskMobile(red.outletMobile),
       club: r.hideTier ? null : red.club.name,
       casesBought: new Prisma.Decimal(red.casesAfter).minus(red.casesBefore).toString(),
+      measure: measureOf(red.campaign.settings),
       cardCount: red.cardCount,
       gridSize: SCRATCH_GRID_SIZE,
       progress: red.outletProgress,

@@ -243,3 +243,30 @@ describe('"Outlet beats + ISR mapping" columns (owner 2026-12-08)', () => {
     expect(historyRows('acme', red({ outletCode: '' }), new Map())[0][HISTORY_HEADERS.indexOf('Outlet ID')]).toBe('— (new, no ID yet)');
   });
 });
+
+describe('history Excel follows the campaign measure (scratch/measure.ts, owner 2026-12-17)', () => {
+  it('CASES (default): the headers and cells are exactly as before', () => {
+    expect(historyHeadersFor(true)).toEqual(historyHeadersFor(true, false, 'CASES'));
+    expect(historyHeadersFor(true)).toContain('Cases before');
+    const h = historyHeadersFor(true);
+    const row = historyRows('acme', red(), new Map())[0];
+    expect(row[h.indexOf('Cases before')]).toBe('0');
+    expect(row[h.indexOf('Cases after')]).toBe('12.5');
+  });
+  it('VALUE_INR: "Sales value before / after (₹)" in the same columns, written as numbers', () => {
+    for (const internal of [true, false]) {
+      for (const mapping of [false, true]) {
+        const h = historyHeadersFor(internal, mapping, 'VALUE_INR');
+        expect(h).not.toContain('Cases before');
+        expect(h.length).toBe(historyHeadersFor(internal, mapping).length);
+        const b = h.indexOf('Sales value before (₹)');
+        expect(b).toBe(historyHeadersFor(internal, mapping).indexOf('Cases before'));
+        expect(h[b + 1]).toBe('Sales value after (₹)');
+        const row = historyRows('acme', red({ casesBefore: '15000', casesAfter: '100000.5' }), new Map(), { internal, mapping, measure: 'VALUE_INR' })[0];
+        expect(row.length).toBe(h.length);
+        expect(row[b]).toBe(15000);
+        expect(row[b + 1]).toBe(100000.5);
+      }
+    }
+  });
+});

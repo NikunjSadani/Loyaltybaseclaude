@@ -18,6 +18,7 @@
  */
 import * as XLSX from 'xlsx';
 import { call, type FundResult } from '@/lib/fund';
+import { measureOf, type ScratchMeasure } from '@/lib/scratch/measure';
 import { jsonToSheetSafe } from '@/lib/xlsx-safe';
 import { formatInrPaise } from '@/lib/money-format';
 import type { ScratchLiveState } from '@/lib/scratch/setup';
@@ -109,6 +110,8 @@ export interface ScratchTxRow {
 }
 
 export interface ScratchCampaignRef {
+  /** What the campaign measures outlets by (owner 2026-12-17) — absent = CASES. Use `measureOf`. */
+  measure?: ScratchMeasure;
   id: string;
   name: string;
   code: string;
@@ -119,6 +122,8 @@ export interface ScratchCampaignRef {
 
 export interface ScratchTxPage {
   campaign: ScratchCampaignRef;
+  /** What the campaign measures outlets by (owner 2026-12-17) — absent = CASES. Use `measureOf`. */
+  measure?: ScratchMeasure;
   scope: 'mine' | 'team' | 'all';
   seesAmounts: boolean;
   canExport: boolean;
@@ -130,7 +135,9 @@ export interface ScratchTxPage {
 }
 
 export interface ScratchTxExport {
-  campaign: { id: string; name: string; code: string };
+  campaign: { id: string; name: string; code: string; measure?: ScratchMeasure };
+  /** What the campaign measures outlets by (owner 2026-12-17) — absent = CASES. Use `measureOf`. */
+  measure?: ScratchMeasure;
   scope: 'mine' | 'team' | 'all';
   seesAmounts: boolean;
   generatedAt: string;
@@ -460,7 +467,15 @@ export function istDateTime(iso: string | null | undefined): string {
  * Excel rows — ONE ROW PER CARD (the redemption repeated on each). Amounts come straight from the server's masked
  * values: a hidden amount is written as the text "Hidden until scratched", never a number. Pure.
  */
-export function exportSheetRows(items: ScratchTxRow[], mapping = false): Record<string, string | number>[] {
+/** A ₹ value for an Excel cell: a number when it is one, else the text as sent (never a made-up 0). */
+const inrCell = (v: string | number | null | undefined): string | number => {
+  const n = typeof v === 'number' ? v : v === null || v === undefined || String(v).trim() === '' ? NaN : Number(v);
+  return Number.isFinite(n) ? n : (v ?? '') as string | number;
+};
+
+export function exportSheetRows(items: ScratchTxRow[], mapping = false, measure: ScratchMeasure = 'CASES'): Record<string, string | number>[] {
+  // Sales-value campaigns (owner 2026-12-17) name the two columns in rupees; CASES files are exactly as before.
+  const [beforeCol, afterCol] = measure === 'VALUE_INR' ? ['Sales value before (₹)', 'Sales value after (₹)'] : ['Cases before', 'Cases after'];
   const rows: Record<string, string | number>[] = [];
   // The flags column exists only when the server sent flags (HO / Gifsy / MIS); SALES files never carry it.
   const withFlags = items.some((r) => r.flags != null);
@@ -479,8 +494,9 @@ export function exportSheetRows(items: ScratchTxRow[], mapping = false): Record<
       'In outlet list': r.inList ? 'Yes' : 'NOT IN LIST',
       'Outlet mobile': r.outletMobile,
       Club: r.club?.name ?? '',
-      'Cases before': r.casesBefore,
-      'Cases after': r.casesAfter,
+      // ₹ files carry real numbers (sortable / summable in Excel); CASES cells exactly as before.
+      [beforeCol]: measure === 'VALUE_INR' ? inrCell(r.casesBefore) : r.casesBefore,
+      [afterCol]: measure === 'VALUE_INR' ? inrCell(r.casesAfter) : r.casesAfter,
       'Outlet progress': progressLabel(r.outletProgress),
       'Redeemed by': `${r.redeemedBy.name}${r.redeemedBy.removed ? ' (removed)' : ''}`,
       'Employee code': r.redeemedBy.employeeCode,
@@ -513,9 +529,10 @@ export function exportSheetRows(items: ScratchTxRow[], mapping = false): Record<
 }
 
 /** Workbook bytes (formula-injection safe via jsonToSheetSafe). Pure. */
-export function buildTransactionsWorkbook(data: ScratchTxExport): Uint8Array {
+/** `fallbackMeasure`: the campaign's measure as the page knows it, used when the export payload does not carry one. */
+export function buildTransactionsWorkbook(data: ScratchTxExport, fallbackMeasure?: ScratchMeasure): Uint8Array {
   const wb = XLSX.utils.book_new();
-  const rows = exportSheetRows(data.items, data.mappingEnabled === true);
+  const rows = exportSheetRows(data.items, data.mappingEnabled === true, measureOf(data.measure ?? data.campaign.measure ?? fallbackMeasure));
   const ws = rows.length ? jsonToSheetSafe(rows) : jsonToSheetSafe([{ Note: 'No redemptions match these filters.' }]);
   XLSX.utils.book_append_sheet(wb, ws, 'Redemptions');
   const about = jsonToSheetSafe([
