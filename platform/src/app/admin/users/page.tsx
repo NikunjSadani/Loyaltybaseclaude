@@ -433,8 +433,8 @@ export default function AdminUsersPage() {
         <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-300" />
         <input
           type="text"
-          placeholder="Name, phone, email or outlet ID"
-          aria-label="Search users by name, phone, email or outlet ID"
+          placeholder="Name, phone, employee ID, email or outlet ID"
+          aria-label="Search users by name, phone, employee ID, email or outlet ID"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           className="w-full bg-white border border-gray-200 rounded-lg pl-9 pr-4 py-2 text-sm text-gray-900 placeholder:text-gray-400 focus:outline-none focus:border-[var(--brand-primary)]"
@@ -494,6 +494,13 @@ export default function AdminUsersPage() {
                   <td className="px-5 py-3">
                     {/* Never show the synthetic placeholder name/phone raw (L1). */}
                     <p className="font-medium text-gray-900">{vacantLoginLabel(u) ?? u.name}</p>
+                    {/* Sales employees: their hierarchy Employee ID (searchable from the box above).
+                        A vacant/former login already carries the code in its label — not repeated. */}
+                    {u.salesUser?.employeeCode && !isVacantPlaceholderPhone(u.phone) && (
+                      <p className="text-xs text-gray-500" data-testid={`employee-id-${u.id}`}>
+                        Employee ID: <span className="font-mono">{u.salesUser.employeeCode}</span>
+                      </p>
+                    )}
                     {u.email && <p className="text-xs text-gray-400">{u.email}</p>}
                   </td>
                   <td className="px-5 py-3 text-gray-600 font-mono text-xs">
