@@ -282,7 +282,7 @@ export function presentCategories(
   const allSkipped = pr.rows.filter((r) => r.status === 'SKIP');
   const withValue = allSkipped.filter(isValueSkip);
   const skipped = [...withValue, ...allSkipped.filter((r) => !isValueSkip(r))];
-  const naWithValue = withValue.filter((r) => /Not Applicable \(NA\)/.test(r.skipReason ?? '')).length;
+  const naWithValue = withValue.filter((r) => r.notApplicable === true).length;
   if (skipped.length > 0) {
     push({
       category: 'SKIPPED', count: skipped.length,

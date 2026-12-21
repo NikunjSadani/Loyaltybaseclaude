@@ -44,6 +44,7 @@ import {
 } from './_components/before-you-confirm';
 import type { CreditField, CreditParseResult } from '@/types';
 import type { TemplateOutlet } from '@/lib/credits-payouts-template';
+import { uploadReportRows } from '@/lib/credits-upload-report';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -734,23 +735,7 @@ export default function CreditsPayoutsUploadPage() {
     import('xlsx').then((XLSX) => {
       // "Typed Amount" appears only when something was rounded (whole-number uploads keep
       // the exact previous report layout).
-      const anyRounded = parseResult.rows.some((r) => r.originalAmount !== undefined);
-      // "Type" appears only when the parse has deductions (OFF / credit-only report unchanged).
-      const withType = (parseResult.summary.deducted ?? 0) > 0;
-      const rowType = (r: CreditParseResult['rows'][number]) =>
-        r.awardType === 'POINTS' && (r.amount < 0 || (r.originalAmount ?? 0) < 0) ? 'Deduction' : 'Credit';
-      const rows = parseResult.rows.map((r) => ({
-        'Outlet ID':   r.outletId,
-        'Outlet Name': r.outletName,
-        'Field':       r.fieldName,
-        ...(anyRounded ? { 'Typed Amount': r.originalAmount ?? '' } : {}),
-        'Amount':      r.amount || '',
-        'Award Type':  r.awardType,
-        ...(withType ? { 'Type': rowType(r) } : {}),
-        'Status':      r.status,
-        'Narration':   r.narration,
-        'Errors':      r.errors.length > 0 ? r.errors.join('; ') : (r.skipReason ?? ''),
-      }));
+      const rows = uploadReportRows(parseResult);
       const ws = jsonToSheetSafe(rows);
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, 'Upload Report');

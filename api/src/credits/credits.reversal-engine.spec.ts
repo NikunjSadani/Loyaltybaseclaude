@@ -276,7 +276,12 @@ function world(opts: WorldOpts = {}) {
       update: update(T.reversals, 'creditReversal'),
       count: async () => T.reversals.length,
     },
-    creditField: { findMany: async () => [] },
+    // No VISIBILITY fields. The award-type check (select outletTypeAwards) finds every asked-for field; this world's
+    // outlets carry no outlet type, so the check passes (its own tests are in credits.service.spec.ts).
+    creditField: {
+      findMany: async (a: any) =>
+        a?.select?.outletTypeAwards ? (a.where?.id?.in ?? []).map((id: string) => ({ id, name: id, outletTypeAwards: {} })) : [],
+    },
     creditPayoutEntry: { createMany: async ({ data }: any) => ({ count: data.length }) },
     outlet: { findFirst: find(T.outlets), findMany: findMany(T.outlets) },
     channelPartner: { findFirst: find(T.partners) },
@@ -1161,6 +1166,39 @@ describe('upload deductions — negative POINTS rows deduct from the wallet (ten
     const h = world();
     await h.confirm('B1', [{ outlet: 'O1', amount: 100 }]);
     expect(h.T.settingReads.creditUploadNegativeDeductions ?? 0).toBe(0);
+  });
+
+  it('dual audit 2026-12-21: the switch is re-read INSIDE the confirm transaction under its SHARED lock — an OFF that commits before the lock is granted refuses the confirm (nothing moves)', async () => {
+    const h = world();
+    ON(h);
+    await h.confirm('B1', [{ outlet: 'O1', amount: 100 }]);
+    // The Gifsy toggle (exclusive lock) commits OFF while this confirm waits for its shared lock.
+    const realQueryRaw = h.models.$queryRaw;
+    let sharedLockTaken = false;
+    h.models.$queryRaw = async (strings: any, ...values: unknown[]) => {
+      const text = Array.isArray(strings) ? strings.join('?') : '';
+      if (/pg_advisory_xact_lock_shared\(hashtextextended\(/.test(text) && values[0] === `CDEDUCT|${TENANT}`) {
+        sharedLockTaken = true;
+        h.T.settings.set(`${TENANT}:creditUploadNegativeDeductions`, false);
+      }
+      return realQueryRaw(strings, ...values);
+    };
+    expect(await errorOf(deductBatch(h, 'B2', [{ outlet: 'O1', amount: 50 }, { outlet: 'O1', field: 'G', amount: -320 }]))).toBe(
+      'BadRequestException: Deductions were switched off for this client while this batch was waiting — remove the negative rows or ask Gifsy. Nothing was credited and the batch is still waiting.',
+    );
+    expect(h.w('cp1').redeemablePoints).toBe(100); // neither the credit nor the deduction landed
+    expect(h.T.batches.find((b) => b.id === 'B2')!.status).toBe('PENDING_CONFIRM');
+    expect(sharedLockTaken).toBe(true);
+  });
+
+  it('dual audit 2026-12-21: with the switch still ON the in-transaction re-read passes and the deduction lands', async () => {
+    const h = world();
+    ON(h);
+    await h.confirm('B1', [{ outlet: 'O1', amount: 100 }]);
+    h.resetCounts();
+    await deductBatch(h, 'B2', [{ outlet: 'O1', amount: -30 }]);
+    expect(h.w('cp1').redeemablePoints).toBe(70);
+    expect(h.counts.tx['programSetting.findUnique']).toBeGreaterThanOrEqual(1);
   });
 
   it('switch ON: −320 on a wallet holding 100 → balance −220, debt 220, a dated passbook line linked to the batch row; the next credit repays the debt first', async () => {

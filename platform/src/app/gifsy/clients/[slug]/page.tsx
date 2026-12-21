@@ -627,13 +627,12 @@ function ClientConfigEditor({ initialConfig }: { initialConfig: ClientConfig }) 
         <WalletSettingsSection slug={config.slug} />
       </Section>
 
-      {/* Credits-upload negative-points deductions money switch (GIFSY_ADMIN only; API-enforced — GIFSY_STAFF never
-          sees it). GET/PUT /api/gifsy/clients/:slug/credit-deductions. Deep link: /gifsy/clients/<slug>#credit-deductions. */}
-      {isGifsyAdmin && (
-        <Section icon={Wallet} title="Credits upload deductions" id="credit-deductions">
-          <CreditDeductionsSection slug={config.slug} clientName={config.branding.displayName} />
-        </Section>
-      )}
+      {/* Credits-upload negative-points deductions money switch. API-enforced: GIFSY_ADMIN changes it; GIFSY_STAFF
+          (tenancy:read + a grant) see it read-only (same posture as the payout-tracker section).
+          GET/PUT /api/gifsy/clients/:slug/credit-deductions. Deep link: /gifsy/clients/<slug>#credit-deductions. */}
+      <Section icon={Wallet} title="Credits upload deductions" id="credit-deductions">
+        <CreditDeductionsSection slug={config.slug} clientName={config.branding.displayName} />
+      </Section>
 
       <Section icon={ShoppingBag} title="Outlet Type Configuration">
         <OutletTypeConfigSection clientId={config.slug} />

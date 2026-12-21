@@ -35,7 +35,11 @@ export interface UploadAck {
 export const CREDIT_BATCH_CONFIRM_ENTITY = 'CREDIT_BATCH_CONFIRM';
 /** Marker metadata.kind of a POINTS reversal that UNDOES an upload deduction (UPLOAD-NEGATIVE-DEDUCTIONS-DESIGN.md §6). */
 export const DEDUCTION_UNDO_MARKER_KIND = 'UPLOAD_DEDUCTION_UNDO';
-import { TenantSettingsService } from '../tenant/tenant-settings.service';
+import {
+  CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY,
+  TenantSettingsService,
+  creditDeductionsLockKey,
+} from '../tenant/tenant-settings.service';
 import { InvoicesService, type InvoiceGstFlag } from '../invoices/invoices.service';
 import { invoiceConflictMessage, liveServiceInvoices, type InvoiceConflict } from '../invoices/invoice-conflict';
 import { lockInvoiceMonths } from '../invoices/invoice-lock';
@@ -2009,6 +2013,72 @@ export class CreditsService {
     }
   }
 
+  /**
+   * Award-type enforcement (dual audit 2026-12-21, platform-wide approved): the award type of every OK row of an OPERATOR
+   * upload must equal what Field Configuration says NOW for that outlet's type — `field.outletTypeAwards[outlet type
+   * code] ?? 'NA'`, the SAME resolution the upload parser mirrors. Refuses (400, every mismatching outlet + field listed)
+   * a row whose sent awardType differs (POINTS vs PAYOUT), a row on a field that is Not Applicable for the outlet type
+   * (incl. a negative there), and a row on a field that no longer exists. Run at create AND at confirm, so a pending
+   * batch whose field settings changed after it was saved is refused too. Rows that match (every normal upload, Deoleo
+   * included) pass untouched. An outlet that can't be found is left to the existing OUTLET_NOT_FOUND skip. Programmatic
+   * batches (points engine, `sourceKind`) are not checked here — their award type comes from the engine rule.
+   */
+  private async assertAwardTypesMatchConfig(
+    db: Pick<Prisma.TransactionClient, 'creditField' | 'outlet'>,
+    clientId: string,
+    rows: { outletId: string; outletName?: string; fieldId?: string; fieldName?: string; amount: number; awardType: string; status: string }[],
+    when: 'create' | 'confirm',
+  ): Promise<void> {
+    const ok = rows.filter((r) => r.status === 'OK' && typeof r.fieldId === 'string' && r.fieldId !== '');
+    if (ok.length === 0) return;
+    const fieldIds = [...new Set(ok.map((r) => r.fieldId as string))];
+    const codes = [...new Set(ok.map((r) => r.outletId))];
+    const [fields, outlets] = await Promise.all([
+      db.creditField.findMany({ where: { clientId, id: { in: fieldIds } }, select: { id: true, name: true, outletTypeAwards: true } }),
+      db.outlet.findMany({
+        where: { outletCode: { in: codes }, deletedAt: null, partner: { clientId } },
+        select: { outletCode: true, outletType: { select: { code: true } } },
+      }),
+    ]);
+    const fieldById = new Map(fields.map((f) => [f.id, f]));
+    const typeByCode = new Map<string, string>();
+    for (const o of outlets) if (o.outletType?.code && !typeByCode.has(o.outletCode)) typeByCode.set(o.outletCode, o.outletType.code);
+
+    const problems: string[] = [];
+    for (const r of ok) {
+      const who = `${r.outletName ? `${r.outletName} (${r.outletId})` : r.outletId} / field "${r.fieldName ?? r.fieldId}"`;
+      const field = fieldById.get(r.fieldId as string);
+      if (!field) {
+        problems.push(`${who}: the field no longer exists in Field Configuration`);
+        continue;
+      }
+      const type = typeByCode.get(r.outletId);
+      if (!type) continue; // unknown outlet → the confirm's OUTLET_NOT_FOUND skip (listed to the admin) handles it
+      const awards = field.outletTypeAwards && typeof field.outletTypeAwards === 'object' && !Array.isArray(field.outletTypeAwards)
+        ? (field.outletTypeAwards as Record<string, unknown>)
+        : {};
+      const raw = awards[type];
+      const expected = raw === 'POINTS' || raw === 'PAYOUT' ? raw : 'NA';
+      if (expected === r.awardType) continue;
+      if (expected === 'NA') {
+        const value = r.awardType === 'PAYOUT' ? `₹${(r.amount / 100).toFixed(2)}` : `${r.amount} points`;
+        problems.push(`${who}: the field is Not Applicable for outlet type "${type}" — a value (here ${value}) can't be applied`);
+      } else {
+        problems.push(`${who}: sent as ${r.awardType}, but Field Configuration now says ${expected} for outlet type "${type}"`);
+      }
+    }
+    if (problems.length === 0) return;
+    const shown = problems.slice(0, 10).join('; ') + (problems.length > 10 ? `; …and ${problems.length - 10} more` : '');
+    throw new BadRequestException({
+      message:
+        `${problems.length} row(s) don't match the current Field Configuration — ${shown}. ` +
+        (when === 'create'
+          ? 'Nothing was saved. Download a fresh template and upload again.'
+          : 'Nothing was credited and the batch is still waiting — the field settings changed after it was saved; upload the file again with the current settings.'),
+      details: { awardTypeMismatches: problems },
+    });
+  }
+
   /** The switch is read only when the batch carries a negative OK POINTS row (an ordinary batch makes no extra read). */
   private async deductionsOnFor(clientId: string, rows: { amount: number; awardType: string; status: string }[]): Promise<boolean> {
     if (!rows.some((r) => r.status === 'OK' && r.awardType === 'POINTS' && r.amount < 0)) return false;
@@ -2456,6 +2526,8 @@ export class CreditsService {
     this.assertWholeUnitAmounts(dto.rows);
     // D1 (every tenant) + upload deductions (switch read only when a negative POINTS row is present).
     this.assertRowAmounts(dto.rows, await this.deductionsOnFor(user.clientId, dto.rows), creditsPayouts.safetyCapPoints);
+    // Award types must match the CURRENT Field Configuration (operator uploads; re-checked at confirm).
+    if (!source) await this.assertAwardTypesMatchConfig(this.prisma, user.clientId, dto.rows, 'create');
     // Owner 2026-12-16: a payout that would be invoiced for an outlet already holding this month's live SERVICE invoice
     // refuses the WHOLE batch (no partial, no silent attach) — nothing is created. Re-checked at confirm under the lock.
     const invoiceConflicts = await this.invoiceConflictsFor(this.prisma, user.clientId, dto.period, dto.rows);
@@ -2747,6 +2819,26 @@ export class CreditsService {
       });
       if (claimed.count === 0) {
         throw new BadRequestException('Batch already confirmed');
+      }
+
+      // Award types vs the CURRENT Field Configuration (operator uploads) — inside the transaction, so a pending batch
+      // whose field settings changed after it was saved is refused and the claim rolls back (batch stays waiting).
+      if (!batch.sourceKind) await this.assertAwardTypesMatchConfig(tx, user.clientId, rows, 'confirm');
+
+      // Deductions switch re-read INSIDE the transaction (dual audit 2026-12-21): a shared advisory lock on the client's
+      // switch, which the Gifsy console toggle takes EXCLUSIVELY — so an OFF can't land part-way through this confirm
+      // (it waits for it), and a confirm that starts after the OFF commits sees OFF here and is refused.
+      if (deductRows.length > 0) {
+        await tx.$queryRaw`SELECT 1 AS ok FROM (SELECT pg_advisory_xact_lock_shared(hashtextextended(${creditDeductionsLockKey(user.clientId)}, 0))) AS l`;
+        const sw = await tx.programSetting.findUnique({
+          where: { clientId_settingKey: { clientId: user.clientId, settingKey: CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY } },
+          select: { settingValue: true },
+        });
+        if (sw?.settingValue !== true) {
+          throw new BadRequestException(
+            'Deductions were switched off for this client while this batch was waiting — remove the negative rows or ask Gifsy. Nothing was credited and the batch is still waiting.',
+          );
+        }
       }
 
       // Re-read to get the full record back (updateMany does not return the row).

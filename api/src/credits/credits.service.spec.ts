@@ -217,6 +217,9 @@ function lockKeysTaken(): string[] {
 // 2026-12-16), which has its own tests in credits.service.ist-dates.spec.ts.
 beforeEach(() => {
   jest.spyOn(CreditsService.prototype as unknown as { assertWithinMonthsBack: () => void }, 'assertWithinMonthsBack').mockImplementation(() => undefined);
+  // Award-type enforcement (dual audit 2026-12-21) has its own tests ("award types vs Field Configuration" below); the
+  // legacy fixtures carry no field / outlet-type configuration, so it is a no-op here.
+  jest.spyOn(CreditsService.prototype as unknown as { assertAwardTypesMatchConfig: () => Promise<void> }, 'assertAwardTypesMatchConfig').mockImplementation(async () => undefined);
 });
 
 describe('CreditsService', () => {
@@ -455,6 +458,112 @@ describe('CreditsService', () => {
       mockPrisma.outletTypeClientConfig.findMany.mockResolvedValue([]);
       const res = await service.listOutletTypes(admin);
       expect(res.map((r) => r.code)).toEqual(['RETAIL', 'WHOLESALE']);
+    });
+  });
+
+  // Dual audit 2026-12-21 (platform-wide approved): every OK row's award type must match the CURRENT Field Configuration
+  // for the outlet's type — at create AND at confirm (a pending batch whose field settings changed after save).
+  describe('award types vs Field Configuration (create + confirm)', () => {
+    const AWARDS = { f1: { WHOLESALER: 'POINTS', RETAIL: 'PAYOUT' }, f2: { WHOLESALER: 'NA' } } as Record<string, Record<string, string>>;
+    const fieldsById = async (a?: { where?: { id?: { in?: string[] } }; select?: { outletTypeAwards?: boolean } }) =>
+      a?.select?.outletTypeAwards
+        ? (a.where?.id?.in ?? []).filter((id) => AWARDS[id]).map((id) => ({ id, name: id, outletTypeAwards: AWARDS[id] }))
+        : [];
+    const TYPES: Record<string, string> = { WS1: 'WHOLESALER', RT1: 'RETAIL' };
+    const outletsByCode = async (a?: { where?: { outletCode?: { in?: string[] } } }) =>
+      (a?.where?.outletCode?.in ?? []).map((outletCode) => ({ outletCode, partnerId: 'p1', ...(TYPES[outletCode] ? { outletType: { code: TYPES[outletCode] } } : {}) }));
+    const row = (o: Partial<Record<string, unknown>>) => ({
+      rowNum: 3, outletId: 'WS1', outletName: 'Anand', fieldId: 'f1', fieldName: 'Target', amount: 100,
+      narration: '', awardType: 'POINTS', status: 'OK', errors: [], ...o,
+    });
+    const dto = (rows: unknown[]): CreateBatchDto =>
+      ({ period: '2026-05', totalOutlets: 1, totalPoints: 0, totalPayoutPaise: 0, rows }) as unknown as CreateBatchDto;
+
+    beforeEach(() => {
+      (CreditsService.prototype as unknown as { assertAwardTypesMatchConfig: jest.SpyInstance }).assertAwardTypesMatchConfig.mockRestore();
+      mockPrisma.creditField.findMany.mockImplementation(fieldsById);
+      mockTx.creditField.findMany.mockImplementation(fieldsById);
+      mockPrisma.outlet.findMany.mockImplementation(outletsByCode);
+      mockTx.outlet.findMany.mockImplementation(outletsByCode);
+      mockTx.creditBatch.count.mockResolvedValue(0);
+      mockTx.creditBatch.create.mockResolvedValue({ id: 'b-new' });
+    });
+    afterEach(() => mockTenantSettings.getCreditUploadNegativeDeductionsUncached.mockResolvedValue(false));
+
+    it('matching rows (POINTS for a wholesaler, PAYOUT for a retailer) are saved untouched; the read is scoped to the tenant', async () => {
+      await service.createBatch(admin, dto([row({}), row({ outletId: 'RT1', awardType: 'PAYOUT', amount: 10000 })]));
+      expect(mockTx.creditBatch.create).toHaveBeenCalledTimes(1);
+      expect(mockPrisma.creditField.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { clientId: 'deoleo', id: { in: ['f1'] } } }));
+      expect(mockPrisma.outlet.findMany).toHaveBeenCalledWith(expect.objectContaining({
+        where: { outletCode: { in: ['WS1', 'RT1'] }, deletedAt: null, partner: { clientId: 'deoleo' } },
+      }));
+    });
+
+    it('hand-made API rows: POINTS sent for a PAYOUT outlet type → 400 naming outlet + field; nothing saved', async () => {
+      await expect(service.createBatch(admin, dto([row({ outletId: 'RT1', outletName: 'Sharma' })]))).rejects.toThrow(
+        '1 row(s) don\'t match the current Field Configuration — Sharma (RT1) / field "Target": sent as POINTS, but Field Configuration now says PAYOUT for outlet type "RETAIL". Nothing was saved. Download a fresh template and upload again.',
+      );
+      expect(mockTx.creditBatch.create).not.toHaveBeenCalled();
+    });
+
+    it('hand-made API rows: a row on an NA field (incl. a negative deduction with the switch ON) → 400; a field that no longer exists → 400', async () => {
+      mockTenantSettings.getCreditUploadNegativeDeductionsUncached.mockResolvedValue(true);
+      await expect(service.createBatch(admin, dto([row({ fieldId: 'f2', fieldName: 'Adhoc', amount: -40 })]))).rejects.toThrow(
+        'Anand (WS1) / field "Adhoc": the field is Not Applicable for outlet type "WHOLESALER" — a value (here -40 points) can\'t be applied',
+      );
+      await expect(service.createBatch(admin, dto([row({ fieldId: 'gone', fieldName: 'Old' })]))).rejects.toThrow(
+        'Anand (WS1) / field "Old": the field no longer exists in Field Configuration',
+      );
+      expect(mockTx.creditBatch.create).not.toHaveBeenCalled();
+    });
+
+    it('every mismatch is listed (first 10 + "…and N more") with details for the screen', async () => {
+      const rows = Array.from({ length: 12 }, (_, i) => row({ outletId: 'RT1', outletName: `R${i}`, fieldId: 'f1', rowNum: i + 3 }));
+      const err = await service.createBatch(admin, dto(rows)).catch((e) => e);
+      expect(err.message).toMatch(/^12 row\(s\) don't match .*; …and 2 more\. Nothing was saved\./);
+      expect(err.getResponse().details.awardTypeMismatches).toHaveLength(12);
+    });
+
+    it('an outlet that cannot be found is left to the confirm\'s OUTLET_NOT_FOUND skip (not refused here); SKIP/ERROR rows are ignored', async () => {
+      await service.createBatch(admin, dto([row({ outletId: 'NOPE' }), row({ outletId: 'RT1', status: 'SKIP', amount: 0 })]));
+      expect(mockTx.creditBatch.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('programmatic (points-engine) batches are not checked at create', async () => {
+      mockTx.creditBatch.findFirst.mockResolvedValue(null); // not an idempotent re-submit
+      await service.createBatch(admin, dto([row({ outletId: 'RT1' })]), { kind: 'POINTS_ENGINE', key: 'k1' });
+      expect(mockTx.creditBatch.create).toHaveBeenCalledTimes(1);
+      expect(mockPrisma.creditField.findMany).not.toHaveBeenCalledWith(expect.objectContaining({ select: expect.objectContaining({ outletTypeAwards: true }) }));
+    });
+
+    it('STALE pending batch: field settings changed after save → confirm refused INSIDE the transaction (claim rolled back), nothing credited', async () => {
+      mockPrisma.creditBatch.findFirst.mockResolvedValue({
+        id: 'b1', status: 'PENDING_CONFIRM', period: '2026-05', uploadedBy: 'admin1', totalOutlets: 1, totalPoints: 50,
+        totalPayoutPaise: BigInt(0), sourceKind: null,
+        rows: [{ outletId: 'WS1', outletName: 'Anand', fieldId: 'f2', fieldName: 'Adhoc', amount: 50, narration: '', awardType: 'POINTS', status: 'OK' }],
+      });
+      await expect(service.confirmBatch(admin, 'b1')).rejects.toThrow(
+        /Anand \(WS1\) \/ field "Adhoc": the field is Not Applicable for outlet type "WHOLESALER".*Nothing was credited and the batch is still waiting/,
+      );
+      expect(mockTx.creditBatch.updateMany).toHaveBeenCalled(); // claimed inside the tx → the throw rolls it back
+      expect(mockTx.creditField.findMany).toHaveBeenCalledWith(expect.objectContaining({ select: expect.objectContaining({ outletTypeAwards: true }) }));
+      expect(mockWalletService.creditEarn).not.toHaveBeenCalled();
+    });
+
+    it('confirm: a pending batch whose rows still match is credited as before; a points-engine batch is not checked', async () => {
+      const base = {
+        id: 'b1', status: 'PENDING_CONFIRM', period: '2026-05', uploadedBy: 'admin1', totalOutlets: 1, totalPoints: 50, totalPayoutPaise: BigInt(0),
+        rows: [{ outletId: 'WS1', outletName: 'Anand', fieldId: 'f1', fieldName: 'Target', amount: 50, narration: '', awardType: 'POINTS', status: 'OK' }],
+      };
+      mockTx.outlet.findFirst.mockResolvedValue({ partnerId: 'p1' });
+      mockPrisma.creditBatch.findFirst.mockResolvedValue({ ...base, sourceKind: null });
+      await expect(service.confirmBatch(admin, 'b1')).resolves.toMatchObject({ pointsCredited: 1 });
+      mockPrisma.creditBatch.findFirst.mockResolvedValue({
+        ...base, sourceKind: 'POINTS_ENGINE', rows: [{ ...base.rows[0], fieldId: 'f2' }],
+      });
+      mockTx.creditField.findMany.mockClear();
+      await service.confirmBatch(admin, 'b1');
+      expect(mockTx.creditField.findMany).not.toHaveBeenCalledWith(expect.objectContaining({ select: expect.objectContaining({ outletTypeAwards: true }) }));
     });
   });
 

@@ -1,7 +1,7 @@
 /// <reference types="vitest/globals" />
 /**
- * Client page → "Credits upload deductions" section: owner (GIFSY_ADMIN) only — a GIFSY_STAFF never sees it
- * (the API refuses them too). Deep link #credit-deductions opens it and loads THIS client's state.
+ * Client page → "Credits upload deductions" section: GIFSY_ADMIN changes it; GIFSY_STAFF see it READ-ONLY (the API
+ * returns canEdit:false for them and refuses their writes). Deep link #credit-deductions opens it and loads THIS client.
  * Run: npx vitest run "src/app/gifsy/clients/[slug]/__tests__/credit-deductions-section.test.tsx"
  */
 import React, { act } from 'react';
@@ -38,27 +38,25 @@ async function renderPage() {
   await screen.findByRole('heading', { name: 'Bajaj' });
 }
 
-beforeEach(() => { window.location.hash = ''; role.current = 'GIFSY_ADMIN'; });
+beforeEach(() => { window.location.hash = '#credit-deductions'; role.current = 'GIFSY_ADMIN'; });
 afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); window.location.hash = ''; });
 
 describe('Client page → Credits upload deductions', () => {
-  it('owner: deep link #credit-deductions opens the section and loads THIS client', async () => {
-    window.location.hash = '#credit-deductions';
-    const fetchMock = vi.fn((url: string) => (String(url) === ROUTE ? ok({ slug: 'bajaj', enabled: false, lastChange: null }) : ok(CONFIG)));
+  it('owner: deep link opens the section, loads THIS client, switch enabled', async () => {
+    const fetchMock = vi.fn((url: string) => (String(url) === ROUTE ? ok({ slug: 'bajaj', enabled: false, canEdit: true, lastChange: null, pendingNegativeBatches: 0 }) : ok(CONFIG)));
     vi.stubGlobal('fetch', fetchMock);
     await renderPage();
     expect(await screen.findByTestId('credit-deductions-state')).toHaveTextContent('OFF');
+    expect(screen.getByTestId('credit-deductions-switch')).toBeEnabled();
     expect(fetchMock.mock.calls.some(([u]) => String(u) === ROUTE)).toBe(true);
   });
 
-  it('GIFSY_STAFF: the section is not rendered and its route is never called', async () => {
+  it('GIFSY_STAFF: sees the state READ-ONLY (switch disabled, "Read-only" note)', async () => {
     role.current = 'GIFSY_STAFF';
-    window.location.hash = '#credit-deductions';
-    const fetchMock = vi.fn((url: string) => (String(url) === ROUTE ? ok({ slug: 'bajaj', enabled: true, lastChange: null }) : ok(CONFIG)));
-    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('fetch', vi.fn((url: string) => (String(url) === ROUTE ? ok({ slug: 'bajaj', enabled: true, canEdit: false, lastChange: null, pendingNegativeBatches: null }) : ok(CONFIG))));
     await renderPage();
-    expect(screen.queryByRole('button', { name: 'Credits upload deductions' })).not.toBeInTheDocument();
-    expect(screen.queryByTestId('credit-deductions-section')).not.toBeInTheDocument();
-    expect(fetchMock.mock.calls.some(([u]) => String(u) === ROUTE)).toBe(false);
+    expect(await screen.findByTestId('credit-deductions-state')).toHaveTextContent('ON');
+    expect(screen.getByTestId('credit-deductions-switch')).toBeDisabled();
+    expect(screen.getByTestId('credit-deductions-readonly')).toHaveTextContent('Read-only — only a Gifsy Admin can change this.');
   });
 });

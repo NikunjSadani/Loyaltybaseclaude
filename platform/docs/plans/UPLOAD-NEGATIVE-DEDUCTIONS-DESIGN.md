@@ -26,26 +26,31 @@ returns exceeded sales) **deducts** those points from the outlet's wallet instea
 |---|---|
 | Key | `creditUploadNegativeDeductions` (row in `program_settings`, scalar boolean) |
 | Default | `false` (absent row, a read error, anything but a strict `true` → OFF) |
-| Read on the money path | `TenantSettingsService.getCreditUploadNegativeDeductionsUncached(clientId)` — uncached (like the visibility / GSTIN switches); the confirm reads it only when a batch carries a negative row; the upload preview (every client) reads it to report `deductionsEnabled` |
+| Read on the money path | `TenantSettingsService.getCreditUploadNegativeDeductionsUncached(clientId)` — uncached; create + the confirm pre-checks read it only when a batch carries a negative row; the upload preview (every client) reads it to report `deductionsEnabled`. **The confirm re-reads it INSIDE its transaction** under a SHARED advisory lock (`creditDeductionsLockKey(clientId)` = `CDEDUCT\|<client>`); the console toggle takes the same lock EXCLUSIVELY — so an OFF waits for in-flight confirms, and a confirm that starts after the OFF commits is refused ("Deductions were switched off for this client while this batch was waiting …", batch stays waiting) (dual audit 2026-12-21) |
 | Read by the screen | `EffectiveSettings.creditUploadNegativeDeductions` via `GET /v1/settings` (admins only — omitted for partner / sales, like `creditsPayouts`) |
-| Write | **ONLY** `PUT /v1/gifsy/clients/:slug/credit-deductions` body `{"enabled": true\|false}` — GIFSY_ADMIN only (no permission path: a GIFSY_STAFF is refused), strict JSON boolean (`"true"`, `1`, `null` → 400; the DTO reads the raw value so the pipe's implicit conversion can't turn `"false"` into `true`), written for the PATH client (never the caller's JWT tenant), audit row `CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS` (entityId = slug, `oldValues`/`newValues` `{enabled}`, actor), settings cache busted. The generic `PUT /v1/admin/settings` **refuses** this key (403, no bypass) since 2026-12-21 |
-| Read by the console | `GET /v1/gifsy/clients/:slug/credit-deductions` → `{ slug, enabled, lastChange: { byName, at, enabled } \| null }` (GIFSY_ADMIN only; reads the row directly so a DB error shows as an error, never as a misleading OFF) |
+| Write | **ONLY** `PUT /v1/gifsy/clients/:slug/credit-deductions` body `{"enabled": true\|false}` (`CreditDeductionsService`, `api/src/gifsy/credit-deductions.service.ts`) — GIFSY_ADMIN only (no permission path: a GIFSY_STAFF is refused), strict JSON boolean (`"true"`, `1`, `null` → 400; the DTO reads the raw value so the pipe's implicit conversion can't turn `"false"` into `true`), written for the PATH client (never the caller's JWT tenant). Inside ONE transaction: exclusive advisory lock → read the before-value → write → audit row `CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS` (entityId = slug, `oldValues`/`newValues` `{enabled}`, actor) — concurrent saves never write two audit rows for one change; unchanged = no write, no audit. Settings cache busted. The generic `PUT /v1/admin/settings` **refuses** this key (403, no bypass) since 2026-12-21 |
+| Read by the console | `GET /v1/gifsy/clients/:slug/credit-deductions` → `{ slug, enabled, canEdit, lastChange: { byName, at, enabled } \| null, pendingNegativeBatches }` — GIFSY_ADMIN (canEdit true); GIFSY_STAFF with `tenancy:read` + a tenant grant see it read-only (canEdit false, no pending count). Reads the row directly so a DB error shows as an error, never a misleading OFF. `lastChange` falls back to an older generic-settings `PROGRAM_SETTINGS` audit row for this client's setting. `pendingNegativeBatches` = waiting operator batches (newest 50) with a negative OK POINTS row, shown in the OFF confirmation |
 
 ### How to switch it on (or off)
 
 Owner decision 2026-12-21 — a real on/off switch replaced the old raw API call:
 
-1. Sign in to the Gifsy console as a **Gifsy Admin** (owner). GIFSY_STAFF do not see the section.
+1. Sign in to the Gifsy console as a **Gifsy Admin** (owner). GIFSY_STAFF (with `tenancy:read` + access to the client)
+   see the section read-only ("Read-only — only a Gifsy Admin can change this.").
 2. **Clients → <client> → "Credits upload deductions"** (deep link `/gifsy/clients/<slug>#credit-deductions`).
 3. The switch *"Deduct negative points from wallets (credits upload)"* shows the client's current state (ON / OFF) and the
-   last change (who, when). Click it → a confirmation names the client and the effect → **Yes, turn ON / OFF for <client>**.
-4. A green note confirms the new state; a refusal or failure shows the reason in red and re-reads the real state (a lost
-   reply says the change "may or may not have been saved").
+   last change (who, when). Click it → a confirmation (focus moves to Cancel; Escape cancels) names the client and the
+   effect — ON: wallets may go below zero, an outlet below zero can't redeem until back to zero or more, and a deduction
+   can be undone only until new points arrive; OFF: how many waiting batches have negative rows (they'll be refused at
+   confirm) → **Yes, turn ON / OFF for <client>**.
+4. A green note confirms the new state. A 4xx refusal says "The setting was not changed"; a 5xx / lost reply says the
+   change "may or may not have been saved"; both re-read the real state — if that re-read fails too, the old state is
+   cleared ("the current state is unknown" + Retry), never shown as current.
 
 ON → negative points in that client's credits uploads are deducted from outlet wallets (a wallet may go below zero and
 is repaid from future earnings). OFF → any upload with a negative points row is refused. Turning it OFF does not undo
 deductions already applied. Component: `platform/src/components/operator/credit-deductions-section.tsx`; service:
-`GifsyService.getCreditDeductions / setCreditDeductions` (`api/src/gifsy/gifsy.service.ts`); tests
+`CreditDeductionsService.get / set` + `CreditDeductionsController` (`api/src/gifsy/credit-deductions.*.ts`); tests
 `api/src/gifsy/credit-deductions.spec.ts`, `platform/src/components/operator/__tests__/credit-deductions-section.test.tsx`,
 `platform/src/app/gifsy/clients/[slug]/__tests__/credit-deductions-section.test.tsx`.
 
@@ -325,5 +330,22 @@ row with no value shown (buried among the blank cells). Now (`platform/src/lib/c
   within the panel limit) and adds a line *"N rows have a value on a field that is Not Applicable for the outlet type —
   the value will NOT be applied (listed first)."* The downloaded report shows the value in "Typed Amount".
 - Zero / blank on an NA field: the plain skip, unchanged. An unknown outlet: the "not found" error, unchanged.
-- **Server:** no change — the API never resolves award types itself (it acts only on the OK rows the screen sends, whose
-  `awardType` the parser resolved; SKIP rows are not sent), so it has no NA-vs-negative ordering to mirror.
+- NA rows carry `notApplicable: true` (their `awardType` is a placeholder): the downloaded report shows them as Award
+  Type "NA (Not Applicable)" / Type "Not applied", never POINTS / Deduction (`platform/src/lib/credits-upload-report.ts`).
+  A float-noisy negative is trimmed in the message (−14.499999999999998 → −14.5).
+- **Server:** see §15 — the API now re-resolves every OK row's award type itself.
+
+## 15. Dual audit fixes (2026-12-21, platform-wide approved)
+
+- **Server-side award-type enforcement** (`CreditsService.assertAwardTypesMatchConfig`): at `createBatch` (operator
+  uploads — no `source`) AND inside the `confirmBatch` transaction (no `sourceKind`), every OK row's award type must equal
+  `field.outletTypeAwards[outlet's OutletType.code] ?? 'NA'` from the CURRENT Field Configuration (the same resolution the
+  parser mirrors). Refused with a 400 listing every outlet + field (first 10 + "…and N more", `details.awardTypeMismatches`):
+  POINTS vs PAYOUT, any row on an NA field (incl. a negative there), a field that no longer exists. At confirm this also
+  catches a pending batch whose field settings changed after it was saved (claim rolled back; batch stays waiting). An
+  outlet that can't be found is left to the existing OUTLET_NOT_FOUND skip. Points-engine batches are NOT checked (their
+  award type comes from the engine rule, not the field's per-type map). Rows that match pass untouched (Deoleo unchanged).
+- **Switch re-read inside the confirm transaction** + **audit before-value inside the toggle transaction** — §2.
+- **Console:** Gifsy staff see the switch read-only; focus/Escape handling; honest save-failure wording; stale state
+  cleared after a failed re-read; ON/OFF confirmation copy (redeem block, undo window, waiting batches) — §2 "How to
+  switch it on"; last change also from an older generic-settings audit row.

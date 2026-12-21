@@ -261,8 +261,10 @@ export function parseCreditUpload(
         const typeText = outlet.typeLabel ?? outlet.type;
         const naText = `Field "${field.name}" is set to Not Applicable (NA) for outlet type "${typeText}"`;
         if (!isNaN(numVal) && numVal < 0) {
-          const naErrors = [`${naText} — a value (here ${numVal}) can't be applied; remove it.`];
-          if (!negativeDeductions) naErrors.push(`Amount cannot be negative (got ${numVal}).`);
+          // trimFloatNoise only handles non-negatives — trim the magnitude (−14.499999999999998 → −14.5).
+          const typedNeg = -trimFloatNoise(Math.abs(numVal));
+          const naErrors = [`${naText} — a value (here ${typedNeg}) can't be applied; remove it.`];
+          if (!negativeDeductions) naErrors.push(`Amount cannot be negative (got ${typedNeg}).`);
           rows.push({
             rowNum:    rIdx + 1,
             outletId,
@@ -270,9 +272,10 @@ export function parseCreditUpload(
             fieldId:   field.id,
             fieldName: field.name,
             amount:    0,
-            originalAmount: numVal,
+            originalAmount: typedNeg,
             narration: rawNarr,
-            awardType: 'POINTS',
+            awardType: 'POINTS', // placeholder — notApplicable marks the row (shown as "NA")
+            notApplicable: true,
             status:    'ERROR',
             errors:    naErrors,
           });
@@ -290,7 +293,8 @@ export function parseCreditUpload(
           amount:    0,
           ...(hasValue && numeric ? { originalAmount: numVal } : {}),
           narration: rawNarr,
-          awardType: 'POINTS',
+          awardType: 'POINTS', // placeholder — notApplicable marks the row (shown as "NA")
+          notApplicable: true,
           status:    'SKIP',
           errors:    [],
           skipReason: hasValue

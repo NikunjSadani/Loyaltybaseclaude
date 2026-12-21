@@ -464,6 +464,34 @@ describe('NA — values on a Not Applicable field', () => {
     expect((await naRow('')).row.skipReason).toBe('Value is blank or zero — nothing to credit for this row.');
   });
 
+  it('NA7: NA rows are flagged notApplicable; a noisy negative is trimmed in the message (−14.499999999999998 → −14.5)', async () => {
+    const neg = (await naRow(-14.499999999999998)).row;
+    expect(neg.notApplicable).toBe(true);
+    expect(neg.originalAmount).toBe(-14.5);
+    expect(neg.errors[0]).toMatch(/a value \(here -14\.5\) can't be applied/);
+    expect(neg.errors[1]).toBe('Amount cannot be negative (got -14.5).');
+    expect((await naRow(500)).row.notApplicable).toBe(true);
+    expect((await naRow('0.00')).row.notApplicable).toBe(true);
+  });
+
+  it('NA8: the upload report labels NA rows "NA (Not Applicable)" / "Not applied", never POINTS / Deduction', async () => {
+    const { parseCreditUpload } = await import('../credits-payouts-parser');
+    const { uploadReportRows } = await import('../credits-upload-report');
+    const buf = buildXlsx(makeHeaders([FIELD_VOL, FIELD_NA]), [
+      ['WS-001', 'Anand Wholesale', -40, -7, '', ''],
+      ['RT-001', 'Sharma Store', 100, 500, '', ''],
+    ]);
+    const result = parseCreditUpload(buf, { ...DEFAULT_OPTS, fields: [FIELD_VOL, FIELD_NA], negativeDeductions: true });
+    const report = uploadReportRows(result);
+    const na = report.filter((r) => r['Field'] === 'NA Field');
+    expect(na.map((r) => [r['Award Type'], r['Type'], r['Status']])).toEqual([
+      ['NA (Not Applicable)', 'Not applied', 'ERROR'],
+      ['NA (Not Applicable)', 'Not applied', 'SKIP'],
+    ]);
+    const ded = report.find((r) => r['Outlet ID'] === 'WS-001' && r['Field'] === 'Volume')!;
+    expect([ded['Award Type'], ded['Type']]).toEqual(['POINTS', 'Deduction']);
+  });
+
   it('NA6: unknown outlet with a negative value → the "not found" + negative errors as before (NA needs a known outlet)', async () => {
     const { parseCreditUpload } = await import('../credits-payouts-parser');
     const result = parseCreditUpload(buildXlsx(makeHeaders([FIELD_NA]), [['XX-999', 'Ghost', -5, '']]), OPTS);
