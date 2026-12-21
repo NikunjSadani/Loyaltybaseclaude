@@ -132,6 +132,27 @@ function outletListOf(err: string): string | undefined {
   return /Outlets:\s*([^.]+)/i.exec(err)?.[1]?.trim() || undefined;
 }
 
+/** `details.code` of the server's refusal when rows no longer match the field settings / outlet master. */
+const UPLOAD_ROWS_STALE_CODE = 'UPLOAD_ROWS_STALE';
+function isRowsStale(body: unknown): boolean {
+  return (body as { details?: { code?: unknown } } | null)?.details?.code === UPLOAD_ROWS_STALE_CODE;
+}
+
+/**
+ * Save / confirm refused because the rows no longer match the CURRENT field settings or outlet master (re-audit
+ * 2026-12-21). The server's list of rows is kept (after the plain instruction); a saved batch is never credited unless
+ * confirmed, so the admin leaves it and uploads again.
+ */
+function rowsStaleMsg(batchCode: string | null, serverError?: string): string {
+  const head = 'Field settings changed — reload this page and upload again.';
+  const old = batchCode
+    ? ` Batch ${batchCode} was saved earlier but can't be confirmed — leave it unconfirmed (it is never credited unless ` +
+      'it is confirmed); nothing was credited or deducted.'
+    : ' Nothing was saved.';
+  const detail = serverError ? ` Details: ${serverError.trim()}` : '';
+  return head + old + detail;
+}
+
 /** Confirm says the batch is already CONFIRMED — e.g. an earlier attempt went through. */
 function alreadyConfirmedMsg(batchCode: string): string {
   return `Batch ${batchCode} is already confirmed — its credits were applied when it was first confirmed. ` +
@@ -413,6 +434,9 @@ export default function CreditsPayoutsUploadPage() {
     setConfirmError('');
   }
 
+  // Re-fetched (masterRun) when the server says the rows no longer match the field settings / outlet master, so the
+  // next file is parsed against the current configuration.
+  const [masterRun, setMasterRun] = useState(0);
   useEffect(() => {
     Promise.all([
       fetch('/api/admin/credits/fields?active=true').then((r) => r.json()),
@@ -421,7 +445,7 @@ export default function CreditsPayoutsUploadPage() {
       if (fieldsRes.success)  setFields(fieldsRes.data);
       if (outletsRes.success) setOutlets(outletsRes.data);
     }).catch(() => {});
-  }, []);
+  }, [masterRun]);
 
   // Server check of the file's points rows — every tenant, whenever the parse has OK POINTS rows (a PAYOUT-only file
   // needs none). Re-run by "Check again" (previewRun). Any failure is a visible hard block, never silent.
@@ -600,6 +624,12 @@ export default function CreditsPayoutsUploadPage() {
       showConfirmError(saveFailedMsg(status >= 500 ? serverErrorOf(body) : undefined));
       return null;
     }
+    if (!body.success && isRowsStale(body)) {
+      // The rows no longer match the field settings / outlet master (the server re-checks them) — nothing was saved.
+      setMasterRun((n) => n + 1);
+      showConfirmError(rowsStaleMsg(null, serverErrorOf(body)));
+      return null;
+    }
     if (!body.success || !body.data?.id) {
       // A readable rejection (validation, safety cap, upload window) — the batch was NOT created.
       showConfirmError(serverErrorOf(body) ?? 'Failed to save batch');
@@ -655,7 +685,11 @@ export default function CreditsPayoutsUploadPage() {
       const already = /^Batch is already (\w+)/.exec(err)?.[1];
       const details = (body as { details?: { missingAcknowledgements?: unknown; items?: unknown; invoiceConflicts?: unknown } }).details;
       const missing = details?.missingAcknowledgements;
-      if (Array.isArray(details?.invoiceConflicts) && details.invoiceConflicts.length > 0) {
+      if (isRowsStale(body)) {
+        // The field settings / outlets changed after this batch was saved — it can never be confirmed as it is.
+        setMasterRun((n) => n + 1);
+        showConfirmError(rowsStaleMsg(batch.batchCode, err));
+      } else if (Array.isArray(details?.invoiceConflicts) && details.invoiceConflicts.length > 0) {
         // Owner 2026-12-16: an outlet already has this month's invoice — this batch can never be confirmed as it is.
         // Re-run the check so the red list shows; say plainly what to do (a corrected file without those rows).
         setPreviewRun((n) => n + 1);

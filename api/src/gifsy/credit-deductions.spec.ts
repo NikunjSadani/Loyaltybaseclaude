@@ -5,7 +5,7 @@
 // Run: npx jest src/gifsy/credit-deductions.spec.ts
 
 import 'reflect-metadata';
-import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { CREDIT_DEDUCTIONS_AUDIT, CreditDeductionsService } from './credit-deductions.service';
@@ -24,7 +24,7 @@ const clientAdmin: JwtPayload = { sub: 'ca', role: 'CLIENT_ADMIN', clientId: 'ba
 
 type Where = { clientId_settingKey: { clientId: string; settingKey: string } };
 /** In-memory program_settings keyed `${clientId}:${key}` so isolation between clients is observable. */
-function make(initial: Record<string, unknown> = {}, opts: { perms?: string[]; grant?: boolean; audits?: Array<Record<string, unknown>>; pending?: unknown[] } = {}) {
+function make(initial: Record<string, unknown> = {}, opts: { perms?: string[]; grant?: boolean; lockFree?: boolean; audits?: Array<Record<string, unknown>>; pending?: unknown[] } = {}) {
   const store = new Map<string, unknown>(Object.entries(initial));
   const audits: Array<Record<string, unknown>> = [...(opts.audits ?? [])];
   const k = (w: Where) => `${w.clientId_settingKey.clientId}:${w.clientId_settingKey.settingKey}`;
@@ -32,7 +32,7 @@ function make(initial: Record<string, unknown> = {}, opts: { perms?: string[]; g
     store.has(k(where)) ? { id: `ps-${k(where)}`, settingValue: store.get(k(where)) } : null);
   const order: string[] = [];
   const tx = {
-    $executeRaw: jest.fn(async (strings: TemplateStringsArray) => { order.push(strings.join('?')); return 1; }),
+    $queryRaw: jest.fn(async (strings: TemplateStringsArray) => { order.push(strings.join('?')); return [{ locked: opts.lockFree ?? true }]; }),
     programSetting: {
       findUnique: jest.fn(async (a: { where: Where }) => { order.push('tx.read'); return findUnique(a); }),
       upsert: jest.fn(async (a: { where: Where; update: { settingValue: unknown } }) => { order.push('tx.upsert'); store.set(k(a.where), a.update.settingValue); }),
@@ -69,9 +69,9 @@ describe('CreditDeductionsService', () => {
   it('PUT ON: lock → read-before → write → audit, ALL inside the transaction; writes ONLY the path client; cache bust', async () => {
     const { svc, tx, store, audits, tenantSettings, order } = make();
     const res = await svc.set(assumedOwner, 'bajaj', { enabled: true }); // assumed into deoleo — must still write bajaj
-    expect(order[0]).toMatch(/pg_advisory_xact_lock\(hashtextextended\(/);
+    expect(order[0]).toMatch(/pg_try_advisory_xact_lock\(hashtextextended\(/);
     expect(order.slice(1)).toEqual(['tx.read', 'tx.upsert', 'tx.audit']);
-    expect((tx.$executeRaw.mock.calls[0] as unknown[])[1]).toBe('CDEDUCT|bajaj');
+    expect((tx.$queryRaw.mock.calls[0] as unknown[])[1]).toBe('CDEDUCT|bajaj');
     expect(tx.programSetting.upsert.mock.calls[0][0]).toMatchObject({
       where: { clientId_settingKey: { clientId: 'bajaj', settingKey: KEY } },
       create: { clientId: 'bajaj', settingKey: KEY, settingValue: true, updatedById: 'admin1' },
@@ -87,6 +87,16 @@ describe('CreditDeductionsService', () => {
     expect(tenantSettings.invalidate).toHaveBeenCalledWith('bajaj');
     expect(res).toMatchObject({ slug: 'bajaj', enabled: true, canEdit: true, lastChange: { byName: 'Owner', enabled: true } });
     expect(await svc.get(owner, 'deoleo')).toMatchObject({ enabled: false, lastChange: null });
+  });
+
+  it('re-audit: a running credits confirm holds the lock → clear 409 at once (try-lock, never a wait into a 500), nothing written', async () => {
+    const { svc, tx, audits, tenantSettings } = make({}, { lockFree: false });
+    const err = await svc.set(owner, 'bajaj', { enabled: true }).catch((e) => e);
+    expect(err).toBeInstanceOf(ConflictException);
+    expect(err.message).toBe('A credits confirm is in progress for this client — try again in a minute. Nothing was changed.');
+    expect(tx.programSetting.upsert).not.toHaveBeenCalled();
+    expect(audits).toHaveLength(0);
+    expect(tenantSettings.invalidate).not.toHaveBeenCalled();
   });
 
   it('concurrent saves: the second sees the first one\'s value inside its transaction → one audit row only', async () => {

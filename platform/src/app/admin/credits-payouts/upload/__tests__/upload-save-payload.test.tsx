@@ -291,6 +291,32 @@ describe('CUP — credits upload save request', () => {
     expect(await screen.findByRole('button', { name: /Confirm & Credit/ })).toBeEnabled();
   });
 
+  // Re-audit 2026-12-21: the server re-checks every row against the CURRENT field settings / outlet master.
+  const STALE = (msg: string) => jsonReply({ success: false, error: msg, details: { code: 'UPLOAD_ROWS_STALE', rowProblems: [msg] } }, 400);
+  const fieldsAndOutletsFetches = () => (global.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls
+    .filter(([u]) => /\/credits\/fields|\/eligible-outlets/.test(String(u))).length;
+
+  it('CUP3b: save refused as stale (field settings changed) → "reload this page and upload again", fields + outlets re-fetched', async () => {
+    const outlets = makeOutlets(4);
+    installFetch(outlets, STALE('1 row(s) can\'t be applied with the current field settings / outlet master — X. Nothing was saved.'));
+    await uploadAndConfirm(makeFile(outlets, TWO_VALUES));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/^Field settings changed — reload this page and upload again\. Nothing was saved\. Details: 1 row\(s\) can't be applied/);
+    await waitFor(() => expect(fieldsAndOutletsFetches()).toBe(4)); // initial 2 + the re-fetch 2
+    expect(confirmUrls).toHaveLength(0);
+  });
+
+  it('CUP4c: confirm refused as stale → tells the admin to leave the old saved batch unconfirmed and upload again', async () => {
+    const outlets = makeOutlets(4);
+    installFetch(outlets, SAVED, [STALE('1 row(s) can\'t be applied … Nothing was credited and this batch is still waiting.')]);
+    await uploadAndConfirm(makeFile(outlets, TWO_VALUES));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(
+      /^Field settings changed — reload this page and upload again\. Batch CB-TEST-001 was saved earlier but can't be confirmed — leave it unconfirmed \(it is never credited unless it is confirmed\); nothing was credited or deducted\. Details:/,
+    );
+    await waitFor(() => expect(fieldsAndOutletsFetches()).toBe(4));
+  });
+
   it.each([
     ['a non-JSON 502', textReply(502, 'Bad Gateway'), CONFIRM_UNKNOWN],
     ['a network drop (fetch rejects)', networkDrop, CONFIRM_UNKNOWN],

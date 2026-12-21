@@ -469,9 +469,10 @@ describe('CreditsService', () => {
       a?.select?.outletTypeAwards
         ? (a.where?.id?.in ?? []).filter((id) => AWARDS[id]).map((id) => ({ id, name: id, outletTypeAwards: AWARDS[id] }))
         : [];
-    const TYPES: Record<string, string> = { WS1: 'WHOLESALER', RT1: 'RETAIL' };
+    const TYPES: Record<string, string> = { WS1: 'WHOLESALER', RT1: 'RETAIL', RT2: 'RETAIL' };
+    const NO_PARTNER = new Set(['RT2']);
     const outletsByCode = async (a?: { where?: { outletCode?: { in?: string[] } } }) =>
-      (a?.where?.outletCode?.in ?? []).map((outletCode) => ({ outletCode, partnerId: 'p1', ...(TYPES[outletCode] ? { outletType: { code: TYPES[outletCode] } } : {}) }));
+      (a?.where?.outletCode?.in ?? []).filter((c) => c !== 'NOPE').map((outletCode) => ({ outletCode, partnerId: NO_PARTNER.has(outletCode) ? null : 'p1', ...(TYPES[outletCode] ? { outletType: { code: TYPES[outletCode] } } : {}) }));
     const row = (o: Partial<Record<string, unknown>>) => ({
       rowNum: 3, outletId: 'WS1', outletName: 'Anand', fieldId: 'f1', fieldName: 'Target', amount: 100,
       narration: '', awardType: 'POINTS', status: 'OK', errors: [], ...o,
@@ -495,13 +496,13 @@ describe('CreditsService', () => {
       expect(mockTx.creditBatch.create).toHaveBeenCalledTimes(1);
       expect(mockPrisma.creditField.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { clientId: 'deoleo', id: { in: ['f1'] } } }));
       expect(mockPrisma.outlet.findMany).toHaveBeenCalledWith(expect.objectContaining({
-        where: { outletCode: { in: ['WS1', 'RT1'] }, deletedAt: null, partner: { clientId: 'deoleo' } },
+        where: { clientId: 'deoleo', outletCode: { in: ['WS1', 'RT1'] }, deletedAt: null },
       }));
     });
 
     it('hand-made API rows: POINTS sent for a PAYOUT outlet type → 400 naming outlet + field; nothing saved', async () => {
       await expect(service.createBatch(admin, dto([row({ outletId: 'RT1', outletName: 'Sharma' })]))).rejects.toThrow(
-        '1 row(s) don\'t match the current Field Configuration — Sharma (RT1) / field "Target": sent as POINTS, but Field Configuration now says PAYOUT for outlet type "RETAIL". Nothing was saved. Download a fresh template and upload again.',
+        '1 row(s) can\'t be applied with the current field settings / outlet master — Sharma (RT1) / field "Target": sent as POINTS, but Field Configuration now says PAYOUT for outlet type "RETAIL". Nothing was saved. Field settings or outlets changed — reload the upload page, download a fresh template and upload again.',
       );
       expect(mockTx.creditBatch.create).not.toHaveBeenCalled();
     });
@@ -520,8 +521,45 @@ describe('CreditsService', () => {
     it('every mismatch is listed (first 10 + "…and N more") with details for the screen', async () => {
       const rows = Array.from({ length: 12 }, (_, i) => row({ outletId: 'RT1', outletName: `R${i}`, fieldId: 'f1', rowNum: i + 3 }));
       const err = await service.createBatch(admin, dto(rows)).catch((e) => e);
-      expect(err.message).toMatch(/^12 row\(s\) don't match .*; …and 2 more\. Nothing was saved\./);
-      expect(err.getResponse().details.awardTypeMismatches).toHaveLength(12);
+      expect(err.message).toMatch(/^12 row\(s\) can't be applied .*; …and 2 more\. Nothing was saved\./);
+      expect(err.getResponse().details).toMatchObject({ code: 'UPLOAD_ROWS_STALE' });
+      expect(err.getResponse().details.rowProblems).toHaveLength(12);
+    });
+
+    it('re-audit: an OK row with an empty / missing fieldId is REFUSED (never skipped by the check)', async () => {
+      await expect(service.createBatch(admin, dto([row({ fieldId: '' })]))).rejects.toThrow('Anand (WS1) / field "Target": the row names no field');
+      await expect(service.createBatch(admin, dto([row({ fieldId: undefined, fieldName: '' })]))).rejects.toThrow('Anand (WS1) / field "?": the row names no field');
+      expect(mockTx.creditBatch.create).not.toHaveBeenCalled();
+    });
+
+    it('re-audit: the upload row DTO refuses an empty fieldId', async () => {
+      const { plainToInstance } = await import('class-transformer');
+      const { validate } = await import('class-validator');
+      const { UploadRowDto } = await import('./dto/credits.dto');
+      const base = { rowNum: 3, outletId: 'WS1', outletName: 'A', fieldName: 'T', amount: 1, awardType: 'POINTS', status: 'OK' };
+      expect((await validate(plainToInstance(UploadRowDto, { ...base, fieldId: '' }))).map((e) => e.property)).toContain('fieldId');
+      expect((await validate(plainToInstance(UploadRowDto, { ...base, fieldId: 'f1' }))).map((e) => e.property)).not.toContain('fieldId');
+    });
+
+    it('re-audit: a PAYOUT row for an unknown / deleted outlet, or one with no partner, is REFUSED (no orphan payout entry)', async () => {
+      await expect(service.createBatch(admin, dto([row({ outletId: 'NOPE', outletName: 'Ghost', awardType: 'PAYOUT', amount: 10000 })]))).rejects.toThrow(
+        'Ghost (NOPE) / field "Target": outlet not found in this program (or deleted) — a payout can\'t be created for it',
+      );
+      await expect(service.createBatch(admin, dto([row({ outletId: 'RT2', outletName: 'Unlinked', awardType: 'PAYOUT', amount: 10000 })]))).rejects.toThrow(
+        'Unlinked (RT2) / field "Target": the outlet is not linked to a partner (onboard / KYC it first) — a payout can\'t be created for it',
+      );
+      expect(mockTx.creditBatch.create).not.toHaveBeenCalled();
+    });
+
+    it('re-audit: the createField award map is validated like patchField (bad value / blank key / non-object → 400)', async () => {
+      mockPrisma.creditField.findFirst.mockResolvedValue(null);
+      for (const awards of [{ WHOLESALER: 'CASH' }, { ' ': 'POINTS' }, { WHOLESALER: 5 }]) {
+        await expect(service.createField(admin, { name: 'New', isSeparatePayout: false, outletTypeAwards: awards } as never)).rejects.toBeInstanceOf(BadRequestException);
+      }
+      expect(mockPrisma.creditField.create).not.toHaveBeenCalled();
+      mockPrisma.creditField.create.mockResolvedValue({ id: 'nf' });
+      await service.createField(admin, { name: 'New', isSeparatePayout: false, outletTypeAwards: { WHOLESALER: 'POINTS', RETAIL: 'NA' } } as never);
+      expect(mockPrisma.creditField.create).toHaveBeenCalledTimes(1);
     });
 
     it('an outlet that cannot be found is left to the confirm\'s OUTLET_NOT_FOUND skip (not refused here); SKIP/ERROR rows are ignored', async () => {
@@ -543,7 +581,7 @@ describe('CreditsService', () => {
         rows: [{ outletId: 'WS1', outletName: 'Anand', fieldId: 'f2', fieldName: 'Adhoc', amount: 50, narration: '', awardType: 'POINTS', status: 'OK' }],
       });
       await expect(service.confirmBatch(admin, 'b1')).rejects.toThrow(
-        /Anand \(WS1\) \/ field "Adhoc": the field is Not Applicable for outlet type "WHOLESALER".*Nothing was credited and the batch is still waiting/,
+        /Anand \(WS1\) \/ field "Adhoc": the field is Not Applicable for outlet type "WHOLESALER".*Nothing was credited and this batch is still waiting.*Leave this old batch unconfirmed/,
       );
       expect(mockTx.creditBatch.updateMany).toHaveBeenCalled(); // claimed inside the tx → the throw rolls it back
       expect(mockTx.creditField.findMany).toHaveBeenCalledWith(expect.objectContaining({ select: expect.objectContaining({ outletTypeAwards: true }) }));

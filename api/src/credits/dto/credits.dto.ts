@@ -49,7 +49,10 @@ export class UploadRowDto {
   @IsString()
   outletName!: string;
 
+  // Non-empty (re-audit 2026-12-21): the server re-resolves every OK row's award type from this field — a row naming no
+  // field must be refused, never skipped by the check.
   @IsString()
+  @IsNotEmpty({ message: 'Every upload row must name its field (fieldId). Nothing was saved.' })
   fieldId!: string;
 
   @IsString()

@@ -403,6 +403,32 @@ interface PayoutTdsPlan {
  *  the upload page's period picker offers the same range — platform/src/lib/credits-upload-period.ts). */
 export const MAX_UPLOAD_MONTHS_BACK = 3;
 
+/** `details.code` of the 400 refusing upload rows that no longer match the field settings / outlet master (the upload
+ *  page tells the admin to reload and upload again). */
+export const UPLOAD_ROWS_STALE_CODE = 'UPLOAD_ROWS_STALE';
+
+/**
+ * A field's per-outlet-type award map: every key a non-blank outlet-type code, every value POINTS / PAYOUT / NA. Used by
+ * createField AND patchField — the map decides whether an uploaded row becomes wallet POINTS or a bank PAYOUT, so a
+ * malformed map must never be stored (it would silently misroute money or make every row NA).
+ */
+export function assertValidAwardMap(map: unknown): void {
+  if (!map || typeof map !== 'object' || Array.isArray(map)) {
+    throw new BadRequestException('The award map must be an object of outlet type → POINTS, PAYOUT or NA.');
+  }
+  const VALID = new Set<string>([FieldAwardValue.POINTS, FieldAwardValue.PAYOUT, FieldAwardValue.NA]);
+  for (const [outletType, award] of Object.entries(map as Record<string, unknown>)) {
+    if (!outletType || outletType.trim() === '') {
+      throw new BadRequestException('Award map contains a blank outlet-type key.');
+    }
+    if (typeof award !== 'string' || !VALID.has(award)) {
+      throw new BadRequestException(
+        `Invalid award "${String(award)}" for outlet type "${outletType}". Must be POINTS, PAYOUT, or NA.`,
+      );
+    }
+  }
+}
+
 @Injectable()
 export class CreditsService {
   private readonly logger = new Logger(CreditsService.name);
@@ -2014,14 +2040,20 @@ export class CreditsService {
   }
 
   /**
-   * Award-type enforcement (dual audit 2026-12-21, platform-wide approved): the award type of every OK row of an OPERATOR
-   * upload must equal what Field Configuration says NOW for that outlet's type — `field.outletTypeAwards[outlet type
-   * code] ?? 'NA'`, the SAME resolution the upload parser mirrors. Refuses (400, every mismatching outlet + field listed)
-   * a row whose sent awardType differs (POINTS vs PAYOUT), a row on a field that is Not Applicable for the outlet type
-   * (incl. a negative there), and a row on a field that no longer exists. Run at create AND at confirm, so a pending
-   * batch whose field settings changed after it was saved is refused too. Rows that match (every normal upload, Deoleo
-   * included) pass untouched. An outlet that can't be found is left to the existing OUTLET_NOT_FOUND skip. Programmatic
-   * batches (points engine, `sourceKind`) are not checked here — their award type comes from the engine rule.
+   * Row enforcement for OPERATOR uploads (dual audit + re-audit 2026-12-21, platform-wide approved). Every OK row must:
+   *   - name a field (an OK row with an empty / missing fieldId is refused — never skipped by this check);
+   *   - name a field that still exists, whose CURRENT per-outlet-type award (`field.outletTypeAwards[outlet type code] ??
+   *     'NA'`, the SAME resolution the upload parser mirrors) equals the row's awardType — POINTS vs PAYOUT mismatches and
+   *     any row on a field that is Not Applicable for the outlet type (incl. a negative there) are refused;
+   *   - for a PAYOUT row: name an outlet of THIS tenant (looked up by outlet.clientId) that is not soft-deleted and has a
+   *     partner — a payout entry is created for every PAYOUT row, so an unresolvable outlet would become an orphan payout.
+   * A POINTS row whose outlet can't be resolved is NOT refused here: the confirm skips it with OUTLET_NOT_FOUND /
+   * OUTLET_NOT_LINKED_TO_PARTNER and the upload preview lists it ("won't be applied", acknowledged before confirm).
+   * Refused with ONE 400 listing every row (first 10 + "…and N more"; `details.code` UPLOAD_ROWS_STALE + `details.rowProblems`).
+   * Run at create AND inside the confirm transaction, so a pending batch whose field / outlet settings changed after it was
+   * saved is refused too (claim rolled back, batch stays waiting). Rows that match (every normal upload, Deoleo included)
+   * pass untouched. Programmatic batches (points engine, `sourceKind`) are not checked — their award type comes from the
+   * engine rule.
    */
   private async assertAwardTypesMatchConfig(
     db: Pick<Prisma.TransactionClient, 'creditField' | 'outlet'>,
@@ -2029,53 +2061,72 @@ export class CreditsService {
     rows: { outletId: string; outletName?: string; fieldId?: string; fieldName?: string; amount: number; awardType: string; status: string }[],
     when: 'create' | 'confirm',
   ): Promise<void> {
-    const ok = rows.filter((r) => r.status === 'OK' && typeof r.fieldId === 'string' && r.fieldId !== '');
+    const ok = rows.filter((r) => r.status === 'OK');
     if (ok.length === 0) return;
-    const fieldIds = [...new Set(ok.map((r) => r.fieldId as string))];
+    const fieldIds = [...new Set(ok.map((r) => r.fieldId).filter((f): f is string => typeof f === 'string' && f !== ''))];
     const codes = [...new Set(ok.map((r) => r.outletId))];
     const [fields, outlets] = await Promise.all([
-      db.creditField.findMany({ where: { clientId, id: { in: fieldIds } }, select: { id: true, name: true, outletTypeAwards: true } }),
+      fieldIds.length
+        ? db.creditField.findMany({ where: { clientId, id: { in: fieldIds } }, select: { id: true, name: true, outletTypeAwards: true } })
+        : Promise.resolve([] as { id: string; name: string; outletTypeAwards: Prisma.JsonValue }[]),
       db.outlet.findMany({
-        where: { outletCode: { in: codes }, deletedAt: null, partner: { clientId } },
-        select: { outletCode: true, outletType: { select: { code: true } } },
+        where: { clientId, outletCode: { in: codes }, deletedAt: null },
+        select: { outletCode: true, partnerId: true, outletType: { select: { code: true } } },
       }),
     ]);
     const fieldById = new Map(fields.map((f) => [f.id, f]));
-    const typeByCode = new Map<string, string>();
-    for (const o of outlets) if (o.outletType?.code && !typeByCode.has(o.outletCode)) typeByCode.set(o.outletCode, o.outletType.code);
+    const outletByCode = new Map<string, { type: string | null; partnerId: string | null }>();
+    for (const o of outlets) {
+      if (!outletByCode.has(o.outletCode)) outletByCode.set(o.outletCode, { type: o.outletType?.code ?? null, partnerId: o.partnerId ?? null });
+    }
 
     const problems: string[] = [];
     for (const r of ok) {
-      const who = `${r.outletName ? `${r.outletName} (${r.outletId})` : r.outletId} / field "${r.fieldName ?? r.fieldId}"`;
-      const field = fieldById.get(r.fieldId as string);
+      const who = `${r.outletName ? `${r.outletName} (${r.outletId})` : r.outletId} / field "${r.fieldName || r.fieldId || '?'}"`;
+      if (typeof r.fieldId !== 'string' || r.fieldId === '') {
+        problems.push(`${who}: the row names no field`);
+        continue;
+      }
+      const field = fieldById.get(r.fieldId);
       if (!field) {
         problems.push(`${who}: the field no longer exists in Field Configuration`);
         continue;
       }
-      const type = typeByCode.get(r.outletId);
-      if (!type) continue; // unknown outlet → the confirm's OUTLET_NOT_FOUND skip (listed to the admin) handles it
+      const outlet = outletByCode.get(r.outletId);
+      if (r.awardType === 'PAYOUT') {
+        if (!outlet) {
+          problems.push(`${who}: outlet not found in this program (or deleted) — a payout can't be created for it`);
+          continue;
+        }
+        if (!outlet.partnerId) {
+          problems.push(`${who}: the outlet is not linked to a partner (onboard / KYC it first) — a payout can't be created for it`);
+          continue;
+        }
+      }
+      if (!outlet?.type) continue; // POINTS row, outlet unresolved → the confirm's listed OUTLET_NOT_FOUND skip
       const awards = field.outletTypeAwards && typeof field.outletTypeAwards === 'object' && !Array.isArray(field.outletTypeAwards)
         ? (field.outletTypeAwards as Record<string, unknown>)
         : {};
-      const raw = awards[type];
+      const raw = awards[outlet.type];
       const expected = raw === 'POINTS' || raw === 'PAYOUT' ? raw : 'NA';
       if (expected === r.awardType) continue;
       if (expected === 'NA') {
         const value = r.awardType === 'PAYOUT' ? `₹${(r.amount / 100).toFixed(2)}` : `${r.amount} points`;
-        problems.push(`${who}: the field is Not Applicable for outlet type "${type}" — a value (here ${value}) can't be applied`);
+        problems.push(`${who}: the field is Not Applicable for outlet type "${outlet.type}" — a value (here ${value}) can't be applied`);
       } else {
-        problems.push(`${who}: sent as ${r.awardType}, but Field Configuration now says ${expected} for outlet type "${type}"`);
+        problems.push(`${who}: sent as ${r.awardType}, but Field Configuration now says ${expected} for outlet type "${outlet.type}"`);
       }
     }
     if (problems.length === 0) return;
     const shown = problems.slice(0, 10).join('; ') + (problems.length > 10 ? `; …and ${problems.length - 10} more` : '');
     throw new BadRequestException({
       message:
-        `${problems.length} row(s) don't match the current Field Configuration — ${shown}. ` +
+        `${problems.length} row(s) can't be applied with the current field settings / outlet master — ${shown}. ` +
         (when === 'create'
-          ? 'Nothing was saved. Download a fresh template and upload again.'
-          : 'Nothing was credited and the batch is still waiting — the field settings changed after it was saved; upload the file again with the current settings.'),
-      details: { awardTypeMismatches: problems },
+          ? 'Nothing was saved. Field settings or outlets changed — reload the upload page, download a fresh template and upload again.'
+          : 'Nothing was credited and this batch is still waiting — the field settings or outlets changed after it was saved. ' +
+            'Leave this old batch unconfirmed (it is never credited unless confirmed), reload the upload page and upload the file again.'),
+      details: { code: UPLOAD_ROWS_STALE_CODE, rowProblems: problems, awardTypeMismatches: problems },
     });
   }
 
@@ -2827,7 +2878,7 @@ export class CreditsService {
 
       // Deductions switch re-read INSIDE the transaction (dual audit 2026-12-21): a shared advisory lock on the client's
       // switch, which the Gifsy console toggle takes EXCLUSIVELY — so an OFF can't land part-way through this confirm
-      // (it waits for it), and a confirm that starts after the OFF commits sees OFF here and is refused.
+      // (the toggle TRIES the lock and answers 409 "try again" while a confirm holds it), and a confirm that starts after the OFF commits sees OFF here and is refused.
       if (deductRows.length > 0) {
         await tx.$queryRaw`SELECT 1 AS ok FROM (SELECT pg_advisory_xact_lock_shared(hashtextextended(${creditDeductionsLockKey(user.clientId)}, 0))) AS l`;
         const sw = await tx.programSetting.findUnique({
@@ -3898,6 +3949,9 @@ export class CreditsService {
       where: { clientId: user.clientId, name: dto.name },
     });
     if (existing) throw new BadRequestException(`A field named "${dto.name}" already exists.`);
+    // Same strict award-map validation as patchField (re-audit 2026-12-21): the map decides POINTS vs PAYOUT vs NA, so a
+    // malformed value must never be stored at create either.
+    assertValidAwardMap(dto.outletTypeAwards ?? {});
 
     // Next order value.
     const maxOrderField = await this.prisma.creditField.findFirst({
@@ -3941,21 +3995,7 @@ export class CreditsService {
     }
 
     if (dto.outletTypeAwards !== undefined) {
-      const VALID = new Set<string>([
-        FieldAwardValue.POINTS,
-        FieldAwardValue.PAYOUT,
-        FieldAwardValue.NA,
-      ]);
-      for (const [outletType, award] of Object.entries(dto.outletTypeAwards)) {
-        if (!outletType || outletType.trim() === '') {
-          throw new BadRequestException('Award map contains a blank outlet-type key.');
-        }
-        if (!VALID.has(award)) {
-          throw new BadRequestException(
-            `Invalid award "${award}" for outlet type "${outletType}". Must be POINTS, PAYOUT, or NA.`,
-          );
-        }
-      }
+      assertValidAwardMap(dto.outletTypeAwards);
       data.outletTypeAwards = dto.outletTypeAwards as Prisma.InputJsonValue;
     }
 

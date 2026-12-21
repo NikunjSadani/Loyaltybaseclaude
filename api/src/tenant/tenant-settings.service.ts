@@ -73,7 +73,7 @@ export const CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY = 'creditUploadNegativeDeduct
 /**
  * Advisory-lock key for the deductions switch of one client (pg_advisory_xact_lock*(hashtextextended(key, 0))). The
  * Gifsy console toggle takes it EXCLUSIVELY around read-before → write → audit; a credits confirm that deducts takes it
- * SHARED while it re-reads the switch, so a toggle waits for in-flight confirms and later confirms see the new value.
+ * SHARED while it re-reads the switch, so a toggle (pg_try_advisory_xact_lock) is refused with a 409 while a confirm is in flight and later confirms see the new value.
  */
 export const creditDeductionsLockKey = (clientId: string): string => `CDEDUCT|${clientId}`;
 

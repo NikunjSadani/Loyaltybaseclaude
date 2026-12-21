@@ -104,6 +104,13 @@ export function CreditDeductionsSection({ slug, clientName }: { slug: string; cl
         );
         return;
       }
+      // 409 = a credits confirm (or another save) holds the switch's lock: the server's message already says what to do
+      // and that nothing was changed — shown as is.
+      if (!res.success && res.status === 409) {
+        setError(res.error || 'A credits confirm is in progress for this client — try again in a minute. Nothing was changed.');
+        await load();
+        return;
+      }
       // "Not changed" only when the server clearly refused (4xx). A 5xx, a lost reply or an odd reply may have saved.
       const refused = !res.success && typeof res.status === 'number' && res.status >= 400 && res.status < 500;
       const reason = res.success ? 'Unexpected reply from the server' : res.error || 'The change failed';

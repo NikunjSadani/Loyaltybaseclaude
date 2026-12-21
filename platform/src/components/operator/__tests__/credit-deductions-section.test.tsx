@@ -121,6 +121,19 @@ describe('CreditDeductionsSection', () => {
     expect(screen.queryByTestId('credit-deductions-done')).not.toBeInTheDocument();
   });
 
+  it('CDS-5c: a 409 (a credits confirm is in progress) shows the server message as is, once', async () => {
+    const msg = 'A credits confirm is in progress for this client — try again in a minute. Nothing was changed.';
+    const fetchMock = vi.fn((_u: string, init?: RequestInit) =>
+      init?.method === 'PUT' ? json({ success: false, error: msg }, 409) : json({ success: true, data: view(false) }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<CreditDeductionsSection slug="bajaj" clientName="Bajaj" />);
+    fireEvent.click(await screen.findByRole('switch'));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Yes, turn ON for Bajaj' })); });
+    expect(await screen.findByTestId('credit-deductions-error')).toHaveTextContent(new RegExp(`^${msg}$`));
+    await waitFor(() => expect(gets(fetchMock)).toHaveLength(2));
+    expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'false');
+  });
+
   it.each([
     ['a 5xx', () => json({ success: false, error: 'Internal server error' }, 500)],
     ['a lost reply', () => Promise.reject(new TypeError('Failed to fetch'))],

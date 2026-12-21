@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { GifsyRoleService } from '../common/rbac/gifsy-role.service';
@@ -15,6 +15,9 @@ export const CREDIT_DEDUCTIONS_AUDIT = 'CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS';
 /** A GIFSY_STAFF may SEE the switch (read-only) with this permission + a tenant grant. Only GIFSY_ADMIN may change it. */
 export const CREDIT_DEDUCTIONS_STAFF_READ_PERMISSION: Permission = 'tenancy:read';
 export const CREDIT_DEDUCTIONS_WRITE_FORBIDDEN = 'Only a Gifsy Admin can switch credits-upload deductions on or off.';
+/** 409 when a deducting credits confirm (or another save) holds the switch's lock — nothing was changed. */
+export const CREDIT_DEDUCTIONS_BUSY =
+  'A credits confirm is in progress for this client — try again in a minute. Nothing was changed.';
 /** Pending batches scanned for negative rows (for the OFF confirmation) — bounded so the read stays cheap. */
 const PENDING_SCAN_LIMIT = 50;
 
@@ -139,8 +142,11 @@ export class CreditDeductionsService {
     const where = { clientId_settingKey: { clientId: slug, settingKey: CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY } };
 
     const changed = await this.prisma.$transaction(async (tx) => {
-      // Exclusive: serialises concurrent saves AND waits for in-flight deducting confirms (they hold it shared).
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${creditDeductionsLockKey(slug)}, 0))`;
+      // Exclusive: serialises concurrent saves and excludes in-flight deducting confirms (they hold it shared). TRY, never
+      // wait (re-audit 2026-12-21): a long confirm would otherwise run this transaction past Prisma's default timeout and
+      // surface as a 500 — instead a clear 409 the console shows as is.
+      const [lock] = await tx.$queryRaw<{ locked: boolean }[]>`SELECT pg_try_advisory_xact_lock(hashtextextended(${creditDeductionsLockKey(slug)}, 0)) AS locked`;
+      if (lock?.locked !== true) throw new ConflictException(CREDIT_DEDUCTIONS_BUSY);
       const prior = await tx.programSetting.findUnique({ where, select: { settingValue: true } });
       const before = prior?.settingValue === true;
       // Unchanged (and already stored as a clean boolean, or absent while turning OFF) → no write, no audit row.
