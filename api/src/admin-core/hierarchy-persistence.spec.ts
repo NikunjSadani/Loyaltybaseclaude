@@ -16,10 +16,12 @@ import {
   hierarchyConfigForTenant,
   mapRoleCodeToUserRole,
   syntheticPlaceholderPhone,
+  hierarchyVacantWarning,
+  isVacantLogin,
+  vacantRowReason,
   type HierarchyEmployee,
 } from './hierarchy-persistence';
-import { displayablePhone } from './hierarchy-persistence';
-import { hierarchyVacantWarning, isVacantDisplayName, isVacantLogin, vacantRowReason } from './hierarchy-persistence';
+import { displayablePhone, isVacantDisplayName } from './hierarchy-persistence';
 
 type ExistingUser = { phone: string; salesUser: { employeeCode: string } | null };
 
