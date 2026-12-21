@@ -8,6 +8,8 @@
  *  - rank = 1 + number of sibling (non-Total) lines with a strictly higher score; ties share a rank.
  */
 import {
+  BSC_RANK_WEIGHTS,
+  BscLine,
   NotBillingLine,
   RANK_WEIGHTS,
   RetailRow,
@@ -15,6 +17,7 @@ import {
   TrackerRows,
   TrackerSummary,
   WsRow,
+  ZoneRlpLine,
 } from './payout-tracker.types';
 
 export const TOTAL_LABEL = 'Total';
@@ -89,8 +92,58 @@ export function rlpLine(label: string, rows: RetailRow[]): RlpLine {
   };
 }
 
+/** Retail outlets on ₹0 this month (Total Ach ≤ 0 or none) — shared by the not-billing + Zone RLP tables. */
+function retailZeroCount(retail: RetailRow[]): number {
+  return retail.filter((r) => num(r.cells['Total Ach']) <= 0).length;
+}
+/** WS outlets on ₹0 this month — shared by the not-billing + BSC tables. */
+function wsZeroCount(ws: WsRow[]): number {
+  return ws.filter((w) => num(w.meta.totalAch) <= 0).length;
+}
+/** Last month ₹0 = no record (null) or TOTAL ≤ 0. */
+function lmZero(v: number | null): boolean {
+  return v === null || v <= 0;
+}
+
+/** Zone RLP line: the RLP line + the retail ₹0 columns (same definitions as the not-billing table). */
+function zoneRlpLine(label: string, rows: RetailRow[]): ZoneRlpLine {
+  const retailZero = retailZeroCount(rows);
+  return {
+    ...rlpLine(label, rows),
+    retailZero,
+    retailZeroPct: ratio(retailZero, rows.length),
+    lmZeroRetail: rows.filter((r) => lmZero(r.meta.lastMonthTotal)).length,
+  };
+}
+
+/** BscLine for a group of (already approved-filtered) WS rows; rank filled later. Mirrors rlpLine: Outlets > 100% =
+ *  'Ach WOA' = 1, WoA = that ÷ outlets, Ach % = Σ Ach ÷ Σ Target, score 50/50 (null parts count 0). */
+export function bscLine(label: string, rows: WsRow[]): BscLine {
+  const outlets = rows.length;
+  const outletsOver100 = rows.filter((w) => w.cells['Ach WOA'] === 1).length;
+  const valueTarget = rows.reduce((s, w) => s + num(w.cells['Target']), 0);
+  const valueAch = rows.reduce((s, w) => s + num(w.cells['Ach']), 0);
+  const woa = ratio(outletsOver100, outlets);
+  const achPct = ratio(valueAch, valueTarget);
+  const wsZero = wsZeroCount(rows);
+  return {
+    label,
+    outlets,
+    outletsOver100,
+    woa,
+    valueTarget,
+    valueAch,
+    achPct,
+    score: outlets === 0 ? null : BSC_RANK_WEIGHTS.woa * (woa ?? 0) + BSC_RANK_WEIGHTS.ach * (achPct ?? 0),
+    rank: null,
+    wsZero,
+    wsZeroPct: ratio(wsZero, outlets),
+    lmZeroWs: rows.filter((w) => lmZero(w.meta.lastMonthTotal)).length,
+  };
+}
+
 /** Assign competition ranks in place (1 + count of strictly higher scores). Null score → null rank. */
-function assignRanks(lines: RlpLine[]): void {
+function assignRanks(lines: Array<{ score: number | null; rank: number | null }>): void {
   for (const l of lines) {
     l.rank = l.score === null ? null : 1 + lines.filter((o) => o.score !== null && o.score > (l.score as number)).length;
   }
@@ -161,21 +214,30 @@ export function buildSummary(rows: TrackerRows): TrackerSummary {
 
   // Zone RLP
   const retailByZone = groupBy(retail, (r) => r.meta.zone);
-  const zoneRlp = [...retailByZone.keys()].sort(compareZones).map((z) => rlpLine(z, retailByZone.get(z)!));
+  const zoneRlp = [...retailByZone.keys()].sort(compareZones).map((z) => zoneRlpLine(z, retailByZone.get(z)!));
   assignRanks(zoneRlp);
-  zoneRlp.push(rlpLine(TOTAL_LABEL, retail));
+  zoneRlp.push(zoneRlpLine(TOTAL_LABEL, retail));
 
-  // Zone not-billing (zones present in retail OR ws)
+  // Zone BSC + Zone not-billing (zones present in retail OR ws). A zone with retail but no WS gets a 0-outlet BSC line
+  // (blank ratios / score / rank) so the BSC table lists the same zones as the not-billing table.
   const wsByZone = groupBy(ws, (w) => w.meta.zone);
   const allZones = [...new Set([...retailByZone.keys(), ...wsByZone.keys()])].sort(compareZones);
+  const zoneBsc = allZones.map((z) => bscLine(z, wsByZone.get(z) ?? []));
+  assignRanks(zoneBsc);
+  zoneBsc.push(bscLine(TOTAL_LABEL, ws));
   const zoneNotBilling = allZones.map((z) => notBillingLine(z, retailByZone.get(z) ?? [], wsByZone.get(z) ?? []));
   zoneNotBilling.push(notBillingLine(TOTAL_LABEL, retail, ws));
 
-  // SM RLP (retail-only groups) + SM not-billing (retail + ws groups)
+  // SM RLP (retail-only groups) + SM BSC / SM not-billing (retail + ws groups: the SM RLP list in the same order with
+  // the WS-only SMs slotted in by zone, so no wholesaler is left out of the rows while counted in the Total)
   const smRlp = smGroups(retail, []).map((g) => rlpLine(g.label, g.retail));
   assignRanks(smRlp);
   smRlp.push(rlpLine(TOTAL_LABEL, retail));
-  const smNotBilling = smGroups(retail, ws).map((g) => notBillingLine(g.label, g.retail, g.ws));
+  const smAll = smGroups(retail, ws);
+  const smBsc = smAll.map((g) => bscLine(g.label, g.ws));
+  assignRanks(smBsc);
+  smBsc.push(bscLine(TOTAL_LABEL, ws));
+  const smNotBilling = smAll.map((g) => notBillingLine(g.label, g.retail, g.ws));
   smNotBilling.push(notBillingLine(TOTAL_LABEL, retail, ws));
 
   // Bottom ASM: rank across ALL ASM HQs, return the 10 lowest scores, worst first (ties by label).
@@ -188,8 +250,10 @@ export function buildSummary(rows: TrackerRows): TrackerSummary {
 
   return {
     zoneRlp,
+    zoneBsc,
     zoneNotBilling,
     smRlp,
+    smBsc,
     smNotBilling,
     bottomAsm,
     totals: {

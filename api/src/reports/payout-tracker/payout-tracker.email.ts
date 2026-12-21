@@ -9,7 +9,15 @@
  * Formatting: counts / ₹ = Indian digit grouping, no decimals; ratios (fractions) = 1-decimal %, rounded DOWN
  * (fmtPct1 / floorPct) — except lower-is-better Retail % / WS %, rounded UP (fmtPct1Up / ceilPct); score = 2 decimals (0.84321 → '0.84'); null / non-finite → '–'. ALL dynamic text is HTML-escaped.
  */
-import { clientNoteTexts, type NotBillingLine, type RlpLine, type TrackerInput, type TrackerSummary } from './payout-tracker.types';
+import {
+  clientNoteTexts,
+  type BscLine,
+  type NotBillingLine,
+  type RlpLine,
+  type TrackerInput,
+  type TrackerSummary,
+  type ZoneRlpLine,
+} from './payout-tracker.types';
 import {
   BAND_STYLE,
   BODY_TEXT,
@@ -144,7 +152,17 @@ export const NOT_BILLING_HEADERS_TAIL = [
   'Retail on ₹0 (this month)', 'Retail %', 'WS on ₹0 (this month)', 'WS %', 'Last month ₹0 - Retail', 'Last month ₹0 - WS',
 ] as const;
 
+/** Retail ₹0 columns appended to the Zone RLP table (owner 2026-12-21) — identical to excel ZONE_RLP_ZERO_HEADERS. */
+export const ZONE_RLP_ZERO_HEADERS_TAIL = ['Retail on ₹0 (this month)', 'Retail %', 'Last month ₹0 - Retail'] as const;
+
+/** BSC (wholesale) table headers after the label — identical to excel bscHeaders. */
+export const BSC_HEADERS_TAIL = [
+  'Outlet Count - As approved by Gifsy', 'Outlets > 100%', 'WoA', 'Value Target', 'Value Ach', 'Ach %',
+  'Score', 'Rank', 'WS on ₹0 (this month)', 'WS %', 'Last month ₹0 - WS',
+] as const;
+
 export const SCORE_CAPTION = 'Score (0–1) = 30% WoA + 30% Ach % + 20% Approved % + 20% % Outlets. Rank 1 = best. Counts include only KYC-approved outlets.';
+export const BSC_SCORE_CAPTION = 'Wholesalers (BSC). Score (0–1) = 50% WoA + 50% Ach %. Rank 1 = best. Counts include only KYC-approved outlets.';
 
 const isTotal = (label: string) => isTotalLabel(label); // shared with the Excel writer (exact TOTAL_LABEL)
 
@@ -187,6 +205,39 @@ function rlpTable(title: string, firstHeader: string, lines: RlpLine[]): TableSp
   };
 }
 
+function zoneRlpTable(title: string, lines: ZoneRlpLine[]): TableSpec {
+  return {
+    title,
+    headers: ['Zone', ...RLP_HEADERS_TAIL, ...ZONE_RLP_ZERO_HEADERS_TAIL],
+    rows: lines.map((l) => [
+      ...rlpCells(l),
+      fmtInt(l.retailZero), pct1For('Retail %')(l.retailZeroPct), fmtInt(l.lmZeroRetail),
+    ]),
+    values: lines.map((l) => [...rlpValues(l), ...[l.retailZero, l.retailZeroPct, l.lmZeroRetail].map(n)]),
+    totalRows: lines.map((l) => isTotal(l.label ?? '')),
+    caption: SCORE_CAPTION,
+  };
+}
+
+function bscTable(title: string, firstHeader: string, lines: BscLine[]): TableSpec {
+  return {
+    title,
+    headers: [firstHeader, ...BSC_HEADERS_TAIL],
+    rows: lines.map((l) => [
+      l.label ?? '',
+      fmtInt(l.outlets), fmtInt(l.outletsOver100), pct1For('WoA')(l.woa),
+      fmtMoney(l.valueTarget), fmtMoney(l.valueAch), pct1For('Ach %')(l.achPct),
+      fmtScore(l.score), fmtInt(l.rank),
+      fmtInt(l.wsZero), pct1For('WS %')(l.wsZeroPct), fmtInt(l.lmZeroWs),
+    ]),
+    values: lines.map((l) =>
+      [null, l.outlets, l.outletsOver100, l.woa, l.valueTarget, l.valueAch, l.achPct, l.score, l.rank, l.wsZero, l.wsZeroPct, l.lmZeroWs].map(n),
+    ),
+    totalRows: lines.map((l) => isTotal(l.label ?? '')),
+    caption: BSC_SCORE_CAPTION,
+  };
+}
+
 function notBillingTable(title: string, firstHeader: string, lines: NotBillingLine[]): TableSpec {
   return {
     title,
@@ -199,11 +250,14 @@ function notBillingTable(title: string, firstHeader: string, lines: NotBillingLi
 
 function buildTables(s: TrackerSummary): TableSpec[] {
   return [
-    rlpTable('1. Zone Summary – RLP', 'Zone', s.zoneRlp ?? []),
-    notBillingTable('2. Zone Summary – Outlets Not yet Started Billing', 'Zone', s.zoneNotBilling ?? []),
-    rlpTable('3. SM Summary – RLP', 'SM HQ', s.smRlp ?? []),
-    notBillingTable('4. SM Summary – Outlets Not yet Started Billing', 'SM HQ', s.smNotBilling ?? []),
-    rlpTable('5. Bottom 10 ASM HQs (by score)', 'ASM HQ', s.bottomAsm ?? []),
+    // Same order + numbering as the Excel Summary sheet (excel SUMMARY_TITLES; owner 2026-12-21).
+    zoneRlpTable('1. Zone Summary – RLP', s.zoneRlp ?? []),
+    bscTable('2. Zone Summary – BSC', 'Zone', s.zoneBsc ?? []),
+    notBillingTable('3. Zone Summary – Outlets Not yet Started Billing', 'Zone', s.zoneNotBilling ?? []),
+    rlpTable('4. SM Summary – RLP', 'SM HQ', s.smRlp ?? []),
+    bscTable('5. SM Summary – BSC', 'SM HQ', s.smBsc ?? []),
+    notBillingTable('6. SM Summary – Outlets Not yet Started Billing', 'SM HQ', s.smNotBilling ?? []),
+    rlpTable('7. Bottom 10 ASM HQs (by score)', 'ASM HQ', s.bottomAsm ?? []),
   ];
 }
 

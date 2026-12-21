@@ -47,6 +47,19 @@ are always text; every string passes the formula-injection guard.
   target / achieved / %, visibility eligible / attempted / approved / %, lines over 100%, a score
   `0.3·WOA + 0.3·Ach% + 0.2·Vis approved% + 0.2·Lines%` and its rank; plus a "not billing" table (retail / Ws outlets
   with no sales this month and last month).
+- **Summary tables + order (owner 2026-12-21, Bajaj mock "Summary RLP"; same numbering in Excel and email):**
+  1 Zone Summary – RLP (RLP columns **+ Retail on ₹0 (this month) · Retail % · Last month ₹0 – Retail**, same
+  definitions as the not-billing table) · 2 **Zone Summary – BSC** · 3 Zone Summary – Outlets Not yet Started Billing
+  (kept) · 4 SM Summary – RLP · 5 **SM Summary – BSC** · 6 SM Summary – Outlets Not yet Started Billing · 7 Bottom 10
+  ASM HQs. **BSC (wholesale) tables** — columns Zone / SM HQ · Outlet Count · Outlets > 100% (`Ach WOA` = 1, i.e. Ach ≥
+  Target > 0) · WoA (÷ outlets) · Value Target · Value Ach (Σ Ws Target / Ach, ₹) · Ach % · **Score =
+  `0.5·WoA + 0.5·Ach%`** (weights row 50% / 50% above WoA / Ach %) · Rank (same competition-rank rule) · WS on ₹0 ·
+  WS % · Last month ₹0 – WS; Total row recomputed from sums. Approved WS outlets only. Row lists: Zone BSC = the same
+  zones as the not-billing table (retail ∪ WS; a zone with no wholesalers shows 0 with blank ratios / score / rank);
+  SM BSC = the SM RLP list in the same order/labels (vacant SMs included) with WS-only SMs slotted in by zone
+  (= the SM not-billing list), so no wholesaler counted in the Total is missing from the rows. Same section header
+  colours, number formats and RAG / colour scales as the RLP tables (WS % lower-is-better, rounded up). About sheet
+  carries a BSC note. The month-end payment file (§9a) shares the Summary writer, so it shows the same 7 tables.
 - Numbers use **Indian grouping** (1,23,456).
 - An outlet that cannot be placed on either sheet is never dropped silently — it goes to **Exceptions**.
 - **Errored outlets are held back:** a per-outlet rule/config problem (engine ERROR rows etc.) removes only those

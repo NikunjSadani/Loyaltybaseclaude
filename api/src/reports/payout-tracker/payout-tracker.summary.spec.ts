@@ -19,10 +19,10 @@ function retail(o: R): RetailRow {
     meta: { approved: o.approved ?? true, lastMonthTotal: o.lm, smKey: o.sm, smLabel: o.smLabel, asmHq: o.asm, zone: o.zone },
   };
 }
-interface W { zone: string; sm: string; smLabel: string; approved?: boolean; totalAch: number | null; lm: number | null; fp: V }
+interface W { zone: string; sm: string; smLabel: string; approved?: boolean; totalAch: number | null; lm: number | null; fp: V; t?: V; woa?: V }
 function ws(o: W): WsRow {
   const cells: Row = Object.fromEntries(wsColumns('Oct–Dec 2026').map((c) => [c, null]));
-  Object.assign(cells, { Zone: o.zone, 'SM HQ': o.smLabel, Ach: o.totalAch, 'Final Points': o.fp });
+  Object.assign(cells, { Zone: o.zone, 'SM HQ': o.smLabel, Target: o.t ?? null, Ach: o.totalAch, 'Ach WOA': o.woa ?? null, 'Final Points': o.fp });
   return {
     cells,
     meta: { approved: o.approved ?? true, lastMonthTotal: o.lm, smKey: o.sm, smLabel: o.smLabel, zone: o.zone, totalAch: o.totalAch },
@@ -45,6 +45,15 @@ const rlp = (label: string, n: number[], ratios: (number | null)[], score: numbe
   label, outlets: n[0], outletsOver100: n[1], woa: ratios[0], valueTarget: n[2], valueAch: n[3], achPct: ratios[1],
   visEligible: n[4], visAttempted: n[5], visApproved: n[6], visApprovedPct: ratios[2], linesOver100: n[7], linesPct: ratios[3],
   score, rank,
+});
+/** Zone RLP line = RLP line + [retailZero, retailZeroPct, lmZeroRetail]. */
+const zrlp = (label: string, n: number[], ratios: (number | null)[], score: number | null, rank: number | null, z: [number, number | null, number]) => ({
+  ...rlp(label, n, ratios, score, rank), retailZero: z[0], retailZeroPct: z[1], lmZeroRetail: z[2],
+});
+/** BSC line: n = [outlets, over100, valueTarget, valueAch], r = [woa, achPct], z = [wsZero, wsZeroPct, lmZeroWs]. */
+const bsc = (label: string, n: number[], r: (number | null)[], score: number | null, rank: number | null, z: [number, number | null, number]) => ({
+  label, outlets: n[0], outletsOver100: n[1], woa: r[0], valueTarget: n[2], valueAch: n[3], achPct: r[1], score, rank,
+  wsZero: z[0], wsZeroPct: z[1], lmZeroWs: z[2],
 });
 const nb = (label: string, d: number, e: number, f: number, g: number | null, h: number, hp: number | null, i: number, j: number) => ({
   label, retailOutlets: d, wsOutlets: e, retailZero: f, retailZeroPct: g, wsZero: h, wsZeroPct: hp, lmZeroRetail: i, lmZeroWs: j,
@@ -95,17 +104,36 @@ describe('buildSummary — main multi-zone fixture', () => {
   it('zoneRlp: known zones first (North, East), then unknown alphabetically; no West (unapproved-only) / South (WS-only); Total last', () => {
     expect(s.zoneRlp.map((l) => l.label)).toEqual(['North', 'East', 'Alpha', 'Central', 'Total']);
     // North: r1,r2,r3 — Lite r2 not eligible; r3 LT=0 not a line
-    expectLine(s.zoneRlp[0], rlp('North', [3, 1, 4000, 1700, 2, 2, 1, 1], [1 / 3, 0.425, 0.5, 1 / 3], 0.1 + 0.1275 + 0.1 + 0.2 / 3, 3));
-    // East: K = 0 → visApprovedPct null, counts 0 in score; r6 nulls → 0
-    expectLine(s.zoneRlp[1], rlp('East', [2, 1, 500, 500, 1, 0, 0, 1], [0.5, 1, null, 0.5], 0.55, 2));
-    expectLine(s.zoneRlp[2], rlp('Alpha', [1, 1, 100, 100, 1, 1, 1, 1], [1, 1, 1, 1], 1, 1));
+    // + retail ₹0 columns (owner 2026-12-21): North r3 Total Ach 0 → 1 of 3; last month r2 = 0, r3 = null → 2
+    expectLine(s.zoneRlp[0], zrlp('North', [3, 1, 4000, 1700, 2, 2, 1, 1], [1 / 3, 0.425, 0.5, 1 / 3], 0.1 + 0.1275 + 0.1 + 0.2 / 3, 3, [1, 1 / 3, 2]));
+    // East: K = 0 → visApprovedPct null, counts 0 in score; r6 nulls → 0 (and ₹0); lm -5 → zero
+    expectLine(s.zoneRlp[1], zrlp('East', [2, 1, 500, 500, 1, 0, 0, 1], [0.5, 1, null, 0.5], 0.55, 2, [1, 0.5, 1]));
+    expectLine(s.zoneRlp[2], zrlp('Alpha', [1, 1, 100, 100, 1, 1, 1, 1], [1, 1, 1, 1], 1, 1, [0, 0, 0]));
     // Central: G = 0 → achPct null; K = 0 → null
-    expectLine(s.zoneRlp[3], rlp('Central', [1, 0, 0, 0, 1, 0, 0, 0], [0, null, null, 0], 0, 4));
+    expectLine(s.zoneRlp[3], zrlp('Central', [1, 0, 0, 0, 1, 0, 0, 0], [0, null, null, 0], 0, 4, [1, 1, 0]));
   });
 
   it('zoneRlp Total: ratios recomputed from summed counts, rank null', () => {
     const woa = 3 / 7, ach = 2300 / 4600, vis = 2 / 3, lines = 3 / 7;
-    expectLine(s.zoneRlp[4], rlp('Total', [7, 3, 4600, 2300, 5, 3, 2, 3], [woa, ach, vis, lines], 0.3 * woa + 0.3 * ach + 0.2 * vis + 0.2 * lines, null));
+    expectLine(s.zoneRlp[4], zrlp('Total', [7, 3, 4600, 2300, 5, 3, 2, 3], [woa, ach, vis, lines], 0.3 * woa + 0.3 * ach + 0.2 * vis + 0.2 * lines, null, [3, 3 / 7, 3]));
+  });
+
+  it('zoneRlp retail ₹0 columns equal the not-billing table retail columns for every shared zone + Total', () => {
+    for (const z of s.zoneRlp) {
+      const n = s.zoneNotBilling.find((l) => l.label === z.label)!;
+      expect([z.label, z.outlets, z.retailZero, z.retailZeroPct, z.lmZeroRetail]).toEqual([n.label, n.retailOutlets, n.retailZero, n.retailZeroPct, n.lmZeroRetail]);
+    }
+  });
+
+  it('zoneBsc: same zone list as zoneNotBilling; 0-outlet zones blank; equal scores share a rank', () => {
+    expect(s.zoneBsc.map((l) => l.label)).toEqual(s.zoneNotBilling.map((l) => l.label));
+    // North w1 + w2: no Target / Ach WOA cells → valueTarget 0 → achPct null (counts 0); w2 Ach 0 → ₹0; w2 lm 0
+    expectLine(s.zoneBsc[0], bsc('North', [2, 0, 0, 1000], [0, null], 0, 1, [1, 0.5, 1]));
+    expectLine(s.zoneBsc[1], bsc('East', [0, 0, 0, 0], [null, null], null, null, [0, null, 0]));
+    expectLine(s.zoneBsc[2], bsc('South', [1, 0, 0, 0], [0, null], 0, 1, [1, 1, 1])); // w4 unapproved excluded
+    expectLine(s.zoneBsc[5], bsc('Total', [3, 0, 0, 1000], [0, null], 0, null, [2, 2 / 3, 2]));
+    expect(s.smBsc.map((l) => l.label)).toEqual(s.smNotBilling.map((l) => l.label));
+    expect(s.smBsc[6]).toEqual(s.zoneBsc[5]);
   });
 
   it('zoneNotBilling: South (WS only) appears after the known zones before unknown ones; West absent', () => {
@@ -125,7 +153,7 @@ describe('buildSummary — main multi-zone fixture', () => {
     expectLine(s.smRlp[2], rlp('SM Kolkata', [2, 1, 500, 500, 1, 0, 0, 1], [0.5, 1, null, 0.5], 0.55, 3));
     expectLine(s.smRlp[3], rlp('SM Alpha', [1, 1, 100, 100, 1, 1, 1, 1], [1, 1, 1, 1], 1, 1));
     expectLine(s.smRlp[4], rlp('SM Bhopal', [1, 0, 0, 0, 1, 0, 0, 0], [0, null, null, 0], 0, 4)); // ties with SM Agra
-    expect(s.smRlp[5]).toEqual(s.zoneRlp[4]);
+    expect(s.zoneRlp[4]).toMatchObject(s.smRlp[5]); // same Total (the zone one also carries the retail ₹0 columns)
   });
 
   it('smNotBilling: includes the WS-only SM (South) in zone order', () => {
@@ -174,8 +202,10 @@ describe('buildSummary — edge cases', () => {
   it('empty input: only Total lines, all ratios + score null, zero totals', () => {
     const s = buildSummary({ retail: [], ws: [], exceptions: [] });
     expect(s.zoneRlp).toHaveLength(1);
-    expectLine(s.zoneRlp[0], rlp('Total', [0, 0, 0, 0, 0, 0, 0, 0], [null, null, null, null], null, null));
-    expect(s.smRlp).toEqual(s.zoneRlp);
+    expectLine(s.zoneRlp[0], zrlp('Total', [0, 0, 0, 0, 0, 0, 0, 0], [null, null, null, null], null, null, [0, null, 0]));
+    expect(s.zoneRlp).toMatchObject(s.smRlp);
+    expectLine(s.zoneBsc[0], bsc('Total', [0, 0, 0, 0], [null, null], null, null, [0, null, 0]));
+    expect(s.smBsc).toEqual(s.zoneBsc);
     expectLine(s.zoneNotBilling[0], nb('Total', 0, 0, 0, null, 0, null, 0, 0));
     expect(s.smNotBilling).toEqual(s.zoneNotBilling);
     expect(s.bottomAsm).toEqual([]);
@@ -204,5 +234,59 @@ describe('buildSummary — edge cases', () => {
     const mk = (lm: number | null) => retail({ ...N1, ...U, asm: 'A1', tt: 1, ta: 1, woa: 0, working: 0, avp: 0, lt: 0, la: 0, payout: 0, lm });
     const s = buildSummary({ retail: [mk(null), mk(0), mk(-1), mk(0.5), mk(100)], ws: [], exceptions: [] });
     expect(s.zoneNotBilling[0].lmZeroRetail).toBe(3);
+  });
+});
+
+describe('buildSummary — BSC (wholesale) tables (owner 2026-12-21)', () => {
+  const VAC = { zone: 'East', sm: 'orissa', smLabel: 'Orissa — Vacant' };
+  const r1 = (o: { zone: string; sm: string; smLabel: string }) =>
+    retail({ ...o, ...U, asm: 'A', tt: 1, ta: 1, woa: 0, working: 0, avp: 0, lt: 0, la: 0, payout: 0, lm: 1 });
+  const rows: TrackerRows = {
+    retail: [r1(N1), r1(N2), r1(E1), r1(W1)], // N2 + W1 have NO wholesalers
+    ws: [
+      ws({ ...N1, t: 1000, totalAch: 1200, woa: 1, lm: 500, fp: 0 }),
+      ws({ ...N1, t: 1000, totalAch: 500, woa: 0, lm: 0, fp: 0 }),
+      ws({ ...E1, t: 0, totalAch: 0, woa: 0, lm: null, fp: 0 }), // Target 0 → achPct null (counts 0)
+      ws({ ...VAC, t: 100, totalAch: 100, woa: 1, lm: 10, fp: 0 }),
+      ws({ ...VAC, t: 100, totalAch: -50, woa: 0, lm: -1, fp: 0 }), // negative Ach: summed as-is; ₹0 bucket; lm ≤ 0
+      ws({ ...S1, t: 500, totalAch: 500, woa: 1, lm: 5, fp: 0 }),
+      ws({ ...S1, approved: false, t: 1, totalAch: 1, woa: 1, lm: 1, fp: 0 }), // unapproved → excluded
+    ],
+    exceptions: [],
+  };
+  const s = buildSummary(rows);
+
+  it('zoneBsc: Outlets > 100% = Ach WOA 1, WoA, ₹ target / ach, Ach %, 50/50 score, rank; retail-only zone = blank line', () => {
+    expect(s.zoneBsc.map((l) => l.label)).toEqual(['North', 'East', 'West', 'South', 'Total']);
+    expectLine(s.zoneBsc[0], bsc('North', [2, 1, 2000, 1700], [0.5, 0.85], 0.5 * 0.5 + 0.5 * 0.85, 2, [0, 0, 1]));
+    expectLine(s.zoneBsc[1], bsc('East', [3, 1, 200, 50], [1 / 3, 0.25], 0.5 / 3 + 0.125, 3, [2, 2 / 3, 2]));
+    expectLine(s.zoneBsc[2], bsc('West', [0, 0, 0, 0], [null, null], null, null, [0, null, 0]));
+    expectLine(s.zoneBsc[3], bsc('South', [1, 1, 500, 500], [1, 1], 1, 1, [0, 0, 0]));
+  });
+
+  it('zoneBsc Total: ratios + score recomputed from the summed figures, rank null', () => {
+    expectLine(s.zoneBsc[4], bsc('Total', [6, 3, 2700, 2250], [0.5, 2250 / 2700], 0.25 + 0.5 * (2250 / 2700), null, [2, 1 / 3, 3]));
+  });
+
+  it('smBsc: the SM RLP list in the same order (incl. the vacant SM + retail-only SMs as blank lines), WS-only SMs slotted in by zone', () => {
+    const rlpLabels = s.smRlp.map((l) => l.label);
+    expect(rlpLabels).toEqual(['SM Agra', 'SM Delhi', 'SM Kolkata', 'SM Pune', 'Total']);
+    expect(s.smBsc.map((l) => l.label)).toEqual(['SM Agra', 'SM Delhi', 'Orissa — Vacant', 'SM Kolkata', 'SM Pune', 'SM Chennai', 'Total']);
+    expect(s.smBsc.map((l) => l.label).filter((l) => rlpLabels.includes(l))).toEqual(rlpLabels); // RLP order preserved
+    expectLine(s.smBsc[0], bsc('SM Agra', [0, 0, 0, 0], [null, null], null, null, [0, null, 0]));
+    expectLine(s.smBsc[1], bsc('SM Delhi', [2, 1, 2000, 1700], [0.5, 0.85], 0.675, 2, [0, 0, 1]));
+    expectLine(s.smBsc[2], bsc('Orissa — Vacant', [2, 1, 200, 50], [0.5, 0.25], 0.375, 3, [1, 0.5, 1]));
+    expectLine(s.smBsc[3], bsc('SM Kolkata', [1, 0, 0, 0], [0, null], 0, 4, [1, 1, 1]));
+    expectLine(s.smBsc[4], bsc('SM Pune', [0, 0, 0, 0], [null, null], null, null, [0, null, 0]));
+    expectLine(s.smBsc[5], bsc('SM Chennai', [1, 1, 500, 500], [1, 1], 1, 1, [0, 0, 0]));
+    expect(s.smBsc[6]).toEqual(s.zoneBsc[4]);
+  });
+
+  it('BSC ₹0 columns equal the not-billing table WS columns for every zone / SM + Total', () => {
+    for (const [b, n] of [[s.zoneBsc, s.zoneNotBilling], [s.smBsc, s.smNotBilling]] as const) {
+      expect(b.map((l) => [l.label, l.outlets, l.wsZero, l.wsZeroPct, l.lmZeroWs])).toEqual(
+        n.map((l) => [l.label, l.wsOutlets, l.wsZero, l.wsZeroPct, l.lmZeroWs]),
+      );
+    }
   });
 });

@@ -2,19 +2,27 @@ import * as fs from 'fs';
 import * as path from 'path';
 import {
   escapeHtml, fmtInt, fmtMoney, fmtPct, fmtPct1, fmtPct1Up, fmtScore, pct1For, renderTrackerEmail, RLP_HEADERS_TAIL, NOT_BILLING_HEADERS_TAIL,
+  BSC_HEADERS_TAIL, ZONE_RLP_ZERO_HEADERS_TAIL, BSC_SCORE_CAPTION,
 } from './payout-tracker.email';
-import type { NotBillingLine, RlpLine, TrackerSummary } from './payout-tracker.types';
+import type { BscLine, NotBillingLine, TrackerSummary, ZoneRlpLine } from './payout-tracker.types';
 import {
   BAND_STYLE, BODY_TEXT, COLOUR_KEY_INTRO, contrast, HEADER_TEXT, SCALE2_COLORS, SCALE3_COLORS, scale2Color, scale3Color,
   SECTION_FILL, summarySection, TOTAL_FILL, VALUE_RULES, type Scale3Rule, type RagRule, ragBand, isTotalLabel,
 } from './payout-tracker.format';
 import { valueTone } from './payout-tracker.email';
 
-function rlp(label: string, over: Partial<RlpLine> = {}): RlpLine {
+/** A ZoneRlpLine is also a valid RlpLine (SM / Bottom ASM tables just ignore the retail ₹0 fields). */
+function rlp(label: string, over: Partial<ZoneRlpLine> = {}): ZoneRlpLine {
   return {
     label, outlets: 120, outletsOver100: 48, woa: 0.4, valueTarget: 12345678, valueAch: 14444443, achPct: 1.17,
     visEligible: 100, visAttempted: 80, visApproved: 60, visApprovedPct: 0.75, linesOver100: 30, linesPct: 0.25,
-    score: 0.84321, rank: 1, ...over,
+    score: 0.84321, rank: 1, retailZero: 31, retailZeroPct: 0.2583, lmZeroRetail: 17, ...over,
+  };
+}
+function bsc(label: string, over: Partial<BscLine> = {}): BscLine {
+  return {
+    label, outlets: 70, outletsOver100: 21, woa: 0.3, valueTarget: 2345678, valueAch: 1876543, achPct: 0.8,
+    score: 0.55, rank: 1, wsZero: 9, wsZeroPct: 0.1286, lmZeroWs: 6, ...over,
   };
 }
 function nb(label: string, over: Partial<NotBillingLine> = {}): NotBillingLine {
@@ -26,8 +34,10 @@ function nb(label: string, over: Partial<NotBillingLine> = {}): NotBillingLine {
 
 const summary: TrackerSummary = {
   zoneRlp: [rlp('West 1 (MHG) — Sachin Shenoy'), rlp('North', { rank: 2, score: 0.5 }), rlp('Total', { rank: null, outlets: 240 })],
+  zoneBsc: [bsc('North', { rank: 2, score: 0.4 }), bsc('East', { score: 0.61 }), bsc('Orissa', { outlets: 0, outletsOver100: 0, woa: null, valueTarget: 0, valueAch: 0, achPct: null, score: null, rank: null, wsZero: 0, wsZeroPct: null, lmZeroWs: 0 }), bsc('Total', { rank: null, outlets: 140 })],
   zoneNotBilling: [nb('West 1'), nb('South', { retailZeroPct: null, wsZeroPct: null, retailOutlets: 0, wsOutlets: 0 }), nb('Total')],
   smRlp: [rlp('Pune & <Nashik> "HQ"', { woa: null, score: null, rank: null }), rlp('Total', { rank: null })],
+  smBsc: [bsc('Vacant SM — Vacant', { woa: 0.9, achPct: 1.25, score: 1.075 }), bsc('Total', { rank: null })],
   smNotBilling: [nb('Pune & <Nashik> "HQ"'), nb('Total')],
   bottomAsm: Array.from({ length: 10 }, (_, i) => rlp(`ASM HQ ${i + 1}`, { rank: 40 + i, score: 0.3 - i * 0.01 })),
   totals: { retailPayout: 5480610, wsPoints: 459659, retailOutlets: 1500, wsOutlets: 210 },
@@ -101,13 +111,15 @@ describe('renderTrackerEmail', () => {
     expect(prov.text).toBe(fin.text);
   });
 
-  it('all 5 titles in order + headers present', () => {
+  it('all 7 titles in order + headers present (owner 2026-12-21: BSC tables after each RLP table)', () => {
     const titles = [
       '1. Zone Summary – RLP',
-      '2. Zone Summary – Outlets Not yet Started Billing',
-      '3. SM Summary – RLP',
-      '4. SM Summary – Outlets Not yet Started Billing',
-      '5. Bottom 10 ASM HQs (by score)',
+      '2. Zone Summary – BSC',
+      '3. Zone Summary – Outlets Not yet Started Billing',
+      '4. SM Summary – RLP',
+      '5. SM Summary – BSC',
+      '6. SM Summary – Outlets Not yet Started Billing',
+      '7. Bottom 10 ASM HQs (by score)',
     ];
     let last = -1;
     for (const t of titles) {
@@ -116,18 +128,26 @@ describe('renderTrackerEmail', () => {
       last = i;
       expect(prov.text).toContain(t);
     }
-    for (const h of [...RLP_HEADERS_TAIL, ...NOT_BILLING_HEADERS_TAIL]) {
+    for (const h of [...RLP_HEADERS_TAIL, ...NOT_BILLING_HEADERS_TAIL, ...BSC_HEADERS_TAIL, ...ZONE_RLP_ZERO_HEADERS_TAIL]) {
       expect(prov.html).toContain(`>${escapeHtml(h)}</th>`);
     }
     expect(prov.html).toContain('>Zone</th>');
     expect(prov.html).toContain('>SM HQ</th>');
     expect(prov.html).toContain('>ASM HQ</th>');
-    expect((prov.html.match(/<table [^>]*min-width:600px/g) ?? []).length).toBe(5); // + 1 small colour-key table
+    expect((prov.html.match(/<table [^>]*min-width:600px/g) ?? []).length).toBe(7); // + 1 small colour-key table
     expect((prov.html.match(/Score \(0–1\) = 30% WoA \+ 30% Ach % \+ 20% Approved % \+ 20% % Outlets\. Rank 1 = best\./g) ?? []).length).toBe(3);
-    // RLP header order exactly as the Excel
-    const thead = prov.html.slice(prov.html.indexOf('<thead>'), prov.html.indexOf('</thead>'));
-    const ths = [...thead.matchAll(/<th[^>]*>([^<]*)<\/th>/g)].map((m) => m[1]);
-    expect(ths).toEqual(['Zone', ...RLP_HEADERS_TAIL].map(escapeHtml));
+    expect((prov.html.match(/Score \(0–1\) = 50% WoA \+ 50% Ach %\. Rank 1 = best\./g) ?? []).length).toBe(2);
+    // header order exactly as the Excel, table by table
+    const theads = [...prov.html.matchAll(/<thead>(.*?)<\/thead>/g)].map((m) => [...m[1].matchAll(/<th[^>]*>([^<]*)<\/th>/g)].map((x) => x[1]));
+    expect(theads).toEqual([
+      ['Zone', ...RLP_HEADERS_TAIL, ...ZONE_RLP_ZERO_HEADERS_TAIL],
+      ['Zone', ...BSC_HEADERS_TAIL],
+      ['Zone', ...NOT_BILLING_HEADERS_TAIL],
+      ['SM HQ', ...RLP_HEADERS_TAIL],
+      ['SM HQ', ...BSC_HEADERS_TAIL],
+      ['SM HQ', ...NOT_BILLING_HEADERS_TAIL],
+      ['ASM HQ', ...RLP_HEADERS_TAIL],
+    ].map((hs) => hs.map(escapeHtml)));
   });
 
   it('cells formatted: Indian grouping, ₹, %, score, null → –', () => {
@@ -167,7 +187,7 @@ describe('renderTrackerEmail', () => {
     expect(h).not.toMatch(/<img/i);
     expect(h).not.toMatch(/<link/i);
     expect(h).not.toMatch(/https?:\/\//i);
-    expect((h.match(/<div style="overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%">/g) ?? []).length).toBe(5);
+    expect((h.match(/<div style="overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%">/g) ?? []).length).toBe(7);
     expect(h).toContain('border-collapse:collapse;font-size:13px;min-width:600px');
     expect(h).toContain(`bgcolor="#${SECTION_FILL.hierarchy}" style="padding:6px 8px;border:1px solid #d0d7e2;background-color:#${SECTION_FILL.hierarchy};color:#FFFFFF;font-weight:bold;`);
     expect(h).not.toMatch(/class=|linear-gradient|display:\s*flex/i);
@@ -227,8 +247,9 @@ describe('renderTrackerEmail', () => {
     it('headers are coloured by section, inline + bgcolor, white text', () => {
       const thead = prov.html.slice(prov.html.indexOf('<thead>'), prov.html.indexOf('</thead>'));
       const ths = [...thead.matchAll(/<th bgcolor="#([0-9A-F]{6})" style="[^"]*background-color:#\1;color:#FFFFFF;[^"]*">([^<]*)<\/th>/g)];
-      expect(ths.length).toBe(1 + RLP_HEADERS_TAIL.length);
-      ths.forEach((m, i) => expect([m[2], m[1]]).toEqual([m[2], SECTION_FILL[summarySection(i === 0 ? 'Zone' : RLP_HEADERS_TAIL[i - 1], i)]]));
+      const zoneRlpTail = [...RLP_HEADERS_TAIL, ...ZONE_RLP_ZERO_HEADERS_TAIL];
+      expect(ths.length).toBe(1 + zoneRlpTail.length);
+      ths.forEach((m, i) => expect([m[2], m[1]]).toEqual([m[2], SECTION_FILL[summarySection(i === 0 ? 'Zone' : zoneRlpTail[i - 1], i)]]));
       expect(new Set(ths.map((m) => m[1])).size).toBe(6);
     });
 
@@ -380,6 +401,42 @@ describe('renderTrackerEmail', () => {
     it('text fallback carries no colour key / colour markup', () => {
       expect(prov.text).not.toContain(COLOUR_KEY_INTRO);
       expect(prov.text).not.toMatch(/#[0-9A-F]{6}|bgcolor|On track/);
+    });
+  });
+
+  describe('BSC tables + Zone RLP retail ₹0 columns (owner 2026-12-21)', () => {
+    const rowOf = (html: string, label: string, nth = 0): string => [...html.matchAll(new RegExp(`<tr[^>]*><td [^>]*>${label}</td>.*?</tr>`, 'g'))][nth][0];
+    const tds = (tr: string) => [...tr.matchAll(/<td [^>]*>([^<]*)<\/td>/g)].map((m) => m[1]);
+
+    it('Zone RLP rows end with Retail on ₹0 · Retail % (rounded UP, RAG lower-is-better) · Last month ₹0', () => {
+      const north = tds(rowOf(prov.html, 'North')); // first North row = Zone RLP
+      expect(north).toHaveLength(1 + RLP_HEADERS_TAIL.length + 3);
+      expect(north.slice(-3)).toEqual(['31', '25.9%', '17']); // 0.2583 → UP → 25.9%
+      expect(rowOf(prov.html, 'North')).toContain(`<td bgcolor="#${BAND_STYLE.red.fill}"`); // 25.9% > 25% → red
+    });
+
+    it('BSC row: counts, WoA, ₹ target / ach, Ach %, score, rank, WS ₹0, WS % (UP), last month ₹0', () => {
+      const north = tds(rowOf(prov.html, 'North', 1)); // second North row = Zone BSC
+      expect(north).toEqual(['North', '70', '21', '30.0%', '₹23,45,678', '₹18,76,543', '80.0%', '0.40', '2', '9', '12.9%', '6']);
+      const tr = rowOf(prov.html, 'North', 1);
+      expect(tr).toContain(`background-color:#${BAND_STYLE.amber.fill};color:#${BAND_STYLE.amber.text};">30.0%`); // WoA 30% amber
+      expect(tr).toContain(`background-color:#${BAND_STYLE.red.fill};color:#${BAND_STYLE.red.text};">80.0%`); // Ach % < 90% red
+      expect(tr).toContain(`background-color:#${BAND_STYLE.amber.fill};color:#${BAND_STYLE.amber.text};">12.9%`); // WS % amber
+    });
+
+    it('zero-outlet BSC line prints dashes for ratios / score / rank, uncoloured', () => {
+      const tr = rowOf(prov.html, 'Orissa');
+      expect(tds(tr)).toEqual(['Orissa', '0', '0', '–', '₹0', '₹0', '–', '–', '–', '0', '–', '0']);
+      for (const td of tr.match(/<td [^>]*>–<\/td>/g)!) expect(td).not.toContain('background-color');
+    });
+
+    it('BSC Total row bold, uncoloured; SM BSC lists the vacant SM', () => {
+      const totals = prov.html.match(/<tr style="font-weight:bold;background-color:#F4F6FA;">.*?<\/tr>/g)!;
+      expect(totals).toHaveLength(6); // every table but Bottom 10
+      expect(totals.some((tr) => tds(tr)[1] === '140')).toBe(true);
+      expect(tds(rowOf(prov.html, 'Vacant SM — Vacant')).slice(0, 9)).toEqual(['Vacant SM — Vacant', '70', '21', '90.0%', '₹23,45,678', '₹18,76,543', '125.0%', (1.075).toFixed(2), '1']);
+      expect(prov.text).toContain(BSC_SCORE_CAPTION);
+      expect(prov.text).toContain('5. SM Summary – BSC');
     });
   });
 

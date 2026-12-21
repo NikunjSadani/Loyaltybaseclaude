@@ -12,11 +12,14 @@
 import ExcelJS from 'exceljs';
 import { cellSafe } from '../../common/xlsx';
 import {
+  BSC_RANK_WEIGHTS,
   clientNoteTexts,
   RANK_WEIGHTS,
   RETAIL_COLUMNS,
   wsColumns,
+  type BscLine,
   type NotBillingLine,
+  type ZoneRlpLine,
   type RlpLine,
   type Row,
   type TrackerInput,
@@ -219,8 +222,31 @@ export function notBillingHeaders(labelHeader: string): string[] {
   ];
 }
 
+/** Retail ₹0 columns appended to the Zone RLP table (owner 2026-12-21) — same wording as the not-billing table. */
+export const ZONE_RLP_ZERO_HEADERS = ['Retail on ₹0 (this month)', 'Retail %', 'Last month ₹0 - Retail'] as const;
+
+export function zoneRlpHeaders(): string[] {
+  return [...rlpHeaders('Zone'), ...ZONE_RLP_ZERO_HEADERS];
+}
+
+/** BSC (wholesale) table headers — Zone / SM HQ (owner 2026-12-21, Bajaj mock "Summary RLP"). */
+export function bscHeaders(labelHeader: string): string[] {
+  return [
+    labelHeader, 'Outlet Count - As approved by Gifsy', 'Outlets > 100%', 'WoA', 'Value Target', 'Value Ach', 'Ach %',
+    'Score', 'Rank', 'WS on ₹0 (this month)', 'WS %', 'Last month ₹0 - WS',
+  ];
+}
+
 const RLP_FORMATS = [null, FMT.COUNT, FMT.COUNT, FMT.PCT, FMT.MONEY, FMT.MONEY, FMT.PCT, FMT.COUNT, FMT.COUNT, FMT.COUNT, FMT.PCT, FMT.COUNT, FMT.PCT, FMT.SCORE, FMT.COUNT];
+const ZONE_RLP_FORMATS = [...RLP_FORMATS, FMT.COUNT, FMT.PCT, FMT.COUNT];
+const BSC_FORMATS = [null, FMT.COUNT, FMT.COUNT, FMT.PCT, FMT.MONEY, FMT.MONEY, FMT.PCT, FMT.SCORE, FMT.COUNT, FMT.COUNT, FMT.PCT, FMT.COUNT];
 const NB_FORMATS = [null, FMT.COUNT, FMT.COUNT, FMT.COUNT, FMT.PCT, FMT.COUNT, FMT.PCT, FMT.COUNT, FMT.COUNT];
+
+/** Weights row above the BSC header: 50% over WoA (col 3) and Ach % (col 6). */
+const BSC_WEIGHTS: Array<[number, number]> = [
+  [3, BSC_RANK_WEIGHTS.woa],
+  [6, BSC_RANK_WEIGHTS.ach],
+];
 
 /** Column index (0-based) → weight, shown on the row above the RLP header (client template). */
 const RLP_WEIGHTS: Array<[number, number]> = [
@@ -234,6 +260,17 @@ function rlpValues(l: RlpLine): Cellish[] {
   return [
     l.label, l.outlets, l.outletsOver100, l.woa, l.valueTarget, l.valueAch, l.achPct, l.visEligible, l.visAttempted,
     l.visApproved, l.visApprovedPct, l.linesOver100, l.linesPct, l.score, l.rank,
+  ];
+}
+
+function zoneRlpValues(l: ZoneRlpLine): Cellish[] {
+  return [...rlpValues(l), l.retailZero, l.retailZeroPct, l.lmZeroRetail];
+}
+
+function bscValues(l: BscLine): Cellish[] {
+  return [
+    l.label, l.outlets, l.outletsOver100, l.woa, l.valueTarget, l.valueAch, l.achPct, l.score, l.rank,
+    l.wsZero, l.wsZeroPct, l.lmZeroWs,
   ];
 }
 
@@ -327,6 +364,17 @@ export function summaryTitle(input: Pick<TrackerWorkbookInput, 'clientName' | 'm
 }
 
 export const NO_DATA_TEXT = 'No outlets in this table.';
+
+/** Summary-sheet table titles, in sheet order (the email uses the same numbering with an en dash). */
+export const SUMMARY_TITLES = {
+  zoneRlp: '1. Zone Summary - RLP',
+  zoneBsc: '2. Zone Summary - BSC',
+  zoneNotBilling: '3. Zone Summary - Outlets Not yet Started Billing',
+  smRlp: '4. SM Summary - RLP',
+  smBsc: '5. SM Summary - BSC',
+  smNotBilling: '6. SM Summary - Outlets Not yet Started Billing',
+  bottomAsm: '7. Bottom 10 ASM HQs (by score)',
+} as const;
 
 /** A summary header as printed: the payment file names the month / previous month instead of "this / last month". */
 export function summaryHeaderText(h: string, input: Pick<TrackerWorkbookInput, 'monthLabel' | 'paymentFile'>): string {
@@ -431,11 +479,14 @@ function writeSummarySheet(wb: ExcelJS.Workbook, input: TrackerWorkbookInput, su
     r++; // blank row between tables
   };
 
-  table('1. Zone Summary - RLP', rlpHeaders('Zone'), summary.zoneRlp.map(rlpValues), RLP_FORMATS, RLP_WEIGHTS);
-  table('2. Zone Summary - Outlets Not yet Started Billing', notBillingHeaders('Zone'), summary.zoneNotBilling.map(nbValues), NB_FORMATS, null);
-  table('3. SM Summary - RLP', rlpHeaders('SM HQ'), summary.smRlp.map(rlpValues), RLP_FORMATS, RLP_WEIGHTS);
-  table('4. SM Summary - Outlets Not yet Started Billing', notBillingHeaders('SM HQ'), summary.smNotBilling.map(nbValues), NB_FORMATS, null);
-  table('5. Bottom 10 ASM HQs (by score)', rlpHeaders('ASM HQ'), summary.bottomAsm.map(rlpValues), RLP_FORMATS, RLP_WEIGHTS);
+  // Order (owner 2026-12-21, Bajaj mock order with the kept Zone not-billing table right after Zone BSC).
+  table(SUMMARY_TITLES.zoneRlp, zoneRlpHeaders(), summary.zoneRlp.map(zoneRlpValues), ZONE_RLP_FORMATS, RLP_WEIGHTS);
+  table(SUMMARY_TITLES.zoneBsc, bscHeaders('Zone'), summary.zoneBsc.map(bscValues), BSC_FORMATS, BSC_WEIGHTS);
+  table(SUMMARY_TITLES.zoneNotBilling, notBillingHeaders('Zone'), summary.zoneNotBilling.map(nbValues), NB_FORMATS, null);
+  table(SUMMARY_TITLES.smRlp, rlpHeaders('SM HQ'), summary.smRlp.map(rlpValues), RLP_FORMATS, RLP_WEIGHTS);
+  table(SUMMARY_TITLES.smBsc, bscHeaders('SM HQ'), summary.smBsc.map(bscValues), BSC_FORMATS, BSC_WEIGHTS);
+  table(SUMMARY_TITLES.smNotBilling, notBillingHeaders('SM HQ'), summary.smNotBilling.map(nbValues), NB_FORMATS, null);
+  table(SUMMARY_TITLES.bottomAsm, rlpHeaders('ASM HQ'), summary.bottomAsm.map(rlpValues), RLP_FORMATS, RLP_WEIGHTS);
 
   // Column A also holds the titles; size it by the table labels only (titles overflow into empty cells).
   for (let ci = 0; ci < widths.length; ci++) ws.getColumn(ci + 1).width = clampWidth(widths[ci] ?? 0);
@@ -456,6 +507,10 @@ export function formatIst(d: Date): string {
   return `${p(t.getUTCDate())} ${MONTHS[t.getUTCMonth()]} ${t.getUTCFullYear()} ${p(t.getUTCHours())}:${p(t.getUTCMinutes())} IST`;
 }
 
+/** BSC (wholesale) summary tables — appended LAST so the index-based reuse in aboutNotes() is unaffected. */
+export const BSC_NOTE =
+  'BSC (wholesale) tables: Outlets > 100% = wholesalers at or above 100% of Target; WoA = those ÷ wholesalers; Ach % = Value Ach ÷ Value Target; Score = 50% × WoA + 50% × Ach %; Rank 1 = highest score.';
+
 export const ABOUT_NOTES = [
   'Payouts (₹) and points are calculated by Gifsy using the programme rules in force from 1 Nov 2026.',
   'Only outlets whose KYC is currently approved by Gifsy are included.',
@@ -465,6 +520,7 @@ export const ABOUT_NOTES = [
   'Visibility attempted = outlets that submitted a visibility photo this month (approved, pending review or rejected); Approved % = approved ÷ attempted.',
   'Score = 30% × WoA + 30% × Ach % + 20% × Approved % + 20% × % Outlets (Lines); Rank 1 = highest score.',
   'Last month ₹0 = no sales or ₹0 sales in the whole of last month.',
+  BSC_NOTE,
 ];
 
 /** The About-sheet notes: the email's (unchanged) or the payment file's month-named wording. */
@@ -481,6 +537,7 @@ export function aboutNotes(input: TrackerWorkbookInput, generatedAt: Date): stri
     `Visibility attempted = outlets that submitted a visibility photo in ${m} (approved, pending review or rejected); Approved % = approved ÷ attempted.`,
     ABOUT_NOTES[6],
     `${pf.prevMonthLabel} ₹0 = no sales or ₹0 sales in the whole of ${pf.prevMonthLabel}.`,
+    BSC_NOTE,
     // Audit L4: the file's PAYMENT is the retail ₹ payout; wholesale points are credited through the engine's points path.
     'Wholesale points (Ws sheet) are shown for information — they are credited through the points engine (credit file / in-portal credit), not paid by this file.',
     `Sales team (SM/ASM/SO/ISR) shows current assignments as of ${formatIst(generatedAt).replace(/ \d\d:\d\d IST$/, '')}.`,
