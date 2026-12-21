@@ -1,4 +1,5 @@
 'use client';
+import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
 
 import React, { useState, useEffect, Suspense } from 'react';
 import Link, { LinkPendingHint } from '@/components/navigation/no-prefetch-link';
@@ -173,6 +174,8 @@ function rowBorder(status: KYCStatus, approvalStatus: KYCStatus | null): string 
 
 function KYCListContent() {
   const slug = useClientConfig().slug;
+  // Type filter values are outlet-type CODES → tenant display name (Bajaj SSS→"RLP"); Deoleo unchanged.
+  const { label: outletTypeLabel } = useOutletTypeLabels();
   const searchParams = useSearchParams();
   const rawStatus = searchParams.get('status');
   const approvalStatus = getApprovalStatus();
@@ -521,7 +524,7 @@ function KYCListContent() {
             >
               <option value="">Outlet Types</option>
               {typeOptions.map((t) => (
-                <option key={t} value={t}>{t}</option>
+                <option key={t} value={t}>{outletTypeLabel(t, t)}</option>
               ))}
             </select>
           )}

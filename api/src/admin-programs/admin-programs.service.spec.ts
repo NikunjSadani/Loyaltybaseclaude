@@ -271,6 +271,7 @@ describe('ReportsService — target-vs-sales (JSON preview = the export kind eng
   /** In-memory tenant data (real where / paging semantics) — the preview reads the DB exactly like the download. */
   function world(opts: { targets?: Record<string, unknown>[]; sales?: Record<string, unknown>[]; outlets?: Record<string, unknown>[] } = {}) {
     return {
+      outletTypeClientConfig: { findMany: async () => [] }, // per-tenant outlet-type display names (none = Deoleo)
       kpiDef: fakeModel(KPIS.map((k, i) => ({ id: `k${i}`, ...k }))),
       outletTarget: fakeModel((opts.targets ?? []).map((r, i) => ({ id: `t${i}`, ...r }))),
       outletSalesRecord: fakeModel((opts.sales ?? []).map((r, i) => ({ id: `s${i}`, ...r }))),

@@ -14,8 +14,9 @@
  * GET /api/sales/target-trend?outlet=:
  *   • Current      = the last month in the series
  *   • Last month   = the second-to-last month
- *   • Last 3 months = the mean of the last 3 months (mean achieved / mean target; the % is the
- *                     mean of the non-null monthly percentages)
+ *   • 3-mo avg     = a PER-MONTH average over the last 3 months INCLUDING the current one (mean achieved /
+ *                     mean target over the months with both; the % is that pair's floored %). Labelled
+ *                     "3-mo avg" with a footnote naming the span + any month left out (owner 2026-12-16).
  *
  * Gating (identical to OutletTrendCard, so this card appears/disappears together with the
  * per-month Target Achievement card): it fetches the current IST month's outlet-targets once and
@@ -32,6 +33,7 @@ import { istMonthKey } from '@/lib/ist-date';
 import { getOutletTargets } from '@/lib/cached-reads';
 import { displayPct, formatTargetPair } from '@/lib/target-display';
 import { BreakableFigure, FIGURE_CELL_CLASS } from '@/components/ui/breakable-figure';
+import { shortMonth, threeMonthNote } from '@/lib/sales-trade-comparison';
 
 /* Minimal shapes of the outlet-targets response (same fields the detail page reads) — used ONLY
  * for the show/hide gate + the KPI dropdown options. */
@@ -149,12 +151,32 @@ export function OutletTrendComparisonCard({ outletCode }: { outletCode: string }
 
   const unit = trend?.unit ?? '';
   const buckets = useMemo(() => deriveOutletTrendBuckets(trend?.trend ?? []), [trend]);
+  // The months each column covers + the "3-mo avg" footnote (same averaged-month rule as deriveOutletTrendBuckets).
+  const monthInfo = useMemo(() => {
+    const t = trend?.trend ?? [];
+    const last3 = t.slice(-3);
+    const both = last3.filter((p) => p.target > 0 && p.achieved !== null);
+    const used = (both.length ? both : last3.filter((p) => p.target > 0)).map((p) => p.month);
+    return {
+      current: shortMonth(t[t.length - 1]?.month),
+      lastMonth: shortMonth(t[t.length - 2]?.month),
+      last3Months: last3.length ? `${shortMonth(last3[0].month)}–${shortMonth(last3[last3.length - 1].month)}` : '',
+      note: threeMonthNote({
+        months: last3.map((p) => p.month),
+        averagedMonths: used,
+        // Per-month "left out" reason (audit 2026-12-16) + the no-sales fallback (never "counted" next to "No sales yet").
+        targetedMonths: last3.filter((p) => p.target > 0).map((p) => p.month),
+        noSales: both.length === 0,
+      }),
+    };
+  }, [trend]);
 
   const columns = useMemo(
     () => [
       { key: 'current' as const, label: 'Current' },
       { key: 'lastMonth' as const, label: 'Last month' },
-      { key: 'last3Months' as const, label: 'Last 3 months' },
+      // Owner 2026-12-16: same per-month AVERAGE as the dashboard card → same "3-mo avg" label + footnote.
+      { key: 'last3Months' as const, label: '3-mo avg' },
     ],
     [],
   );
@@ -202,7 +224,10 @@ export function OutletTrendComparisonCard({ outletCode }: { outletCode: string }
             <div className="grid grid-cols-4 gap-1 items-end">
               <div />
               {columns.map((c) => (
-                <div key={c.key} className="text-[10px] font-semibold text-gray-500 text-center leading-tight">{c.label}</div>
+                <div key={c.key} className="text-[10px] font-semibold text-gray-500 text-center leading-tight" data-testid={`otc-col-${c.key}`}>
+                  {c.label}
+                  {monthInfo[c.key] && <span className="block text-[9px] font-normal text-gray-400">{monthInfo[c.key]}</span>}
+                </div>
               ))}
             </div>
 
@@ -254,6 +279,7 @@ export function OutletTrendComparisonCard({ outletCode }: { outletCode: string }
                 );
               })}
             </div>
+            {monthInfo.note && <p className="text-[10px] text-gray-400 leading-tight" data-testid="otc-3mo-note">{monthInfo.note}</p>}
           </div>
         )}
       </CardContent>

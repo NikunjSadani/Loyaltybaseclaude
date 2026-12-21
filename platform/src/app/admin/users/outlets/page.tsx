@@ -3,6 +3,7 @@
 import { useState, useRef, useCallback, useMemo, useEffect } from 'react';
 import * as XLSX from 'xlsx';
 import { aoaToSheetSafe } from '@/lib/xlsx-safe';
+import { outletTypeCodeForLabel } from '@/lib/outlet-type-code-for-label';
 import {
   Store, Search, Upload, Download, X, AlertCircle, CheckCircle2,
   Loader2, Building2, MapPin, Users, FileText, ArrowRightLeft,
@@ -1511,7 +1512,8 @@ export default function OutletsPage() {
                           </div>
                         </td>
                         <td className="px-4 py-3">
-                          <span className={`text-xs font-medium px-2 py-0.5 rounded-full ${TYPE_COLORS[o.outletType] ?? 'bg-gray-100 text-gray-600'}`}>
+                          {/* Text = the tenant label the API sends (displayName ?? code); colour stays keyed by CODE. */}
+                          <span className={`text-xs font-medium px-2 py-0.5 rounded-full ${TYPE_COLORS[outletTypeCodeForLabel(o.outletType, outletTypes)] ?? 'bg-gray-100 text-gray-600'}`}>
                             {o.outletType}
                           </span>
                           {o.metro && <span className="ml-1 text-xs text-indigo-600 bg-indigo-50 px-1.5 py-0.5 rounded-full">Metro</span>}

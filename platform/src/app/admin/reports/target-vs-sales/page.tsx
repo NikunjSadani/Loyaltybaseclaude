@@ -27,6 +27,7 @@ import { Button } from '@/components/ui/button'
 import { downloadButtonLabel, useDownloadAction } from '@/lib/exports/use-download-action'
 import { DownloadActionStatus } from '@/components/exports/download-action-status'
 import { formatMonth } from '@/lib/targets'
+import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels'
 import { TVS_BUCKETS, TVS_FILTERS_URL, TVS_REPORT_URL, describeTvsFilters, tvsPeriodWords, tvsQueryString } from '@/lib/target-vs-sales'
 
 const MAX_MONTHS = 15
@@ -116,6 +117,8 @@ export default function TargetVsSalesPage() {
   const exportAction = useDownloadAction()
   const [program,    setProgram   ] = useState('')
   const [outletType, setOutletType] = useState('')
+  // Filter options/value are outlet-type CODES → tenant display name (Bajaj SSS→"RLP"); Deoleo unchanged.
+  const { label: outletTypeLabel } = useOutletTypeLabels()
   const [managerId,  setManagerId ] = useState('')
   const [bucket,     setBucket    ] = useState('')
   const [options,    setOptions   ] = useState<FilterOptions | null>(null)
@@ -211,7 +214,7 @@ export default function TargetVsSalesPage() {
   const forText = describeTvsFilters({
     period: tvsPeriodWords(from, to),
     program,
-    outletType,
+    outletType: outletType ? outletTypeLabel(outletType, outletType) : outletType,
     managerId,
     managerName,
     bucketLabel: bucket ? bucketOptions.find(b => b.key === bucket)?.label ?? bucket : null,
@@ -279,7 +282,7 @@ export default function TargetVsSalesPage() {
               <select id="tvs-outlet-type" data-testid="tvs-filter-outlet-type" value={outletType} onChange={e => onChoice(setOutletType)(e.target.value)} className={selectCls} aria-busy={optionsLoading || undefined}>
                 <option value="">All outlet types</option>
                 {optionsLoading && <option value="" disabled>Loading…</option>}
-                {(options?.outletTypes ?? []).map(t => <option key={t} value={t}>{t}</option>)}
+                {(options?.outletTypes ?? []).map(t => <option key={t} value={t}>{outletTypeLabel(t, t)}</option>)}
               </select>
             </div>
             <div>

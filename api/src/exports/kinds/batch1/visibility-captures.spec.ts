@@ -33,6 +33,7 @@ interface Outlet {
   id: string; clientId: string; outletCode: string; name: string; city: string; state: string;
   programName: string | null; programCategory: string | null; partnerId: string | null;
   latitude?: number | null; longitude?: number | null; type: string; inScope: boolean;
+  /** OutletType.code (optional — absent in the older fixtures, whose label is just `type`). */ typeCode?: string;
   createdAt?: Date; deactivatedAt?: Date | null;
   /** Today's isActive (default: not deactivated). */ isActive?: boolean;
   /** approvedAt of the partner's KYC submissions (needs a partnerId). */ kycApprovedAt?: Array<Date | null>;
@@ -59,6 +60,8 @@ interface Db {
   sales: { id: string; clientId: string; reportingToId: string | null; isActive: boolean; deletedAt: Date | null; employeeCode: string; name: string; level: string }[];
   assignments: { outletId: string; salesUserId: string; unassignedAt: Date | null }[];
   domains: { clientId: string; domain: string; isPrimary: boolean }[];
+  /** Per-tenant outlet-type display names (OutletTypeClientConfig); absent = none (Deoleo). */
+  typeConfigs?: { clientId: string; code: string; displayName: string | null; isEnabled?: boolean }[];
   features?: Record<string, unknown>;
   /** Visibility Guide (D10): absent = the client has no guide row. */
   guide?: { clientId: string; enabled: boolean };
@@ -85,7 +88,7 @@ function fakePrisma(db: Db) {
     const o = db.outlets.find((x) => x.id === id)!;
     return {
       name: o.name, city: o.city, state: o.state, programName: o.programName, programCategory: o.programCategory,
-      partnerId: o.partnerId, latitude: o.latitude ?? null, longitude: o.longitude ?? null, outletType: { name: o.type },
+      partnerId: o.partnerId, latitude: o.latitude ?? null, longitude: o.longitude ?? null, outletType: { code: o.typeCode, name: o.type },
     };
   };
   const ownCaptures = () => db.captures.filter((c) => c.clientId === T);
@@ -109,6 +112,7 @@ function fakePrisma(db: Db) {
       return [{ goLive: min }];
     },
     client: { findUnique: async () => (db.features ? { features: db.features } : null) },
+    outletTypeClientConfig: { findMany: async (a: any) => (db.typeConfigs ?? []).filter((c: any) => c.clientId === a.where.clientId && c.isEnabled !== false).map((c: any) => ({ displayName: c.displayName, outletType: { code: c.code } })) },
     clientDomain: {
       findMany: async (a: any) => db.domains.filter((d) => d.clientId === a.where.clientId).map(({ domain, isPrimary }) => ({ domain, isPrimary })),
     },
@@ -187,7 +191,7 @@ function fakePrisma(db: Db) {
         log('outlet.findMany', a);
         let rows = db.outlets.filter((o) => matchOutlet(asFakeOutlet(o), a.where));
         rows = [...rows].sort((x, y) => cmp(x.outletCode, y.outletCode) || cmp(x.id, y.id)).slice(0, a.take);
-        return rows.map((o) => ({ ...o, createdAt: o.createdAt ?? new Date('2025-01-01T00:00:00Z'), deactivatedAt: o.deactivatedAt ?? null, outletType: { name: o.type } }));
+        return rows.map((o) => ({ ...o, createdAt: o.createdAt ?? new Date('2025-01-01T00:00:00Z'), deactivatedAt: o.deactivatedAt ?? null, outletType: { code: o.typeCode, name: o.type } }));
       },
     },
     salesUser: {
@@ -356,6 +360,29 @@ describe('visibility report export (visibility-captures)', () => {
     expect(sheet('Review history')[0]).toEqual([...VISIBILITY_HISTORY_HEADERS]);
     expect(sheet('Not captured')[0]).toEqual([...VISIBILITY_NOT_CAPTURED_HEADERS]);
     expect(JSON.stringify(back.rows)).not.toContain('OTHER-TENANT');
+  });
+
+  it('OTL: "Outlet Type" (Visibility + Not captured) uses the tenant display name (Bajaj SSS→"RLP"); none → the global name', async () => {
+    const typed = (): Db => {
+      const db = baseDb();
+      db.outlets = db.outlets.map((o) => ({ ...o, typeCode: 'SSS', type: 'SSS' }));
+      return db;
+    };
+    const otIdx = (VISIBILITY_NOT_CAPTURED_HEADERS as readonly string[]).indexOf('Outlet Type');
+    expect(otIdx).toBeGreaterThanOrEqual(0);
+
+    const bajaj = typed();
+    bajaj.typeConfigs = [{ clientId: T, code: 'SSS', displayName: 'RLP' }, { clientId: 'other', code: 'SSS', displayName: 'FOREIGN' }];
+    const b = await run(bajaj);
+    expect(b.rowOf('A001')('Outlet Type')).toBe('RLP');
+    const bNc = b.sheet('Not captured').slice(1).filter((r) => r[otIdx] !== undefined && r[otIdx] !== '');
+    expect(bNc.length).toBeGreaterThan(0);
+    expect(bNc.every((r) => r[otIdx] === 'RLP')).toBe(true);
+
+    const plain = await run(typed());
+    expect(plain.rowOf('A001')('Outlet Type')).toBe('SSS');
+    const pNc = plain.sheet('Not captured').slice(1).filter((r) => r[otIdx] !== undefined && r[otIdx] !== '');
+    expect(pNc.every((r) => r[otIdx] === 'SSS')).toBe(true);
   });
 
   it('plain statuses, rep + first ACTIVE manager (vacant level skipped), dates in IST words, duplicate Yes/No', async () => {

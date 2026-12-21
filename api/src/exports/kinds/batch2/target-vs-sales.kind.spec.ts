@@ -80,10 +80,13 @@ function db(opts: {
   levels?: Row[];
   salesUsers?: Row[];
   assignments?: Row[];
+  /** Per-tenant outlet-type display names (OutletTypeClientConfig): { clientId, code, displayName, isEnabled? }. */
+  typeConfigs?: Array<{ clientId: string; code: string; displayName: string | null; isEnabled?: boolean }>;
 }) {
   let n = 0;
   const id = () => `id${String(++n).padStart(6, '0')}`;
   return {
+    outletTypeClientConfig: { findMany: async (a: { where: { clientId: string } }) => (opts.typeConfigs ?? []).filter((c) => c.clientId === a.where.clientId && c.isEnabled !== false).map((c) => ({ displayName: c.displayName, outletType: { code: c.code } })) },
     kpiDef: fakeModel(
       opts.kpis.map((k) => ({ id: id(), enabled: true, isPrimary: false, outletType: null, outletTypes: [], programs: [], subPrograms: [], ...k })),
     ),
@@ -233,6 +236,42 @@ describe('target-vs-sales export kind — unchanged columns (parity with the old
     });
     const expected = await oldDownload(prisma, ADMIN, '2026-05', '2026-05');
     expectOldColumnsUnchanged((await render(prisma, { fromMonth: '2026-05', toMonth: '2026-05' })).buffer, expected);
+  }, XLSX_TIMEOUT);
+
+  it('OTL: a tenant with outlet-type display names gets them in "Outlet Type" + the About filter row (another tenant’s config ignored)', async () => {
+    const world = (typeConfigs?: Parameters<typeof db>[0]['typeConfigs']) => db({
+      kpis: KPIS,
+      outlets: [
+        { clientId: 'bajaj', outletCode: 'W1', outletType: { code: 'WHOLESALE' } },
+        { clientId: 'bajaj', outletCode: 'R1', outletType: { code: 'RETAIL' } },
+      ],
+      targets: [
+        { clientId: 'bajaj', outletCode: 'W1', month: '2026-05', outletName: 'Whole', targetValues: { VOL: 50 } },
+        { clientId: 'bajaj', outletCode: 'R1', month: '2026-05', outletName: 'Retail', targetValues: { VOL: 5 } },
+      ],
+      sales: [],
+      typeConfigs,
+    });
+    const bajaj = await render(world([
+      { clientId: 'bajaj', code: 'WHOLESALE', displayName: 'BSC' },
+      { clientId: 'bajaj', code: 'RETAIL', displayName: ' ' }, // blank → falls back to the code
+      { clientId: 'other', code: 'RETAIL', displayName: 'FOREIGN' },
+    ]), { fromMonth: '2026-05', toMonth: '2026-05', outletType: 'WHOLESALE' });
+    expect(bajaj.sheet[0][2]).toBe('Outlet Type');
+    expect(byCode(bajaj.sheet, 'W1')[2]).toBe('BSC');
+    expect(bajaj.about).toContainEqual(['Outlet type filter', 'BSC']);
+
+    const all = await render(world([
+      { clientId: 'bajaj', code: 'WHOLESALE', displayName: 'BSC' },
+      { clientId: 'bajaj', code: 'RETAIL', displayName: ' ' }, // blank → falls back to the code
+      { clientId: 'other', code: 'RETAIL', displayName: 'FOREIGN' },
+    ]), { fromMonth: '2026-05', toMonth: '2026-05' });
+    expect(byCode(all.sheet, 'R1')[2]).toBe('RETAIL');
+
+    // No display names (Deoleo) → the code, exactly as before.
+    const plain = await render(world(), { fromMonth: '2026-05', toMonth: '2026-05', outletType: 'WHOLESALE' });
+    expect(byCode(plain.sheet, 'W1')[2]).toBe('WHOLESALE');
+    expect(plain.about).toContainEqual(['Outlet type filter', 'WHOLESALE']);
   }, XLSX_TIMEOUT);
 
   it('parity: no data → header + one blank row (and the About sheet)', async () => {

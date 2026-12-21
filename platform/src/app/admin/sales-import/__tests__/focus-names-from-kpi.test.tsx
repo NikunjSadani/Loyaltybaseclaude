@@ -12,6 +12,10 @@ import type { SalesKpiDefinitionDto } from '@/lib/sales-import/types';
 const apiMock = vi.hoisted(() => ({ createKpi: vi.fn(), patchKpi: vi.fn(), testKpi: vi.fn() }));
 vi.mock('@/lib/sales-import/api', () => ({ salesImportApi: apiMock, fetchDownload: vi.fn() }));
 
+// Outlet-type display labels: test double (empty map = no overrides ⇒ every existing case stays Deoleo-identical).
+vi.mock('@/lib/platform/use-outlet-type-labels', async () =>
+  (await import('@/lib/platform/__tests__/outlet-type-labels-test-double')).outletTypeLabelsModule);
+import { BAJAJ_OVERRIDES, resetOutletTypeOverrides, setOutletTypeOverrides } from '@/lib/platform/__tests__/outlet-type-labels-test-double';
 import { KpiEditor } from '../settings/_components/kpi-editor';
 
 const ok = <T,>(data: T) => ({ success: true as const, data });
@@ -35,7 +39,7 @@ function renderEditor(initial: SalesKpiDefinitionDto = NEW, sources = SOURCES) {
   return { onSaved, onDuplicateAsCases };
 }
 
-beforeEach(() => { vi.clearAllMocks(); });
+beforeEach(() => { vi.clearAllMocks(); resetOutletTypeOverrides(); });
 afterEach(() => { cleanup(); });
 
 describe('KPI editor — focus names from another KPI', () => {
@@ -106,5 +110,28 @@ describe('KPI editor — focus names from another KPI', () => {
       kpiCode: '', measure: 'QUANTITY', productSource: 'TARGET_NAMES', focusNamesFromKpi: 'FOCUS BRAND', filter: {},
     }));
     confirm.mockRestore();
+  });
+});
+
+describe('KPI editor — outlet-type scope picker uses the tenant label + code (owner 2026-12-16)', () => {
+  const SEGMENTS = {
+    outletTypes: [{ code: 'SSS', name: 'SSS' }, { code: 'WHOLESALER', name: 'Wholesaler' }, { code: 'SUB_STOCKIST', name: 'Sub-Stockist' }],
+    programs: [], subPrograms: [],
+  };
+  const renderWithSegments = () => render(<KpiEditor initial={NEW} tenantKpis={KPIS} ownedCodes={[]} mapping={MAPPING} combos={null}
+    segments={SEGMENTS} focusNameSources={SOURCES} onSaved={vi.fn()} onCancel={vi.fn()} onDuplicateAsCases={vi.fn()} />);
+
+  it('Bajaj: "RLP (SSS)", "BSC (WHOLESALER)"; un-renamed keeps "Sub-Stockist (SUB_STOCKIST)"', () => {
+    setOutletTypeOverrides(BAJAJ_OVERRIDES);
+    renderWithSegments();
+    expect(screen.getByRole('checkbox', { name: 'RLP (SSS)' })).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'BSC (WHOLESALER)' })).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'Sub-Stockist (SUB_STOCKIST)' })).toBeInTheDocument();
+  });
+
+  it('no overrides: unchanged — "SSS" (name = code), "Wholesaler (WHOLESALER)"', () => {
+    renderWithSegments();
+    expect(screen.getByRole('checkbox', { name: 'SSS' })).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'Wholesaler (WHOLESALER)' })).toBeInTheDocument();
   });
 });

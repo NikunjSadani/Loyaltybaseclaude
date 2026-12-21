@@ -38,6 +38,7 @@
 import { BadRequestException } from '@nestjs/common';
 import { flooredTargetPct } from '../../../common/target-math';
 import { appliesToOutlet, kpiAppliesTo, type AppliesTo } from '../../../common/applies-to/applies-to';
+import { labelForCode, loadOutletTypeDisplayNamesByCode } from '../../../common/outlet-type-display';
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
 import { istDateTimeCell } from '../../../common/ist-date';
 import { TargetVsSalesQueryDto } from '../../../admin-programs/dto/reports.dto';
@@ -75,7 +76,7 @@ import {
 import type { PrismaService } from '../../../prisma/prisma.service';
 import { kpiScopeEnforced } from '../../../targets/targets.service';
 import { kpiCodeKeys } from '../../../targets/targets.helpers';
-import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
+import { outletTypeSummary, withOutletTypeLabel, type ExportKindDef, type ExportRunContext } from '../../export-kinds';
 import type { XlsxCell, XlsxStreamSheet, XlsxStreamWriter } from '../../../common/xlsx-stream';
 import { EXPORT_PAGE_SIZE, monthWords, parseQueryDto } from './kind-support';
 
@@ -97,6 +98,8 @@ export interface TargetVsSalesParams {
   program: string | null;
   /** OutletType code; null = all. */
   outletType: string | null;
+  /** Server-set at request time (Downloads requests only): the tenant's label for `outletType` — summary only. */
+  outletTypeLabel?: string;
   /** A sales manager's SalesUser.id — their WHOLE downline; null = everyone. */
   managerId: string | null;
   /** One of the card's progress bands; null = every row. */
@@ -177,7 +180,7 @@ function bucketLabel(key: BillingBucketKey): string {
 export function describeTargetVsSales(p: TargetVsSalesParams, managerName?: string | null): string {
   const parts = [p.fromMonth === p.toMonth ? monthWords(p.fromMonth) : `${monthWords(p.fromMonth)} – ${monthWords(p.toMonth)}`];
   if (p.program) parts.push(`Programme: ${p.program}`);
-  if (p.outletType) parts.push(`Outlet type: ${p.outletType}`);
+  if (p.outletType) parts.push(`Outlet type: ${outletTypeSummary(p)}`);
   if (p.managerId) parts.push(managerName ? `Sales manager: ${managerName} (and team)` : 'One sales manager’s team');
   if (p.bucket) parts.push(`Billing bucket: ${bucketLabel(p.bucket)}`);
   if (p.kycScope === 'APPROVED') parts.push(OVERVIEW_KYC_SCOPE_NOTE);
@@ -195,6 +198,8 @@ export interface TargetVsSalesMeta {
   hierarchy: OutletHierarchyResolver;
   /** kycScope APPROVED: live outlets (in the filters / bucket) left out because their KYC is not approved (0 under ALL). */
   kycNotApproved: number;
+  /** Per-tenant outlet-type display names by CODE (Bajaj SSS→"RLP"); empty/absent ⇒ the code (Deoleo unchanged). */
+  typeDisplayByCode?: ReadonlyMap<string, string>;
 }
 
 export interface TargetVsSalesSink {
@@ -228,6 +233,7 @@ export async function runTargetVsSales(
   const bucketAppliesTo = kpiOutletPredicate(bucketKpi);
 
   const hierarchy = await loadOutletHierarchyResolver(prisma as never, clientId);
+  const typeDisplayByCode = await loadOutletTypeDisplayNamesByCode(prisma, clientId);
   const { downline, managerName } = resolveBillingManagerScope(hierarchy.salesUsers, p.managerId);
   const outletFiltered = !!(p.program || p.outletType || p.managerId);
 
@@ -248,6 +254,7 @@ export async function runTargetVsSales(
     managerName,
     hierarchy,
     kycNotApproved: 0,
+    typeDisplayByCode,
   };
   /** Longer range + bucket: the not-approved live outlets in that bucket in at least one month. */
   const kycExcludedInBucket = new Set<string>();
@@ -308,7 +315,7 @@ export async function runTargetVsSales(
         if (!outletPassesBillingFilters({ programName: o.programName ?? null, outletType: typeCode, repIds }, p, downline)) continue;
       }
       const facets = o ? { outletType: typeCode, program: o.programName ?? null, subProgram: o.programCategory ?? null } : undefined;
-      const type = o?.outletType?.code || '';
+      const type = o?.outletType?.code ? labelForCode(typeDisplayByCode, o.outletType.code, o.outletType.code) : '';
       const master = (v: string | null | undefined) => (typeof v === 'string' && v.trim() ? v.trim() : AREA_NOT_SET);
       const masterCells: XlsxCell[] = [
         master(o?.programName),
@@ -437,7 +444,7 @@ export function targetVsSalesAbout(
     ['Report', 'Target vs Sales Performance'],
     ['Period', p.fromMonth === p.toMonth ? monthWords(p.fromMonth) : `${monthWords(p.fromMonth)} – ${monthWords(p.toMonth)}`],
     ['Programme filter', p.program ?? 'All programmes'],
-    ['Outlet type filter', p.outletType ?? 'All outlet types'],
+    ['Outlet type filter', p.outletType ? labelForCode(meta.typeDisplayByCode ?? new Map(), p.outletType, p.outletType) : 'All outlet types'],
     [
       'Sales manager filter',
       p.managerId ? `${meta.managerName ?? 'Unknown or removed manager — no outlets match'}${meta.managerName ? ' (and everyone below them)' : ''}` : 'Everyone',
@@ -513,11 +520,12 @@ export const TARGET_VS_SALES_KIND: ExportKindDef<TargetVsSalesParams> = {
   label: 'Target vs Sales',
   // Same as GET admin/reports/target-vs-sales.
   access: { roles: ['CLIENT_ADMIN', 'GIFSY_ADMIN'], permission: 'targets:read' },
-  parseParams: (raw: unknown, _user: JwtPayload) => parseTargetVsSalesParams(raw),
+  parseParams: (raw: unknown, _user: JwtPayload) => withOutletTypeLabel(parseTargetVsSalesParams, raw),
   // Rows = outlets × months (≈ 6.5k per month at Bajaj): up to 3 months streams instantly, longer ranges are prepared
   // in the background (the per-month join work and file size grow linearly with the range).
   isHeavy: (p) => p.months.length > TARGET_VS_SALES_INSTANT_MAX_MONTHS,
   describeParams: (p) => describeTargetVsSales(p),
+  labelsOutletType: true,
   fileName: (p) => `target-vs-sales-${p.fromMonth}-to-${p.toMonth}${p.bucket ? `-${p.bucket.toLowerCase().replace(/_/g, '-')}` : ''}.xlsx`,
   run,
 };

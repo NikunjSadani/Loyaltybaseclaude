@@ -21,7 +21,8 @@ import { createXlsxStreamWriter } from '../common/xlsx-stream';
 import { PrismaService } from '../prisma/prisma.service';
 import { StorageService } from '../storage/storage.service';
 import { ExportAccessChecker } from './export-access';
-import { httpErrorText, type AnyExportKind } from './export-kinds';
+import { EXPORT_OUTLET_TYPE_LABEL_PARAM, httpErrorText, sanitizeOutletTypeLabel, type AnyExportKind } from './export-kinds';
+import { labelForCode, loadOutletTypeDisplayNamesByCode } from '../common/outlet-type-display';
 import { actorOf, userFromActor } from './exports-actor';
 import {
   EXPORT_ALREADY_QUEUED_MESSAGE,
@@ -112,10 +113,12 @@ function attachment(fileName: string): string {
 export function storedParams(raw: unknown, req?: Pick<Request, 'headers'> | null): Record<string, unknown> {
   const base = raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...(raw as Record<string, unknown>) } : {};
   base[EXPORT_REQUEST_ORIGIN_PARAM] = externalOrigin(req);
+  // Server-set only (resolved from the tenant's config by ExportsService) — never taken from the caller.
+  delete base[EXPORT_OUTLET_TYPE_LABEL_PARAM];
   return JSON.parse(JSON.stringify(base)) as Record<string, unknown>;
 }
 
-/** Stable JSON (sorted keys) of PARSED params without the server-set origin — "the same file" for de-duplication. */
+/** Stable JSON (sorted keys) of PARSED params without the server-set origin / outlet-type label — "the same file" for de-duplication. */
 export function exportDedupeKey(parsed: unknown): string {
   const norm = (v: unknown): unknown => {
     if (Array.isArray(v)) return v.map(norm);
@@ -123,7 +126,7 @@ export function exportDedupeKey(parsed: unknown): string {
       const o = v as Record<string, unknown>;
       return Object.fromEntries(
         Object.keys(o)
-          .filter((k) => k !== EXPORT_REQUEST_ORIGIN_PARAM && o[k] !== undefined)
+          .filter((k) => k !== EXPORT_REQUEST_ORIGIN_PARAM && k !== EXPORT_OUTLET_TYPE_LABEL_PARAM && o[k] !== undefined)
           .sort()
           .map((k) => [k, norm(o[k])]),
       );
@@ -192,7 +195,7 @@ export class ExportsService {
   ): Promise<StreamableFile | ExportQueuedResponse> {
     const def = this.kindOrThrow(kindId);
     await this.access.assert(user, def.access);
-    const raw = storedParams(rawParams, res.req);
+    const raw = await this.withOutletTypeLabel(def, storedParams(rawParams, res.req), user.clientId);
     const params = def.parseParams(raw, user);
     if (def.isHeavy(params)) {
       const queued = await this.enqueue(user, def, raw, params);
@@ -206,9 +209,29 @@ export class ExportsService {
   async request(user: JwtPayload, kindId: string, rawParams: unknown, req?: Pick<Request, 'headers'> | null): Promise<ExportQueuedResponse> {
     const def = this.kindOrThrow(kindId);
     await this.access.assert(user, def.access);
-    const raw = storedParams(rawParams, req);
+    const raw = await this.withOutletTypeLabel(def, storedParams(rawParams, req), user.clientId);
     const params = def.parseParams(raw, user);
     return this.enqueue(user, def, raw, params);
+  }
+
+  /**
+   * Kinds with `labelsOutletType`: store the tenant's display label for the `outletType` filter (Bajaj SSS → "RLP")
+   * so the sync Downloads summary can show it. Added ONLY when the label differs from the code — a tenant with no
+   * labels (Deoleo) stores exactly the same params as before. Display-only: if the lookup fails the summary simply
+   * shows the code (warned, never fails the request).
+   */
+  private async withOutletTypeLabel(def: AnyExportKind, raw: Record<string, unknown>, clientId: string): Promise<Record<string, unknown>> {
+    if (!def.labelsOutletType) return raw;
+    const code = typeof raw.outletType === 'string' ? raw.outletType.trim() : '';
+    if (!code) return raw;
+    try {
+      const map = await loadOutletTypeDisplayNamesByCode(this.prisma, clientId);
+      const label = sanitizeOutletTypeLabel(labelForCode(map, code, code));
+      if (label && label !== code) raw[EXPORT_OUTLET_TYPE_LABEL_PARAM] = label;
+    } catch (e) {
+      this.logger.warn(`export ${def.kind}: outlet-type label lookup failed — Downloads summary shows the code: ${(e as Error).message}`);
+    }
+    return raw;
   }
 
   /** Parse a stored request's raw params as its requester (Downloads summary / de-dupe). null when no longer valid. */

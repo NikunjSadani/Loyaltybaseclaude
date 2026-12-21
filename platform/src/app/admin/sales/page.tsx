@@ -12,6 +12,7 @@ import { normalizeRowsEcho } from '@/lib/upload-rows-echo';
 import { DEOLEO_DEFAULT_KPIS } from '@/lib/platform/tenant-kpi-config';
 import type { TenantKpiDef } from '@/lib/platform/tenant-kpi-config';
 import { formatMonth } from '@/lib/targets';
+import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
 import { SALES_IMPORT_BATCH_STATUS } from '@/lib/sales-import/types';
 import { IgnoredOutOfScopeNotice } from '@/components/admin/ignored-out-of-scope-notice';
 import {
@@ -280,6 +281,8 @@ export function PaceView({ month, unitByCode = {} }: {
   /** KPI code → unit, from the /api/admin/kpis list the page already fetched (round-6 #3: volumes show 1 dp). */
   unitByCode?: Record<string, string | null | undefined>;
 }) {
+  // Pace rows carry the outlet-type CODE → tenant display name when overridden (Bajaj SSS→"RLP"; Deoleo unchanged).
+  const { label: outletTypeLabel } = useOutletTypeLabels();
   const [paceData,   setPaceData]   = useState<PaceData | null>(null);
   const [loading,    setLoading]    = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
@@ -364,7 +367,7 @@ export function PaceView({ month, unitByCode = {} }: {
                 <span className="block text-xs font-semibold text-gray-900">{outlet.outletName}</span>
                 <span className="block text-[10px] text-gray-400 font-mono">{outlet.outletCode}</span>
               </td>
-              <td className="px-3 py-2 text-gray-500 whitespace-nowrap">{outlet.outletType}</td>
+              <td className="px-3 py-2 text-gray-500 whitespace-nowrap">{outlet.outletType ? outletTypeLabel(outlet.outletType, outlet.outletType) : outlet.outletType}</td>
               {kpiCodes.map(code => {
                 const k = outlet.kpis.find(x => x.code === code);
                 // Same helpers as the sales screens (round-5 #10): % floored from the snapped exact values; no

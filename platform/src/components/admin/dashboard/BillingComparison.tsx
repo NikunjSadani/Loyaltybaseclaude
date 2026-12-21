@@ -35,6 +35,7 @@ import { PROGRAM_URL_PARAM } from '@/lib/dashboard-program';
 import { Modal } from '@/components/ui/modal';
 import { downloadButtonLabel, useDownloadAction } from '@/lib/exports/use-download-action';
 import { DownloadActionStatus } from '@/components/exports/download-action-status';
+import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
 
 /** Backend: BILLING_COMPARISON_SLOWER_KIND_ID (api/src/exports/kinds/batch2/billing-comparison.kind.ts). */
 export const BILLING_COMPARISON_EXPORT_KIND = 'billing-comparison-slower';
@@ -404,6 +405,8 @@ function SlowerDrillDown({
   unit: string;
   onClose: () => void;
 }) {
+  // The outlet-type filter is a CODE → tenant display name when overridden (Deoleo unchanged).
+  const { label: outletTypeLabel } = useOutletTypeLabels();
   const [page, setPage] = useState(1);
   const [result, setResult] = useState<SlowerPage | null>(null);
   const [known, setKnown] = useState<{ total: number; pageSize: number } | null>(null);
@@ -453,7 +456,7 @@ function SlowerDrillDown({
 
   const bits = [monthLabel];
   if (filters.program) bits.push(`Program: ${filters.program}`);
-  if (filters.outletType) bits.push(`Outlet type: ${filters.outletType}`);
+  if (filters.outletType) bits.push(`Outlet type: ${outletTypeLabel(filters.outletType, filters.outletType)}`);
   if (filters.managerId) bits.push(`Manager: ${managerName ?? 'selected manager'} (and team)`);
   bits.push(`Below ${thresholdPct}% of their own billing last month to the same day`);
 

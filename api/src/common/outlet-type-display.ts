@@ -51,3 +51,47 @@ export function labelFor(
   if (!outletTypeId) return fallback;
   return displayNames.get(outletTypeId)?.trim() || fallback;
 }
+
+/**
+ * Structural reader for the CODE-keyed loader below (selects the related OutletType's code).
+ * Kept minimal so `PrismaService`, a bare `PrismaClient`, or a test mock all satisfy it.
+ */
+export interface OutletTypeConfigByCodeReader {
+  outletTypeClientConfig: {
+    findMany(args: {
+      where: { clientId: string; isEnabled: boolean };
+      select: { displayName: true; outletType: { select: { code: true } } };
+    }): Prisma.PrismaPromise<Array<{ displayName: string | null; outletType: { code: string } }>>;
+  };
+}
+
+/**
+ * Same as {@link loadOutletTypeDisplayNames} but keyed by the STABLE `OutletType.code` (SSS / WHOLESALER / …) —
+ * for surfaces that only carry the code (dashboards, exports). EMPTY for a tenant with no displayName (Deoleo) ⇒
+ * `labelForCode(map, code, fallback)` returns the fallback unchanged ⇒ byte-identical.
+ */
+export async function loadOutletTypeDisplayNamesByCode(
+  prisma: OutletTypeConfigByCodeReader,
+  clientId: string,
+): Promise<Map<string, string>> {
+  const configs = await prisma.outletTypeClientConfig.findMany({
+    where: { clientId, isEnabled: true },
+    select: { displayName: true, outletType: { select: { code: true } } },
+  });
+  const map = new Map<string, string>();
+  for (const c of configs ?? []) {
+    const dn = c.displayName?.trim();
+    if (dn && c.outletType?.code) map.set(c.outletType.code, dn);
+  }
+  return map;
+}
+
+/** Code-keyed twin of {@link labelFor}: the tenant displayName for `code`, else `fallback` as-is. */
+export function labelForCode(
+  displayNamesByCode: ReadonlyMap<string, string>,
+  code: string | null | undefined,
+  fallback: string,
+): string {
+  if (!code) return fallback;
+  return displayNamesByCode.get(code)?.trim() || fallback;
+}

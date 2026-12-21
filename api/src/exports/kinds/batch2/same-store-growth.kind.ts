@@ -12,8 +12,9 @@
  */
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
 import { istDateTimeCell, istMonthKey } from '../../../common/ist-date';
-import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
+import { outletTypeSummary, withOutletTypeLabel, type ExportKindDef, type ExportRunContext } from '../../export-kinds';
 import type { XlsxStreamWriter } from '../../../common/xlsx-stream';
+import { labelForCode, loadOutletTypeDisplayNamesByCode } from '../../../common/outlet-type-display';
 import {
   dayWords,
   loadSameStoreGrowth,
@@ -27,20 +28,23 @@ import { monthWords } from './kind-support';
 
 export const SAME_STORE_GROWTH_KIND_ID = 'same-store-growth';
 
-export type SameStoreGrowthExportParams = SameStoreFilters;
+/** `outletTypeLabel`: server-set at request time — the tenant's label for `outletType` (Downloads summary only). */
+export type SameStoreGrowthExportParams = SameStoreFilters & { outletTypeLabel?: string };
 
 const COMPARE_WORDS = { MOM: 'Month on month', QOQ: 'Quarter on quarter', YOY: 'Year on year' } as const;
 
 export function describeSameStoreExport(p: SameStoreGrowthExportParams): string {
   const parts = [`Same-store growth — ${COMPARE_WORDS[p.compare]} — ${p.month ? monthWords(p.month) : 'current month'}`];
   if (p.program) parts.push(`Program: ${p.program}`);
-  if (p.outletType) parts.push(`Outlet type: ${p.outletType}`);
+  if (p.outletType) parts.push(`Outlet type: ${outletTypeSummary(p)}`);
   if (p.managerId) parts.push('One manager’s team');
   return parts.join(' · ');
 }
 
 async function run(ctx: ExportRunContext, p: SameStoreGrowthExportParams, out: XlsxStreamWriter): Promise<{ rowCount: number }> {
   const d = await loadSameStoreGrowth(ctx.prisma, ctx.clientId, p, ctx.now);
+  // Per-tenant outlet-type display names (Bajaj SSS→"RLP"); empty for Deoleo ⇒ the code, unchanged.
+  const typeDisplay = await loadOutletTypeDisplayNamesByCode(ctx.prisma, ctx.clientId);
   const suffix = unitSuffix(d.kpi?.unit);
   const cur = d.periods.current;
   const prev = d.periods.previous;
@@ -88,7 +92,7 @@ async function run(ctx: ExportRunContext, p: SameStoreGrowthExportParams, out: X
   }
   aboutRows.push(
     ['Program', p.program ?? 'All programs'],
-    ['Outlet type', p.outletType ?? 'All outlet types'],
+    ['Outlet type', p.outletType ? labelForCode(typeDisplay, p.outletType, p.outletType) : 'All outlet types'],
     ['Manager', p.managerId ? (d.managerName ?? 'Unknown manager') + ' (and their team)' : 'Everyone'],
     ['Data as of', d.asOf ?? 'No sales uploaded yet'],
     ['Generated at (IST)', istDateTimeCell(ctx.now)],
@@ -131,7 +135,7 @@ async function run(ctx: ExportRunContext, p: SameStoreGrowthExportParams, out: X
     await sheet.addRow([
       r.outletCode,
       r.outletName,
-      r.outletType ?? '',
+      r.outletType ? labelForCode(typeDisplay, r.outletType, r.outletType) : '',
       r.program ?? '',
       r.managerChain,
       r.live ? 'Live' : 'Removed',
@@ -152,9 +156,10 @@ export const SAME_STORE_GROWTH_KIND: ExportKindDef<SameStoreGrowthExportParams> 
   label: 'Same-store growth',
   // Same as GET /v1/admin/dashboard/same-store-growth (AdminDashboardController).
   access: { roles: ['GIFSY_ADMIN', 'CLIENT_ADMIN', 'MIS_USER'], permission: 'reports:read' },
-  parseParams: (raw: unknown, _user: JwtPayload) => parseSameStoreFilters(raw),
+  parseParams: (raw: unknown, _user: JwtPayload) => withOutletTypeLabel((r) => parseSameStoreFilters(r), raw),
   isHeavy: () => false,
   describeParams: describeSameStoreExport,
+  labelsOutletType: true,
   fileName: (p, now) => `same-store-growth-${p.compare.toLowerCase()}-${p.month ?? istMonthKey(now)}.xlsx`,
   run,
 };

@@ -16,7 +16,7 @@
  * Run: npx vitest run src/app/sales/dashboard/__tests__/rlp-bsc-toggle.test.tsx
  */
 import React from 'react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { vi, describe, it, expect, beforeEach } from 'vitest';
 
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: vi.fn() }) }));
@@ -201,5 +201,53 @@ describe('Sales dashboard — RLP/BSC toggle gate', () => {
     render(<SalesDashboardPage />);
     await screen.findByText('My Outlets');
     expect(screen.queryByTestId('rlp-bsc-toggle')).not.toBeInTheDocument();
+  });
+});
+
+describe('Sales dashboard — outlet search badge uses the tenant outlet-type label (owner 2026-12-16)', () => {
+  const OUTLETS = { ok: true, json: () => Promise.resolve({ success: true, data: { outlets: [
+    { id: 'o1', outletId: 'o1', outletCode: 'OC-1', name: 'Alpha Store', mobile: '9000000001', city: 'Pune', type: 'SSS', kycStatus: 'APPROVED' },
+    { id: 'o2', outletId: 'o2', outletCode: 'OC-2', name: 'Alpha Depot', mobile: '9000000002', city: 'Pune', type: 'WHOLESALER', kycStatus: 'APPROVED' },
+  ] } }) };
+  const NO_OVERRIDES = { ok: true, json: () => Promise.resolve({ success: true, data: [
+    { code: 'SSS', label: 'SSS', name: 'SSS', displayName: null },
+    { code: 'WHOLESALER', label: 'Wholesaler', name: 'Wholesaler', displayName: null },
+  ] }) };
+
+  function setup(types: unknown) {
+    fetchMock.mockImplementation((url: string) => {
+      const u = typeof url === 'string' ? url : '';
+      if (u.includes('/api/sales/me'))              return Promise.resolve(meFeatures(false));
+      if (u.includes('/api/settings/outlet-types')) return Promise.resolve(types);
+      if (u.includes('/api/sales/team-view'))       return Promise.resolve({ ok: true, json: () => Promise.resolve(TEAM_VIEW) });
+      if (u.includes('/api/sales/targets'))         return Promise.resolve({ ok: true, json: () => Promise.resolve(TARGETS_UNSCOPED) });
+      if (u.includes('/api/sales/outlets'))         return Promise.resolve(OUTLETS);
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: {} }) });
+    });
+  }
+
+  async function search() {
+    render(<SalesDashboardPage />);
+    const box = await screen.findByPlaceholderText('Search outlets by name or mobile…');
+    await waitFor(() => {
+      fireEvent.change(box, { target: { value: 'Alpha' } });
+      expect(screen.getByText('Alpha Store')).toBeInTheDocument();
+    });
+    const badgeOf = (name: string) => screen.getByText(name).closest('button')!.querySelector('span.rounded-full')!;
+    return badgeOf;
+  }
+
+  it('SB-OTL1 (Bajaj overrides): SSS → "RLP", WHOLESALER → "BSC"', async () => {
+    setup(OUTLET_TYPES_WITH_OVERRIDES);
+    const badgeOf = await search();
+    await waitFor(() => expect(badgeOf('Alpha Store')).toHaveTextContent(/^RLP$/));
+    expect(badgeOf('Alpha Depot')).toHaveTextContent(/^BSC$/);
+  });
+
+  it('SB-OTL2 (no overrides / Deoleo): the old abbreviations RT / WS, unchanged', async () => {
+    setup(NO_OVERRIDES);
+    const badgeOf = await search();
+    expect(badgeOf('Alpha Store')).toHaveTextContent(/^RT$/);
+    expect(badgeOf('Alpha Depot')).toHaveTextContent(/^WS$/);
   });
 });

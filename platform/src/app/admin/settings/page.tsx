@@ -27,6 +27,7 @@ import { NewOutletCutoffCard } from '@/components/admin/new-outlet-cutoff-card'
 import { PayoutTrackerRecipientsSection, UNSAVED_TRACKER_MESSAGE } from '@/components/operator/payout-tracker-recipients-section'
 import { useUnsavedChangesGuard } from '@/lib/use-unsaved-changes-guard'
 import { getStoredUser } from '@/lib/auth-client'
+import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels'
 
 interface Settings {
   holdingPeriodDays: number
@@ -279,6 +280,8 @@ function UniquenessToggleRow({ label, description, value, onChange, locked = fal
 }
 
 export default function SettingsPage() {
+  // Per-tenant outlet-type display names for the Tier Management class headings (Bajaj SSS→"RLP"); Deoleo unchanged.
+  const { label: outletTypeLabel } = useOutletTypeLabels()
   // ── Role gate — visibility capture mode toggle is GIFSY_ADMIN-only ──
   const adminSession = useAdminSession()
   const isGifsyAdmin = adminSession.role === 'GIFSY_ADMIN'
@@ -931,7 +934,12 @@ export default function SettingsPage() {
     }
   }
 
-  const classLabels: Record<string, string> = { CP_01: 'SSS', CP_02: 'Wholesaler', CP_03: 'Sub-stockist' }
+  // Partner class → its outlet-type CODE + the current hardcoded heading (kept as the fallback).
+  const classLabels: Record<string, string> = {
+    CP_01: outletTypeLabel('SSS', 'SSS'),
+    CP_02: outletTypeLabel('WHOLESALER', 'Wholesaler'),
+    CP_03: outletTypeLabel('SUB_STOCKIST', 'Sub-stockist'),
+  }
 
   return (
     <div className="p-6 space-y-6 max-w-4xl">

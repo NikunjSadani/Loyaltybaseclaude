@@ -34,7 +34,8 @@ const mockPrisma = {
   channelPartner: { findUnique: jest.fn(), findFirst: jest.fn() },
   outlet: { findFirst: jest.fn(), findMany: jest.fn() },
   // Used by resolveGroupCarryForwardDocs (group GST-cert/cheque inheritability booleans).
-  kycSubmission: { findFirst: jest.fn() },
+  // findMany: the per-row `pendingKyc` read (kyc-pending.helper) — default none in flight.
+  kycSubmission: { findFirst: jest.fn(), findMany: jest.fn() },
   // Current-window APPROVED captures for the VISIBILITY pseudo-KPI (team-view).
   visibilityCapture: { findMany: jest.fn() },
   // Visibility Guide: /sales/me's `visibilityGuideEnabled` (REAL VisibilityGuideService over this mock; default = no row).
@@ -72,6 +73,7 @@ describe('SalesService', () => {
     mockTenant.resolveVisibilityCaptureMode.mockResolvedValue('PHOTO_APPROVAL');
     mockTenantSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: VIS_CONFIG });
     mockPrisma.visibilityCapture.findMany.mockResolvedValue([]);
+    mockPrisma.kycSubmission.findMany.mockResolvedValue([]);
     mockPrisma.visibilityGuide.findUnique.mockResolvedValue(null);
     mockPrisma.visibilityGuideVersion.findMany.mockResolvedValue([]);
     mockPrisma.visibilityGuideCampaign.findMany.mockResolvedValue([]);
@@ -610,6 +612,120 @@ describe('SalesService', () => {
       // The approved count is read in the SAME outlet query (no extra round-trip).
       const partnerSelect = mockPrisma.salesUserAssignment.findMany.mock.calls[0][0].include.outlet.select.partner.select;
       expect(partnerSelect._count).toEqual({ select: { kycSubmissions: { where: { status: 'APPROVED' } } } });
+    });
+
+    it('pendingKyc: an outlet whose partner has a KYC WAITING FOR APPROVAL names the routed approver; others null', async () => {
+      // Hierarchy: caller (ASM) ← SO ← ISR (the submitter). Single-stage tenant → the SO (first active manager) approves.
+      const EDGES = [
+        { id: 'caller-su', reportingToId: null, userId: 'user-mgr', isActive: true, deletedAt: null },
+        { id: 'so', reportingToId: 'caller-su', userId: 'u-so', isActive: true, deletedAt: null },
+        { id: 'isr', reportingToId: 'so', userId: 'u-isr', isActive: true, deletedAt: null },
+      ];
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'caller-su' });
+      mockPrisma.salesUser.findMany.mockImplementation((args: { where: { id?: { in: string[] } } }) =>
+        Promise.resolve(
+          args.where.id
+            ? [{ id: 'so', user: { name: 'Sunil SO', role: 'SALES_SO' }, hierarchyLevel: { name: 'Sales Officer' } }]
+            : EDGES,
+        ),
+      );
+      const row = (id: string, partner: unknown) => ({
+        outlet: { id, outletCode: id, name: id, city: 'C', district: 'D', state: 'S', outletType: { code: 'RETAIL' }, partner },
+      });
+      const p = (pid: string, status: string, kid: string) => ({
+        id: pid, wallets: [], _count: { kycSubmissions: 0 },
+        kycSubmissions: [{ id: kid, status, createdAt: new Date('2026-12-10T05:00:00Z'), outletId: null, userId: 'u-isr', submitterManagerChain: [] }],
+      });
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        row('pending', p('cp-pending', 'PENDING_SO_APPROVAL', 'k-pending')),
+        row('gifsy', p('cp-gifsy', 'PENDING_GIFSY', 'k-gifsy')),
+        row('rejected', p('cp-rejected', 'REJECTED', 'k-rejected')),
+        row('approved', p('cp-approved', 'APPROVED', 'k-approved')),
+        row('no-partner', null),
+      ]);
+      mockPrisma.kycSubmission.findMany.mockResolvedValue([
+        { id: 'k-pending', partnerId: 'cp-pending', status: 'PENDING_SO_APPROVAL', submittedAt: new Date('2026-12-10T05:00:00Z'),
+          createdAt: new Date('2026-12-10T05:00:00Z'), userId: 'u-isr', submitterManagerChain: [], user: { name: 'Ishaan ISR' } },
+        { id: 'k-gifsy', partnerId: 'cp-gifsy', status: 'PENDING_GIFSY', submittedAt: null,
+          createdAt: new Date('2026-12-11T05:00:00Z'), userId: 'u-isr', submitterManagerChain: [], user: { name: 'Ishaan ISR' } },
+      ]);
+      const res = await service.getMyOutlets(caller);
+      const pk = Object.fromEntries(res.outlets.map((o: { id: string; pendingKyc: unknown }) => [o.id, o.pendingKyc]));
+      expect(pk.pending).toEqual({
+        kycId: 'k-pending', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-10T05:00:00.000Z',
+        submittedByName: 'Ishaan ISR', awaitingName: 'Sunil SO', awaitingRole: 'Sales Officer', filedViaOutlet: null,
+      });
+      expect(pk.gifsy).toMatchObject({ kycId: 'k-gifsy', status: 'PENDING_GIFSY', awaitingName: null, awaitingRole: 'Gifsy KYC team' });
+      // Re-entry / approved / un-enrolled outlets are unaffected.
+      expect(pk.rejected).toBeNull();
+      expect(pk.approved).toBeNull();
+      expect(pk['no-partner']).toBeNull();
+      // The SAME predicate as KycService.create's duplicate guard, tenant-scoped.
+      const where = mockPrisma.kycSubmission.findMany.mock.calls[0][0].where;
+      expect(where.status.in).toEqual(['SUBMITTED', 'UNDER_REVIEW', 'PENDING_SO_APPROVAL', 'PENDING_ASM_APPROVAL', 'PENDING_RSM_APPROVAL', 'PENDING_GIFSY']);
+      // I2: no submitter-tenant filter (a Gifsy-admin-filed KYC must be found) — the partner ids are the caller's outlets.
+      expect(where.user).toBeUndefined();
+      expect([...where.partnerId.in].sort()).toEqual(['cp-approved', 'cp-gifsy', 'cp-pending', 'cp-rejected']);
+    });
+
+    it('pendingKyc N1/I3: filed via ANOTHER outlet the caller cannot open → filedViaOutlet code, no link, no names', async () => {
+      const EDGES = [
+        { id: 'caller-su', reportingToId: null, userId: 'user-mgr', isActive: true, deletedAt: null },
+        { id: 'so', reportingToId: 'caller-su', userId: 'u-so', isActive: true, deletedAt: null },
+        { id: 'isr', reportingToId: 'so', userId: 'u-isr', isActive: true, deletedAt: null },
+        { id: 'far', reportingToId: null, userId: 'u-far', isActive: true, deletedAt: null },
+        { id: 'far-so', reportingToId: 'far', userId: 'u-far-so', isActive: true, deletedAt: null },
+        { id: 'far-isr', reportingToId: 'far-so', userId: 'u-far-isr', isActive: true, deletedAt: null },
+      ];
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'caller-su' });
+      mockPrisma.salesUser.findMany.mockImplementation((args: { where: { id?: { in: string[] } } }) =>
+        Promise.resolve(
+          args.where.id
+            ? [{ id: 'far-so', user: { name: 'Far SO', role: 'SALES_SO' }, hierarchyLevel: { name: 'Sales Officer' } }]
+            : EDGES,
+        ),
+      );
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        { outlet: { id: 'o-mine', outletCode: 'OC-MINE', name: 'Mine', city: 'C', district: 'D', state: 'S', outletType: { code: 'RETAIL' },
+          partner: { id: 'cp1', wallets: [], _count: { kycSubmissions: 0 },
+            kycSubmissions: [{ id: 'k-other', status: 'PENDING_SO_APPROVAL', createdAt: new Date('2026-12-10T05:00:00Z'),
+              outletId: 'o-other', userId: 'u-far-isr', submitterManagerChain: [], outlet: { outletCode: 'OC-OTHER' } }] } } },
+      ]);
+      mockPrisma.kycSubmission.findMany.mockResolvedValue([
+        { id: 'k-other', partnerId: 'cp1', status: 'PENDING_SO_APPROVAL', submittedAt: new Date('2026-12-10T05:00:00Z'),
+          createdAt: new Date('2026-12-10T05:00:00Z'), userId: 'u-far-isr', submitterManagerChain: [], user: { name: 'Far ISR' },
+          outletId: 'o-other', outlet: { name: 'Other Store', outletCode: 'OC-OTHER' } },
+      ]);
+      // Path B: the other outlet is NOT held by the caller's subtree → the caller can't open it (K2).
+      mockPrisma.salesUserAssignment.findMany.mockImplementation((args: { where: { outletId?: { in?: string[] } } }) =>
+        Promise.resolve(args.where.outletId?.in ? [] : [
+          { outlet: { id: 'o-mine', outletCode: 'OC-MINE', name: 'Mine', city: 'C', district: 'D', state: 'S', outletType: { code: 'RETAIL' },
+            partner: { id: 'cp1', wallets: [], _count: { kycSubmissions: 0 },
+              kycSubmissions: [{ id: 'k-other', status: 'PENDING_SO_APPROVAL', createdAt: new Date('2026-12-10T05:00:00Z'),
+                outletId: 'o-other', userId: 'u-far-isr', submitterManagerChain: [], outlet: { outletCode: 'OC-OTHER' } }] } } },
+        ]),
+      );
+      const res = await service.getMyOutlets(caller);
+      expect(res.outlets[0].pendingKyc).toEqual({
+        kycId: '', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-10T05:00:00.000Z',
+        submittedByName: null, awaitingName: null, awaitingRole: 'SO',
+        filedViaOutlet: { name: null, code: 'OC-OTHER' },
+      });
+    });
+
+    it('pendingKyc read failure never fails the list — enrolled rows are marked pendingKycUnavailable (loud)', async () => {
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'caller-su' });
+      mockPrisma.salesUser.findMany.mockResolvedValue([{ id: 'caller-su', reportingToId: null }]);
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        { outlet: { id: 'o1', outletCode: 'o1', name: 'o1', city: 'C', district: 'D', state: 'S', outletType: { code: 'RETAIL' },
+          partner: { id: 'cp1', wallets: [], _count: { kycSubmissions: 0 }, kycSubmissions: [] } } },
+        { outlet: { id: 'o2', outletCode: 'o2', name: 'o2', city: 'C', district: 'D', state: 'S', outletType: { code: 'RETAIL' }, partner: null } },
+      ]);
+      mockPrisma.kycSubmission.findMany.mockRejectedValue(new Error('db down'));
+      const res = await service.getMyOutlets(caller);
+      const byId = Object.fromEntries(res.outlets.map((o: { id: string }) => [o.id, o]));
+      expect(byId.o1).toMatchObject({ pendingKyc: null, pendingKycUnavailable: true });
+      expect(byId.o2.pendingKycUnavailable).toBeUndefined();
     });
 
     it('scopes to the caller + downline and INCLUDES partner-less (un-KYC\'d) outlets as NOT_STARTED so the rep can enrol them', async () => {
@@ -2780,23 +2896,39 @@ describe('SalesService', () => {
       expect(mockPrisma.salesUser.findMany).not.toHaveBeenCalled();
     });
 
-    it('territory = the ZNM ancestor name (zone proxy); falls back to region when no ZNM', async () => {
-      const usersWithZnm = [
-        su('su-me', 'user-mgr', 'znm-1', 'Me', 'L1'),
-        // The ZNM ancestor (different level — the caller's immediate manager AND the ZNM node for the walk-up).
-        su('znm-1', 'user-znm', null, 'North Zone Mgr', 'LZ', { region: null }),
+    it('reportsTo = the rep\'s DIRECT manager (owner 2026-12-16); vacant / inactive / none → \'\'; a deleted manager is walked past', async () => {
+      // ZNM → SO-A (live), SO-V (vacant placeholder), SO-I (inactive), SO-D (deleted → walks up to the ZNM).
+      const users = [
+        su('znm', 'user-znm', null, 'Sukanta Das', 'LZ'),
+        su('so-a', 'user-soa', 'znm', 'Ravi Kumar', 'L2'),
+        su('so-v', 'user-sov', 'znm', '(vacant) SO002', 'L2', { user: { name: '(vacant) SO002', phone: '__vacant__:SO002', status: 'INACTIVE' } }),
+        su('so-i', 'user-soi', 'znm', 'Gone Person', 'L2', { isActive: false }),
+        su('so-d', 'user-sod', 'znm', 'Deleted SO', 'L2', { deletedAt: new Date('2026-01-01') }),
+        su('su-me', 'user-mgr', 'so-a', 'Me', 'L1'),
+        su('isr-v', 'user-v', 'so-v', 'UnderVacant', 'L1'),
+        su('isr-i', 'user-i', 'so-i', 'UnderInactive', 'L1'),
+        su('isr-d', 'user-d', 'so-d', 'UnderDeleted', 'L1'),
       ];
-      const callerSu = { id: 'su-me', userId: 'user-mgr', reportingToId: 'znm-1', hierarchyLevelId: 'L1', region: 'North' };
+      const callerSu = { id: 'su-me', userId: 'user-mgr', reportingToId: 'so-a', hierarchyLevelId: 'L1', region: 'North' };
+      wire({ caller: callerSu, users, kpis: PRIMARY });
+      const res = await service.getLeaderboard(caller, 'znm', '2026-06');
+      const r = (n: string) => res.entries.find((e) => e.name === n)!.reportsTo;
+      expect(r('Me')).toBe('Ravi Kumar');            // the SO, not the ZNM
+      expect(r('UnderVacant')).toBe('');             // never "(vacant) SO002"
+      expect(r('UnderInactive')).toBe('');
+      expect(r('UnderDeleted')).toBe('Sukanta Das'); // G3: next live manager up
+      expect(res.entries.some((e) => /\(vacant\)/i.test(e.reportsTo))).toBe(false);
+      expect(res.entries.every((e) => !('territory' in e))).toBe(true);
+    });
 
-      // With a ZNM level configured → territory walks up to the ZNM's name.
-      wire({ caller: callerSu, users: usersWithZnm, znmLevel: { id: 'LZ' }, kpis: PRIMARY });
-      const withZnm = await service.getLeaderboard(caller, 'znm-1', '2026-06');
-      expect(withZnm.entries.find((e) => e.name === 'Me')!.territory).toBe('North Zone Mgr');
-
-      // No ZNM level → falls back to the rep's own region.
-      wire({ caller: callerSu, users: usersWithZnm, znmLevel: null, kpis: PRIMARY });
-      const noZnm = await service.getLeaderboard(caller, 'znm-1', '2026-06');
-      expect(noZnm.entries.find((e) => e.name === 'Me')!.territory).toBe('North');
+    it('reportsTo is \'\' for a national head (no manager)', async () => {
+      wire({
+        caller: { id: 'su-head', userId: 'user-mgr', reportingToId: null, hierarchyLevelId: 'L4', region: 'North' },
+        users: [su('su-head', 'user-mgr', null, 'Me', 'L4')],
+        kpis: PRIMARY,
+      });
+      const res = await service.getLeaderboard(caller, undefined, '2026-06');
+      expect(res.entries[0].reportsTo).toBe('');
     });
 
     it('(a) ranks by achievementPct desc; (e) isMe set on the caller', async () => {
@@ -3301,6 +3433,7 @@ describe('SalesService', () => {
       expect(res.kpiCode).toBe('RLP'); // the SSS primary
       // Only O1 (SSS) is in scope → monthlySale = 120, targetMet 1/1 = 100%.
       expect(res.buckets.current).toEqual({
+        month: currentMonthKey(),
         monthlySale: 120,
         monthlySaleUntargeted: 0,
         monthlyTarget: 100, // O1's RLP target (O2 is WHOLESALER → out of SSS scope)
@@ -3310,6 +3443,9 @@ describe('SalesService', () => {
       // All 3 months identical → sale average matches; last3 exposes ONLY the averaged pct
       // (achieved/withTarget are null — a mean of counts would not reconcile with the averaged ratio).
       expect(res.buckets.last3Months).toEqual({
+        months: expect.arrayContaining([currentMonthKey()]),
+        averagedMonths: expect.any(Array),
+        targetedMonths: expect.any(Array),
         monthlySale: 120,
         monthlySaleUntargeted: 0,
         monthlyTarget: 100, // mean of 3 identical months
@@ -3385,12 +3521,84 @@ describe('SalesService', () => {
       const res: any = await service.getTradeComparison(caller, {});
       // prev2 on its own (no target anywhere) is a plain total…
       // round-7 #2: the 3-month "vs target" sale AND target average over the SAME months (target AND data):
-      // cur + prev1 → mean(120, 90) = 105 vs mean(100, 100) = 100; untargeted mean(0, 0, 600) = 200 — never 270.
+      // cur + prev1 → mean(120, 90) = 105 vs mean(100, 100) = 100 — never 270 (600 mixed in).
       expect(res.buckets.last3Months.monthlySale).toBe(105);
       expect(res.buckets.last3Months.monthlyTarget).toBe(100);
-      expect(res.buckets.last3Months.monthlySaleUntargeted).toBe(200);
+      // Audit 2026-12-16: the "+X no target" line averages over the SAME averagedMonths (cur + prev1 → mean(0, 0) = 0),
+      // so the footnote's "only … counted" holds for the whole column. prev2 is left out and says why ("no target").
+      expect(res.buckets.last3Months.averagedMonths).toEqual([prev1, cur]);
+      expect(res.buckets.last3Months.targetedMonths).toEqual([prev1, cur]);
+      expect(res.buckets.last3Months.monthlySaleUntargeted).toBe(0);
       // Not pre-rounded: exact averages reach the card's formatter.
       expect(res.buckets.current.monthlySale).toBe(120);
+    });
+
+    it('owner 2026-12-16 (BSC "Last month —" vs "Last 3 months ₹1,86,982"): window = [m-2, m-1, CURRENT]; the 3-month figures are a PER-MONTH AVERAGE over the months that have a target + sales only — a month with no target is left out (stated via averagedMonths), never averaged in as 0', async () => {
+      primeScope([
+        { salesUserId: 'isr1', outlet: { id: 'o1', outletCode: 'O1', programName: 'BSC', outletType: { code: 'BSC', name: 'Wholesale' }, isActive: true, ...approved } },
+      ]);
+      mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'K', label: 'K', isPrimary: true, order: 1, outletType: null }]);
+      const cur = currentMonthKey();
+      const [cy, cm] = cur.split('-').map(Number);
+      const prev1 = `${cm === 1 ? cy - 1 : cy}-${String(cm === 1 ? 12 : cm - 1).padStart(2, '0')}`;
+      const pm = cm <= 2 ? cm + 10 : cm - 2;
+      const prev2 = `${cm <= 2 ? cy - 1 : cy}-${String(pm).padStart(2, '0')}`;
+      // m-2 and current targeted + sold; m-1 (last month) has NO target uploaded.
+      const tByMonth: Record<string, unknown[]> = {
+        [cur]: [{ outletCode: 'O1', targetValues: { K: 200000 } }],
+        [prev1]: [],
+        [prev2]: [{ outletCode: 'O1', targetValues: { K: 173964 } }],
+      };
+      const aByMonth: Record<string, unknown[]> = {
+        [cur]: [{ outletCode: 'O1', kpiValues: { K: 150000 } }],
+        [prev1]: [],
+        [prev2]: [{ outletCode: 'O1', kpiValues: { K: 170000 } }],
+      };
+      mockPrisma.outletTarget.findMany.mockImplementation(({ where }: any) => Promise.resolve(tByMonth[where.month] ?? []));
+      mockPrisma.outletSalesRecord.findMany.mockImplementation(({ where }: any) => Promise.resolve(aByMonth[where.month] ?? []));
+      const res: any = await service.getTradeComparison(caller, {});
+      expect(res.buckets.current.month).toBe(cur);
+      expect(res.buckets.lastMonth.month).toBe(prev1);
+      expect(res.buckets.lastMonth.monthlyTarget).toBe(0); // → the card's "—"
+      expect(res.buckets.last3Months.months).toEqual([prev2, prev1, cur]); // includes the CURRENT month
+      expect(res.buckets.last3Months.averagedMonths).toEqual([prev2, cur]); // last month left out, not counted as 0
+      // AVERAGE of the two counted months — (173964 + 200000) / 2 = 186982 — not the total (373964) nor ÷3 (124654.67).
+      expect(res.buckets.last3Months.monthlyTarget).toBe(186982);
+      expect(res.buckets.last3Months.monthlySale).toBe(160000);
+    });
+
+    it('audit 2026-12-16: "+X no target" averages over averagedMonths (untargeted sales at a COUNTED month kept; a left-out month never mixed in)', async () => {
+      primeScope([
+        { salesUserId: 'isr1', outlet: { id: 'o1', outletCode: 'O1', programName: 'RLP', outletType: { code: 'SSS', name: 'Retailer' }, isActive: true, ...approved } },
+        { salesUserId: 'isr1', outlet: { id: 'o2', outletCode: 'O2', programName: 'RLP', outletType: { code: 'SSS', name: 'Retailer' }, isActive: true, ...approved } },
+      ]);
+      mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'K', label: 'K', isPrimary: true, order: 1, outletType: null }]);
+      const cur = currentMonthKey();
+      const [cy, cm] = cur.split('-').map(Number);
+      const prev1 = `${cm === 1 ? cy - 1 : cy}-${String(cm === 1 ? 12 : cm - 1).padStart(2, '0')}`;
+      const pm = cm <= 2 ? cm + 10 : cm - 2;
+      const prev2 = `${cm <= 2 ? cy - 1 : cy}-${String(pm).padStart(2, '0')}`;
+      // O1 targeted in prev2 + cur; O2 never targeted (its sales = "no target"). prev1: no target at all.
+      const tByMonth: Record<string, unknown[]> = {
+        [cur]: [{ outletCode: 'O1', targetValues: { K: 100 } }],
+        [prev1]: [],
+        [prev2]: [{ outletCode: 'O1', targetValues: { K: 100 } }],
+      };
+      const aByMonth: Record<string, unknown[]> = {
+        [cur]: [{ outletCode: 'O1', kpiValues: { K: 80 } }, { outletCode: 'O2', kpiValues: { K: 30 } }],
+        [prev1]: [{ outletCode: 'O1', kpiValues: { K: 900 } }, { outletCode: 'O2', kpiValues: { K: 900 } }],
+        [prev2]: [{ outletCode: 'O1', kpiValues: { K: 60 } }, { outletCode: 'O2', kpiValues: { K: 10 } }],
+      };
+      mockPrisma.outletTarget.findMany.mockImplementation(({ where }: any) => Promise.resolve(tByMonth[where.month] ?? []));
+      mockPrisma.outletSalesRecord.findMany.mockImplementation(({ where }: any) => Promise.resolve(aByMonth[where.month] ?? []));
+      const res: any = await service.getTradeComparison(caller, {});
+      const l3 = res.buckets.last3Months;
+      expect(l3.averagedMonths).toEqual([prev2, cur]);
+      expect(l3.targetedMonths).toEqual([prev2, cur]);
+      expect(l3.monthlySale).toBe(70); // mean(60, 80)
+      expect(l3.monthlyTarget).toBe(100);
+      // mean(10, 30) over the SAME two months — prev1's 1,800 (no target that month) is never averaged in.
+      expect(l3.monthlySaleUntargeted).toBe(20);
     });
 
     it('round-8 #3: no month with BOTH target and data → the 3-month target = the TARGETED months\' average (never "—")', async () => {

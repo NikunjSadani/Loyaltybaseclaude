@@ -898,7 +898,7 @@ export default function SalesDashboard() {
                     <p className="text-[11px] text-gray-400 truncate">{o.location} · {o.mobile}</p>
                   </div>
                   <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full shrink-0 bg-gray-100 text-gray-500">
-                    {o.type === 'SUB_STOCKIST' ? 'SS' : o.type === 'WHOLESALER' ? 'WS' : 'RT'}
+                    {outletTypeLabels.label(o.type, o.type === 'SUB_STOCKIST' ? 'SS' : o.type === 'WHOLESALER' ? 'WS' : 'RT')}
                   </span>
                 </button>
               ))}

@@ -11,8 +11,9 @@
  */
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
 import { istDateTimeCell, istMonthKey } from '../../../common/ist-date';
-import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
+import { outletTypeSummary, withOutletTypeLabel, type ExportKindDef, type ExportRunContext } from '../../export-kinds';
 import type { XlsxStreamWriter } from '../../../common/xlsx-stream';
+import { labelForCode, loadOutletTypeDisplayNamesByCode } from '../../../common/outlet-type-display';
 import {
   billingListLabel,
   monthStatusOf,
@@ -31,6 +32,8 @@ export const BILLING_PROGRESS_OUTLETS_KIND_ID = 'billing-progress-outlets';
 
 export interface BillingProgressExportParams extends BillingProgressFilters {
   bucket: BillingListKey;
+  /** Server-set at request time: the tenant's label for `outletType` (Downloads summary only). */
+  outletTypeLabel?: string;
 }
 
 export function parseBillingProgressExportParams(raw: unknown): BillingProgressExportParams {
@@ -46,7 +49,7 @@ export function describeBillingExport(p: BillingProgressExportParams, now: Date 
     `Billing progress — ${billingListLabel(p.bucket, status)} — ${p.month ? monthWords(p.month) : 'current month'}`,
   ];
   if (p.program) parts.push(`Program: ${p.program}`);
-  if (p.outletType) parts.push(`Outlet type: ${p.outletType}`);
+  if (p.outletType) parts.push(`Outlet type: ${outletTypeSummary(p)}`);
   if (p.managerId) parts.push('One manager’s team');
   return parts.join(' · ');
 }
@@ -71,6 +74,8 @@ export function unitSuffix(unit: string | null | undefined): string {
 async function run(ctx: ExportRunContext, p: BillingProgressExportParams, out: XlsxStreamWriter): Promise<{ rowCount: number }> {
   const { bucket, ...filters } = p;
   const data = await loadBillingProgress(ctx.prisma, ctx.clientId, filters, ctx.now);
+  // Per-tenant outlet-type display names (Bajaj SSS→"RLP"); empty for Deoleo ⇒ the code, unchanged.
+  const typeDisplay = await loadOutletTypeDisplayNamesByCode(ctx.prisma, ctx.clientId);
   const suffix = unitSuffix(data.kpi?.unit);
   // Not-approved outlets the card would have put in THIS list (bucket-accurate — audit 2026-12-09).
   const inList = selectKycExcludedRows(data, bucket).length;
@@ -83,7 +88,7 @@ async function run(ctx: ExportRunContext, p: BillingProgressExportParams, out: X
     ['Month', monthWords(data.month)],
     ['KPI', data.kpi ? `${data.kpi.label} (${data.kpi.code})` : 'No enabled KPI'],
     ['Program', filters.program ?? 'All programs'],
-    ['Outlet type', filters.outletType ?? 'All outlet types'],
+    ['Outlet type', filters.outletType ? labelForCode(typeDisplay, filters.outletType, filters.outletType) : 'All outlet types'],
     ['Manager', filters.managerId ? (data.managerName ?? 'Unknown manager') + ' (and their team)' : 'Everyone'],
     ['Data as of', data.asOf ?? 'No sales uploaded for this month yet'],
     [
@@ -120,7 +125,7 @@ async function run(ctx: ExportRunContext, p: BillingProgressExportParams, out: X
       r.outletCode,
       r.outletName,
       r.program ?? '',
-      r.outletType ?? '',
+      r.outletType ? labelForCode(typeDisplay, r.outletType, r.outletType) : '',
       r.soName ?? '',
       r.asmName ?? '',
       r.target,
@@ -138,9 +143,10 @@ export const BILLING_PROGRESS_OUTLETS_KIND: ExportKindDef<BillingProgressExportP
   label: 'Billing progress',
   // Same as GET /v1/admin/dashboard/billing-progress/outlets (AdminDashboardController).
   access: { roles: ['GIFSY_ADMIN', 'CLIENT_ADMIN', 'MIS_USER'], permission: 'reports:read' },
-  parseParams: (raw: unknown, _user: JwtPayload) => parseBillingProgressExportParams(raw),
+  parseParams: (raw: unknown, _user: JwtPayload) => withOutletTypeLabel(parseBillingProgressExportParams, raw),
   isHeavy: () => false,
   describeParams: describe,
+  labelsOutletType: true,
   fileName: (p, now) => `billing-progress-${p.bucket.toLowerCase().replace(/_/g, '-')}-${p.month ?? istMonthKey(now)}.xlsx`,
   run,
 };

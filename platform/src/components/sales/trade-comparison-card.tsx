@@ -3,7 +3,7 @@
 /**
  * TradeComparisonCard — Bajaj sales-dashboard "Trade comparison" card (SO-and-above only;
  * the page gates rendering on hasTeamView(role)). Shows the primary KPI's Monthly sale (₹) and
- * Target met across three buckets — Current | Last month | Last 3 months — for the selected
+ * Target met across three buckets — Current | Last month | 3-mo avg (per-month average, incl. this month) — for the selected
  * outlet type (the RLP/BSC toggle), with a Program filter and a team-member drill-down.
  *
  * Data sources:
@@ -19,7 +19,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { BarChart3 } from 'lucide-react';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
 import { Spinner } from '@/components/ui/spinner';
-import { fetchTradeComparison, type TradeComparisonResult, type TradeComparisonBucket, type TradeComparisonKpi } from '@/lib/sales-trade-comparison';
+import { fetchTradeComparison, shortMonth, threeMonthNote, type TradeComparisonResult, type TradeComparisonBucket, type TradeComparisonKpi } from '@/lib/sales-trade-comparison';
 import { fetchTeamView } from '@/lib/sales-team';
 import { swr, peekCached, DASHBOARD_REUSE_MS, DASH_PREFIX } from '@/lib/session-cache';
 import { fmtAchievedWithUnit, formatTargetPair, hasDisplayedAmount } from '@/lib/target-display';
@@ -150,7 +150,9 @@ export function TradeComparisonCard({ outletType }: { outletType: string }) {
     () => [
       { key: 'current' as const, label: 'Current', pctOnly: false },
       { key: 'lastMonth' as const, label: 'Last month', pctOnly: false },
-      { key: 'last3Months' as const, label: 'Last 3 months', pctOnly: true },
+      // Owner 2026-12-16: a PER-MONTH AVERAGE over [m-2 … this month] — "Last 3 months" read as a total of the
+      // three months before this one. The footnote names the span and any month left out.
+      { key: 'last3Months' as const, label: '3-mo avg', pctOnly: true },
     ],
     [],
   );
@@ -215,7 +217,17 @@ export function TradeComparisonCard({ outletType }: { outletType: string }) {
             <div className="grid grid-cols-4 gap-1 items-end">
               <div />
               {columns.map((c) => (
-                <div key={c.key} className="text-[10px] font-semibold text-gray-500 text-center leading-tight">{c.label}</div>
+                <div key={c.key} className="text-[10px] font-semibold text-gray-500 text-center leading-tight" data-testid={`trade-col-${c.key}`}>
+                  {c.label}
+                  {/* The month each column covers (when the API says) — "Last month" alone hid that it is Nov. */}
+                  {(() => {
+                    const b = data.buckets[c.key];
+                    const sub = c.key === 'last3Months'
+                      ? (b.months?.length ? `${shortMonth(b.months[0])}–${shortMonth(b.months[b.months.length - 1])}` : '')
+                      : shortMonth(b.month);
+                    return sub ? <span className="block text-[9px] font-normal text-gray-400">{sub}</span> : null;
+                  })()}
+                </div>
               ))}
             </div>
 
@@ -275,6 +287,12 @@ export function TradeComparisonCard({ outletType }: { outletType: string }) {
                 </div>
               ))}
             </div>
+            {(() => {
+              const l3 = data.buckets.last3Months;
+              // Same condition as the "+X no target" line above — the note mentions it only when it is shown.
+              const note = threeMonthNote({ ...l3, untargetedShown: hasDisplayedAmount(Math.abs(l3.monthlySaleUntargeted ?? 0), data.kpiUnit) });
+              return note ? <p className="text-[10px] text-gray-400 leading-tight" data-testid="trade-3mo-note">{note}</p> : null;
+            })()}
           </div>
         )}
         {/* Targets the population leaves out — stated for this month, never silently dropped (also when the

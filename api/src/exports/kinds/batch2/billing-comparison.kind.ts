@@ -9,8 +9,9 @@
  */
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
 import { istDateTimeCell, istMonthKey } from '../../../common/ist-date';
-import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
+import { outletTypeSummary, withOutletTypeLabel, type ExportKindDef, type ExportRunContext } from '../../export-kinds';
 import type { XlsxStreamWriter } from '../../../common/xlsx-stream';
+import { labelForCode, loadOutletTypeDisplayNamesByCode } from '../../../common/outlet-type-display';
 import { type BillingProgressFilters, parseBillingProgressFilters } from '../../../admin-core/dashboards/billing-progress';
 import { loadBillingComparison, type BillingComparisonData } from '../../../admin-core/dashboards/billing-comparison';
 import { unitSuffix } from './billing-progress.kind';
@@ -19,12 +20,13 @@ import { monthWords } from './kind-support';
 
 export const BILLING_COMPARISON_SLOWER_KIND_ID = 'billing-comparison-slower';
 
-export type BillingComparisonExportParams = BillingProgressFilters;
+/** `outletTypeLabel`: server-set at request time — the tenant's label for `outletType` (Downloads summary only). */
+export type BillingComparisonExportParams = BillingProgressFilters & { outletTypeLabel?: string };
 
 function describe(p: BillingComparisonExportParams): string {
   const parts = [`Billing slower than usual — ${p.month ? monthWords(p.month) : 'current month'}`];
   if (p.program) parts.push(`Program: ${p.program}`);
-  if (p.outletType) parts.push(`Outlet type: ${p.outletType}`);
+  if (p.outletType) parts.push(`Outlet type: ${outletTypeSummary(p)}`);
   if (p.managerId) parts.push('One manager’s team');
   return parts.join(' · ');
 }
@@ -41,6 +43,8 @@ export function comparisonStatusText(d: BillingComparisonData): string {
 
 async function run(ctx: ExportRunContext, p: BillingComparisonExportParams, out: XlsxStreamWriter): Promise<{ rowCount: number }> {
   const data = await loadBillingComparison(ctx.prisma, ctx.clientId, p, ctx.now);
+  // Per-tenant outlet-type display names (Bajaj SSS→"RLP"); empty for Deoleo ⇒ the code, unchanged.
+  const typeDisplay = await loadOutletTypeDisplayNamesByCode(ctx.prisma, ctx.clientId);
   const suffix = unitSuffix(data.kpi?.unit);
   const day = data.compareDay;
 
@@ -56,7 +60,7 @@ async function run(ctx: ExportRunContext, p: BillingComparisonExportParams, out:
     ['3-month average', data.reason ? '—' : data.threeMonthAvg.available ? 'Compared' : (data.threeMonthAvg.message ?? '3-month average not available.')],
     ['% of last month', 'This month to the day ÷ last month to the same day × 100 (79.9 = 79.9%), rounded down to 1 decimal'],
     ['Program', p.program ?? 'All programs'],
-    ['Outlet type', p.outletType ?? 'All outlet types'],
+    ['Outlet type', p.outletType ? labelForCode(typeDisplay, p.outletType, p.outletType) : 'All outlet types'],
     ['Manager', p.managerId ? (data.managerName ?? 'Unknown manager') + ' (and their team)' : 'Everyone'],
     ['Outlets counted', OVERVIEW_KYC_SCOPE_NOTE],
     [
@@ -91,9 +95,10 @@ export const BILLING_COMPARISON_SLOWER_KIND: ExportKindDef<BillingComparisonExpo
   label: 'Billing slower than usual',
   // Same as GET /v1/admin/dashboard/billing-progress/comparison/slower-outlets (AdminDashboardController).
   access: { roles: ['GIFSY_ADMIN', 'CLIENT_ADMIN', 'MIS_USER'], permission: 'reports:read' },
-  parseParams: (raw: unknown, _user: JwtPayload) => parseBillingProgressFilters(raw),
+  parseParams: (raw: unknown, _user: JwtPayload) => withOutletTypeLabel(parseBillingProgressFilters, raw),
   isHeavy: () => false,
   describeParams: describe,
+  labelsOutletType: true,
   fileName: (p, now) => `billing-slower-than-usual-${p.month ?? istMonthKey(now)}.xlsx`,
   run,
 };

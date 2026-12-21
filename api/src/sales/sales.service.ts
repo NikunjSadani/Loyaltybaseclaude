@@ -36,6 +36,7 @@ import { resolveTenantFeatures } from '../common/tenant-features.helper';
 import { pickDeliveryDefaults } from '../partner/delivery-defaults.helper';
 import { mapBounded } from '../common/map-bounded';
 import { NOT_INTERESTED_IN_FLIGHT_STATUSES } from '../kyc/kyc-not-interested.constants';
+import { loadPendingKycs, presentPendingKyc, type PendingKycRecord } from '../kyc/kyc-pending.helper';
 import {
   govRegistrationFromDocs,
   isGovRegistrationEnabled,
@@ -47,7 +48,7 @@ import { loadGovRegistrationDocs } from '../kyc/gov-registration-scope';
 import { resolveEffectiveKycStatus, type KycSubmissionCandidate } from '../kyc/kyc-eligibility';
 import { outletPayability } from '../points-engine/points-compute-kyc';
 import { govRegAcceptedSubmissionWhere } from '../kyc/gov-registration-uniqueness';
-import { displayablePhone } from '../admin-core/hierarchy-persistence';
+import { displayablePhone, isVacantPlaceholderUser } from '../admin-core/hierarchy-persistence';
 
 /** The re-entry statuses existingKyc is built for (mirrors the RE_ENTRY list in buildOutlets). */
 const GOV_REG_RE_ENTRY_STATUSES: string[] = ['DRAFT', 'REJECTED', 'RE_UPLOAD_REQUIRED', 'RESUBMISSION_REQUIRED', 'RE_KYC_REQUIRED'];
@@ -121,7 +122,9 @@ export interface SalesEntry {
    *  so identically-named peers in a large cohort can't collide on a React key. Not displayed. */
   userId: string;
   name: string;
-  territory: string;
+  /** The rep's DIRECT manager's name (owner 2026-12-16) — "Reports to: <name>". '' = no manager, or the
+   *  position is vacant / inactive → the FE hides the line (never a placeholder name). Replaced `territory`. */
+  reportsTo: string;
   /** null = nothing to score (`status` NO_TARGET / NO_DATA) — rendered neutral, ranked last (round-7 #3). */
   achievementPct: number | null;
   status: LeaderboardStatus;
@@ -1349,8 +1352,12 @@ export class SalesService {
    *
    * For the caller's subtree (optionally drilled to `memberId`), narrowed by `outletType`/`program`,
    * returns three month buckets — `current`, `lastMonth`, and `last3Months` — each carrying:
-   *   • monthlySale: the SELECTED KPI's achievement SUMMED over the in-scope outlets. The
-   *     last3Months value is the AVERAGE of the three individual months' sums.
+   *   • monthlySale: the SELECTED KPI's achievement SUMMED over the in-scope outlets. The last3Months
+   *     window is [m-2, m-1, CURRENT] (it includes this month); its sale/target are a PER-MONTH AVERAGE over
+   *     `averagedMonths` only — the months with both a target and sales (else the targeted months) — never a
+   *     3-month total and never a month without a target averaged in as 0. Its monthlySaleUntargeted averages over
+   *     the SAME averagedMonths (all three when none is targeted). `targetedMonths` = the window's months with a
+   *     target (the card's per-month "left out" reason). Each bucket carries its `month`.
    *   • targetMet { achieved, withTarget, pct }: computed with the SAME aggregateTargetMet ratio the
    *     team-view league table uses (KYC-approved + ACTIVE outlets with a target>0 that hit it ÷ those
    *     with a target). Owner 2026-12-15: monthlySale / monthlyTarget / monthlySaleUntargeted count the
@@ -1487,6 +1494,8 @@ export class SalesService {
     const bucketOf = (m: string) => {
       const p = byMonth.get(m)!;
       return {
+        // Additive (2026-12-16): the YYYY-MM this bucket covers, so the card can name it ("Nov") — never guess.
+        month: m,
         monthlySale: p.monthlySale, monthlySaleUntargeted: p.monthlySaleUntargeted, monthlyTarget: p.monthlyTarget, targetMet: p.targetMet,
         excludedTarget: p.excludedTarget, excludedOutlets: p.excludedOutlets,
         excludedSales: p.excludedSales, excludedSalesOutlets: p.excludedSalesOutlets, excludedReasons: p.excludedReasons,
@@ -1502,14 +1511,28 @@ export class SalesService {
     const nonNullPcts = perMonth
       .map((p) => p.targetMet.pct)
       .filter((v): v is number => v !== null);
+    // The months whose figures feed the Achievement / Target averages below (2026-12-16, additive): months with
+    // both a target and sales; else (no sales anywhere) the TARGETED months. A month left out (e.g. no November
+    // targets uploaded) is NOT averaged in as 0 — the card states which months were used, never silently.
+    const averagedMonths = (both.length ? both : perMonth.filter((p) => p.monthlyTarget > 0)).map((p) => p.month);
+    // The months the "+X no target" line averages over (audit 2026-12-16): the SAME averagedMonths set, so the
+    // footnote's "only … counted" holds for every figure in the column. No targeted month at all (averagedMonths
+    // empty) → all three months, exactly as before (the column then shows only the untargeted line).
+    const untargetedMonths = averagedMonths.length ? perMonth.filter((p) => averagedMonths.includes(p.month)) : perMonth;
     const last3Months = {
+      /** The window: [m-2, m-1, current] — INCLUDES the current month. */
+      months,
+      averagedMonths,
+      // Additive (audit 2026-12-16): the window's months that HAVE a target — lets the card say WHY a month was left
+      // out of the average ("no target" vs "no sales yet"), never a blanket reason.
+      targetedMonths: perMonth.filter((p) => p.monthlyTarget > 0).map((p) => p.month),
       // One consistent rule across the 3 months: targeted-only sale per month (untargeted apart) — never a mix
       // of targeted-only months and whole-sale months (round-3 #6).
       // round-7 #2: sale AND target averaged over the SAME months — those with both a target and sales data (the
       // outlet card's rule); none → null ("No sales yet"). EXACT averages: the card's formatter rounds them after
       // its met check (never pre-rounded here).
       monthlySale: both.length ? avg(both.map((p) => p.strictTargeted as number)) : null,
-      monthlySaleUntargeted: avg(perMonth.map((p) => p.strictUntargeted)),
+      monthlySaleUntargeted: avg(untargetedMonths.map((p) => p.strictUntargeted)),
       // No month has both a target and data → the average of the TARGETED months' targets (round-8 #3), so the
       // card shows the real target next to "No sales yet" instead of "—".
       monthlyTarget: both.length
@@ -2616,8 +2639,8 @@ export class SalesService {
     //       same-level peers per scope. ───────────────────────────────────────
     // G3: the read INCLUDES soft-deleted users (with deletedAt) so every walk below passes THROUGH a
     // resigned manager: subtree roll-ups reach the ISRs under a deleted SO, the ancestor tabs skip the
-    // deleted SO (an ISR under a deleted SO still gets their ASM's tab), and the ZNM territory proxy
-    // skips a deleted ZNM. Deleted users are never in the population, a tab, or a territory name.
+    // deleted SO (an ISR under a deleted SO still gets their ASM's tab). Deleted users are never in the
+    // population or a tab.
     const tenantUsers = await this.prisma.salesUser.findMany({
       where: { clientId: user.clientId },
       select: {
@@ -2629,7 +2652,8 @@ export class SalesService {
         zone: true,
         isActive: true,
         deletedAt: true,
-        user: { select: { name: true } },
+        // phone + status only to recognise a VACANT position's placeholder login (never displayed).
+        user: { select: { name: true, phone: true, status: true } },
       },
     });
     const everyone = Array.isArray(tenantUsers) ? tenantUsers : [];
@@ -2639,24 +2663,20 @@ export class SalesService {
     const edges = everyone.map((u) => ({ id: u.id, reportingToId: u.reportingToId, deletedAt: u.deletedAt ?? null }));
     const usersById = new Map(everyone.map((u) => [u.id, u]));
 
-    // Territory proxy = the name of a candidate's nearest ancestor (inclusive) at the
-    // ZNM (Zonal Manager) level — owner decision: ZNM stands in for "zone" (SalesUser has
-    // no zone of its own). Walk up the reporting chain to the first ZNM-level node. Returns
-    // '' when there is no ZNM ancestor (e.g. an NSM above ZNM, or a tenant with no ZNM level);
-    // the caller then falls back to the rep's own region/zone. Iteration is capped at the
-    // user count to defend against a cyclic reporting chain.
-    const znmLevel = await this.prisma.salesHierarchyLevel.findFirst({
-      where: { clientId: user.clientId, code: 'ZNM' },
-      select: { id: true },
-    });
-    const znmTerritory = (startId: string): string => {
-      if (!znmLevel) return '';
-      let curId: string | null = startId;
-      for (let hops = 0; curId && hops <= everyone.length; hops++) {
-        const u = usersById.get(curId);
-        if (!u) break;
-        if (u.deletedAt == null && u.hierarchyLevelId === znmLevel.id) return u.user.name ?? '';
-        curId = u.reportingToId;
+    // "Reports to" = the rep's DIRECT manager's name (owner 2026-12-16; replaced the territory line, which showed
+    // the nearest ZNM's name — the same for every row in a tab). A soft-DELETED manager is walked past to the next
+    // live one (G3 — same as the tabs); a VACANT position (placeholder login) or an INACTIVE manager → '' (the FE
+    // hides the line — never "(vacant) CODE"); no manager → ''. Cycle-safe via `seen`.
+    const reportsToName = (startId: string): string => {
+      const seen = new Set<string>();
+      let curId: string | null = usersById.get(startId)?.reportingToId ?? null;
+      while (curId && !seen.has(curId)) {
+        seen.add(curId);
+        const m = usersById.get(curId);
+        if (!m) return '';
+        if (m.deletedAt != null) { curId = m.reportingToId; continue; }
+        if (!m.isActive || isVacantPlaceholderUser(m.user) || /^\(vacant\)/i.test(m.user.name ?? '')) return '';
+        return m.user.name?.trim() ?? '';
       }
       return '';
     };
@@ -2847,7 +2867,7 @@ export class SalesService {
     type Computed = {
       userId: string;
       name: string;
-      territory: string;
+      reportsTo: string;
       achievementPct: number | null;
       status: LeaderboardStatus;
       /** Exact ratios — the SORT keys (display stays floored). */
@@ -2865,8 +2885,7 @@ export class SalesService {
       return {
         userId: c.userId,
         name: c.user.name,
-        // ZNM ancestor name (owner's zone proxy); fall back to the rep's own region/zone.
-        territory: znmTerritory(c.id) || c.region || c.zone || '',
+        reportsTo: reportsToName(c.id),
         achievementPct: curr.pct,
         status: curr.status,
         currRatio: curr.ratio,
@@ -2923,7 +2942,7 @@ export class SalesService {
       return {
         userId: c.userId,
         name: c.name,
-        territory: c.territory,
+        reportsTo: c.reportsTo,
         achievementPct: c.achievementPct,
         status: c.status,
         activeOutlets: c.activeOutlets,
@@ -3386,6 +3405,28 @@ export class SalesService {
       }
     }
 
+    // Owner 2026-12-17: an outlet whose partner already has a KYC WAITING FOR APPROVAL (KYC_IN_FLIGHT_STATUSES — the
+    // exact predicate of KycService.create's duplicate guard) can't be submitted again. Surfaced per row as
+    // `pendingKyc` so the KYC wizard refuses up-front (instead of a 400 at "Send OTP"), naming who it waits on.
+    // A read failure never fails the list (I1 — fail OPEN): enrolled rows get `pendingKycUnavailable: true`, the wizard
+    // shows a visible amber warning and lets the rep continue — create()'s duplicate guard is the authoritative backstop.
+    let pendingByPartner: Map<string, PendingKycRecord> = new Map();
+    let pendingKycUnavailable = false;
+    try {
+      pendingByPartner = await loadPendingKycs(this.prisma, {
+        clientId,
+        partnerIds: filtered.map((a) => a.outlet!.partner?.id ?? '').filter(Boolean),
+        nodes: viewer?.edges ?? (() => loadSalesHierarchy(this.prisma, clientId)),
+        multiLevel: async () => {
+          const cfg = await this.tenant.resolveClient(clientId);
+          return ((cfg.features ?? {}) as unknown as Record<string, unknown>).multiLevelApproval === true;
+        },
+      });
+    } catch (err) {
+      this.logger.warn(`pending-KYC read unavailable: ${(err as Error)?.message ?? err}`);
+      pendingKycUnavailable = true;
+    }
+
     return (
       filtered
         .map((a) => {
@@ -3620,6 +3661,16 @@ export class SalesService {
             // the paymentMode toggle + required fields. Default BANK; UPI only if tenant upiEnabled.
             requiredPaymentType: outlet.requiredPaymentType,
             existingKyc,
+            // A KYC of this outlet's owner is waiting for approval (null = none) → no new / re-KYC can start. Openable only
+            // when it is the row's own latest KYC AND this caller can open it (K2) — otherwise no link AND no names (I3).
+            // Filed via ANOTHER outlet of the owner → filedViaOutlet (N1). /sales/* callers are staff (names allowed).
+            pendingKyc: (() => {
+              const p = partner ? pendingByPartner.get(partner.id) : undefined;
+              if (!p) return null;
+              const canOpen = !!latestKyc && latestKyc.id === p.kycId && !blockedVia.has(p.kycId);
+              return presentPendingKyc(p, { forOutletId: outlet.id, canOpen, canSeeNames: true });
+            })(),
+            ...(pendingKycUnavailable && partner ? { pendingKycUnavailable: true as const } : {}),
             // Owner-group pre-fill (approved parent only) — undefined when ungrouped/unapproved.
             parentPrefill,
             // Sales-assisted physical-gift redeem (PLATFORM-WIDE, owner-approved): THIS outlet's

@@ -41,6 +41,10 @@ import { formatISTDate, istMonthKey } from '@/lib/ist-date';
 import { __resetPermissionsForTests } from '@/lib/use-permissions';
 import { canDownloadTargetVsSales } from '@/lib/target-vs-sales';
 import { monthLabel } from '@/lib/visibility-report';
+// Outlet-type display labels: test double (empty map = no overrides ⇒ every existing case stays Deoleo-identical).
+vi.mock('@/lib/platform/use-outlet-type-labels', async () =>
+  (await import('@/lib/platform/__tests__/outlet-type-labels-test-double')).outletTypeLabelsModule);
+import { resetOutletTypeOverrides, setOutletTypeOverrides } from '@/lib/platform/__tests__/outlet-type-labels-test-double';
 
 /**
  * The Overview page owns the month (useDashboardMonth); the card takes it as a prop. `page-month` stands in for the
@@ -201,6 +205,7 @@ const calls = (fn: ReturnType<typeof vi.fn>, prefix: string) =>
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.clearAllMocks();
+  resetOutletTypeOverrides();
   try { window.sessionStorage.clear(); } catch { /* ignore */ }
   window.history.replaceState(null, '', '/');
 });
@@ -1046,5 +1051,38 @@ describe('BillingProgressCard — page month', () => {
     fireEvent.change(screen.getByTestId('page-month'), { target: { value: shiftMonth(CUR_MONTH, -2) } });
     expect(await screen.findByTestId('billing-progress-error')).toHaveTextContent('Month is in the future');
     expect(screen.queryByTestId('billing-totals')).not.toBeInTheDocument();
+  });
+});
+
+describe('BillingProgressCard — tenant outlet-type labels (owner 2026-12-16)', () => {
+  async function openWithType(code: string) {
+    mockFetch(() => payload());
+    render(<Harness />);
+    await screen.findByTestId('billing-totals');
+    const ot = await screen.findByTestId('billing-outlet-type');
+    fireEvent.change(ot, { target: { value: code } });
+    await waitFor(() => expect(ot).toHaveValue(code));
+    fireEvent.click(await screen.findByTestId('billing-bucket-NOT_STARTED'));
+    await screen.findByText('Shop 1-0');
+    return ot;
+  }
+
+  it('BP-OTL1 (renamed types): select option, drill-down filter line and the Type cell show the tenant label', async () => {
+    setOutletTypeOverrides([['WHOLESALE', 'BSC'], ['RETAIL', 'RLP']]);
+    const ot = await openWithType('WHOLESALE');
+    expect(ot).toHaveDisplayValue('BSC');
+    const dd = screen.getByTestId('billing-drilldown');
+    // The filter line is the drill-down modal's description (rendered in the modal header).
+    expect(screen.getByText(/Outlet type: BSC/)).toBeInTheDocument();
+    expect(within(dd).getAllByText('RLP').length).toBeGreaterThan(0);
+    expect(within(dd).queryByText('RETAIL')).toBeNull();
+  });
+
+  it('BP-OTL2 (no overrides): the raw codes, unchanged', async () => {
+    const ot = await openWithType('WHOLESALE');
+    expect(ot).toHaveDisplayValue('WHOLESALE');
+    const dd = screen.getByTestId('billing-drilldown');
+    expect(screen.getByText(/Outlet type: WHOLESALE/)).toBeInTheDocument();
+    expect(within(dd).getAllByText('RETAIL').length).toBeGreaterThan(0);
   });
 });

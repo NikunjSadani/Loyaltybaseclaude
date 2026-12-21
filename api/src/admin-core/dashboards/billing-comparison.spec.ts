@@ -57,6 +57,8 @@ interface World {
   days: DayRow[];
   /** Outlet codes whose owner's KYC is NOT approved (PENDING_GIFSY); every other outlet is approved. */
   kycPending?: string[];
+  /** Per-tenant outlet-type display names (code → displayName); absent = none (Deoleo). */
+  typeDisplay?: Record<string, string>;
 }
 
 function world(p: Partial<World> = {}): World {
@@ -89,6 +91,10 @@ function partialSet(w: World, month: string, lastDay: number) {
 function makePrisma(w: World) {
   const tenantOf = (r: { clientId?: string }) => r.clientId ?? T;
   return {
+    // Per-tenant outlet-type display names (none = Deoleo).
+    outletTypeClientConfig: {
+      findMany: jest.fn(async () => Object.entries(w.typeDisplay ?? {}).map(([code, displayName]) => ({ displayName, outletType: { code } }))),
+    },
     kpiDef: {
       findMany: jest.fn(async ({ where }: { where: { clientId: string } }) =>
         w.kpis
@@ -787,6 +793,25 @@ describe('billing-comparison-slower export kind', () => {
     ]);
     expect(sheets[1].rows[0]).toEqual(['A', 'Outlet A', '', '', '', 10, 100, 10]);
     expect(about.Status).toBe('Compared');
+  });
+
+  it('OTL: the About "Outlet type" filter row shows the tenant display name (Bajaj SSS→"RLP"); none → the code', async () => {
+    const mk = (typeDisplay?: Record<string, string>) => {
+      const w = world({ outlets: [{ code: 'A' }], targets: [target('A', KSEL)], days: [day('A', KSEL, 10, 10), day('A', KP1, 10, 100)] });
+      partialSet(w, KSEL, 10);
+      fullSet(w, KP1);
+      return { ...w, typeDisplay };
+    };
+    const aboutFor = async (w: World) => {
+      const { sheets, out } = sink();
+      const params = BILLING_COMPARISON_SLOWER_KIND.parseParams({ month: KSEL, outletType: 'SSS' }, {} as JwtPayload);
+      await BILLING_COMPARISON_SLOWER_KIND.run(
+        { prisma: makePrisma(w), clientId: T, now: at(KSEL, 28), user: {} as JwtPayload, moduleRef: {} } as never, params, out as never,
+      );
+      return Object.fromEntries(sheets[0].rows.map((r) => [r[0], r[1]]));
+    };
+    expect((await aboutFor(mk({ SSS: 'RLP' })))['Outlet type']).toBe('RLP');
+    expect((await aboutFor(mk()))['Outlet type']).toBe('SSS');
   });
 
   it('C1/C3: About Status = the SAME message the card shows', async () => {

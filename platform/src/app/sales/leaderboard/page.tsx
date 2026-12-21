@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useMemo, useEffect } from 'react';
-import { Trophy, Medal, TrendingUp, TrendingDown, Minus, Users, MapPin } from 'lucide-react';
+import { Trophy, Medal, TrendingUp, TrendingDown, Minus, Users } from 'lucide-react';
 import { Spinner } from '@/components/ui/spinner';
 import { SALES_TARGET_POPULATION } from '@/lib/sales-team';
 
@@ -10,7 +10,8 @@ import { SALES_TARGET_POPULATION } from '@/lib/sales-team';
 interface SalesEntry {
   userId:         string;   // opaque stable key for the list (not displayed)
   name:           string;
-  territory:      string;
+  /** Direct manager's name (owner 2026-12-16); '' = none / vacant → the line is hidden. */
+  reportsTo?:     string;
   /** null = nothing to score — `status` NO_TARGET ("—") / NO_DATA ("No sales yet"); ranked last (round-7 #3). */
   achievementPct: number | null;
   status?: 'OK' | 'NO_TARGET' | 'NO_DATA';
@@ -64,6 +65,13 @@ function pctBg(p: number) {
 function pctText(e: { achievementPct: number | null; status?: string }): string {
   if (e.achievementPct !== null) return `${e.achievementPct}%`;
   return e.status === 'NO_DATA' ? 'No sales yet' : '—';
+}
+
+/** "Reports to: <direct manager>" — null when there is no manager or the position is vacant (never a placeholder). */
+function reportsToText(e: { reportsTo?: string }): string | null {
+  const n = e.reportsTo?.trim();
+  if (!n || /^\(vacant\)/i.test(n)) return null;
+  return `Reports to: ${n}`;
 }
 
 export default function SalesLeaderboardPage() {
@@ -163,8 +171,8 @@ export default function SalesLeaderboardPage() {
             <p className="text-2xl font-black leading-none mt-0.5 tabular-nums">#{myEntry.rank}</p>
           </div>
           <div className="flex-1 min-w-0">
-            <p className="text-base font-bold truncate">{myEntry?.name ?? ''}</p>
-            <p className="text-xs text-white/50 truncate">{myEntry?.territory ?? ''}</p>
+            <p className="text-base font-bold leading-tight break-words line-clamp-2">{myEntry?.name ?? ''}</p>
+            {reportsToText(myEntry) && <p className="text-xs text-white/50 break-words line-clamp-2" data-testid="lb-hero-reports-to">{reportsToText(myEntry)}</p>}
             <div className="flex items-center gap-2 mt-1.5">
               <ChangeChip change={myEntry.change} />
               <span className="text-[11px] text-white/40">vs last month</span>
@@ -200,16 +208,23 @@ export default function SalesLeaderboardPage() {
         <div className="grid grid-cols-3 gap-2">
           {ranked.slice(0, 3).map((entry) => (
             <div key={entry.rank}
-              className={`bg-white rounded-xl border p-3 text-center ${
+              className={`min-w-0 bg-white rounded-xl border px-2 py-3 text-center ${
                 entry.rank === 1 ? 'border-yellow-200 bg-yellow-50/40' : 'border-gray-100'
               } ${entry.isMe ? 'ring-2 ring-[var(--brand-primary)]/30' : ''}`}
             >
               <div className="flex justify-center mb-1"><RankMedal rank={entry.rank} /></div>
-              <p className={`text-xs font-bold leading-tight truncate ${entry.isMe ? 'text-[var(--brand-primary)]' : 'text-gray-800'}`}>
-                {entry.name.split(' ')[0]}
+              {/* Owner 2026-12-16 (375 px): the full name WRAPS (≤2 lines, break-words) — never a one-line
+                  ellipsis that cut short names to "V..". Territory likewise wraps, and is omitted when blank. */}
+              <p data-testid={`lb-podium-name-${entry.userId}`}
+                className={`text-[11px] font-bold leading-tight break-words line-clamp-2 ${entry.isMe ? 'text-[var(--brand-primary)]' : 'text-gray-800'}`}
+                title={entry.name}>
+                {entry.name}
               </p>
-              <p className="text-[10px] text-gray-400 truncate mt-0.5">{entry.territory}</p>
-              <p className={`text-sm font-black tabular-nums mt-1 ${entry.achievementPct === null ? 'text-gray-400' : pctColor(entry.achievementPct)}`}>
+              {reportsToText(entry) && (
+                <p className="text-[10px] leading-tight text-gray-400 break-words line-clamp-2 mt-0.5" title={reportsToText(entry)!}
+                  data-testid={`lb-podium-reports-to-${entry.userId}`}>{reportsToText(entry)}</p>
+              )}
+              <p className={`font-black tabular-nums mt-1 leading-tight ${entry.achievementPct === null ? 'text-[11px] text-gray-400' : `text-sm ${pctColor(entry.achievementPct)}`}`}>
                 {pctText(entry)}
               </p>
             </div>
@@ -221,7 +236,10 @@ export default function SalesLeaderboardPage() {
       <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
         {/* Table header */}
         <div className="px-4 py-2.5 border-b border-gray-100 flex items-center justify-between bg-gray-50/60">
-          <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-400">Name · Territory</p>
+          {/* "· Reports to" only when at least one row shows a manager line (audit 2026-12-16) — never a dead heading. */}
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-400" data-testid="lb-table-name-header">
+            {ranked.some((e) => reportsToText(e) !== null) ? 'Name · Reports to' : 'Name'}
+          </p>
           <div className="flex items-center gap-6 text-[11px] font-semibold uppercase tracking-wide text-gray-400">
             <span className="hidden sm:block">Outlets</span>
             <span>Achiev.</span>
@@ -247,7 +265,7 @@ export default function SalesLeaderboardPage() {
                 <RankMedal rank={entry.rank} />
               </div>
 
-              {/* Name + territory */}
+              {/* Name + direct manager */}
               <div className="flex-1 min-w-0">
                 <p className={`text-sm font-semibold truncate ${entry.isMe ? 'text-[var(--brand-primary)]' : 'text-gray-900'}`}>
                   {entry.name}
@@ -255,10 +273,11 @@ export default function SalesLeaderboardPage() {
                     <span className="ml-1.5 text-[10px] font-semibold text-emerald-600 bg-emerald-100 rounded-full px-1.5 py-0.5">You</span>
                   )}
                 </p>
-                <div className="flex items-center gap-1 mt-0.5">
-                  <MapPin className="h-3 w-3 text-gray-300 shrink-0" />
-                  <p className="text-[11px] text-gray-400 truncate">{entry.territory}</p>
-                </div>
+                {reportsToText(entry) && (
+                  <p className="text-[11px] text-gray-400 leading-tight break-words line-clamp-2 mt-0.5" data-testid={`lb-reports-to-${entry.userId}`}>
+                    {reportsToText(entry)}
+                  </p>
+                )}
               </div>
 
               {/* Metrics */}
