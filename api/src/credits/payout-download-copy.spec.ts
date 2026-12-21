@@ -144,6 +144,20 @@ describe('payout file "Download again"', () => {
     } as any);
     expect(utr.canProceed).toBe(false);
     expect(utr.headerError).toMatch(/This is a COPY of a payout file.*upload the ORIGINAL file/);
+
+    // Re-audit I1: a marked copy whose title row was overwritten is still refused (its "Status now" column gives it away).
+    const XLSX = require('xlsx');
+    const wb = XLSX.read(buffer, { type: 'buffer' });
+    const ws = wb.Sheets[wb.SheetNames[0]];
+    ws['A1'] = { t: 's', v: 'Payout File — October 2026 (Visibility) — PD-2026-10-002' };
+    const edited: Buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    const utr2 = parseUtrUpload(new Uint8Array(edited).buffer, {
+      downloadCode: 'PD-2026-10-002',
+      batchRows: [{ outletId: 'O1', entryIds: ['e1'] }] as any,
+      knownUtrs: new Map(),
+    } as any);
+    expect(utr2.canProceed).toBe(false);
+    expect(utr2.headerError).toMatch(/This is a COPY of a payout file/);
   });
 
   it('tenant isolation: another tenant\'s download id is "not found" — no file, no audit', async () => {
@@ -160,6 +174,22 @@ describe('payout file "Download again"', () => {
       linkedEntries: [{ id: 'e1', outletId: 'O1', outletName: 'Alpha', amountPaise: BigInt(10000), tdsDeductedPaise: BigInt(0), status: 'PROCESSING', utr: null }],
     });
     expect((await payoutDownloadCopyPreview(prisma, gifsyA, 'dA')).source).toBe('REBUILT');
+  });
+
+  it('REBUILT with nothing changed is still MARKED (not the identical original): rebuilt-copy title, acknowledgeChanged', async () => {
+    const { prisma } = fakePrisma({
+      snapshot: null,
+      linkedEntries: [
+        { id: 'e1', outletId: 'O1', outletName: 'Alpha', amountPaise: BigInt(10000), tdsDeductedPaise: BigInt(0), status: 'PROCESSING', utr: null },
+        { id: 'e2', outletId: 'O2', outletName: 'Beta', amountPaise: BigInt(7500), tdsDeductedPaise: BigInt(0), status: 'PROCESSING', utr: null },
+      ],
+      liveEntries: [{ id: 'e1', status: 'PROCESSING', downloadId: 'dA' }, { id: 'e2', status: 'PROCESSING', downloadId: 'dA' }],
+    });
+    const p = await payoutDownloadCopyPreview(prisma, gifsyA, 'dA');
+    expect(p).toMatchObject({ source: 'REBUILT', incomplete: false, changed: { total: 0 }, marked: true, requiredAck: 'acknowledgeChanged' });
+    await expect(payoutDownloadCopyFile(prisma, gifsyA, 'dA', { acknowledgeSent: true })).rejects.toBeInstanceOf(ConflictException);
+    const { buffer } = await payoutDownloadCopyFile(prisma, gifsyA, 'dA', { acknowledgeChanged: true });
+    expect(sheet(buffer)[0][0]).toBe('COPY of PD-2026-10-002 — rebuilt copy, not the original file, do NOT upload to the bank as-is');
   });
 
   it('REBUILT: net of TDS, frozen cells, withheld lines left out, ₹0-TDS settled rows noted, INCOMPLETE when lower (allowed with ack)', async () => {

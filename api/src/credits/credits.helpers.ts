@@ -497,7 +497,12 @@ export function parseUtrUpload(
   }
 
   // "Download again" (owner 2026-12-22): a MARKED copy (rows paid/changed since) is never a results file.
-  if (String(allRows[0]?.[0] ?? '').trim().startsWith(PAYOUT_COPY_TITLE_PREFIX)) {
+  // Belt-and-braces (re-audit I1): the "Status now" column exists ONLY in a marked copy, so a copy whose title row was
+  // edited or replaced is still refused.
+  if (
+    String(allRows[0]?.[0] ?? '').trim().startsWith(PAYOUT_COPY_TITLE_PREFIX) ||
+    (allRows[1] ?? []).some((h) => String(h ?? '').trim() === PAYOUT_COPY_STATUS_HEADER)
+  ) {
     return {
       headerError:
         'This is a COPY of a payout file ("Download again"), made after some rows were already paid or changed — it cannot be used to upload UTR results. Fill in and upload the ORIGINAL file of this download.',

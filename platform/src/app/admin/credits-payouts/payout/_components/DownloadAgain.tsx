@@ -63,7 +63,7 @@ function isPreview(v: unknown): v is PayoutCopyPreview {
 
 /** Older API builds send no `marked` — derive it the same way the server does. */
 function isMarked(p: PayoutCopyPreview): boolean {
-  return p.marked ?? (p.changed.total > 0 || p.incomplete);
+  return p.marked ?? (p.changed.total > 0 || p.incomplete || p.source === 'REBUILT');
 }
 
 /** "3 rows have since been marked PAID (2) / marked FAILED (1)". */
@@ -235,7 +235,11 @@ export default function DownloadAgain({ downloadId, downloadCode }: { downloadId
                   <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0 text-amber-600" />
                   <span>
                     This is a copy of the original file
-                    {preview.changed.total > 0 ? ` — ${changedSummary(preview.changed)}` : ''}. Do not send it to the bank again
+                    {preview.changed.total > 0 ? ` — ${changedSummary(preview.changed)}` : ''}
+                    {preview.source === 'REBUILT'
+                      ? ' — rebuilt from saved records (this download is older than exact-copy saving), so it is not the identical original file'
+                      : ''}
+                    . Do not send it to the bank again
                     without checking. The file will be marked as a COPY with a &ldquo;Status now&rdquo; column, and it cannot be used to
                     upload UTR results.
                     {preview.incomplete &&
@@ -269,7 +273,9 @@ export default function DownloadAgain({ downloadId, downloadCode }: { downloadId
                     <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} className="mt-0.5" />
                     <span>
                       {marked
-                        ? 'I understand some rows were already paid or changed — this copy must NOT be uploaded to the bank as-is.'
+                        ? preview.changed.total > 0 || preview.incomplete
+                          ? 'I understand some rows were already paid or changed — this copy must NOT be uploaded to the bank as-is.'
+                          : 'I understand this is a rebuilt copy, not the original file — it must NOT be uploaded to the bank as-is.'
                         : "I've checked with finance that the original file was NOT uploaded to the bank."}
                     </span>
                   </label>

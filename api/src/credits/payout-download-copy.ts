@@ -143,8 +143,10 @@ export function copyFileName(downloadCode: string): string {
 }
 
 /** The title row of a MARKED copy (the UTR upload refuses a file whose title starts with PAYOUT_COPY_TITLE_PREFIX). */
-export function markedCopyTitle(downloadCode: string): string {
-  return `${PAYOUT_COPY_TITLE_PREFIX}${downloadCode} — some rows already paid/changed, do NOT upload to the bank as-is`;
+export function markedCopyTitle(downloadCode: string, rebuiltOnly = false): string {
+  return rebuiltOnly
+    ? `${PAYOUT_COPY_TITLE_PREFIX}${downloadCode} — rebuilt copy, not the original file, do NOT upload to the bank as-is`
+    : `${PAYOUT_COPY_TITLE_PREFIX}${downloadCode} — some rows already paid/changed, do NOT upload to the bank as-is`;
 }
 
 async function loadDownload(prisma: PrismaService, user: JwtPayload, id: string): Promise<DownloadRec> {
@@ -379,7 +381,9 @@ function toPreview(b: Built, states: CopyRowState[]): PayoutCopyPreview {
     changedTotal++;
   }
   const incomplete = b.source === 'REBUILT' && totalPaise !== originalTotalPaise;
-  const marked = changedTotal > 0 || incomplete;
+  // A REBUILT copy (download made before exact rows were stored) is never the identical original file — phone /
+  // Deactivated / row order may differ — so it is always marked (re-audit I2; owner rule "mark if not identical").
+  const marked = changedTotal > 0 || incomplete || b.source === 'REBUILT';
   return {
     downloadId: b.rec.id,
     downloadCode: b.rec.downloadCode,
@@ -459,7 +463,7 @@ export async function payoutDownloadCopyFile(
   };
   const buffer = generatePayoutFileBuffer(
     batch,
-    preview.marked ? { title: markedCopyTitle(b.rec.downloadCode), statusNow: states.map((s) => STATUS_NOW[s]) } : undefined,
+    preview.marked ? { title: markedCopyTitle(b.rec.downloadCode, preview.changed.total === 0 && !preview.incomplete), statusNow: states.map((s) => STATUS_NOW[s]) } : undefined,
   );
   await prisma.auditLog.create({
     data: {
