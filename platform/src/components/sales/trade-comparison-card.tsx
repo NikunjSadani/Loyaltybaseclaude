@@ -276,10 +276,12 @@ export function TradeComparisonCard({ outletType }: { outletType: string }) {
               ))}
             </div>
 
-            {/* Row: Width of achievement — same ratio as the old "Target met" (outlets meeting
-                target ÷ outlets with a target), nomenclature change only. */}
+            {/* Row: "Width of achievement" — outlets meeting target ÷ outlets with a target (the old "Target met").
+                Labelled by WHAT the number is ("% of outlets achieving", staging 2026-12-21) so it can't be read as the
+                "% achievement" (achieved ÷ target) row on the outlet page; the trade term stays in the tooltip. */}
             <div className="grid grid-cols-4 gap-1 items-center py-1.5 border-t border-gray-50">
-              <div className="text-[11px] font-medium text-gray-600">Width of achievement</div>
+              <div className="text-[11px] font-medium text-gray-600" data-testid="trade-width-label"
+                title="Width of achievement: outlets that met their target ÷ outlets with a target">% of outlets achieving</div>
               {columns.map((c) => (
                 <div key={c.key} className="text-center">
                   <TargetMetCell bucket={data.buckets[c.key]} pctOnly={c.pctOnly}
