@@ -96,6 +96,29 @@ describe('kyc-pending.helper', () => {
       expect(prisma.salesUser.findMany).not.toHaveBeenCalled();
     });
 
+    // Vacant logins (owner-approved PLATFORM-WIDE 2026-12-22): XSR → SO position held by a vacant login (no real
+    // phone / "Vacant") → real ASM. The panel names the ASM — the person who can actually approve.
+    it('vacant SO login (vacantLogin) → the panel names the ASM for a KYC routed to the ASM (single-stage + multi-level)', async () => {
+      const nodes = [node('rsm', null), node('asm', 'rsm'), node('so', 'asm', { vacantLogin: true }), node('isr', 'so')];
+      for (const multi of [false, true]) {
+        const prisma = fakePrisma([sub('PENDING_ASM_APPROVAL')]);
+        const m = await loadPendingKycs(prisma, { ...base, nodes, multiLevel: async () => multi });
+        expect(m.get('cp1')).toMatchObject({ awaitingName: 'Anita', awaitingRole: 'Area Sales Manager' });
+      }
+      expect(routedApproverCandidates(nodes[3], [], nodes, false)).toEqual(['asm']);
+      expect(routedApproverCandidates(nodes[3], [], nodes, true)).toEqual(['asm', 'rsm']);
+      // A removed submitter's snapshot chain skips the vacant login too.
+      const removed = node('isr', 'so', { deletedAt: new Date() });
+      expect(routedApproverCandidates(removed, ['so', 'asm', 'rsm'], [...nodes.slice(0, 3), removed], false)).toEqual(['asm']);
+    });
+
+    it('a KYC still parked at PENDING_SO_APPROVAL on a vacant SO login (pre-fix routing) → no name, generic "SO" — needs the re-route data fix', async () => {
+      const nodes = [node('rsm', null), node('asm', 'rsm'), node('so', 'asm', { vacantLogin: true }), node('isr', 'so')];
+      const prisma = fakePrisma([sub('PENDING_SO_APPROVAL')]);
+      const m = await loadPendingKycs(prisma, { ...base, nodes, multiLevel: async () => false });
+      expect(m.get('cp1')).toMatchObject({ awaitingName: null, awaitingRole: 'SO' });
+    });
+
     it('a flag read failure degrades to single-stage (like KycService.isMultiLevelApproval)', async () => {
       const prisma = fakePrisma([sub('PENDING_SO_APPROVAL')]);
       const m = await loadPendingKycs(prisma, { ...base, multiLevel: async () => { throw new Error('x'); } });

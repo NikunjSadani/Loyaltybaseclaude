@@ -219,7 +219,11 @@ const ALL_APPROVED = KYC_FIELD_KEYS.map((k) => ({ fieldKey: k, decision: 'APPROV
  * a row by its where.userId; findMany returns the whole node set. isActive defaults true.
  */
 function primeSalesNodes(
-  nodes: { id: string; reportingToId: string | null; userId: string; isActive?: boolean; deletedAt?: Date | null }[],
+  nodes: {
+    id: string; reportingToId: string | null; userId: string; isActive?: boolean; deletedAt?: Date | null;
+    /** Vacant logins (2026-12-22): the joined login row (name / phone / status) — omitted = a normal person. */
+    user?: { name: string | null; phone: string | null; status: string };
+  }[],
 ): void {
   mockPrisma.salesUser.findFirst.mockImplementation((args: { where?: { userId?: string; deletedAt?: null } }) => {
     const uid = args?.where?.userId;
@@ -241,6 +245,7 @@ function primeSalesNodes(
           userId: n.userId,
           isActive: n.isActive ?? true,
           deletedAt: n.deletedAt ?? null,
+          ...(n.user ? { user: n.user } : {}),
         })),
     ),
   );
@@ -1017,6 +1022,30 @@ describe('KycService', () => {
       primeConsentUpToRouting();
       await service.consent(isr, { submissionId: 'sub-rt-1', mobile: '9000000001', otp: '123456' });
       expect(routedUpdate()).toMatchObject({ status: 'PENDING_ASM_APPROVAL', escalatedFrom: 'SO' });
+    });
+
+    // Vacant logins (owner-approved PLATFORM-WIDE 2026-12-22): the prod stuck case — an ACTIVE "Vacant" SO login with
+    // no real phone (nobody can sign in) used to take the KYC (PENDING_SO_APPROVAL) and strand it for 56–100 days.
+    it.each([
+      ['named "Vacant" with the synthetic phone', { name: 'Vacant', phone: '__vacant__:SO9', status: 'ACTIVE' }],
+      ['a real name but a blank phone', { name: 'Ramesh', phone: '', status: 'ACTIVE' }],
+      ['named "VACANT_SO" with a real-looking phone', { name: 'VACANT_SO', phone: '9811111111', status: 'ACTIVE' }],
+      ['an INACTIVE login on an active position', { name: 'Ramesh', phone: '9811111111', status: 'INACTIVE' }],
+    ])('vacant login (%s) on an ACTIVE SO position → skipped, routed to the real ASM, escalatedFrom SO', async (_l, soUser) => {
+      mockPrisma.salesUser.findFirst
+        .mockResolvedValueOnce({ id: 'isr-su', reportingToId: 'so-su' })
+        .mockResolvedValueOnce({ id: 'so-su', isActive: true, deletedAt: null, reportingToId: 'asm-su', hierarchyLevel: { code: 'SO' }, user: soUser })
+        .mockResolvedValueOnce({
+          id: 'asm-su', isActive: true, deletedAt: null, reportingToId: null, hierarchyLevel: { code: 'ASM' },
+          user: { name: 'Real ASM', phone: '9900000003', status: 'ACTIVE' },
+        });
+      primeConsentUpToRouting();
+      await service.consent(isr, { submissionId: 'sub-rt-1', mobile: '9000000001', otp: '123456' });
+      expect(routedUpdate()).toMatchObject({ status: 'PENDING_ASM_APPROVAL', escalatedFrom: 'SO' });
+      // The walk selects the login fields it needs.
+      expect(routingCalls().length).toBeGreaterThan(0);
+      const mgrSelect = mockPrisma.salesUser.findFirst.mock.calls.find((c: any[]) => c[0]?.where?.id === 'so-su')[0].select;
+      expect(mgrSelect.user).toEqual({ select: { name: true, phone: true, status: true } });
     });
 
     it('no active manager anywhere up the chain → fallback PENDING_RSM_APPROVAL', async () => {
@@ -5744,6 +5773,59 @@ describe('KycService', () => {
         filed('PENDING_SO_APPROVAL');
         const res = await service.reject(so, 's1', { reason: 'bad' });
         expect(res.message).toBe('KYC rejected successfully');
+      });
+    });
+
+    // ── Vacant logins (owner-approved PLATFORM-WIDE 2026-12-22) — the prod stuck case ──
+    // XSR → SO position held by an ACTIVE "Vacant" login with no real phone (nobody can sign in) → real ASM.
+    describe('vacant logins — XSR → Vacant SO → real ASM', () => {
+      const TREE = [
+        { id: 'rsm-su', reportingToId: null, userId: 'rsm1', user: { name: 'Real RSM', phone: '9900000004', status: 'ACTIVE' } },
+        { id: 'asm-su', reportingToId: 'rsm-su', userId: 'asm1', user: { name: 'Real ASM', phone: '9900000003', status: 'ACTIVE' } },
+        { id: 'so-su', reportingToId: 'asm-su', userId: 'so1', user: { name: 'Vacant', phone: '__vacant__:SO9', status: 'ACTIVE' } },
+        { id: 'isr-su', reportingToId: 'so-su', userId: 'isr1', user: { name: 'Ishaan', phone: '9900000001', status: 'ACTIVE' } },
+      ];
+      const filed = (status: string) =>
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue({
+          id: 's1', userId: 'isr1', partnerId: null, outletId: null, status, partner: null,
+          documents: [], statusHistory: [], user: { name: 'n', phone: 'p' },
+        });
+
+      it('the real ASM is the routed approver: it can APPROVE (single-stage); the vacant SO login cannot', async () => {
+        primeSalesNodes(TREE);
+        filed('PENDING_ASM_APPROVAL');
+        await expect(service.firstApprove(asm, 's1', {})).resolves.toMatchObject({ nextStatus: 'PENDING_GIFSY' });
+        filed('PENDING_SO_APPROVAL');
+        await expect(service.firstApprove(so, 's1', {})).rejects.toBeInstanceOf(ForbiddenException);
+      });
+
+      it('the real ASM can REJECT it', async () => {
+        primeSalesNodes(TREE);
+        filed('PENDING_ASM_APPROVAL');
+        await expect(service.reject(asm, 's1', { reason: 'bad' })).resolves.toMatchObject({ message: 'KYC rejected successfully' });
+      });
+
+      it('a blank-phone or "VACANT_ASM" ASM is skipped too → the RSM approves', async () => {
+        const rsm: JwtPayload = { sub: 'rsm1', role: 'SALES_STATE_HEAD', clientId: 'deoleo', phone: '', name: '' };
+        for (const asmUser of [
+          { name: 'Ravi', phone: '', status: 'ACTIVE' },
+          { name: 'VACANT_ASM', phone: '9811111111', status: 'ACTIVE' },
+        ]) {
+          primeSalesNodes(TREE.map((n) => (n.id === 'asm-su' ? { ...n, user: asmUser } : n)));
+          filed('PENDING_RSM_APPROVAL');
+          await expect(service.firstApprove(rsm, 's1', {})).resolves.toMatchObject({ nextStatus: 'PENDING_GIFSY' });
+        }
+      });
+
+      it('multi-level tenant: the vacant SO login cannot act at the SO stage even if its node is live', async () => {
+        (service as unknown as { tenant: { resolveClient: jest.Mock } }).tenant.resolveClient.mockResolvedValue({
+          features: { multiLevelApproval: true },
+        });
+        primeSalesNodes(TREE);
+        filed('PENDING_SO_APPROVAL');
+        await expect(service.firstApprove(so, 's1', {})).rejects.toBeInstanceOf(ForbiddenException);
+        filed('PENDING_ASM_APPROVAL');
+        await expect(service.firstApprove(asm, 's1', {})).resolves.toBeDefined();
       });
     });
 

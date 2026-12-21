@@ -20,6 +20,9 @@ import {
   DEOLEO_HIERARCHY,
   type HierarchyEmployee,
   type EmployeeUploadRow,
+  isVacantDisplayName,
+  VACANT_NO_PHONE_WARNING,
+  VACANT_NAME_PHONE_WARNING,
 } from '../employee-hierarchy';
 
 // ─── Shared fixtures ──────────────────────────────────────────────────────────
@@ -546,5 +549,41 @@ describe('Utility functions', () => {
     expect(rows[0].employeeId).toBe('ISR-001');
     expect(rows[0].rowNum).toBe(2);
     expect(rows[0].hierarchy).toBe('XSR');
+  });
+});
+
+// ─── Vacant logins (owner-approved PLATFORM-WIDE 2026-12-22) ──────────────────────────────────────────────────────────
+describe('V1–V5 — rows the server will save as VACANT are warned about BEFORE the upload', () => {
+  it('V1: a name but no phone → WARNING (saved as vacant), still uploadable', () => {
+    const result = validateEmployeeUpload([makeRow({ employeeId: 'ISR-NP1', employeeName: 'Ramesh', employeePhone: '' })], BASE_EMPLOYEES, config);
+    expect(result.canProceed).toBe(true);
+    expect(result.rows[0].status).toBe('WARNING');
+    expect(result.rows[0].warnings).toContain(VACANT_NO_PHONE_WARNING);
+  });
+
+  it('V2: a "Vacant" name with a phone → WARNING that the phone is NOT saved; that phone is not checked for conflicts', () => {
+    // 9900000041 belongs to ISR-M001 — a real row would error; a vacant-named row never saves it.
+    const result = validateEmployeeUpload([makeRow({ employeeId: 'ISR-V2', employeeName: 'VACANT_ISR', employeePhone: '9900000041' })], BASE_EMPLOYEES, config);
+    expect(result.hasErrors).toBe(false);
+    expect(result.rows[0].warnings).toContain(VACANT_NAME_PHONE_WARNING);
+  });
+
+  it('V3: an existing row re-uploaded as "Vacant" with no phone → WARNING (update)', () => {
+    const result = validateEmployeeUpload(
+      [makeRow({ employeeId: 'ISR-M001', employeeName: 'Vacant', employeePhone: '' })],
+      BASE_EMPLOYEES.map((e) => (e.id === 'ISR-M001' ? { ...e, hasOutlets: false } : e)),
+      config,
+    );
+    expect(result.rows[0].warnings).toContain(VACANT_NO_PHONE_WARNING);
+  });
+
+  it('V4: a real person (name + phone, incl. "Vacanti Rao") → OK, no vacant warning', () => {
+    const result = validateEmployeeUpload([makeRow({ employeeId: 'ISR-V4', employeeName: 'Vacanti Rao' })], BASE_EMPLOYEES, config);
+    expect(result.rows[0].status).toBe('OK');
+  });
+
+  it('V5: isVacantDisplayName — same matcher as the server', () => {
+    for (const n of ['Vacant', 'VACANT', '(vacant) SO2', 'VACANT_ASM', 'Vacant1', 'Vacancy', 'Position Vacant']) expect(isVacantDisplayName(n)).toBe(true);
+    for (const n of ['Vacanti Rao', 'Vacantha Kumar', 'Anil', '', null]) expect(isVacantDisplayName(n)).toBe(false);
   });
 });

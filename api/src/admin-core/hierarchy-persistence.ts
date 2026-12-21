@@ -178,9 +178,62 @@ export function isVacantPlaceholderUser(
   return !!user && isSyntheticPlaceholderPhone(user.phone) && user.status !== 'ACTIVE';
 }
 
+/**
+ * DISPLAY-ONLY: does this person's name say the position is vacant? Covers our own placeholder name
+ * ("(vacant) CODE") AND hierarchies uploaded with a literal "Vacant" person (Deoleo staging carries real login rows
+ * named "Vacant" / "VACANT" / "Vacant - North"). Used to suppress such a "manager" from name surfaces (Ranks
+ * "Reports to", tab labels) — deliberately NOT folded into isVacantPlaceholderUser, which drives upload/phone-reuse
+ * state transitions and must keep meaning "the synthetic placeholder login".
+ */
+export function isVacantDisplayName(name: string | null | undefined): boolean {
+  const n = (name ?? '').trim();
+  if (!n) return false;
+  // "vacant" / "vacancy" as the leading WORD — followed by end, punctuation, "_", or a digit ("VACANT_ASM",
+  // "Vacant1", "Vacant - North", "(vacant) SO002"), never by another letter ("Vacanti Rao" is a real name) —
+  // or a "Position/Post Vacant" phrase.
+  return /^\(?\s*vacan(?:t|cy)(?![a-z])/i.test(n) || /^(?:position|post)[\s_-]+vacan(?:t|cy)(?![a-z])/i.test(n);
+}
+
 /** True for the synthetic '__vacant__:<code>' login phone (never a real, dialable number). */
 export function isSyntheticPlaceholderPhone(phone: string | null | undefined): boolean {
   return typeof phone === 'string' && phone.startsWith(VACANT_PHONE_PREFIX);
+}
+
+/**
+ * Vacant logins (owner-approved PLATFORM-WIDE 2026-12-22) — ROUTING: can this login NEVER act as an approver?
+ * True when the login is not ACTIVE, has no real phone (blank or the synthetic '__vacant__:' placeholder — sign-in is
+ * by phone OTP, so nobody can ever sign in to it), or carries a vacant name ("Vacant", "VACANT_ASM", "(vacant) SO2"
+ * — isVacantDisplayName). Every approver-chain walk (firstActiveApproverId, firstActiveInChain, the initial KYC
+ * routing, the multi-level climb, the pending panel, notification recipients) treats such a node as a VACANT level and
+ * skips upward ("if the number is blank we skip to the senior manager"). Never used for downline scoping.
+ *
+ * `undefined` / `null` user → false (unknown: the node's own isActive / deletedAt decide). The phone rule applies only
+ * when the caller selected `phone` (the key is present), so a partial select never marks a real person vacant.
+ */
+export function isVacantLogin(
+  user: { name?: string | null; phone?: string | null; status?: string | null } | null | undefined,
+): boolean {
+  if (!user) return false;
+  if (user.status != null && user.status !== 'ACTIVE') return true;
+  if ('phone' in user) {
+    const phone = String(user.phone ?? '').trim();
+    if (phone === '' || isSyntheticPlaceholderPhone(phone)) return true;
+  }
+  return isVacantDisplayName(user.name);
+}
+
+/**
+ * Upload rule (owner-approved 2026-12-22): a hierarchy row is a VACANT position — the existing placeholder / VACATE
+ * treatment — when it says PLACEHOLDER, OR it has no real phone (blank), OR its name is a vacant name. Returns the
+ * reason (for the loud upload report) or null for a real person.
+ */
+export type VacantRowReason = 'PLACEHOLDER' | 'NO_PHONE' | 'VACANT_NAME';
+export function vacantRowReason(emp: Pick<HierarchyEmployee, 'status' | 'name' | 'mobile'>): VacantRowReason | null {
+  if (emp.status === 'PLACEHOLDER') return 'PLACEHOLDER';
+  const mobile = String(emp.mobile ?? '').trim();
+  if (mobile === '' || isSyntheticPlaceholderPhone(mobile)) return 'NO_PHONE';
+  if (isVacantDisplayName(emp.name)) return 'VACANT_NAME';
+  return null;
 }
 
 /**
@@ -220,12 +273,31 @@ export function vacatedUserData(employeeCode: string) {
 
 // ─── Wired: persist into relational tables ────────────────────────────────────
 
+/** One upload row saved as a VACANT position although the file named a person / gave a phone (see treatedAsVacant). */
+export interface TreatedAsVacantRow {
+  employeeCode: string;
+  roleCode: string;
+  name: string | null;
+  reason: 'NO_PHONE' | 'VACANT_NAME';
+  /** VACANT_NAME with a phone in the file: that phone was NOT saved (a vacant position has no login phone). */
+  phoneIgnored: boolean;
+}
+
 export interface PersistHierarchyResult {
   levelsUpserted: number;
   usersUpserted: number;
   salesUsersUpserted: number;
   reportingLinksSet: number;
   placeholders: number;
+  /**
+   * Vacant logins (owner 2026-12-22) — the rows this upload saved as a VACANT position although the file gave them a
+   * name or a phone: no real phone (sign-in is by phone OTP, nobody could ever use that login) or a vacant name
+   * ("Vacant", "VACANT_ASM"). Before this rule such rows became ACTIVE logins that KYC approvals were routed to and
+   * stuck on. Listed so the upload result can say so LOUDLY (never a silent pass-through). Plain blank rows (no name,
+   * no phone) and status PLACEHOLDER rows are the expected vacant case and are counted in `placeholders` only.
+   * ABSENT when there are none (the response is then exactly as before).
+   */
+  treatedAsVacant?: TreatedAsVacantRow[];
   /**
    * K3: login User ids of EXISTING employees this upload turned into a vacant PLACEHOLDER (their User row is
    * set INACTIVE). The caller MUST revoke their sessions after the commit (a vacated person's token must stop
@@ -237,6 +309,26 @@ export interface PersistHierarchyResult {
    * when the tenant has the zonal side level turned on (absent for Deoleo / Bajaj → response unchanged).
    */
   zonalReportingResynced?: number;
+}
+
+/**
+ * The loud upload-result line for rows saved as VACANT although the file named a person / gave a phone
+ * ("2 positions treated as vacant — no phone: E12 Ramesh (SO); named Vacant: E40 (ASM). …"). null when there are none.
+ */
+export function hierarchyVacantWarning(rows: TreatedAsVacantRow[] | undefined): string | null {
+  if (!rows || rows.length === 0) return null;
+  const label = (r: TreatedAsVacantRow) =>
+    `${r.employeeCode}${r.reason === 'NO_PHONE' && r.name ? ` ${r.name}` : ''} (${r.roleCode})${r.phoneIgnored ? ' — phone not saved' : ''}`;
+  const noPhone = rows.filter((r) => r.reason === 'NO_PHONE');
+  const named = rows.filter((r) => r.reason === 'VACANT_NAME');
+  const parts: string[] = [];
+  if (noPhone.length) parts.push(`no phone: ${noPhone.map(label).join(', ')}`);
+  if (named.length) parts.push(`named Vacant: ${named.map(label).join(', ')}`);
+  return (
+    `${rows.length} position${rows.length === 1 ? '' : 's'} treated as vacant — ${parts.join('; ')}. ` +
+    `Nobody can sign in to a vacant position, so KYC approvals for their team go to the next manager up. ` +
+    `Add a 10-digit phone (and the person's real name) and re-upload to give the position to someone.`
+  );
 }
 
 // ─── Zonal side level (ZTMSE, owner-approved ⚠️ PLATFORM-WIDE 2026-12-10) ─────
@@ -401,7 +493,7 @@ function zonalRowChanged(
   const dbVacant = isVacantPlaceholderUser(db.user ?? null);
   const fileName = norm(row.name);
   const fileMobile = norm(row.mobile);
-  const fileVacant = row.status === 'PLACEHOLDER' || (!fileName && !fileMobile);
+  const fileVacant = vacantRowReason(row) !== null;
   if (fileVacant !== dbVacant) return true;
   if (!dbVacant && (fileName !== norm(db.user?.name) || fileMobile !== norm(db.user?.phone))) return true;
   return norm(row.reportsToId) !== norm(db.reportingTo?.employeeCode);
@@ -451,7 +543,9 @@ export async function persistHierarchy(
     }
     seenCodes.add(code);
     const raw = String(emp.mobile ?? '').trim();
-    if (raw !== '') realPhoneByCode.set(code, raw);
+    // A vacant-NAMED row's phone is never saved (it becomes a vacant position), so it reserves / conflicts with
+    // nothing. A PLACEHOLDER row with a phone keeps its existing behaviour (the phone is stored on the INACTIVE row).
+    if (raw !== '' && vacantRowReason(emp) !== 'VACANT_NAME') realPhoneByCode.set(code, raw);
   }
 
   // (a) Within-file: the same phone handed to two different employee codes.
@@ -553,6 +647,7 @@ export async function persistHierarchy(
   let usersUpserted = 0;
   let salesUsersUpserted = 0;
   let placeholders = 0;
+  const treatedAsVacant: TreatedAsVacantRow[] = [];
   const vacatedUserIds: string[] = [];
   const salesUserIdByCode = new Map<string, string>();
 
@@ -571,12 +666,32 @@ export async function persistHierarchy(
     // Treat a blank/empty mobile as MISSING (not as the literal ''): an empty string would
     // make every phone-less employee collapse to one User(clientId, '') and trip the
     // SalesUser.userId unique. Use the validated real phone, else a per-code synthetic.
-    const realMobile = String(emp.mobile ?? '').trim();
-    const isPlaceholder = emp.status === 'PLACEHOLDER' || (!emp.name && !realMobile);
+    // Vacant logins (owner-approved PLATFORM-WIDE 2026-12-22): a row is a VACANT position when it says PLACEHOLDER,
+    // has no real phone, or carries a vacant name — the SAME placeholder / VACATE treatment below, no new state. A
+    // vacant-named row's phone is dropped (synthetic placeholder phone), a synthetic phone in the file is not a phone.
+    const reason = vacantRowReason(emp);
+    const isPlaceholder = reason !== null;
+    const fileMobile = String(emp.mobile ?? '').trim();
+    const realMobile =
+      reason === 'VACANT_NAME' || reason === 'NO_PHONE' || isSyntheticPlaceholderPhone(fileMobile) ? '' : fileMobile;
     if (isPlaceholder) placeholders++;
+    const fileName = String(emp.name ?? '').trim();
+    if ((reason === 'NO_PHONE' && fileName !== '') || reason === 'VACANT_NAME') {
+      treatedAsVacant.push({
+        employeeCode: emp.id,
+        roleCode,
+        name: fileName || null,
+        reason,
+        phoneIgnored: reason === 'VACANT_NAME' && fileMobile !== '' && !isSyntheticPlaceholderPhone(fileMobile),
+      });
+    }
 
     const phone = realMobile !== '' ? realMobile : syntheticPlaceholderPhone(emp.id);
-    const name = emp.name ?? vacantPlaceholderName(emp.id);
+    // A vacant position never carries a "Vacant…" person name — it gets the standard placeholder name. A real name on
+    // a no-phone row is kept (as a PLACEHOLDER row with a name always was); the hierarchy page shows the row as vacant.
+    const name = isPlaceholder && (fileName === '' || isVacantDisplayName(fileName))
+      ? vacantPlaceholderName(emp.id)
+      : emp.name ?? vacantPlaceholderName(emp.id);
     const userRole = mapRoleCodeToUserRole(emp.roleCode);
     const userStatus = isPlaceholder ? 'INACTIVE' : 'ACTIVE';
 
@@ -695,6 +810,8 @@ export async function persistHierarchy(
     salesUsersUpserted,
     reportingLinksSet,
     placeholders,
+    // Present ONLY when the upload had such rows (absent → the response is exactly as before).
+    ...(treatedAsVacant.length > 0 ? { treatedAsVacant } : {}),
     vacatedUserIds,
     ...(zonalReportingResynced !== undefined ? { zonalReportingResynced } : {}),
   };

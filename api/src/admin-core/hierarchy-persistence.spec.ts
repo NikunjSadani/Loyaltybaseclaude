@@ -19,6 +19,7 @@ import {
   type HierarchyEmployee,
 } from './hierarchy-persistence';
 import { displayablePhone } from './hierarchy-persistence';
+import { hierarchyVacantWarning, isVacantDisplayName, isVacantLogin, vacantRowReason } from './hierarchy-persistence';
 
 type ExistingUser = { phone: string; salesUser: { employeeCode: string } | null };
 
@@ -581,5 +582,125 @@ describe('displayablePhone', () => {
     expect(displayablePhone(null)).toBe('');
     expect(displayablePhone(undefined)).toBe('');
     expect(displayablePhone('9876543210')).toBe('9876543210');
+  });
+});
+
+// ─── Vacant logins (owner-approved PLATFORM-WIDE 2026-12-22) ──────────────────────────────────────────────────────────
+// Prod: rows named "Vacant" / blank-phone rows became ACTIVE logins (synthetic or real-looking phone) that KYC approvals
+// were routed to and stuck on. Such rows now get the existing vacant-position (placeholder / VACATE) treatment.
+
+describe('vacant logins — matchers', () => {
+  it('isVacantDisplayName: vacant variants yes, real names no', () => {
+    for (const n of ['Vacant', 'VACANT', 'vacant - North', '(vacant) SO002', 'VACANT_ASM', 'Vacant1', 'Vacancy', 'Position Vacant', 'post_vacant']) {
+      expect([n, isVacantDisplayName(n)]).toEqual([n, true]);
+    }
+    for (const n of ['Vacanti Rao', 'Vacantha Kumar', 'Anil', '', null, undefined]) {
+      expect([n, isVacantDisplayName(n as string | null)]).toEqual([n, false]);
+    }
+  });
+
+  it('isVacantLogin: not ACTIVE / blank or synthetic phone / vacant name → true; a real person → false; unknown → false', () => {
+    expect(isVacantLogin({ name: 'Anil', phone: '9900000001', status: 'ACTIVE' })).toBe(false);
+    expect(isVacantLogin({ name: 'Anil', phone: '9900000001', status: 'INACTIVE' })).toBe(true);
+    expect(isVacantLogin({ name: 'Anil', phone: '__vacant__:SO1', status: 'ACTIVE' })).toBe(true);
+    expect(isVacantLogin({ name: 'Anil', phone: '', status: 'ACTIVE' })).toBe(true);
+    expect(isVacantLogin({ name: 'Anil', phone: null, status: 'ACTIVE' })).toBe(true);
+    expect(isVacantLogin({ name: 'VACANT', phone: '9900000001', status: 'ACTIVE' })).toBe(true);
+    expect(isVacantLogin({ name: 'Vacanti Rao', phone: '9900000001', status: 'ACTIVE' })).toBe(false);
+    // Partial select (no phone key) never marks a real person vacant; a missing user is unknown.
+    expect(isVacantLogin({ name: 'Anil' })).toBe(false);
+    expect(isVacantLogin(null)).toBe(false);
+    expect(isVacantLogin(undefined)).toBe(false);
+  });
+
+  it('vacantRowReason: PLACEHOLDER / NO_PHONE (blank or synthetic) / VACANT_NAME / null', () => {
+    expect(vacantRowReason({ status: 'PLACEHOLDER', name: 'A', mobile: '9900000001' })).toBe('PLACEHOLDER');
+    expect(vacantRowReason({ status: 'ACTIVE', name: 'Ramesh', mobile: '' })).toBe('NO_PHONE');
+    expect(vacantRowReason({ status: 'ACTIVE', name: 'Vacant', mobile: null })).toBe('NO_PHONE');
+    expect(vacantRowReason({ status: 'ACTIVE', name: 'Vacant', mobile: '__vacant__:SO1' })).toBe('NO_PHONE');
+    expect(vacantRowReason({ status: 'ACTIVE', name: 'VACANT_ASM', mobile: '9900000001' })).toBe('VACANT_NAME');
+    expect(vacantRowReason({ status: 'ACTIVE', name: 'Anil', mobile: '9900000001' })).toBeNull();
+  });
+
+  it('hierarchyVacantWarning: null when none; otherwise a loud line naming every position and why', () => {
+    expect(hierarchyVacantWarning([])).toBeNull();
+    expect(hierarchyVacantWarning(undefined)).toBeNull();
+    const w = hierarchyVacantWarning([
+      { employeeCode: 'SO9', roleCode: 'SO', name: 'Ramesh', reason: 'NO_PHONE', phoneIgnored: false },
+      { employeeCode: 'ASM4', roleCode: 'ASM', name: 'Vacant', reason: 'VACANT_NAME', phoneIgnored: true },
+    ])!;
+    expect(w).toContain('2 positions treated as vacant');
+    expect(w).toContain('no phone: SO9 Ramesh (SO)');
+    expect(w).toContain('named Vacant: ASM4 (ASM) — phone not saved');
+    expect(w).toContain('next manager up');
+  });
+});
+
+describe('persistHierarchy — vacant logins get the vacant-position treatment', () => {
+  const VACANT = 'ACTIVE' as HierarchyEmployee['status'];
+
+  it('a NEW named row with a blank phone → INACTIVE synthetic login, position kept but inactive, reported loudly', async () => {
+    const { tx, upsertedUserPhones } = makeTx([]);
+    const result = await persistHierarchy(CLIENT, [emp({ id: 'SO9', roleCode: 'SO', name: 'Ramesh', mobile: '', status: VACANT })], DEOLEO_HIERARCHY, tx);
+    expect(upsertedUserPhones).toEqual([syntheticPlaceholderPhone('SO9')]);
+    expect(tx.user.create).toHaveBeenCalledWith({ data: expect.objectContaining({ status: 'INACTIVE', role: 'SALES_SO' }) });
+    expect(tx.salesUser.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({ create: expect.objectContaining({ isActive: false, hierarchyLevelId: 'lvl-SO' }) }),
+    );
+    expect(result.placeholders).toBe(1);
+    expect(result.treatedAsVacant).toEqual([{ employeeCode: 'SO9', roleCode: 'SO', name: 'Ramesh', reason: 'NO_PHONE', phoneIgnored: false }]);
+  });
+
+  it('the PROD shape: an EXISTING ACTIVE "Vacant" login with the synthetic phone → VACATE (cleared, push deleted, sessions revoked, position + level + reporting kept)', async () => {
+    const employees = [
+      emp({ id: 'ASM1', roleCode: 'ASM', name: 'Real ASM', mobile: '9900000003' }),
+      emp({ id: 'SO9', roleCode: 'SO', reportsToId: 'ASM1', name: 'Vacant', mobile: '__vacant__:SO9', status: VACANT }),
+    ];
+    const { tx } = makeTx([], {
+      ASM1: { userId: 'user-asm', user: { phone: '9900000003', status: 'ACTIVE' } },
+      SO9: { userId: 'user-so9', user: { phone: '__vacant__:SO9', status: 'ACTIVE' } },
+    });
+    const result = await persistHierarchy(CLIENT, employees, DEOLEO_HIERARCHY, tx);
+    expect(result.vacatedUserIds).toEqual(['user-so9']);
+    expect(tx.pushSubscription.deleteMany).toHaveBeenCalledWith({ where: { userId: 'user-so9' } });
+    expect(tx.user.update).toHaveBeenCalledWith({
+      where: { id: 'user-so9' },
+      data: expect.objectContaining({
+        phone: syntheticPlaceholderPhone('SO9'), name: '(vacant) SO9', status: 'INACTIVE',
+        email: null, avatarUrl: null, preferredLanguage: 'en', fcmToken: null, role: 'SALES_SO',
+      }),
+    });
+    const soUpsert = tx.salesUser.upsert.mock.calls.find((c: any[]) => c[0].where.clientId_employeeCode.employeeCode === 'SO9')[0];
+    expect(soUpsert.update).toEqual(expect.objectContaining({ isActive: false, hierarchyLevelId: 'lvl-SO', deletedAt: null }));
+    // Reporting line kept (second pass), the real ASM untouched (stays ACTIVE with its phone).
+    expect(tx.salesUser.update).toHaveBeenCalledWith(expect.objectContaining({ data: { reportingToId: expect.stringMatching(/^su-ASM1-/) } }));
+    expect(tx.user.update).toHaveBeenCalledWith({ where: { id: 'user-asm' }, data: expect.objectContaining({ phone: '9900000003', status: 'ACTIVE' }) });
+    expect(result.treatedAsVacant).toEqual([{ employeeCode: 'SO9', roleCode: 'SO', name: 'Vacant', reason: 'NO_PHONE', phoneIgnored: false }]);
+  });
+
+  it('a "VACANT_ASM" row WITH a real-looking phone → vacant, the phone is NOT saved nor checked for conflicts, flagged phoneIgnored', async () => {
+    const { tx, upsertedUserPhones } = makeTx([]);
+    const result = await persistHierarchy(CLIENT, [emp({ id: 'ASM4', roleCode: 'ASM', name: 'VACANT_ASM', mobile: '9811111111' })], DEOLEO_HIERARCHY, tx);
+    expect(tx.user.findMany).not.toHaveBeenCalled(); // no phone reservation check for a vacant row
+    expect(upsertedUserPhones).toEqual([syntheticPlaceholderPhone('ASM4')]);
+    expect(tx.user.create).toHaveBeenCalledWith({ data: expect.objectContaining({ name: '(vacant) ASM4', status: 'INACTIVE' }) });
+    expect(result.treatedAsVacant).toEqual([{ employeeCode: 'ASM4', roleCode: 'ASM', name: 'VACANT_ASM', reason: 'VACANT_NAME', phoneIgnored: true }]);
+  });
+
+  it('a real person ("Vacanti Rao", real phone) stays ACTIVE; plain blank rows are vacant but not listed (no treatedAsVacant key)', async () => {
+    const { tx } = makeTx([]);
+    const result = await persistHierarchy(
+      CLIENT,
+      [
+        emp({ id: 'XSR-1', name: 'Vacanti Rao', mobile: '9900000001' }),
+        emp({ id: 'XSR-2', status: 'PLACEHOLDER' as HierarchyEmployee['status'], name: null, mobile: null }),
+        emp({ id: 'XSR-3', name: null, mobile: '' }),
+      ],
+      DEOLEO_HIERARCHY,
+      tx,
+    );
+    expect(tx.user.create).toHaveBeenCalledWith({ data: expect.objectContaining({ name: 'Vacanti Rao', phone: '9900000001', status: 'ACTIVE' }) });
+    expect(result.placeholders).toBe(2);
+    expect(result).not.toHaveProperty('treatedAsVacant');
   });
 });

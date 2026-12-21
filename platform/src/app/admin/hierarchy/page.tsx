@@ -26,6 +26,8 @@ import {
   getHierarchyChainTemplateData,
   getHierarchyChainHeaders,
   buildHierarchyChainExportRows,
+  VACANT_NO_PHONE_WARNING,
+  VACANT_NAME_PHONE_WARNING,
 } from '@/lib/employee-hierarchy';
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { SCRATCH_PORTAL_HOME, useScratchOnlyAdminPage } from '@/lib/scratch-landing';
@@ -288,6 +290,7 @@ export default function HierarchyPage() {
   const [parseError, setParseError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [vacantWarning, setVacantWarning] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   // ── Edit-employee (reuses the shared /admin/users EditUserModal) ─────────────
@@ -384,7 +387,7 @@ export default function HierarchyPage() {
       );
     }
 
-    let json: { success?: boolean; error?: string; message?: string } = {};
+    let json: { success?: boolean; error?: string; message?: string; data?: { vacantWarning?: string } } = {};
     try { json = await res.json(); } catch { /* non-JSON body — fall through to status check */ }
 
     if (!res.ok || json.success === false) {
@@ -393,7 +396,12 @@ export default function HierarchyPage() {
         json.error || json.message || `Save failed (HTTP ${res.status}). Please try again.`,
       );
     }
-  }, [employees]);
+    // Vacant logins (2026-12-22): the server's loud note about rows it saved as VACANT (no phone / named "Vacant").
+    // Re-read the list so those rows show as Vacant now (the server overlays the live vacancy), not as typed.
+    const warning = json.data?.vacantWarning ?? null;
+    setVacantWarning(warning);
+    if (warning) void loadEmployees();
+  }, [employees, loadEmployees]);
 
   // ── Stats ──────────────────────────────────────────────────────────────────
   const totalCount       = employees.length;
@@ -661,6 +669,22 @@ export default function HierarchyPage() {
         />
       )}
 
+      {/* Vacant logins (2026-12-22): positions the save treated as VACANT although the file named a person / gave a
+          phone — shown LOUDLY (amber, stays until dismissed), never folded into the green success line. */}
+      {vacantWarning && (
+        <div role="alert" data-testid="hierarchy-vacant-warning" className="flex items-start gap-2 bg-amber-50 border border-amber-300 rounded-xl px-4 py-3">
+          <AlertTriangle className="h-4 w-4 text-amber-600 flex-shrink-0 mt-0.5" />
+          <p className="text-sm text-amber-900 font-medium">{vacantWarning}</p>
+          <button
+            onClick={() => setVacantWarning(null)}
+            aria-label="Dismiss vacant positions notice"
+            className="ml-auto p-1 rounded hover:bg-amber-100 text-amber-700"
+          >
+            <XCircle className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Success banner */}
       {successMsg && (
         <div className="flex items-center gap-2 bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-3">
@@ -827,6 +851,27 @@ export default function HierarchyPage() {
                     </p>
                   )}
                 </div>
+
+                {/* Vacant logins (2026-12-22): rows the server will save as VACANT — said up front, with the codes. */}
+                {(() => {
+                  const vacantRows = validation.rows.filter((r) =>
+                    r.warnings.some((w) => w === VACANT_NO_PHONE_WARNING || w === VACANT_NAME_PHONE_WARNING),
+                  );
+                  if (vacantRows.length === 0) return null;
+                  return (
+                    <div role="status" data-testid="hierarchy-vacant-preview" className="flex items-start gap-2 bg-amber-50 border border-amber-300 rounded-xl px-3 py-2.5">
+                      <AlertTriangle className="h-4 w-4 text-amber-600 flex-shrink-0 mt-0.5" />
+                      <p className="text-xs text-amber-900">
+                        <span className="font-semibold">
+                          {vacantRows.length} position{vacantRows.length !== 1 ? 's' : ''} will be saved as VACANT
+                        </span>{' '}
+                        (no phone number, or named &ldquo;Vacant&rdquo;): {vacantRows.map((r) => r.employeeId).join(', ')}.
+                        Nobody can sign in to a vacant position, so KYC approvals for their team go to the next manager up.
+                        Open a row to see why.
+                      </p>
+                    </div>
+                  );
+                })()}
 
                 {/* Row results */}
                 <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">

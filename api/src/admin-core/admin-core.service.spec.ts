@@ -422,6 +422,18 @@ describe('AdminCoreService', () => {
       });
     });
 
+    it('vacant logins (2026-12-22): a still-ACTIVE login with the synthetic phone (pre-fix upload) shows a BLANK mobile — never "__vacant__:"', async () => {
+      mockPrisma.programSetting.findFirst.mockResolvedValue({
+        settingValue: [{ id: 'SO9', roleCode: 'SO', reportsToId: 'ASM1', name: 'Vacant', mobile: null, status: 'ACTIVE' }],
+      });
+      mockPrisma.salesUser.findMany.mockResolvedValue([
+        { employeeCode: 'SO9', user: { name: 'Vacant', phone: '__vacant__:SO9', status: 'ACTIVE' }, hierarchyLevel: { code: 'SO', name: 'SO' }, reportingTo: { employeeCode: 'ASM1' } },
+      ]);
+      const { employees } = await service.getHierarchyConfig(clientAdmin);
+      expect(employees[0]).toMatchObject({ id: 'SO9', name: 'Vacant', mobile: null, reportsToId: 'ASM1' });
+      expect(JSON.stringify(employees)).not.toContain('__vacant__');
+    });
+
     it('returns the empty snapshot without a relational read', async () => {
       mockPrisma.programSetting.findFirst.mockResolvedValue(null);
       mockPrisma.salesUser.findMany.mockClear();
@@ -1188,6 +1200,23 @@ describe('AdminCoreService', () => {
         message: 'Employee hierarchy saved',
         persisted: { levelsUpserted: 1, usersUpserted: 1, salesUsersUpserted: 1, reportingLinksSet: 0, placeholders: 1 },
       });
+    });
+
+    it('vacant logins (2026-12-22): rows saved as VACANT despite a name / phone are called out LOUDLY (message + vacantWarning + list)', async () => {
+      const treatedAsVacant = [
+        { employeeCode: 'SO9', roleCode: 'SO', name: 'Vacant', reason: 'NO_PHONE', phoneIgnored: false },
+        { employeeCode: 'ASM4', roleCode: 'ASM', name: 'VACANT_ASM', reason: 'VACANT_NAME', phoneIgnored: true },
+      ];
+      mockPrisma.$transaction.mockImplementationOnce(async () => ({
+        levelsUpserted: 6, usersUpserted: 2, salesUsersUpserted: 2, reportingLinksSet: 1, placeholders: 2,
+        treatedAsVacant, vacatedUserIds: [],
+      }));
+      const res = (await service.saveHierarchyConfig(clientAdmin, { employees: [] } as never)) as Record<string, any>;
+      expect(res.vacantWarning).toContain('2 positions treated as vacant');
+      expect(res.vacantWarning).toContain('SO9');
+      expect(res.vacantWarning).toContain('ASM4 (ASM) — phone not saved');
+      expect(res.message).toBe(`Employee hierarchy saved. ${res.vacantWarning}`);
+      expect(res.persisted.treatedAsVacant).toEqual(treatedAsVacant);
     });
 
     it('rejects an unknown action', async () => {

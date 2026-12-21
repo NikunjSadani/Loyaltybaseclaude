@@ -26,6 +26,13 @@ export interface SalesUserEdge {
   deletedAt?: Date | null;
   /** Optional active flag — only read by `effectiveDirectReportIds` / `firstActiveApproverId`. */
   isActive?: boolean;
+  /**
+   * Vacant logins (owner-approved PLATFORM-WIDE 2026-12-22): the node's login can never act — not ACTIVE, no real phone
+   * (blank / synthetic), or a vacant name (hierarchy-persistence `isVacantLogin`; set by `loadSalesHierarchy`). Read
+   * ONLY by the approver walks (isLiveActiveNode / firstActiveInChain / firstActiveApproverId), which skip it upward
+   * like an inactive level. Downline scoping / team lists ignore it (who sees what is unchanged).
+   */
+  vacantLogin?: boolean;
 }
 
 /**
@@ -172,9 +179,12 @@ export function isRemovedNode(e: SalesUserEdge): boolean {
   return e.deletedAt != null;
 }
 
-/** A node can be shown as a manager / approver: live AND active (routing's rule). */
+/**
+ * A node can be shown as a manager / approver: live AND active AND its login can act (routing's rule). A vacant login
+ * (`vacantLogin` — no real phone / not ACTIVE / named "Vacant") is a vacant level: skipped like an inactive one.
+ */
 export function isLiveActiveNode(e: SalesUserEdge): boolean {
-  return e.deletedAt == null && e.isActive !== false;
+  return e.deletedAt == null && e.isActive !== false && e.vacantLogin !== true;
 }
 
 /** Ids of the manager's ancestors (walking reportingToId up, cycle-safe). */
@@ -317,6 +327,8 @@ export interface SalesApproverNode {
   isActive: boolean;
   /** G3: a soft-deleted node is a vacant level — skipped exactly like an inactive one. */
   deletedAt?: Date | null;
+  /** Vacant logins (2026-12-22): a login that can never act is a vacant level — skipped like an inactive one. */
+  vacantLogin?: boolean;
 }
 
 /**
@@ -351,7 +363,7 @@ export function firstActiveApproverId(
     hops++;
     const node = byId.get(currentId);
     if (!node) break; // dangling reference
-    if (node.isActive && node.deletedAt == null) return node.id;
+    if (node.isActive && isLiveActiveNode(node)) return node.id;
     currentId = node.reportingToId;
   }
   return null;

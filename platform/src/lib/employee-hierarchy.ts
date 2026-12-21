@@ -284,10 +284,26 @@ export function validateHeaders(headers: string[]): string | null {
 // ─── Pass 2: row validation ───────────────────────────────────────────────────
 
 /**
+ * Vacant logins (owner-approved PLATFORM-WIDE 2026-12-22): does this name say the position is vacant? The SAME matcher
+ * as the server's `isVacantDisplayName` (api/src/admin-core/hierarchy-persistence.ts) — keep the two identical.
+ */
+export function isVacantDisplayName(name: string | null | undefined): boolean {
+  const n = (name ?? '').trim();
+  if (!n) return false;
+  return /^\(?\s*vacan(?:t|cy)(?![a-z])/i.test(n) || /^(?:position|post)[\s_-]+vacan(?:t|cy)(?![a-z])/i.test(n);
+}
+
+export const VACANT_NO_PHONE_WARNING =
+  'No phone number — this position will be saved as VACANT (nobody can sign in without a phone, so KYC approvals for this team go to the next manager up). Add a 10-digit phone to give it to a person.';
+export const VACANT_NAME_PHONE_WARNING =
+  'The name says "Vacant" — this position will be saved as VACANT and the phone in this row will NOT be saved. Enter the person\'s real name to give it to them.';
+
+/**
  * Validate all upload rows against the tenant hierarchy config and existing
  * employee data.  Pure — no side effects.
  *
  * Key rules enforced:
+ *  0. (warning) a row with a name but no phone, or a "Vacant…" name, is saved as a VACANT position (server rule)
  *  1. Employee ID required & unique within upload
  *  2. Employee ID format: alphanumeric + hyphens only
  *  3. Phone 10 digits or blank; unique system-wide
@@ -411,7 +427,8 @@ export function validateEmployeeUpload(
       errors.push(
         `Phone "${phone}" must be exactly 10 digits or left blank (no spaces, no +91).`,
       );
-    } else if (normPhone !== '') {
+    } else if (normPhone !== '' && !isVacantDisplayName(name)) {
+      // (A vacant-NAMED row's phone is never saved — the server makes it a vacant position — so it reserves nothing.)
       // Phone uniqueness vs the zonal admins (managed outside the chain)
       const zonalOwner = zonalPhones.get(normPhone);
       if (zonalOwner && zonalOwner !== employeeId) {
@@ -573,6 +590,15 @@ export function validateEmployeeUpload(
     // PLACEHOLDER warning
     if (action === 'CREATE' && !name && !phone) {
       warnings.push('No name or phone provided — this will create a PLACEHOLDER position.');
+    }
+    // Vacant logins (owner 2026-12-22): the server saves these rows as a VACANT position (the same rule as
+    // hierarchy-persistence vacantRowReason) — say so BEFORE the upload, never silently.
+    if (action !== 'SKIP') {
+      if (name && !phone) {
+        warnings.push(VACANT_NO_PHONE_WARNING);
+      } else if (isVacantDisplayName(name)) {
+        warnings.push(phone ? VACANT_NAME_PHONE_WARNING : VACANT_NO_PHONE_WARNING);
+      }
     }
 
     results.push({

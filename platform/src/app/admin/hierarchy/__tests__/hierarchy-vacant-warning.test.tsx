@@ -1,0 +1,118 @@
+/// <reference types="vitest/globals" />
+/**
+ * Vacant logins (owner-approved PLATFORM-WIDE 2026-12-22) — the hierarchy upload says LOUDLY which positions it saved as
+ * VACANT (no phone / named "Vacant"): a per-row WARNING before the upload, and the server's `vacantWarning` as an amber
+ * alert after it (never folded into the green success line, never silent).
+ *
+ * VW1: a "Vacant" SO row with no phone → the preview row carries the vacant warning
+ * VW2: after Confirm, the server's vacantWarning is shown in an amber alert and the list is re-read
+ * VW3: no vacantWarning in the response → no amber alert
+ */
+import React from 'react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { vi, describe, it, expect, beforeEach } from 'vitest';
+import { DEOLEO_HIERARCHY, getHierarchyChainHeaders, VACANT_NO_PHONE_WARNING } from '@/lib/employee-hierarchy';
+
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({ push: vi.fn(), replace: vi.fn(), prefetch: vi.fn() }),
+  usePathname: () => '/admin/hierarchy',
+}));
+vi.mock('next/link', () => ({
+  default: ({ href, children, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { href: string }) =>
+    <a href={href} {...props}>{children}</a>,
+}));
+
+// One chain row NSM → ZNM → RSM → ASM → SO ("Vacant", no phone) → XSR. xlsx is mocked: `read` + `sheet_to_json`
+// hand the page this row exactly as a parsed sheet.
+const HEADERS = getHierarchyChainHeaders(DEOLEO_HIERARCHY);
+const CELLS: Record<string, [string, string, string]> = {
+  XSR: ['X1', 'Ishaan', '9900000001'],
+  SO: ['S1', 'Vacant', ''],
+  ASM: ['A1', 'Anita', '9900000003'],
+  RSM: ['R1', 'Ravi', '9900000004'],
+  ZNM: ['Z1', 'Zubin', '9900000005'],
+  NSM: ['N1', 'Neha', '9900000006'],
+};
+const ROW: Record<string, string> = {};
+[...DEOLEO_HIERARCHY].sort((a, b) => a.level - b.level).forEach((l, i) => {
+  const [id, name, phone] = CELLS[l.roleCode];
+  ROW[HEADERS[i * 3]] = id;
+  ROW[HEADERS[i * 3 + 1]] = name;
+  ROW[HEADERS[i * 3 + 2]] = phone;
+});
+
+vi.mock('xlsx', () => ({
+  read: vi.fn(() => ({ SheetNames: ['Hierarchy Chain'], Sheets: { 'Hierarchy Chain': {} } })),
+  utils: {
+    sheet_to_json: vi.fn(() => [ROW]),
+    book_new: vi.fn(() => ({})),
+    aoa_to_sheet: vi.fn(() => ({})),
+    book_append_sheet: vi.fn(),
+  },
+  writeFile: vi.fn(),
+  write: vi.fn(() => new ArrayBuffer(8)),
+}));
+
+import HierarchyPage from '../page';
+
+const WARNING = '1 position treated as vacant — no phone: S1 (SO). Nobody can sign in to a vacant position, so KYC approvals for their team go to the next manager up.';
+
+function mockFetch(putData: Record<string, unknown>) {
+  const calls: Array<{ url: string; method: string }> = [];
+  global.fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    calls.push({ url, method: init?.method ?? 'GET' });
+    if (url === '/api/admin/hierarchy-config' && init?.method === 'PUT') {
+      return new Response(JSON.stringify({ success: true, data: putData }), { status: 200 });
+    }
+    if (url === '/api/admin/hierarchy-config') {
+      return new Response(JSON.stringify({ success: true, data: { employees: [] } }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ success: true, data: {} }), { status: 200 });
+  }) as unknown as typeof fetch;
+  return calls;
+}
+
+async function uploadFile() {
+  const input = screen.getByTestId('hierarchy-upload-input') as HTMLInputElement;
+  const file = new File([new Uint8Array([1, 2, 3])], 'h.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+  fireEvent.change(input, { target: { files: [file] } });
+  return screen.findByTestId('confirm-upload-btn', {}, { timeout: 4000 });
+}
+
+describe('hierarchy upload — vacant positions are called out loudly', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it('VW1: a "Vacant" SO row with no phone carries the vacant warning in the preview', async () => {
+    mockFetch({ message: 'Employee hierarchy saved', persisted: {} });
+    render(<HierarchyPage />);
+    await uploadFile();
+    // Up-front summary naming the position…
+    const preview = await screen.findByTestId('hierarchy-vacant-preview');
+    expect(preview).toHaveTextContent('1 position will be saved as VACANT');
+    expect(preview).toHaveTextContent('S1');
+    // …and the row's own reason when opened.
+    fireEvent.click(screen.getByText('S1').closest('button')!);
+    expect(await screen.findByText(VACANT_NO_PHONE_WARNING)).toBeInTheDocument();
+  });
+
+  it('VW2: after Confirm, the server vacantWarning shows in an amber alert and the list is re-read', async () => {
+    const calls = mockFetch({ message: `Employee hierarchy saved. ${WARNING}`, vacantWarning: WARNING, persisted: {} });
+    render(<HierarchyPage />);
+    fireEvent.click(await uploadFile());
+    const alert = await screen.findByTestId('hierarchy-vacant-warning', {}, { timeout: 4000 });
+    expect(alert).toHaveAttribute('role', 'alert');
+    expect(alert).toHaveTextContent('1 position treated as vacant');
+    expect(alert).toHaveTextContent('S1 (SO)');
+    await waitFor(() => expect(calls.filter((c) => c.url === '/api/admin/hierarchy-config' && c.method === 'GET').length).toBeGreaterThanOrEqual(2));
+    fireEvent.click(screen.getByRole('button', { name: /dismiss vacant positions notice/i }));
+    expect(screen.queryByTestId('hierarchy-vacant-warning')).not.toBeInTheDocument();
+  });
+
+  it('VW3: no vacantWarning in the response → no amber alert', async () => {
+    mockFetch({ message: 'Employee hierarchy saved', persisted: {} });
+    render(<HierarchyPage />);
+    fireEvent.click(await uploadFile());
+    await screen.findByText(/Upload confirmed/i, {}, { timeout: 4000 });
+    expect(screen.queryByTestId('hierarchy-vacant-warning')).not.toBeInTheDocument();
+  });
+});

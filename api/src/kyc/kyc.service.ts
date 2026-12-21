@@ -227,9 +227,11 @@ import {
   firstActiveApproverId,
   firstActiveInChain,
   HIERARCHY_MAX_HOPS,
+  isLiveActiveNode,
   managerChainOf,
   isSelfOrDescendant,
 } from '../sales/sales-hierarchy-access.helper';
+import { isVacantLogin } from '../admin-core/hierarchy-persistence';
 
 // ─── KycFieldKey → ReKYCFlags map (reconcile §6 SHOULD-FIX #3) ──────────────
 // Proposed map from the spec; drives which boolean flags are set on the
@@ -1342,12 +1344,16 @@ export class KycService {
           deletedAt: true,
           reportingToId: true,
           hierarchyLevel: { select: { code: true } },
+          user: { select: { name: true, phone: true, status: true } },
         },
       });
 
       if (!manager) break; // dangling reference — stop walking
 
-      const isInactive = !manager.isActive || manager.deletedAt != null;
+      // Vacant logins (owner-approved PLATFORM-WIDE 2026-12-22): a manager whose login can never act — no real phone
+      // (sign-in is by phone OTP), not ACTIVE, or named "Vacant" — is a vacant level too ("if the number is blank we
+      // skip to the senior manager"). Same rule as firstActiveApproverId (loadSalesHierarchy → vacantLogin).
+      const isInactive = !manager.isActive || manager.deletedAt != null || isVacantLogin(manager.user);
 
       if (isInactive) {
         // Record the first skipped level for the escalation note.
@@ -1646,10 +1652,12 @@ export class KycService {
           deletedAt: true,
           reportingToId: true,
           hierarchyLevel: { select: { code: true } },
+          user: { select: { name: true, phone: true, status: true } },
         },
       });
       if (!manager) break; // dangling reference
-      if (!manager.isActive || manager.deletedAt != null) {
+      // Vacant logins (2026-12-22): a login that can never act is a vacant level (same rule as routing).
+      if (!manager.isActive || manager.deletedAt != null || isVacantLogin(manager.user)) {
         currentId = manager.reportingToId; // skip vacant level
         continue;
       }
@@ -1828,7 +1836,7 @@ export class KycService {
     const chain = submitterManagerChain ?? [];
     if (submitter.deletedAt != null && chain.length > 0) {
       const callerNode = nodes.find((n) => n.id === caller.id);
-      const callerLive = callerNode?.isActive === true && callerNode.deletedAt == null;
+      const callerLive = callerNode?.isActive === true && isLiveActiveNode(callerNode);
       const allowed = (await this.isMultiLevelApproval(user.clientId))
         ? callerLive && chain.includes(caller.id)
         : firstActiveInChain(chain, nodes) === caller.id;
@@ -1845,7 +1853,7 @@ export class KycService {
     // first-approve climb, so the two can never disagree (even on a transient feature-resolve error).
     if (await this.isMultiLevelApproval(user.clientId)) {
       const callerNode = nodes.find((n) => n.id === caller.id);
-      const callerActive = callerNode?.isActive === true && callerNode.deletedAt == null;
+      const callerActive = callerNode?.isActive === true && isLiveActiveNode(callerNode);
       if (callerActive && caller.id !== submitter.id && isSelfOrDescendant(submitter.id, caller.id, nodes, { allowDeletedTarget: true })) {
         return;
       }

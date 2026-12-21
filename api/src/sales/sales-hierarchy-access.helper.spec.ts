@@ -6,7 +6,10 @@ import {
   effectiveDirectReportIds,
   promotedReportIds,
   promotedActiveReportIds,
+  firstActiveInChain,
+  isLiveActiveNode,
 } from './sales-hierarchy-access.helper';
+import { loadSalesHierarchy } from './sales-hierarchy.loader';
 
 /**
  * Tree used across these tests (reportingToId points UP at the parent):
@@ -348,5 +351,67 @@ describe('G3 — effectiveDirectReportIds / promotedReportIds (the team list rul
     // a and b are m's ANCESTORS as well as descendants (corrupt cycle) → F7 never walks into an ancestor,
     // so nothing hanging off the cycle is promoted; the walk terminates.
     expect(effectiveDirectReportIds('m', edges)).toEqual([]);
+  });
+});
+
+// ─── Vacant logins (owner-approved PLATFORM-WIDE 2026-12-22) ──────────────────────────────────────────────────────────
+
+describe('vacant logins — approver walks skip a login that can never act', () => {
+  // isr → so (vacant login: ACTIVE position, no real phone) → asm (real) → rsm
+  const NODES = [
+    { id: 'rsm', reportingToId: null, isActive: true },
+    { id: 'asm', reportingToId: 'rsm', isActive: true },
+    { id: 'so', reportingToId: 'asm', isActive: true, vacantLogin: true },
+    { id: 'isr', reportingToId: 'so', isActive: true },
+  ];
+
+  it('firstActiveApproverId skips the vacant SO login → the ASM', () => {
+    expect(firstActiveApproverId('isr', NODES)).toBe('asm');
+  });
+
+  it('firstActiveInChain (removed-submitter snapshot) skips it too', () => {
+    expect(firstActiveInChain(['so', 'asm', 'rsm'], NODES)).toBe('asm');
+  });
+
+  it('isLiveActiveNode: vacantLogin → false; a normal node → true', () => {
+    expect(isLiveActiveNode(NODES[2])).toBe(false);
+    expect(isLiveActiveNode(NODES[1])).toBe(true);
+  });
+
+  it('every manager vacant → null (nobody to approve)', () => {
+    const all = NODES.map((n) => (n.id === 'isr' ? n : { ...n, vacantLogin: true }));
+    expect(firstActiveApproverId('isr', all)).toBeNull();
+  });
+
+  it('downline scoping is unchanged: the vacant SO position still carries its team', () => {
+    expect([...descendantSalesUserIds('asm', NODES)].sort()).toEqual(['asm', 'isr', 'so']);
+    expect(effectiveDirectReportIds('asm', NODES)).toEqual(['so']);
+  });
+});
+
+describe('loadSalesHierarchy — vacantLogin flag', () => {
+  it('joins the login fields, flags vacant logins ONLY, and never leaks the user row', async () => {
+    const findMany = jest.fn().mockResolvedValue([
+      { id: 'a', reportingToId: null, userId: 'ua', isActive: true, deletedAt: null, user: { name: 'Real', phone: '9900000001', status: 'ACTIVE' } },
+      { id: 'b', reportingToId: 'a', userId: 'ub', isActive: true, deletedAt: null, user: { name: 'Vacant', phone: '__vacant__:B', status: 'ACTIVE' } },
+      { id: 'c', reportingToId: 'a', userId: 'uc', isActive: true, deletedAt: null, user: { name: 'Ramesh', phone: '', status: 'ACTIVE' } },
+      { id: 'd', reportingToId: 'a', userId: 'ud', isActive: true, deletedAt: null, user: { name: 'VACANT_SO', phone: '9811111111', status: 'ACTIVE' } },
+      { id: 'e', reportingToId: 'a', userId: 'ue', isActive: true, deletedAt: null }, // no user joined (old mock / unknown)
+    ]);
+    const nodes = await loadSalesHierarchy({ salesUser: { findMany } } as never, 'deoleo');
+    expect(findMany).toHaveBeenCalledWith({
+      where: { clientId: 'deoleo' },
+      select: {
+        id: true, reportingToId: true, userId: true, isActive: true, deletedAt: true,
+        user: { select: { name: true, phone: true, status: true } },
+      },
+    });
+    expect(nodes).toEqual([
+      { id: 'a', reportingToId: null, userId: 'ua', isActive: true, deletedAt: null },
+      { id: 'b', reportingToId: 'a', userId: 'ub', isActive: true, deletedAt: null, vacantLogin: true },
+      { id: 'c', reportingToId: 'a', userId: 'uc', isActive: true, deletedAt: null, vacantLogin: true },
+      { id: 'd', reportingToId: 'a', userId: 'ud', isActive: true, deletedAt: null, vacantLogin: true },
+      { id: 'e', reportingToId: 'a', userId: 'ue', isActive: true, deletedAt: null },
+    ]);
   });
 });
