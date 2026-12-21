@@ -402,6 +402,35 @@ export class CreditsController {
     return this.credits.payoutDownloadSummary(user, { id });
   }
 
+  // "Download again" (owner 2026-12-22): a copy of a past bank file — the same rows/amounts/format, NO state change
+  // (no claim, no status flip, no new download record). Preview first (counts of rows that have since changed).
+  @Get('payout-downloads/:id/copy-preview')
+  @Roles('GIFSY_ADMIN')
+  @RequirePermission('credits:download_bank_file')
+  payoutDownloadCopyPreview(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
+    return this.credits.payoutDownloadCopyPreview(user, id);
+  }
+
+  @Get('payout-downloads/:id/file')
+  @Roles('GIFSY_ADMIN')
+  @RequirePermission('credits:download_bank_file')
+  async payoutDownloadCopyFile(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    const { buffer, fileName, preview } = await this.credits.payoutDownloadCopyFile(user, id);
+    // Cloudflare edge-cached xlsx downloads once (2026-12-03) — a bank file is never cacheable.
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Download-Code', preview.downloadCode);
+    res.setHeader('X-Copy-Source', preview.source);
+    res.setHeader('X-Copy-Changed-Rows', String(preview.changed.total));
+    return new StreamableFile(buffer, {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      disposition: `attachment; filename="${fileName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+    });
+  }
+
   @Post('payout-downloads/:id/utr')
   @Roles('GIFSY_ADMIN')
   @RequirePermission('credits:mark_paid')
