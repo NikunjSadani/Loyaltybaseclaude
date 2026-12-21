@@ -339,6 +339,17 @@ describe('CreditsService', () => {
       expect(arg.take).toBe(50);
     });
 
+    it('listBatches selects sourceKind + discard fields (Payout Status: no Discard on engine batches; who/when/why discarded)', async () => {
+      mockPrisma.creditBatch.findMany.mockResolvedValue([]);
+      mockPrisma.creditBatch.count.mockResolvedValue(0);
+      await service.listBatches(admin, {});
+      // The exact shape platform/src/app/admin/credits-payouts/status/__tests__/status-discard-batch.test.tsx mirrors.
+      expect(Object.keys(mockPrisma.creditBatch.findMany.mock.calls[0][0].select).sort()).toEqual([
+        'batchCode', 'confirmedAt', 'confirmedBy', 'discardReason', 'discardedAt', 'discardedBy', 'id', 'period',
+        'sourceKind', 'status', 'totalOutlets', 'totalPayoutPaise', 'totalPoints', 'uploadedAt', 'uploadedBy',
+      ]);
+    });
+
     it('applies the period filter SERVER-SIDE in the where (still tenant-scoped)', async () => {
       mockPrisma.creditBatch.findMany.mockResolvedValue([]);
       mockPrisma.creditBatch.count.mockResolvedValue(0);
@@ -679,6 +690,29 @@ describe('CreditsService', () => {
       await expect(service.discardBatch(admin, 'b1', { reason: '  ' })).rejects.toBeInstanceOf(BadRequestException);
       mockTx.creditBatch.findFirst.mockResolvedValueOnce(null);
       await expect(service.discardBatch(admin, 'nope', { reason: 'wrong file' })).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('takes the batch row lock WITHOUT waiting; a running confirm (55P03) → clean 409, nothing written', async () => {
+      await service.discardBatch(admin, 'b1', { reason: 'wrong file' });
+      const lockSql = (mockTx.$queryRaw.mock.calls as unknown as [TemplateStringsArray, ...unknown[]][])
+        .map(([s, ...v]) => [Array.from(s).join('?'), v] as const)
+        .find(([t]) => /FOR UPDATE NOWAIT/.test(t));
+      expect(lockSql?.[0]).toMatch(/FROM "credit_batches" WHERE id = \? AND "clientId" = \? FOR UPDATE NOWAIT/);
+      expect(lockSql?.[1]).toEqual(['b1', 'deoleo']);
+      jest.clearAllMocks();
+      mockTx.$queryRaw.mockRejectedValueOnce(Object.assign(new Error('could not obtain lock on row in relation "credit_batches"'), { code: 'P2010', meta: { code: '55P03' } }));
+      const err = await service.discardBatch(admin, 'b1', { reason: 'wrong file' }).catch((e) => e);
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(err.message).toMatch(/^A confirm of this batch is in progress, or it was confirmed or discarded a moment ago/);
+      expect(mockTx.creditBatch.updateMany).not.toHaveBeenCalled();
+      expect(mockTx.auditLog.create).not.toHaveBeenCalled();
+    });
+
+    it('a confirm that LOSES the race to a discard says the batch was discarded (not "already confirmed")', async () => {
+      mockPrisma.creditBatch.findFirst.mockResolvedValue({ ...pending, rows: [], totalPayoutPaise: BigInt(0), uploadedBy: 'admin1', totalOutlets: 0, totalPoints: 0 });
+      mockTx.creditBatch.updateMany.mockResolvedValueOnce({ count: 0 }); // the claim found it no longer waiting
+      mockTx.creditBatch.findFirst.mockResolvedValueOnce({ status: 'DISCARDED' });
+      await expect(service.confirmBatch(admin, 'b1')).rejects.toThrow(/^Batch is already DISCARDED — this batch was discarded, so nothing was credited\.$/);
     });
 
     it('a DISCARDED batch can never be confirmed or reversed', async () => {

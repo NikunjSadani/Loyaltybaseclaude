@@ -389,3 +389,23 @@ row with no value shown (buried among the blank cells). Now (`platform/src/lib/c
   over-warning only, no money effect. Follow-up for the points-engine owner.
 - Toggle 409 wording: "Another change to this setting or a credits confirm is in progress — try again in a minute.
   Nothing was changed."
+
+### 15.3 Discard hardening (2026-12-21)
+
+- **Permission:** discarding needs `credits:confirm_payout` (the same as confirming), not `credits:upload`.
+- **No 500 during a long confirm:** the discard transaction takes the batch row with `SELECT … FOR UPDATE NOWAIT`; while a
+  confirm of that batch is running (its claim holds the row) the discard answers a clean 409 "A confirm of this batch is
+  in progress, or it was confirmed or discarded a moment ago — reload Payout Status and try again. Nothing was changed."
+  A confirm that loses the race to a discard answers "Batch is already DISCARDED — this batch was discarded, so nothing
+  was credited." (the upload page shows its discarded message).
+- **DISCARDED handled everywhere:** the batch list returns `sourceKind` + `discardedAt` / `discardedBy` / `discardReason`
+  (no Discard button on engine batches; the expanded batch says "Discarded by X on <date> — <reason>" and shows no "To
+  credit / To deduct" line); the per-batch payout status treats only CONFIRMED / PARTIALLY_REVERSED as confirmed (a
+  discarded batch: 0 credited points + "This upload was discarded …"); evidence on a discarded batch can't be removed
+  (own message); the points-engine "other batches this period" count / list exclude DISCARDED (one-line filters — the
+  points-engine branch `feat/engine-negative-rate-points` touches the same file, so merge with care).
+- **Rollback note:** once ANY batch has been discarded, rolling the API back to a build without `DISCARDED` is NOT safe
+  as is (the old build's Prisma client does not know the value — any query returning a DISCARDED row, e.g. the batch list /
+  Payout Status, would error). Roll back = fix
+  forward, or first reset the DISCARDED rows (shown SQL, backup, owner OK) before deploying the older build. The
+  migration itself is additive (enum value + nullable columns) and needs no down-migration.

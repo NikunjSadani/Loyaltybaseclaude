@@ -23,9 +23,15 @@ vi.mock('@/lib/admin-session', async (importOriginal) => {
 import { useAdminSession } from '@/lib/admin-session';
 import PayoutStatusPage from '../page';
 
+/**
+ * EXACTLY the fields GET /v1/admin/credits/batches selects (CreditsService.listBatches — pinned by the API spec
+ * "listBatches selects sourceKind + discard fields"), so this page test sees the real API shape.
+ */
 const batch = (id: string, over: Record<string, unknown> = {}) => ({
-  id, batchCode: `CB-${id}`, period: '2026-09', status: 'PENDING_CONFIRM', sourceKind: null,
-  uploadedBy: 'ops', uploadedAt: '2026-10-01T00:00:00.000Z', totalOutlets: 1, totalPoints: 0, totalPayoutPaise: 10000, ...over,
+  id, batchCode: `CB-${id}`, period: '2026-09', status: 'PENDING_CONFIRM',
+  uploadedBy: 'ops', uploadedAt: '2026-10-01T00:00:00.000Z', confirmedBy: null, confirmedAt: null,
+  totalOutlets: 1, totalPoints: 0, totalPayoutPaise: 10000,
+  sourceKind: null, discardedAt: null, discardedBy: null, discardReason: null, ...over,
 });
 const reply = (payload: unknown, status = 200) =>
   Promise.resolve({ ok: status < 300, status, statusText: '', json: async () => payload, text: async () => JSON.stringify(payload) });
@@ -55,13 +61,20 @@ beforeEach(() => {
         success: true,
         data: {
           batches: [
-            discarded ? batch('b1', { status: 'DISCARDED', discardReason: 'Wrong file' }) : batch('b1'),
+            discarded ? batch('b1', { status: 'DISCARDED', discardReason: 'Wrong file', discardedBy: 'u1', discardedAt: '2026-12-21T09:30:00.000Z' }) : batch('b1'),
             batch('b2', { sourceKind: 'POINTS_ENGINE_MONTH' }),
             batch('b3', { status: 'CONFIRMED' }),
           ],
           pagination: { page: 1, limit: 50, total: 3, pages: 1 },
         },
       });
+    }
+    if (/\/api\/admin\/credits\/batches\/b1$/.test(url)) {
+      // A batch with a credit AND a deduction row — a discarded one must NOT show the To credit / To deduct totals.
+      return reply({ success: true, data: { ...batch('b1', discarded ? { status: 'DISCARDED' } : {}), rows: [
+        { rowNum: 3, outletId: 'O1', outletName: 'A', fieldId: 'f1', fieldName: 'T', amount: 50, narration: '', awardType: 'POINTS', status: 'OK' },
+        { rowNum: 4, outletId: 'O1', outletName: 'A', fieldId: 'f2', fieldName: 'U', amount: -20, narration: '', awardType: 'POINTS', status: 'OK' },
+      ] } });
     }
     return reply({ success: true, data: null });
   }) as unknown as typeof fetch;
@@ -88,6 +101,10 @@ describe('Payout Status — Discard batch', () => {
     expect(await screen.findByTestId('discard-reason-b1')).toHaveTextContent('Discarded: Wrong file');
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Discard batch CB-b1' })).toBeNull());
     expect(screen.getByTestId('batch-header-b1').getAttribute('aria-expanded')).toBe('false');
+    // Expanded: who / when / why, and no "To credit / To deduct" line.
+    fireEvent.click(screen.getByTestId('batch-header-b1'));
+    expect(await screen.findByTestId('batch-discarded-b1')).toHaveTextContent(/^Discarded by u1 on .* — Wrong file\. Nothing in this batch was credited, deducted or paid\.$/);
+    expect(screen.queryByTestId('batch-credit-deduct-totals')).toBeNull();
   });
 
   it('SD-3: a refusal (4xx) shows the API message + "Nothing was changed"', async () => {

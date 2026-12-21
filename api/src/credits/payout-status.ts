@@ -142,7 +142,9 @@ export function buildPayoutStatus(input: {
   const deduct = okPoints.filter((r) => (r.amount as number) < 0);
   const notCredited = input.notApplied.filter((n) => n.kind !== 'DEDUCTION');
   const notCreditedPoints = notCredited.reduce((s, n) => s + Math.max(0, Number(n.points ?? 0)), 0);
-  const confirmed = input.batch.status !== 'PENDING_CONFIRM';
+  // Only a confirmed batch credited / created payouts — never a waiting or DISCARDED one (2026-12-21).
+  const confirmed = input.batch.status === 'CONFIRMED' || input.batch.status === 'PARTIALLY_REVERSED';
+  const discarded = input.batch.status === 'DISCARDED';
   const creditedPoints = confirmed ? credit.reduce((s, r) => s + (r.amount as number), 0) - notCreditedPoints : 0;
 
   const entriesTotalPaise = overall.total.paise;
@@ -150,7 +152,8 @@ export function buildPayoutStatus(input: {
   const notes: string[] = [];
   const sumBuckets = STATUS_BUCKETS.reduce((s, k) => s + overall.buckets[k].paise, 0) + overall.other.paise;
   if (overall.other.count > 0) notes.push(`${overall.other.count} payout row(s) have an unknown status — contact Gifsy tech.`);
-  if (!confirmed) notes.push('This upload is not confirmed yet — no payouts exist until it is confirmed.');
+  if (discarded) notes.push('This upload was discarded — it was never confirmed, so no points were credited and no payouts exist.');
+  else if (!confirmed) notes.push('This upload is not confirmed yet — no payouts exist until it is confirmed.');
   else if (entriesTotalPaise !== uploadTotalPaise) {
     notes.push(
       `The upload's own total (₹${(uploadTotalPaise / 100).toFixed(2)}) differs from the payout rows created (₹${(entriesTotalPaise / 100).toFixed(2)}) — rows that were not applied at confirm are not payouts.`,

@@ -174,11 +174,11 @@ export class CreditsController {
 
   /**
    * POST /v1/admin/credits/batches/:id/discard — discard a WAITING manual-upload batch (2026-12-21): terminal DISCARDED,
-   * never confirmed / credited afterwards; reason + actor + audit. Same permission as uploading a batch.
+   * never confirmed / credited afterwards; reason + actor + audit. Same permission as confirming a batch.
    */
   @Post('batches/:id/discard')
   @Roles('CLIENT_ADMIN', 'GIFSY_ADMIN')
-  @RequirePermission('credits:upload')
+  @RequirePermission('credits:confirm_payout') // same as confirm (audit 2026-12-21)
   discardBatch(@CurrentUser() user: JwtPayload, @Param('id') id: string, @Body() dto: DiscardBatchDto) {
     return this.credits.discardBatch(user, id, dto);
   }

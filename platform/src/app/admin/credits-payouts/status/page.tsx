@@ -61,6 +61,9 @@ interface BatchSummary {
   /** Set on programmatic (points-engine) batches — those can't be discarded here. */
   sourceKind?:      string | null;
   discardReason?:   string | null;
+  discardedAt?:     string | null;
+  /** The user id that discarded the batch (as stored; the list shows it as is, like uploadedBy). */
+  discardedBy?:     string | null;
   uploadedBy:       string;
   uploadedAt:       string;
   confirmedBy?:     string;
@@ -672,6 +675,7 @@ export default function PayoutStatusPage() {
             const style      = STATUS_STYLES[batch.status] ?? STATUS_STYLES['PENDING_CONFIRM'];
             const isOpen     = expanded === batch.id;
             const isConfirmed = batch.status === 'CONFIRMED' || batch.status === 'PARTIALLY_REVERSED';
+            const isDiscarded = batch.status === 'DISCARDED';
             const detail     = batchDetails[batch.id];
 
             return (
@@ -747,6 +751,14 @@ export default function PayoutStatusPage() {
                       )}
                     </div>
 
+                    {isDiscarded && (
+                      <p className="px-5 py-2 text-xs text-gray-700 bg-gray-100 border-b border-gray-200" data-testid={'batch-discarded-' + batch.id}>
+                        Discarded{batch.discardedBy ? ' by ' + batch.discardedBy : ''}
+                        {batch.discardedAt ? ' on ' + new Date(batch.discardedAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) : ''}
+                        {batch.discardReason ? ' — ' + batch.discardReason : ''}. Nothing in this batch was credited, deducted or paid.
+                      </p>
+                    )}
+
                     {/* Payout status breakdown, row drill-down, cancellations (confirmed uploads only — an
                         unconfirmed upload has no payout rows yet). */}
                     {isConfirmed && (
@@ -758,7 +770,7 @@ export default function PayoutStatusPage() {
                       />
                     )}
 
-                    {detail && detail.rows.some(isDeductionRow) && (() => {
+                    {!isDiscarded && detail && detail.rows.some(isDeductionRow) && (() => {
                       const ok = detail.rows.filter((r) => r.status === 'OK' && r.awardType === 'POINTS');
                       const credited = ok.filter((r) => r.amount > 0).reduce((s, r) => s + r.amount, 0);
                       // Confirmed: what was ACTUALLY deducted (wallet rows); unconfirmed: what the file plans to deduct.
@@ -912,7 +924,7 @@ export default function PayoutStatusPage() {
 
                     <BatchEvidencePanel
                       batchId={batch.id}
-                      canDelete={!isConfirmed}
+                      canDelete={!isConfirmed && !isDiscarded}
                       onUploadingChange={(u) => setBatchUploading(batch.id, u)}
                     />
                   </div>

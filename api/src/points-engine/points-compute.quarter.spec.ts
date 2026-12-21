@@ -238,7 +238,7 @@ describe('PointsComputeService — QUARTER runs', () => {
     expect(dto.rows[0]).toMatchObject({ outletId: 'W1', amount: 275, narration: 'Consistency bonus Oct–Dec 2026' });
     expect(source).toEqual(expect.objectContaining({ kind: 'POINTS_ENGINE_QUARTER:2026-Q3', key: first.sourceKey }));
     expect(first.idempotentHit).toBe(false);
-    expect(mockPrisma.creditBatch.count).toHaveBeenCalledWith({ where: { clientId: 'bajaj', period: '2026-12', id: { not: 'b1' } } });
+    expect(mockPrisma.creditBatch.count).toHaveBeenCalledWith({ where: { clientId: 'bajaj', period: '2026-12', id: { not: 'b1' }, status: { not: 'DISCARDED' } } });
 
     mockPrisma.creditBatch.findFirst.mockResolvedValue({ id: 'b1' });
     const again = await service.commitCompute(admin, { period: '2026-Q3', expectedKey: first.sourceKey });

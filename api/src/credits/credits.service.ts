@@ -407,6 +407,18 @@ export const MAX_UPLOAD_MONTHS_BACK = 3;
  *  page tells the admin to reload and upload again). */
 export const UPLOAD_ROWS_STALE_CODE = 'UPLOAD_ROWS_STALE';
 
+/** 409 when a discard meets a confirm of the same batch that is still running (row locked). */
+export const BATCH_BUSY_MESSAGE =
+  'A confirm of this batch is in progress, or it was confirmed or discarded a moment ago — reload Payout Status and try again. Nothing was changed.';
+
+/** Postgres 55P03 lock_not_available (FOR UPDATE NOWAIT), as surfaced through Prisma's raw-query error. */
+export function isLockNotAvailable(e: unknown): boolean {
+  const err = e as { code?: unknown; meta?: { code?: unknown }; message?: unknown } | null;
+  if (!err) return false;
+  if (err.code === '55P03' || err.meta?.code === '55P03') return true;
+  return typeof err.message === 'string' && /could not obtain lock|lock_not_available|55P03/i.test(err.message);
+}
+
 /**
  * A field's per-outlet-type award map: every key a non-blank outlet-type code, every value POINTS / PAYOUT / NA. Used by
  * createField AND patchField — the map decides whether an uploaded row becomes wallet POINTS or a bank PAYOUT, so a
@@ -2537,6 +2549,11 @@ export class CreditsService {
           totalOutlets: true,
           totalPoints: true,
           totalPayoutPaise: true,
+          // Payout Status: hide "Discard batch" on points-engine batches; show who discarded a batch, when and why.
+          sourceKind: true,
+          discardedAt: true,
+          discardedBy: true,
+          discardReason: true,
         },
       }),
       this.prisma.creditBatch.count({ where }),
@@ -2685,6 +2702,14 @@ export class CreditsService {
     const reason = String(dto?.reason ?? '').trim();
     if (reason.length < 3) throw new BadRequestException('Say briefly why this batch is being discarded (at least 3 characters).');
     return this.prisma.$transaction(async (tx) => {
+      // Row lock WITHOUT waiting: a confirm of this batch holds the row (its guarded claim) for the whole — possibly long —
+      // confirm transaction. Waiting would run this transaction past Prisma's timeout into a 500; instead a clean 409.
+      try {
+        await tx.$queryRaw`SELECT id FROM "credit_batches" WHERE id = ${id} AND "clientId" = ${user.clientId} FOR UPDATE NOWAIT`;
+      } catch (e) {
+        if (isLockNotAvailable(e)) throw new ConflictException(BATCH_BUSY_MESSAGE);
+        throw e;
+      }
       const batch = await tx.creditBatch.findFirst({
         where: { id, clientId: user.clientId },
         select: { id: true, batchCode: true, status: true, sourceKind: true, period: true },
@@ -2706,7 +2731,7 @@ export class CreditsService {
         data: { status: 'DISCARDED', discardedAt: now, discardedBy: user.sub, discardReason: reason },
       });
       if (flipped.count === 0) {
-        throw new BadRequestException(`Batch ${batch.batchCode} was confirmed or discarded a moment ago — reload Payout Status.`);
+        throw new ConflictException(`Batch ${batch.batchCode} was confirmed or discarded a moment ago — reload Payout Status. Nothing was changed.`);
       }
       await tx.auditLog.create({
         data: {
@@ -2928,6 +2953,11 @@ export class CreditsService {
         },
       });
       if (claimed.count === 0) {
+        // Lost the race: a concurrent confirm OR a discard (2026-12-21) flipped it first — say which.
+        const now = await tx.creditBatch.findFirst({ where: { id }, select: { status: true } });
+        if (now?.status === 'DISCARDED') {
+          throw new BadRequestException('Batch is already DISCARDED — this batch was discarded, so nothing was credited.');
+        }
         throw new BadRequestException('Batch already confirmed');
       }
 
