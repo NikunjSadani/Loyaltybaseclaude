@@ -188,7 +188,10 @@ export function isVacantPlaceholderUser(
 export function isVacantDisplayName(name: string | null | undefined): boolean {
   const n = (name ?? '').trim();
   if (!n) return false;
-  return /^\(?\s*vacant\s*\)?(?:$|[\s\-–—:(/,.])/i.test(n);
+  // "vacant" / "vacancy" as the leading WORD — followed by end, punctuation, "_", or a digit ("VACANT_ASM",
+  // "Vacant1", "Vacant - North", "(vacant) SO002"), never by another letter ("Vacanti Rao" is a real name) —
+  // or a "Position/Post Vacant" phrase.
+  return /^\(?\s*vacan(?:t|cy)(?![a-z])/i.test(n) || /^(?:position|post)[\s_-]+vacan(?:t|cy)(?![a-z])/i.test(n);
 }
 
 /** True for the synthetic '__vacant__:<code>' login phone (never a real, dialable number). */

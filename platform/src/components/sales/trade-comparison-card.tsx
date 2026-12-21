@@ -278,10 +278,15 @@ export function TradeComparisonCard({ outletType }: { outletType: string }) {
 
             {/* Row: "Width of achievement" — outlets meeting target ÷ outlets with a target (the old "Target met").
                 Labelled by WHAT the number is ("% of outlets achieving", staging 2026-12-21) so it can't be read as the
-                "% achievement" (achieved ÷ target) row on the outlet page; the trade term stays in the tooltip. */}
+                "% achievement" (achieved ÷ target) row on the outlet page. The meaning is a VISIBLE helper line (not a
+                hover-only tooltip) so phones and screen readers get it too (audit 2026-12-21). */}
             <div className="grid grid-cols-4 gap-1 items-center py-1.5 border-t border-gray-50">
-              <div className="text-[11px] font-medium text-gray-600" data-testid="trade-width-label"
-                title="Width of achievement: outlets that met their target ÷ outlets with a target">% of outlets achieving</div>
+              <div className="text-[11px] font-medium text-gray-600" data-testid="trade-width-label">
+                % of outlets achieving
+                <span className="block text-[10px] font-normal text-gray-400 leading-tight" data-testid="trade-width-help">
+                  share of outlets that met their target
+                </span>
+              </div>
               {columns.map((c) => (
                 <div key={c.key} className="text-center">
                   <TargetMetCell bucket={data.buckets[c.key]} pctOnly={c.pctOnly}

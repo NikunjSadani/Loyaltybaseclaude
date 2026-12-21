@@ -76,8 +76,22 @@ export function pendingKycSentence(p: PendingKyc): string {
   const via = p.filedViaOutlet ? [p.filedViaOutlet.name, p.filedViaOutlet.code].filter(Boolean).join(' · ') : '';
   const subject = p.filedViaOutlet ? `This owner's KYC${via ? ` (filed via ${via})` : ''}` : "This outlet's KYC";
   // 2026-12-21: never "waiting for approval by <your own name>" — the viewer IS the approver.
-  if (p.awaitingYou) return `${subject} is waiting for YOUR approval${submitted}.`;
+  if (p.awaitingYou) return `${subject} is waiting for your approval${submitted}.`;
   return `${subject} is already submitted and waiting for approval by ${awaitingLabel(p)}${submitted}.`;
+}
+
+/**
+ * The line under the "Waiting for your approval" heading — the heading already says what; this says only WHEN/WHO
+ * (+ the owner-level "filed via" note), so the panel never repeats the heading. "Submitted 10 Dec 2026 by Ishaan."
+ */
+export function awaitingYouDetail(p: PendingKyc): string {
+  const date = formatDate(p.submittedAt);
+  const via = p.filedViaOutlet ? [p.filedViaOutlet.name, p.filedViaOutlet.code].filter(Boolean).join(' · ') : '';
+  const viaText = p.filedViaOutlet ? `This owner's KYC${via ? ` (filed via ${via})` : ''}. ` : '';
+  const when = date || p.submittedByName
+    ? `Submitted${date ? ` ${date}` : ''}${p.submittedByName ? ` by ${p.submittedByName}` : ''}.`
+    : 'Open it to review and approve.';
+  return `${viaText}${when}`;
 }
 
 /** Full-page panel used by /sales/kyc/new in place of the wizard. */
@@ -96,7 +110,7 @@ export function PendingKycPanel({ outletName, outletCode, pending }: { outletNam
             </div>
           </div>
           <p className="text-sm text-gray-700" data-testid="kyc-pending-sentence">
-            {pendingKycSentence(pending)}
+            {awaitingYouDetail(pending)}
           </p>
           <div className="flex flex-col gap-2">
             <Link href={`/sales/kyc/${pending.kycId}`} className="block" data-testid="kyc-pending-review">

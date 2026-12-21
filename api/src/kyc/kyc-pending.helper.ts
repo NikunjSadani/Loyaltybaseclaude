@@ -66,11 +66,12 @@ export interface PendingKycRecord {
   outletName: string | null;
   outletCode: string | null;
   /**
-   * Every SalesUser id the approve guard would accept right now (routed candidates ∩ canFirstApprove(role, status)):
-   * single-stage → at most the first active manager; multi-level → each eligible live manager up the chain.
-   * Empty for Gifsy-team statuses. Internal — never sent to the client (presentPendingKyc reduces it to awaitingYou).
+   * The ROUTED candidates (SalesUser ids) of KycService.assertRoutedApprover's walk — single-stage → at most the
+   * first active manager; multi-level → each live+active manager up the chain. NOT role-filtered here: the approve
+   * guard checks the CALLER's token role (canFirstApprove(user.role, status)), so presentPendingKyc applies that with
+   * the viewer's token role. Empty for Gifsy-team statuses. Internal — never sent to the client.
    */
-  approverSalesUserIds: string[];
+  routedApproverIds: string[];
 }
 
 const GIFSY_TEAM = 'Gifsy KYC team';
@@ -89,11 +90,20 @@ const LEVEL_LABEL: Record<string, string> = {
  */
 export function presentPendingKyc(
   r: PendingKycRecord,
-  opts: { forOutletId: string | null; canOpen: boolean; canSeeNames: boolean; viewerSalesUserId?: string | null },
+  opts: {
+    forOutletId: string | null;
+    canOpen: boolean;
+    canSeeNames: boolean;
+    /** The viewer: SalesUser id + the role FROM THE REQUEST TOKEN (what the approve guard checks), not the DB role. */
+    viewer?: { salesUserId: string | null; tokenRole: string } | null;
+  },
 ): PendingKycInfo {
   const full = opts.canOpen && opts.canSeeNames;
   const elsewhere = !!r.outletId && !!opts.forOutletId && r.outletId !== opts.forOutletId;
-  const awaitingYou = full && !!opts.viewerSalesUserId && (r.approverSalesUserIds ?? []).includes(opts.viewerSalesUserId);
+  // The SAME two checks firstApprove makes: canFirstApprove(token role, status) + the routed-approver walk.
+  const v = opts.viewer;
+  const awaitingYou = full && !!v?.salesUserId && canFirstApprove(v.tokenRole, r.status)
+    && (r.routedApproverIds ?? []).includes(v.salesUserId);
   return {
     awaitingYou,
     kycId: opts.canOpen ? r.kycId : '',
@@ -224,18 +234,15 @@ export async function loadPendingKycs(
     let awaitingName: string | null = null;
     const genericRole = r.status in LEVEL_LABEL ? LEVEL_LABEL[r.status] : GIFSY_TEAM;
     let awaitingRole = genericRole;
-    const approverSalesUserIds: string[] = [];
+    const routedApproverIds = r.status in LEVEL_LABEL ? [...(candidatesBySubmission.get(r.id) ?? [])] : [];
     if (r.status in LEVEL_LABEL) {
-      // Every candidate the approve guard would accept (role ↔ status, like firstApprove's canFirstApprove); the
-      // FIRST one is the person named as "waiting on".
-      for (const id of candidatesBySubmission.get(r.id) ?? []) {
+      // The FIRST candidate the approve guard would accept (role ↔ status, like firstApprove's canFirstApprove).
+      for (const id of routedApproverIds) {
         const p = people.get(id);
         if (p?.role && canFirstApprove(p.role, r.status)) {
-          if (approverSalesUserIds.length === 0) {
-            awaitingName = p.name;
-            awaitingRole = p.level ?? awaitingRole;
-          }
-          approverSalesUserIds.push(id);
+          awaitingName = p.name;
+          awaitingRole = p.level ?? awaitingRole;
+          break;
         }
       }
     }
@@ -250,7 +257,7 @@ export async function loadPendingKycs(
       outletId: r.outletId ?? null,
       outletName: r.outlet?.name ?? null,
       outletCode: r.outlet?.outletCode ?? null,
-      approverSalesUserIds,
+      routedApproverIds,
     });
   }
   return out;

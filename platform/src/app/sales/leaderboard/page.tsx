@@ -67,11 +67,14 @@ function pctText(e: { achievementPct: number | null; status?: string }): string 
   return e.status === 'NO_DATA' ? 'No sales yet' : '—';
 }
 
-/** "Reports to: <direct manager>" — null when there is no manager or the position is vacant (never a placeholder). */
+/**
+ * "Reports to: <direct manager>" — null when the API sends none. The API is the ONE place that decides vacancy
+ * (no manager / inactive / placeholder / a manager named "Vacant…" → '' — isVacantDisplayName); the page only hides
+ * an empty value, never re-implements the rule.
+ */
 function reportsToText(e: { reportsTo?: string }): string | null {
   const n = e.reportsTo?.trim();
-  // Mirrors the API's isVacantDisplayName (belt-and-braces): "(vacant) CODE", "Vacant", "VACANT - North" → hidden.
-  if (!n || /^\(?\s*vacant\s*\)?(?:$|[\s\-–—:(/,.])/i.test(n)) return null;
+  if (!n) return null;
   return `Reports to: ${n}`;
 }
 

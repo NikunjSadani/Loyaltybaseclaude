@@ -1783,7 +1783,7 @@ export class SalesService {
     const outlets = await this.buildOutlets(
       memberId,
       user.clientId,
-      viewerNode ? { salesUserId: viewerNode.id, edges } : undefined,
+      viewerNode ? { salesUserId: viewerNode.id, edges, tokenRole: user.role } : undefined,
     );
     return { outlets };
   }
@@ -1869,7 +1869,7 @@ export class SalesService {
     }
 
     return {
-      outlets: await this.buildOutlets(subtreeIds, user.clientId, { salesUserId: salesUser.id, edges }),
+      outlets: await this.buildOutlets(subtreeIds, user.clientId, { salesUserId: salesUser.id, edges, tokenRole: user.role }),
       members,
       phoneUniqueness,
     };
@@ -3122,7 +3122,8 @@ export class SalesService {
     clientId: string,
     // K2: the VIEWER (the caller) + the request's hierarchy — decides whether the owner's latest KYC can be
     // OPENED by this caller (R5). Absent → every row links as before.
-    viewer?: { salesUserId: string; edges: SalesHierarchyNode[] },
+    // tokenRole: the caller's role FROM THE REQUEST TOKEN — what the approve guard checks (pendingKyc.awaitingYou).
+    viewer?: { salesUserId: string; edges: SalesHierarchyNode[]; tokenRole?: string },
   ) {
     const ids = Array.isArray(salesUserId) ? salesUserId : [salesUserId];
     const assignments = await this.prisma.salesUserAssignment.findMany({
@@ -3671,7 +3672,8 @@ export class SalesService {
               const p = partner ? pendingByPartner.get(partner.id) : undefined;
               if (!p) return null;
               const canOpen = !!latestKyc && latestKyc.id === p.kycId && !blockedVia.has(p.kycId);
-              return presentPendingKyc(p, { forOutletId: outlet.id, canOpen, canSeeNames: true, viewerSalesUserId: viewer?.salesUserId ?? null });
+              return presentPendingKyc(p, { forOutletId: outlet.id, canOpen, canSeeNames: true,
+                viewer: viewer?.tokenRole ? { salesUserId: viewer.salesUserId, tokenRole: viewer.tokenRole } : null });
             })(),
             ...(pendingKycUnavailable && partner ? { pendingKycUnavailable: true as const } : {}),
             // Owner-group pre-fill (approved parent only) — undefined when ungrouped/unapproved.

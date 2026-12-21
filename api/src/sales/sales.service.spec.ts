@@ -737,8 +737,12 @@ describe('SalesService', () => {
         { id: 'k-pending', partnerId: 'cp-pending', status: 'PENDING_SO_APPROVAL', submittedAt: new Date('2026-12-10T05:00:00Z'),
           createdAt: new Date('2026-12-10T05:00:00Z'), userId: 'u-isr', submitterManagerChain: [], user: { name: 'Ishaan ISR' } },
       ]);
-      const res = await service.getMyOutlets(caller);
+      // The approve guard checks the TOKEN role: SALES_SO → true; any other token role (e.g. a stale DB role of
+      // SALES_SO but a SALES_ASM token) → false (the guard would 403, so no button).
+      const res = await service.getMyOutlets({ ...caller, role: 'SALES_SO' });
       expect(res.outlets[0].pendingKyc).toMatchObject({ kycId: 'k-pending', awaitingName: 'Me SO', awaitingYou: true });
+      const asAsm = await service.getMyOutlets({ ...caller, role: 'SALES_ASM' });
+      expect(asAsm.outlets[0].pendingKyc).toMatchObject({ kycId: 'k-pending', awaitingYou: false });
     });
 
     it('pendingKyc read failure never fails the list — enrolled rows are marked pendingKycUnavailable (loud)', async () => {
