@@ -93,7 +93,7 @@ describe('CreditDeductionsService', () => {
     const { svc, tx, audits, tenantSettings } = make({}, { lockFree: false });
     const err = await svc.set(owner, 'bajaj', { enabled: true }).catch((e) => e);
     expect(err).toBeInstanceOf(ConflictException);
-    expect(err.message).toBe('A credits confirm is in progress for this client — try again in a minute. Nothing was changed.');
+    expect(err.message).toBe('Another change to this setting or a credits confirm is in progress — try again in a minute. Nothing was changed.');
     expect(tx.programSetting.upsert).not.toHaveBeenCalled();
     expect(audits).toHaveLength(0);
     expect(tenantSettings.invalidate).not.toHaveBeenCalled();

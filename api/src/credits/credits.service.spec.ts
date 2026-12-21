@@ -496,13 +496,13 @@ describe('CreditsService', () => {
       expect(mockTx.creditBatch.create).toHaveBeenCalledTimes(1);
       expect(mockPrisma.creditField.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { clientId: 'deoleo', id: { in: ['f1'] } } }));
       expect(mockPrisma.outlet.findMany).toHaveBeenCalledWith(expect.objectContaining({
-        where: { clientId: 'deoleo', outletCode: { in: ['WS1', 'RT1'] }, deletedAt: null },
+        where: { clientId: 'deoleo', outletCode: { in: ['WS1', 'RT1'] } },
       }));
     });
 
     it('hand-made API rows: POINTS sent for a PAYOUT outlet type → 400 naming outlet + field; nothing saved', async () => {
       await expect(service.createBatch(admin, dto([row({ outletId: 'RT1', outletName: 'Sharma' })]))).rejects.toThrow(
-        '1 row(s) can\'t be applied with the current field settings / outlet master — Sharma (RT1) / field "Target": sent as POINTS, but Field Configuration now says PAYOUT for outlet type "RETAIL". Nothing was saved. Field settings or outlets changed — reload the upload page, download a fresh template and upload again.',
+        'Field settings changed — reload this page and upload again. 1 row(s): Sharma (RT1) / field "Target": sent as POINTS, but Field Configuration now says PAYOUT for outlet type "RETAIL". Nothing was saved.',
       );
       expect(mockTx.creditBatch.create).not.toHaveBeenCalled();
     });
@@ -521,9 +521,11 @@ describe('CreditsService', () => {
     it('every mismatch is listed (first 10 + "…and N more") with details for the screen', async () => {
       const rows = Array.from({ length: 12 }, (_, i) => row({ outletId: 'RT1', outletName: `R${i}`, fieldId: 'f1', rowNum: i + 3 }));
       const err = await service.createBatch(admin, dto(rows)).catch((e) => e);
-      expect(err.message).toMatch(/^12 row\(s\) can't be applied .*; …and 2 more\. Nothing was saved\./);
+      expect(err.message).toMatch(/^Field settings changed — reload this page and upload again\. 12 row\(s\): .*; …and 2 more\. Nothing was saved\.$/);
       expect(err.getResponse().details).toMatchObject({ code: 'UPLOAD_ROWS_STALE' });
       expect(err.getResponse().details.rowProblems).toHaveLength(12);
+      expect(err.getResponse().details.fieldProblems).toHaveLength(12);
+      expect(err.getResponse().details.outletProblems).toEqual([]);
     });
 
     it('re-audit: an OK row with an empty / missing fieldId is REFUSED (never skipped by the check)', async () => {
@@ -541,14 +543,45 @@ describe('CreditsService', () => {
       expect((await validate(plainToInstance(UploadRowDto, { ...base, fieldId: 'f1' }))).map((e) => e.property)).not.toContain('fieldId');
     });
 
-    it('re-audit: a PAYOUT row for an unknown / deleted outlet, or one with no partner, is REFUSED (no orphan payout entry)', async () => {
-      await expect(service.createBatch(admin, dto([row({ outletId: 'NOPE', outletName: 'Ghost', awardType: 'PAYOUT', amount: 10000 })]))).rejects.toThrow(
-        'Ghost (NOPE) / field "Target": outlet not found in this program (or deleted) — a payout can\'t be created for it',
+    it('PAYOUT row for an outlet code unknown to this program → refused at CREATE with the outlet-master copy (no "fresh template")', async () => {
+      const err = await service.createBatch(admin, dto([row({ outletId: 'NOPE', outletName: 'Ghost', awardType: 'PAYOUT', amount: 10000 })])).catch((e) => e);
+      expect(err.message).toBe(
+        'These outlets aren\'t in the outlet master — remove the rows or add the outlets first. 1 row(s): Ghost (NOPE) / field "Target": outlet NOPE is not in this program\'s outlet master — a payout can\'t be created for it. Nothing was saved.',
       );
-      await expect(service.createBatch(admin, dto([row({ outletId: 'RT2', outletName: 'Unlinked', awardType: 'PAYOUT', amount: 10000 })]))).rejects.toThrow(
-        'Unlinked (RT2) / field "Target": the outlet is not linked to a partner (onboard / KYC it first) — a payout can\'t be created for it',
-      );
+      expect(err.message).not.toMatch(/template|Field settings changed/);
+      expect(err.getResponse().details).toMatchObject({ code: 'UPLOAD_ROWS_STALE', fieldProblems: [], outletProblems: [expect.stringMatching(/^Ghost \(NOPE\)/)] });
       expect(mockTx.creditBatch.create).not.toHaveBeenCalled();
+    });
+
+    it('a field problem AND an outlet problem → both sentences, each with its own rows', async () => {
+      const err = await service.createBatch(admin, dto([
+        row({ outletId: 'RT1', outletName: 'Sharma' }),
+        row({ outletId: 'NOPE', outletName: 'Ghost', awardType: 'PAYOUT', amount: 10000 }),
+      ])).catch((e) => e);
+      expect(err.message).toMatch(/^Field settings changed — reload this page and upload again\. 1 row\(s\): Sharma .* These outlets aren't in the outlet master — remove the rows or add the outlets first\. 1 row\(s\): Ghost .* Nothing was saved\.$/);
+    });
+
+    it('CRITICAL fix: a PAYOUT row for a PARTNER-LESS (pre-KYC) outlet is ACCEPTED and its entry is created at confirm (held at download, as before)', async () => {
+      await service.createBatch(admin, dto([row({ outletId: 'RT2', outletName: 'Unlinked', awardType: 'PAYOUT', amount: 10000 })]));
+      expect(mockTx.creditBatch.create).toHaveBeenCalledTimes(1);
+      mockPrisma.creditBatch.findFirst.mockResolvedValue({
+        id: 'b1', status: 'PENDING_CONFIRM', period: '2026-05', uploadedBy: 'admin1', totalOutlets: 1, totalPoints: 0,
+        totalPayoutPaise: BigInt(10000), sourceKind: null,
+        rows: [{ outletId: 'RT2', outletName: 'Unlinked', fieldId: 'f1', fieldName: 'Target', amount: 10000, narration: '', awardType: 'PAYOUT', status: 'OK' }],
+      });
+      await expect(service.confirmBatch(admin, 'b1')).resolves.toMatchObject({ payoutEntriesCreated: 1 });
+      expect(mockTx.creditPayoutEntry.createMany).toHaveBeenCalledWith(expect.objectContaining({
+        data: [expect.objectContaining({ outletId: 'RT2', amountPaise: BigInt(10000) })],
+      }));
+    });
+
+    it('at CONFIRM an outlet gone since the save (soft-deleted / unknown) is NOT refused — the payout entry is created as before', async () => {
+      mockPrisma.creditBatch.findFirst.mockResolvedValue({
+        id: 'b1', status: 'PENDING_CONFIRM', period: '2026-05', uploadedBy: 'admin1', totalOutlets: 1, totalPoints: 0,
+        totalPayoutPaise: BigInt(10000), sourceKind: null,
+        rows: [{ outletId: 'NOPE', outletName: 'Gone', fieldId: 'f1', fieldName: 'Target', amount: 10000, narration: '', awardType: 'PAYOUT', status: 'OK' }],
+      });
+      await expect(service.confirmBatch(admin, 'b1')).resolves.toMatchObject({ payoutEntriesCreated: 1 });
     });
 
     it('re-audit: the createField award map is validated like patchField (bad value / blank key / non-object → 400)', async () => {
@@ -581,7 +614,7 @@ describe('CreditsService', () => {
         rows: [{ outletId: 'WS1', outletName: 'Anand', fieldId: 'f2', fieldName: 'Adhoc', amount: 50, narration: '', awardType: 'POINTS', status: 'OK' }],
       });
       await expect(service.confirmBatch(admin, 'b1')).rejects.toThrow(
-        /Anand \(WS1\) \/ field "Adhoc": the field is Not Applicable for outlet type "WHOLESALER".*Nothing was credited and this batch is still waiting.*Leave this old batch unconfirmed/,
+        /Anand \(WS1\) \/ field "Adhoc": the field is Not Applicable for outlet type "WHOLESALER".*Nothing was credited and this batch is still waiting — discard this old batch/,
       );
       expect(mockTx.creditBatch.updateMany).toHaveBeenCalled(); // claimed inside the tx → the throw rolls it back
       expect(mockTx.creditField.findMany).toHaveBeenCalledWith(expect.objectContaining({ select: expect.objectContaining({ outletTypeAwards: true }) }));
@@ -602,6 +635,66 @@ describe('CreditsService', () => {
       mockTx.creditField.findMany.mockClear();
       await service.confirmBatch(admin, 'b1');
       expect(mockTx.creditField.findMany).not.toHaveBeenCalledWith(expect.objectContaining({ select: expect.objectContaining({ outletTypeAwards: true }) }));
+    });
+  });
+
+  // "Discard batch" (dual audit 2026-12-21): a WAITING manual-upload batch → DISCARDED, terminal, audited.
+  describe('discardBatch', () => {
+    const pending = { id: 'b1', batchCode: 'CB-2026-05-001', status: 'PENDING_CONFIRM', sourceKind: null, period: '2026-05' };
+    beforeEach(() => {
+      mockTx.creditBatch.findFirst.mockResolvedValue(pending);
+      mockTx.creditBatch.updateMany.mockResolvedValue({ count: 1 });
+    });
+
+    it('flips a waiting manual batch to DISCARDED with reason + actor (guarded on PENDING_CONFIRM, tenant-scoped) + an audit row', async () => {
+      const res = await service.discardBatch(admin, 'b1', { reason: '  Field settings changed  ' });
+      expect(mockTx.creditBatch.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'b1', clientId: 'deoleo' } }));
+      expect(mockTx.creditBatch.updateMany).toHaveBeenCalledWith({
+        where: { id: 'b1', clientId: 'deoleo', status: 'PENDING_CONFIRM', sourceKind: null },
+        data: { status: 'DISCARDED', discardedAt: expect.any(Date), discardedBy: 'admin1', discardReason: 'Field settings changed' },
+      });
+      expect(mockTx.auditLog.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+        entityType: 'CREDIT_BATCH', entityId: 'b1', actorId: 'admin1',
+        oldValues: { status: 'PENDING_CONFIRM' }, newValues: { status: 'DISCARDED' },
+        metadata: expect.objectContaining({ event: 'CREDIT_BATCH_DISCARDED', reason: 'Field settings changed', batchCode: 'CB-2026-05-001' }),
+      }) });
+      expect(res).toMatchObject({ id: 'b1', status: 'DISCARDED', discardReason: 'Field settings changed' });
+    });
+
+    it.each([
+      ['a points-engine batch', { sourceKind: 'POINTS_ENGINE' }, /points-engine batch can't be discarded/],
+      ['a CONFIRMED batch', { status: 'CONFIRMED' }, /is already CONFIRMED — only a waiting/],
+      ['an already-discarded batch', { status: 'DISCARDED' }, /is already discarded/],
+    ])('refuses %s; nothing written', async (_n, over, msg) => {
+      mockTx.creditBatch.findFirst.mockResolvedValue({ ...pending, ...over });
+      await expect(service.discardBatch(admin, 'b1', { reason: 'wrong file' })).rejects.toThrow(msg);
+      expect(mockTx.creditBatch.updateMany).not.toHaveBeenCalled();
+      expect(mockTx.auditLog.create).not.toHaveBeenCalled();
+    });
+
+    it('a confirm that won the race (guarded flip count 0) → refused, no audit; a blank reason → 400; unknown batch → 404', async () => {
+      mockTx.creditBatch.updateMany.mockResolvedValueOnce({ count: 0 });
+      await expect(service.discardBatch(admin, 'b1', { reason: 'wrong file' })).rejects.toThrow(/confirmed or discarded a moment ago/);
+      expect(mockTx.auditLog.create).not.toHaveBeenCalled();
+      await expect(service.discardBatch(admin, 'b1', { reason: '  ' })).rejects.toBeInstanceOf(BadRequestException);
+      mockTx.creditBatch.findFirst.mockResolvedValueOnce(null);
+      await expect(service.discardBatch(admin, 'nope', { reason: 'wrong file' })).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('a DISCARDED batch can never be confirmed or reversed', async () => {
+      mockPrisma.creditBatch.findFirst.mockResolvedValue({ ...pending, status: 'DISCARDED', rows: [] });
+      await expect(service.confirmBatch(admin, 'b1')).rejects.toThrow('Batch is already DISCARDED');
+      await expect(service.createReversal(admin, 'b1', { outletId: 'O1', fieldId: 'f1', awardType: 'POINTS', originalPaise: 1, requestedPaise: 1 } as never))
+        .rejects.toThrow(/discarded — nothing was credited/);
+    });
+
+    it('a DISCARDED batch is excluded from the repeat-credit lookup', async () => {
+      mockPrisma.creditBatch.findMany.mockResolvedValue([]);
+      mockTx.creditBatch.findMany.mockResolvedValue([]);
+      await service.uploadPreview(admin, { outletCodes: [], period: '2026-05', lines: [], creditLines: [{ outletCode: 'O1', fieldId: 'f1' }] } as never).catch(() => undefined);
+      const calls = [...mockPrisma.creditBatch.findMany.mock.calls, ...mockTx.creditBatch.findMany.mock.calls] as unknown as [{ where?: { status?: unknown } }][];
+      const repeatQuery = calls.find(([a]) => a?.where && 'status' in a.where);
+      expect(repeatQuery?.[0].where?.status).toEqual({ not: 'DISCARDED' });
     });
   });
 

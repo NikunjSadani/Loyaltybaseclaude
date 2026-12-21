@@ -17,7 +17,7 @@ export const CREDIT_DEDUCTIONS_STAFF_READ_PERMISSION: Permission = 'tenancy:read
 export const CREDIT_DEDUCTIONS_WRITE_FORBIDDEN = 'Only a Gifsy Admin can switch credits-upload deductions on or off.';
 /** 409 when a deducting credits confirm (or another save) holds the switch's lock — nothing was changed. */
 export const CREDIT_DEDUCTIONS_BUSY =
-  'A credits confirm is in progress for this client — try again in a minute. Nothing was changed.';
+  'Another change to this setting or a credits confirm is in progress — try again in a minute. Nothing was changed.';
 /** Pending batches scanned for negative rows (for the OFF confirmation) — bounded so the read stays cheap. */
 const PENDING_SCAN_LIMIT = 50;
 

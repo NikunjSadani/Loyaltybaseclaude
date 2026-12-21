@@ -1139,7 +1139,7 @@ export interface CreditPointsEntry {
 export interface CreditBatch {
   id:          string;
   period:      string;   // 'YYYY-MM'
-  status:      'PENDING_CONFIRM' | 'CONFIRMED' | 'PARTIALLY_REVERSED';
+  status:      'PENDING_CONFIRM' | 'CONFIRMED' | 'PARTIALLY_REVERSED' | 'DISCARDED';
   uploadedBy:  string;
   uploadedAt:  string;
   confirmedAt?: string;

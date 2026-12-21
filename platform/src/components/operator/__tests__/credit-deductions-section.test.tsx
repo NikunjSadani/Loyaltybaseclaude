@@ -122,7 +122,7 @@ describe('CreditDeductionsSection', () => {
   });
 
   it('CDS-5c: a 409 (a credits confirm is in progress) shows the server message as is, once', async () => {
-    const msg = 'A credits confirm is in progress for this client — try again in a minute. Nothing was changed.';
+    const msg = 'Another change to this setting or a credits confirm is in progress — try again in a minute. Nothing was changed.';
     const fetchMock = vi.fn((_u: string, init?: RequestInit) =>
       init?.method === 'PUT' ? json({ success: false, error: msg }, 409) : json({ success: true, data: view(false) }));
     vi.stubGlobal('fetch', fetchMock);

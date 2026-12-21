@@ -107,7 +107,7 @@ export function CreditDeductionsSection({ slug, clientName }: { slug: string; cl
       // 409 = a credits confirm (or another save) holds the switch's lock: the server's message already says what to do
       // and that nothing was changed — shown as is.
       if (!res.success && res.status === 409) {
-        setError(res.error || 'A credits confirm is in progress for this client — try again in a minute. Nothing was changed.');
+        setError(res.error || 'Another change to this setting or a credits confirm is in progress — try again in a minute. Nothing was changed.');
         await load();
         return;
       }

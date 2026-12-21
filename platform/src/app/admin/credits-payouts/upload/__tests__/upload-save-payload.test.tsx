@@ -127,11 +127,13 @@ const SAVED = jsonReply({
 
 let saveBodies: string[] = [];
 let confirmUrls: string[] = [];
+let discardCalls: [string, string][] = [];
 
 /** `confirms` are consumed in order, one per /confirm call (the last one repeats). */
 function installFetch(outlets: TemplateOutlet[], save: Reply, confirms: Reply[] = [CONFIRM_OK]) {
   saveBodies = [];
   confirmUrls = [];
+  discardCalls = [];
   const queue = [...confirms];
   const respond = (r: Reply) => {
     if (r.kind === 'reject') return Promise.reject(new TypeError('Failed to fetch'));
@@ -163,6 +165,10 @@ function installFetch(outlets: TemplateOutlet[], save: Reply, confirms: Reply[] 
         })),
         priorDeductions: [],
       } }));
+    }
+    if (url.endsWith('/discard')) {
+      discardCalls.push([url, String(init?.body)]);
+      return respond(jsonReply({ success: true, data: { id: 'b1', status: 'DISCARDED' } }));
     }
     if (url.endsWith('/confirm')) {
       confirmUrls.push(url);
@@ -292,29 +298,59 @@ describe('CUP — credits upload save request', () => {
   });
 
   // Re-audit 2026-12-21: the server re-checks every row against the CURRENT field settings / outlet master.
-  const STALE = (msg: string) => jsonReply({ success: false, error: msg, details: { code: 'UPLOAD_ROWS_STALE', rowProblems: [msg] } }, 400);
+  const STALE = (msg: string, kinds: { fieldProblems?: string[]; outletProblems?: string[] } = {}) =>
+    jsonReply({ success: false, error: msg, details: { code: 'UPLOAD_ROWS_STALE', fieldProblems: [], outletProblems: [], ...kinds } }, 400);
   const fieldsAndOutletsFetches = () => (global.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls
     .filter(([u]) => /\/credits\/fields|\/eligible-outlets/.test(String(u))).length;
 
-  it('CUP3b: save refused as stale (field settings changed) → "reload this page and upload again", fields + outlets re-fetched', async () => {
+  it('CUP3b: save refused — field settings changed → "reload this page and upload again", fields + outlets re-fetched', async () => {
     const outlets = makeOutlets(4);
-    installFetch(outlets, STALE('1 row(s) can\'t be applied with the current field settings / outlet master — X. Nothing was saved.'));
+    installFetch(outlets, STALE('Field settings changed — reload this page and upload again. 1 row(s): X. Nothing was saved.', { fieldProblems: ['X'] }));
     await uploadAndConfirm(makeFile(outlets, TWO_VALUES));
     const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent(/^Field settings changed — reload this page and upload again\. Nothing was saved\. Details: 1 row\(s\) can't be applied/);
+    expect(alert).toHaveTextContent(/^Field settings changed — reload this page and upload again\. Nothing was saved\./);
+    expect(screen.getByTestId('stale-rows-detail')).toHaveTextContent(/^Details: Field settings changed/);
     await waitFor(() => expect(fieldsAndOutletsFetches()).toBe(4)); // initial 2 + the re-fetch 2
     expect(confirmUrls).toHaveLength(0);
   });
 
-  it('CUP4c: confirm refused as stale → tells the admin to leave the old saved batch unconfirmed and upload again', async () => {
+  it('CUP3c: save refused — outlets not in the master → "remove the rows or add the outlets first", never "template"', async () => {
     const outlets = makeOutlets(4);
-    installFetch(outlets, SAVED, [STALE('1 row(s) can\'t be applied … Nothing was credited and this batch is still waiting.')]);
+    installFetch(outlets, STALE('These outlets aren\'t in the outlet master — remove the rows or add the outlets first. 1 row(s): Y. Nothing was saved.', { outletProblems: ['Y'] }));
+    await uploadAndConfirm(makeFile(outlets, TWO_VALUES));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/^These outlets aren't in the outlet master — remove the rows or add the outlets first\. Nothing was saved\./);
+    expect(alert).not.toHaveTextContent(/Field settings changed|template/);
+  });
+
+  it('CUP4c: confirm refused as stale → says to discard the old batch; "Discard batch" (with reason) discards it', async () => {
+    const outlets = makeOutlets(4);
+    installFetch(outlets, SAVED, [STALE('Field settings changed — … Nothing was credited and this batch is still waiting.', { fieldProblems: ['X'] })]);
     await uploadAndConfirm(makeFile(outlets, TWO_VALUES));
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent(
-      /^Field settings changed — reload this page and upload again\. Batch CB-TEST-001 was saved earlier but can't be confirmed — leave it unconfirmed \(it is never credited unless it is confirmed\); nothing was credited or deducted\. Details:/,
+      /^Field settings changed — reload this page and upload again\. Batch CB-TEST-001 was saved earlier but can't be confirmed — discard the old batch \(below\); nothing was credited or deducted\./,
     );
     await waitFor(() => expect(fieldsAndOutletsFetches()).toBe(4));
+    fireEvent.click(screen.getByRole('button', { name: 'Discard batch CB-TEST-001' }));
+    const dlg = screen.getByTestId('discard-batch-confirm');
+    expect(dlg).toHaveTextContent(/Discard batch CB-TEST-001\? .*can never be confirmed/);
+    fireEvent.click(screen.getByRole('button', { name: 'Yes, discard CB-TEST-001' }));
+    expect(await screen.findByTestId('discard-batch-error')).toHaveTextContent(/at least 3 characters/); // reason required
+    expect(discardCalls).toHaveLength(0);
+    fireEvent.change(screen.getByLabelText('Reason (required)'), { target: { value: 'Field settings changed' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Yes, discard CB-TEST-001' }));
+    expect(await screen.findByText(/Batch CB-TEST-001 was discarded — it will never be credited\./)).toBeInTheDocument();
+    expect(discardCalls).toEqual([['/api/admin/credits/batches/b1/discard', JSON.stringify({ reason: 'Field settings changed' })]]);
+    expect(screen.queryByRole('button', { name: /Retry confirm/ })).toBeNull();
+  });
+
+  it('CUP4d: confirm answered "Batch is already DISCARDED" → says so; no retry offered', async () => {
+    const outlets = makeOutlets(4);
+    installFetch(outlets, SAVED, [jsonReply({ success: false, error: 'Batch is already DISCARDED' }, 400)]);
+    await uploadAndConfirm(makeFile(outlets, TWO_VALUES));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Batch CB-TEST-001 was discarded — nothing was credited. Reload this page and upload the file again.');
+    expect(screen.queryByRole('button', { name: /Retry confirm/ })).toBeNull();
   });
 
   it.each([

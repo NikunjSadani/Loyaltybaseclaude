@@ -45,6 +45,7 @@ import {
 import type { CreditField, CreditParseResult } from '@/types';
 import type { TemplateOutlet } from '@/lib/credits-payouts-template';
 import { uploadReportRows } from '@/lib/credits-upload-report';
+import { DiscardBatchButton } from '../_components/discard-batch-button';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -138,19 +139,29 @@ function isRowsStale(body: unknown): boolean {
   return (body as { details?: { code?: unknown } } | null)?.details?.code === UPLOAD_ROWS_STALE_CODE;
 }
 
+/** Which kinds of problem the stale-rows refusal carries (server `details.fieldProblems` / `details.outletProblems`). */
+function staleKinds(body: unknown): { field: boolean; outlet: boolean } {
+  const d = (body as { details?: { fieldProblems?: unknown; outletProblems?: unknown } } | null)?.details;
+  const n = (x: unknown) => (Array.isArray(x) ? x.length : 0);
+  const field = n(d?.fieldProblems) > 0;
+  const outlet = n(d?.outletProblems) > 0;
+  // An older server sent no split: treat it as a field-settings problem.
+  return field || outlet ? { field, outlet } : { field: true, outlet: false };
+}
+
 /**
- * Save / confirm refused because the rows no longer match the CURRENT field settings or outlet master (re-audit
- * 2026-12-21). The server's list of rows is kept (after the plain instruction); a saved batch is never credited unless
- * confirmed, so the admin leaves it and uploads again.
+ * Save / confirm refused because the rows no longer match the CURRENT field settings or outlet master (re-audits
+ * 2026-12-21), worded by kind: field settings → reload + upload again; outlets → remove the rows or add the outlets
+ * (never "download a fresh template" for outlets). A saved batch can't be confirmed → discard it (button shown below).
  */
-function rowsStaleMsg(batchCode: string | null, serverError?: string): string {
-  const head = 'Field settings changed — reload this page and upload again.';
-  const old = batchCode
-    ? ` Batch ${batchCode} was saved earlier but can't be confirmed — leave it unconfirmed (it is never credited unless ` +
-      'it is confirmed); nothing was credited or deducted.'
-    : ' Nothing was saved.';
-  const detail = serverError ? ` Details: ${serverError.trim()}` : '';
-  return head + old + detail;
+function rowsStaleMsg(batchCode: string | null, kinds: { field: boolean; outlet: boolean }): string {
+  const parts: string[] = [];
+  if (kinds.field) parts.push('Field settings changed — reload this page and upload again.');
+  if (kinds.outlet) parts.push("These outlets aren't in the outlet master — remove the rows or add the outlets first.");
+  parts.push(batchCode
+    ? `Batch ${batchCode} was saved earlier but can't be confirmed — discard the old batch (below); nothing was credited or deducted.`
+    : 'Nothing was saved.');
+  return parts.join(' ');
 }
 
 /** Confirm says the batch is already CONFIRMED — e.g. an earlier attempt went through. */
@@ -318,6 +329,9 @@ export default function CreditsPayoutsUploadPage() {
   const [saved,       setSaved]       = useState(false);
   const [savedBatch,  setSavedBatch]  = useState<SavedBatch | null>(null);
   const [confirmError, setConfirmError] = useState('');
+  // Stale-rows refusal (re-audits 2026-12-21): the server's row list, and the saved batch that can't be confirmed (discard it).
+  const [staleDetail, setStaleDetail] = useState<string | null>(null);
+  const [staleBatch, setStaleBatch] = useState<PendingBatch | null>(null);
   /** The batch this preview already SAVED — from then on only its confirm may be retried. */
   const [pendingBatch, setPendingBatch] = useState<PendingBatch | null>(null);
   /** pendingBatch's id for the preview request (money audit 2026-12-16: the saved batch is never its own repeat). */
@@ -432,6 +446,8 @@ export default function CreditsPayoutsUploadPage() {
     setPendingBatch(null);
     setAlreadyConfirmed(false);
     setConfirmError('');
+    setStaleDetail(null);
+    setStaleBatch(null);
   }
 
   // Re-fetched (masterRun) when the server says the rows no longer match the field settings / outlet master, so the
@@ -578,6 +594,8 @@ export default function CreditsPayoutsUploadPage() {
     inFlightRef.current = true;
     setConfirming(true);
     setConfirmError('');
+    setStaleDetail(null);
+    setStaleBatch(null);
 
     try {
       const batch = pendingBatch ?? (await saveBatch(parseResult));
@@ -627,7 +645,8 @@ export default function CreditsPayoutsUploadPage() {
     if (!body.success && isRowsStale(body)) {
       // The rows no longer match the field settings / outlet master (the server re-checks them) — nothing was saved.
       setMasterRun((n) => n + 1);
-      showConfirmError(rowsStaleMsg(null, serverErrorOf(body)));
+      setStaleDetail(serverErrorOf(body) ?? null);
+      showConfirmError(rowsStaleMsg(null, staleKinds(body)));
       return null;
     }
     if (!body.success || !body.data?.id) {
@@ -688,7 +707,9 @@ export default function CreditsPayoutsUploadPage() {
       if (isRowsStale(body)) {
         // The field settings / outlets changed after this batch was saved — it can never be confirmed as it is.
         setMasterRun((n) => n + 1);
-        showConfirmError(rowsStaleMsg(batch.batchCode, err));
+        setStaleDetail(err);
+        setStaleBatch(batch);
+        showConfirmError(rowsStaleMsg(batch.batchCode, staleKinds(body)));
       } else if (Array.isArray(details?.invoiceConflicts) && details.invoiceConflicts.length > 0) {
         // Owner 2026-12-16: an outlet already has this month's invoice — this batch can never be confirmed as it is.
         // Re-run the check so the red list shows; say plainly what to do (a corrected file without those rows).
@@ -726,6 +747,10 @@ export default function CreditsPayoutsUploadPage() {
       } else if (already === 'CONFIRMED') {
         setAlreadyConfirmed(true);
         showConfirmError(alreadyConfirmedMsg(batch.batchCode));
+      } else if (already === 'DISCARDED') {
+        // The batch was discarded (Payout Status / this page) — it can never be confirmed.
+        clearPendingBatch();
+        showConfirmError(`Batch ${batch.batchCode} was discarded — nothing was credited. Reload this page and upload the file again.`);
       } else if (already) {
         // Some other terminal state — we can't say what was credited; point to Payout Status.
         showConfirmError(confirmUnknownMsg(batch.batchCode, err));
@@ -1129,7 +1154,22 @@ export default function CreditsPayoutsUploadPage() {
                 alreadyConfirmed ? 'bg-amber-50 border-amber-200' : 'bg-red-50 border-red-200'}`}
             >
               <AlertTriangle className={`w-5 h-5 flex-shrink-0 mt-0.5 ${alreadyConfirmed ? 'text-amber-500' : 'text-red-500'}`} />
-              <p className={`text-sm ${alreadyConfirmed ? 'text-amber-800' : 'text-red-700'}`}>{confirmError}</p>
+              <div className="space-y-2">
+                <p className={`text-sm ${alreadyConfirmed ? 'text-amber-800' : 'text-red-700'}`}>{confirmError}</p>
+                {staleDetail && <p className="text-xs text-red-600" data-testid="stale-rows-detail">Details: {staleDetail}</p>}
+                {staleBatch && pendingBatch?.id === staleBatch.id && (
+                  <DiscardBatchButton
+                    batchId={staleBatch.id}
+                    batchCode={staleBatch.batchCode}
+                    onDiscarded={(code) => {
+                      clearPendingBatch();
+                      setStaleBatch(null);
+                      setStaleDetail(null);
+                      showConfirmError(`Batch ${code} was discarded — it will never be credited. Reload this page and upload the corrected file.`);
+                    }}
+                  />
+                )}
+              </div>
             </div>
           )}
 

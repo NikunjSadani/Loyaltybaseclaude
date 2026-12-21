@@ -32,6 +32,7 @@ import {
   CreatePayoutDownloadDto,
   CreateReversalDto,
   ConfirmBatchDto,
+  DiscardBatchDto,
   UploadPreviewDto,
   ListBatchesQueryDto,
   ListFieldsQueryDto,
@@ -169,6 +170,17 @@ export class CreditsController {
   @RequirePermission('credits:confirm_payout')
   confirmBatch(@CurrentUser() user: JwtPayload, @Param('id') id: string, @Body() dto: ConfirmBatchDto) {
     return this.credits.confirmBatch(user, id, dto ?? {});
+  }
+
+  /**
+   * POST /v1/admin/credits/batches/:id/discard — discard a WAITING manual-upload batch (2026-12-21): terminal DISCARDED,
+   * never confirmed / credited afterwards; reason + actor + audit. Same permission as uploading a batch.
+   */
+  @Post('batches/:id/discard')
+  @Roles('CLIENT_ADMIN', 'GIFSY_ADMIN')
+  @RequirePermission('credits:upload')
+  discardBatch(@CurrentUser() user: JwtPayload, @Param('id') id: string, @Body() dto: DiscardBatchDto) {
+    return this.credits.discardBatch(user, id, dto);
   }
 
   @Get('batches/:id/reversals')

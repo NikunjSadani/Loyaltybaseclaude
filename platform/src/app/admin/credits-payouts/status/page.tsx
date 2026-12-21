@@ -22,6 +22,7 @@ import BatchPayoutPanel, { useCanCancelPayouts } from './_components/BatchPayout
 import CancelPayoutsFileSection from './_components/CancelPayoutsFileSection';
 import { formatInrPaise } from '@/lib/money-format';
 import { ENTRY_STATUS_TEXT } from '@/lib/payout-reversal-copy';
+import { DiscardBatchButton } from '../_components/discard-batch-button';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -43,6 +44,11 @@ const STATUS_STYLES: Record<string, { bg: string; text: string; icon: React.Reac
     bg: 'bg-orange-50',  text: 'text-orange-700',
     icon: <XCircle className="w-3.5 h-3.5" />,
   },
+  // A waiting batch the admin discarded (2026-12-21) — terminal, never credited.
+  DISCARDED: {
+    bg: 'bg-gray-100',  text: 'text-gray-600',
+    icon: <XCircle className="w-3.5 h-3.5" />,
+  },
 };
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -52,6 +58,9 @@ interface BatchSummary {
   batchCode:        string;
   period:           string;
   status:           string;
+  /** Set on programmatic (points-engine) batches — those can't be discarded here. */
+  sourceKind?:      string | null;
+  discardReason?:   string | null;
   uploadedBy:       string;
   uploadedAt:       string;
   confirmedBy?:     string;
@@ -201,6 +210,7 @@ const inr = formatInrPaise;
 
 export default function PayoutStatusPage() {
   const session = useAdminSession();
+  const [discardNotice, setDiscardNotice] = useState<string | null>(null);
   // Payout cancellation: GIFSY_ADMIN working inside the client only (the server re-checks).
   const canCancelPayouts = useCanCancelPayouts();
   /** Bumped after a client-wide cancellation by file — every open upload's payout panel reloads. */
@@ -649,6 +659,12 @@ export default function PayoutStatusPage() {
         </div>
       )}
 
+      {discardNotice && (
+        <p role="status" className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2" data-testid="discard-notice">
+          {discardNotice}
+        </p>
+      )}
+
       {/* Batch list */}
       {!showLoading && batches.length > 0 && (
         <div className="space-y-3">
@@ -675,10 +691,25 @@ export default function PayoutStatusPage() {
                         {style.icon}
                         {batch.status === 'PENDING_CONFIRM' ? 'Pending Approval'
                          : batch.status === 'CONFIRMED'     ? 'Confirmed'
+                         : batch.status === 'DISCARDED'     ? 'Discarded'
                          :                                    'Partially Reversed'}
                       </span>
+                      {batch.status === 'PENDING_CONFIRM' && !batch.sourceKind && (
+                        <DiscardBatchButton
+                          compact
+                          batchId={batch.id}
+                          batchCode={batch.batchCode}
+                          onDiscarded={(code) => {
+                            setDiscardNotice(`Batch ${code} was discarded — it will never be credited.`);
+                            fetchBatches();
+                          }}
+                        />
+                      )}
                     </div>
                     <p className="text-xs text-gray-500 mt-1 font-mono">{batch.batchCode}</p>
+                    {batch.status === 'DISCARDED' && batch.discardReason && (
+                      <p className="text-xs text-gray-500 mt-0.5" data-testid={`discard-reason-${batch.id}`}>Discarded: {batch.discardReason}</p>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-6 text-xs text-gray-600">
