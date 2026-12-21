@@ -136,6 +136,32 @@ describe('KYC already waiting for approval → panel, never the wizard', () => {
     await waitFor(() => expect(screen.queryByTestId('kyc-pending-unavailable')).toBeNull());
   });
 
+  it('2026-12-21: the VIEWER is the awaited approver (server awaitingYou) → "waiting for YOUR approval" + Review & approve; never their own name / "Nothing to do here"', async () => {
+    OUTLETS = [{ id: 'o-mine', partnerId: 'cp7', outletCode: 'OC-M', name: 'Mine Store', district: 'B', type: 'SSS',
+      kycStatus: 'PENDING_SO_APPROVAL', pendingKyc: { ...PENDING, awaitingYou: true } }];
+    deepLink('o-mine');
+    render(<NewKYCPage />);
+    const panel = await screen.findByTestId('kyc-pending-panel');
+    expect(screen.getByTestId('kyc-pending-sentence')).toHaveTextContent(
+      "This outlet's KYC is waiting for YOUR approval (submitted 10 Dec 2026 by Ishaan ISR).",
+    );
+    expect(panel).toHaveTextContent('Waiting for your approval');
+    expect(panel).not.toHaveTextContent('Sunil Kumar');
+    expect(panel).not.toHaveTextContent('Nothing to do here');
+    expect(screen.getByTestId('kyc-pending-review')).toHaveAttribute('href', '/sales/kyc/k-pending');
+    expect(screen.getByTestId('kyc-pending-review')).toHaveTextContent('Review & approve');
+    expect(screen.queryByTestId('kyc-pending-view')).toBeNull();
+  });
+
+  it('2026-12-21: awaitingYou without an openable kycId degrades to the neutral sentence (no dead button)', async () => {
+    OUTLETS = [{ id: 'o-mine', partnerId: 'cp7', outletCode: 'OC-M', name: 'Mine Store', district: 'B', type: 'SSS',
+      kycStatus: 'PENDING_SO_APPROVAL', pendingKyc: { ...PENDING, kycId: '', awaitingYou: true } }];
+    deepLink('o-mine');
+    render(<NewKYCPage />);
+    expect(await screen.findByTestId('kyc-pending-sentence')).toHaveTextContent('waiting for approval by Sunil Kumar');
+    expect(screen.queryByTestId('kyc-pending-review')).toBeNull();
+  });
+
   it('N2: Check again when the outlet is no longer in the rep\'s list → "isn\'t assigned to you any more"', async () => {
     OUTLETS = [{ id: 'o-free', partnerId: 'cp9', outletCode: 'OC-F', name: 'Free Store', district: 'B', type: 'SSS',
       kycStatus: 'NOT_STARTED', pendingKyc: null, pendingKycUnavailable: true }];

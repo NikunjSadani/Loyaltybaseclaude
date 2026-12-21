@@ -68,8 +68,15 @@ describe('kyc-pending.helper', () => {
       expect(m.get('cp1')).toEqual({
         kycId: 'k-PENDING_SO_APPROVAL', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-01T00:00:00.000Z',
         submittedByName: 'Ishaan', awaitingName: 'Sunil', awaitingRole: 'Sales Officer', genericRole: 'SO',
-        outletId: 'o1', outletName: 'Store One', outletCode: 'OC1',
+        outletId: 'o1', outletName: 'Store One', outletCode: 'OC1', approverSalesUserIds: ['so'],
       });
+    });
+
+    it('2026-12-21: approverSalesUserIds = every candidate the guard accepts (multi-level PENDING_ASM → ASM only; role-gated)', async () => {
+      const m = await loadPendingKycs(fakePrisma([sub('PENDING_ASM_APPROVAL')]), { ...base, multiLevel: async () => true });
+      expect(m.get('cp1')?.approverSalesUserIds).toEqual(['asm']);
+      const g = await loadPendingKycs(fakePrisma([sub('PENDING_GIFSY')]), { ...base, multiLevel: async () => true });
+      expect(g.get('cp1')?.approverSalesUserIds).toEqual([]);
     });
 
     it('PENDING_ASM_APPROVAL after the SO approved (multi-level) → the ASM, not the SO', async () => {
@@ -143,11 +150,21 @@ describe('kyc-pending.helper', () => {
     const rec: PendingKycRecord = {
       kycId: 'k1', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-01T00:00:00.000Z', submittedByName: 'Ishaan',
       awaitingName: 'Sunil', awaitingRole: 'Sales Officer', genericRole: 'SO', outletId: 'o1', outletName: 'Store One', outletCode: 'OC1',
+      approverSalesUserIds: ['so'],
     };
+    it('2026-12-21: awaitingYou only when the viewer is an accepted approver AND can open it with names', () => {
+      expect(presentPendingKyc(rec, { forOutletId: 'o1', canOpen: true, canSeeNames: true, viewerSalesUserId: 'so' }).awaitingYou).toBe(true);
+      expect(presentPendingKyc(rec, { forOutletId: 'o1', canOpen: true, canSeeNames: true, viewerSalesUserId: 'isr' }).awaitingYou).toBe(false);
+      expect(presentPendingKyc(rec, { forOutletId: 'o1', canOpen: true, canSeeNames: true }).awaitingYou).toBe(false);
+      expect(presentPendingKyc(rec, { forOutletId: 'o1', canOpen: false, canSeeNames: true, viewerSalesUserId: 'so' }).awaitingYou).toBe(false);
+      expect(presentPendingKyc(rec, { forOutletId: 'o1', canOpen: true, canSeeNames: false, viewerSalesUserId: 'so' }).awaitingYou).toBe(false);
+      // The internal id list is never part of the public shape.
+      expect('approverSalesUserIds' in presentPendingKyc(rec, { forOutletId: 'o1', canOpen: true, canSeeNames: true })).toBe(false);
+    });
     it('openable staff view → full names + link; same outlet → no filedVia', () => {
       expect(presentPendingKyc(rec, { forOutletId: 'o1', canOpen: true, canSeeNames: true })).toEqual({
         kycId: 'k1', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-01T00:00:00.000Z', submittedByName: 'Ishaan',
-        awaitingName: 'Sunil', awaitingRole: 'Sales Officer', filedViaOutlet: null,
+        awaitingName: 'Sunil', awaitingRole: 'Sales Officer', filedViaOutlet: null, awaitingYou: false,
       });
     });
     it('caller cannot open → no link, no names, generic role ("the SO")', () => {

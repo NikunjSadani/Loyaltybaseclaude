@@ -44,6 +44,12 @@ export interface PendingKycInfo {
   awaitingRole: string;
   /** N1: set when it was filed via ANOTHER outlet of the same owner (name null when redacted). */
   filedViaOutlet: { name: string | null; code: string | null } | null;
+  /**
+   * 2026-12-21: the VIEWER is themselves an approver the approve guard would accept for this submission (same
+   * routed-approver walk + canFirstApprove) — the FE then says "waiting for YOUR approval" with a button to approve,
+   * never "waiting for approval by <your own name> … Nothing to do here". Only ever true when the caller can open it.
+   */
+  awaitingYou: boolean;
 }
 
 /** The internal (unredacted) record loadPendingKycs returns. */
@@ -59,6 +65,12 @@ export interface PendingKycRecord {
   outletId: string | null;
   outletName: string | null;
   outletCode: string | null;
+  /**
+   * Every SalesUser id the approve guard would accept right now (routed candidates ∩ canFirstApprove(role, status)):
+   * single-stage → at most the first active manager; multi-level → each eligible live manager up the chain.
+   * Empty for Gifsy-team statuses. Internal — never sent to the client (presentPendingKyc reduces it to awaitingYou).
+   */
+  approverSalesUserIds: string[];
 }
 
 const GIFSY_TEAM = 'Gifsy KYC team';
@@ -77,11 +89,13 @@ const LEVEL_LABEL: Record<string, string> = {
  */
 export function presentPendingKyc(
   r: PendingKycRecord,
-  opts: { forOutletId: string | null; canOpen: boolean; canSeeNames: boolean },
+  opts: { forOutletId: string | null; canOpen: boolean; canSeeNames: boolean; viewerSalesUserId?: string | null },
 ): PendingKycInfo {
   const full = opts.canOpen && opts.canSeeNames;
   const elsewhere = !!r.outletId && !!opts.forOutletId && r.outletId !== opts.forOutletId;
+  const awaitingYou = full && !!opts.viewerSalesUserId && (r.approverSalesUserIds ?? []).includes(opts.viewerSalesUserId);
   return {
+    awaitingYou,
     kycId: opts.canOpen ? r.kycId : '',
     status: r.status,
     submittedAt: r.submittedAt,
@@ -210,14 +224,18 @@ export async function loadPendingKycs(
     let awaitingName: string | null = null;
     const genericRole = r.status in LEVEL_LABEL ? LEVEL_LABEL[r.status] : GIFSY_TEAM;
     let awaitingRole = genericRole;
+    const approverSalesUserIds: string[] = [];
     if (r.status in LEVEL_LABEL) {
-      // The FIRST candidate the approve guard would accept (role ↔ status, like firstApprove's canFirstApprove).
+      // Every candidate the approve guard would accept (role ↔ status, like firstApprove's canFirstApprove); the
+      // FIRST one is the person named as "waiting on".
       for (const id of candidatesBySubmission.get(r.id) ?? []) {
         const p = people.get(id);
         if (p?.role && canFirstApprove(p.role, r.status)) {
-          awaitingName = p.name;
-          awaitingRole = p.level ?? awaitingRole;
-          break;
+          if (approverSalesUserIds.length === 0) {
+            awaitingName = p.name;
+            awaitingRole = p.level ?? awaitingRole;
+          }
+          approverSalesUserIds.push(id);
         }
       }
     }
@@ -232,6 +250,7 @@ export async function loadPendingKycs(
       outletId: r.outletId ?? null,
       outletName: r.outlet?.name ?? null,
       outletCode: r.outlet?.outletCode ?? null,
+      approverSalesUserIds,
     });
   }
   return out;

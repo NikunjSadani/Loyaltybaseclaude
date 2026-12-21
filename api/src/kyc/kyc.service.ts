@@ -4591,7 +4591,20 @@ export class KycService {
             }
           }
         }
-        outletPendingKyc = presentPendingKyc(p, { forOutletId: submission.outletId ?? null, canOpen, canSeeNames });
+        // 2026-12-21: is the VIEWER one of the approvers the guard would accept? (→ "waiting for YOUR approval").
+        let viewerSalesUserId: string | null = null;
+        if (canOpen && p.approverSalesUserIds.length > 0 && user.role.startsWith('SALES')) {
+          try {
+            const me = await this.prisma.salesUser.findFirst({
+              where: { userId: user.sub, clientId: pendingClientId, deletedAt: null },
+              select: { id: true },
+            });
+            viewerSalesUserId = me?.id ?? null;
+          } catch {
+            viewerSalesUserId = null; // degrade to the neutral sentence, never fail the detail
+          }
+        }
+        outletPendingKyc = presentPendingKyc(p, { forOutletId: submission.outletId ?? null, canOpen, canSeeNames, viewerSalesUserId });
       }
     }
 

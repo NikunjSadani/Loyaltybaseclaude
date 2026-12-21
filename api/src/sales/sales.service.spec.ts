@@ -654,6 +654,7 @@ describe('SalesService', () => {
       expect(pk.pending).toEqual({
         kycId: 'k-pending', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-10T05:00:00.000Z',
         submittedByName: 'Ishaan ISR', awaitingName: 'Sunil SO', awaitingRole: 'Sales Officer', filedViaOutlet: null,
+        awaitingYou: false, // the caller is the ASM, not the routed SO
       });
       expect(pk.gifsy).toMatchObject({ kycId: 'k-gifsy', status: 'PENDING_GIFSY', awaitingName: null, awaitingRole: 'Gifsy KYC team' });
       // Re-entry / approved / un-enrolled outlets are unaffected.
@@ -709,8 +710,35 @@ describe('SalesService', () => {
       expect(res.outlets[0].pendingKyc).toEqual({
         kycId: '', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-10T05:00:00.000Z',
         submittedByName: null, awaitingName: null, awaitingRole: 'SO',
-        filedViaOutlet: { name: null, code: 'OC-OTHER' },
+        filedViaOutlet: { name: null, code: 'OC-OTHER' }, awaitingYou: false,
       });
+    });
+
+    it('2026-12-21: the VIEWER is the routed approver (the SO) → pendingKyc.awaitingYou true', async () => {
+      const EDGES = [
+        { id: 'asm', reportingToId: null, userId: 'u-asm', isActive: true, deletedAt: null },
+        { id: 'so', reportingToId: 'asm', userId: 'user-mgr', isActive: true, deletedAt: null },
+        { id: 'isr', reportingToId: 'so', userId: 'u-isr', isActive: true, deletedAt: null },
+      ];
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'so' });
+      mockPrisma.salesUser.findMany.mockImplementation((args: { where: { id?: { in: string[] } } }) =>
+        Promise.resolve(
+          args.where.id
+            ? [{ id: 'so', user: { name: 'Me SO', role: 'SALES_SO' }, hierarchyLevel: { name: 'Sales Officer' } }]
+            : EDGES,
+        ),
+      );
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        { outlet: { id: 'pending', outletCode: 'pending', name: 'pending', city: 'C', district: 'D', state: 'S', outletType: { code: 'RETAIL' },
+          partner: { id: 'cp-pending', wallets: [], _count: { kycSubmissions: 0 },
+            kycSubmissions: [{ id: 'k-pending', status: 'PENDING_SO_APPROVAL', createdAt: new Date('2026-12-10T05:00:00Z'), outletId: null, userId: 'u-isr', submitterManagerChain: [] }] } } },
+      ]);
+      mockPrisma.kycSubmission.findMany.mockResolvedValue([
+        { id: 'k-pending', partnerId: 'cp-pending', status: 'PENDING_SO_APPROVAL', submittedAt: new Date('2026-12-10T05:00:00Z'),
+          createdAt: new Date('2026-12-10T05:00:00Z'), userId: 'u-isr', submitterManagerChain: [], user: { name: 'Ishaan ISR' } },
+      ]);
+      const res = await service.getMyOutlets(caller);
+      expect(res.outlets[0].pendingKyc).toMatchObject({ kycId: 'k-pending', awaitingName: 'Me SO', awaitingYou: true });
     });
 
     it('pendingKyc read failure never fails the list — enrolled rows are marked pendingKycUnavailable (loud)', async () => {

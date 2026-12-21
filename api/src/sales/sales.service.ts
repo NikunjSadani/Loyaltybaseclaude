@@ -3671,7 +3671,7 @@ export class SalesService {
               const p = partner ? pendingByPartner.get(partner.id) : undefined;
               if (!p) return null;
               const canOpen = !!latestKyc && latestKyc.id === p.kycId && !blockedVia.has(p.kycId);
-              return presentPendingKyc(p, { forOutletId: outlet.id, canOpen, canSeeNames: true });
+              return presentPendingKyc(p, { forOutletId: outlet.id, canOpen, canSeeNames: true, viewerSalesUserId: viewer?.salesUserId ?? null });
             })(),
             ...(pendingKycUnavailable && partner ? { pendingKycUnavailable: true as const } : {}),
             // Owner-group pre-fill (approved parent only) — undefined when ungrouped/unapproved.
