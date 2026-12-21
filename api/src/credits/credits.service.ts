@@ -154,6 +154,13 @@ import {
   PayoutBatchRow,
 } from './credits.helpers';
 import {
+  PAYOUT_FILE_SNAPSHOT_ENTITY,
+  fileSnapshotMetadata,
+  payoutDownloadCopyFile,
+  payoutDownloadCopyPreview,
+  type PayoutCopyPreview,
+} from './payout-download-copy';
+import {
   heldForReversal,
   reversalHeldSuffix,
   ReversalHeldEntry,
@@ -4070,6 +4077,11 @@ export class CreditsService {
         accountNumber: o?.partner?.bankAccountNumber ?? '',
         ifscCode: o?.partner?.ifscCode ?? '',
         upiId: o?.partner?.upiId ?? '',
+        // "Download again" (owner 2026-12-22): the other two per-outlet cells the bank file prints, frozen with the
+        // download (beside the bank details already here) so a later copy prints the same values — the audit
+        // snapshot then holds only entry ids + amounts (no personal data in the audit log).
+        phone: o?.partner?.phone ?? o?.phone ?? '',
+        isDeactivated: !(o?.isActive ?? true),
         snapshotAt: new Date().toISOString(),
       };
     });
@@ -4262,7 +4274,37 @@ export class CreditsService {
     // $transaction, behind the per-PAN advisory locks acquired FIRST — so two concurrent
     // downloads for the same PAN serialize and cannot both under-deduct / mis-attribute recovery.
     const entryById = new Map(entries.map((e) => [e.id, e]));
-    const { rec: download, deductionByOutlet, fullyWithheldCodes, tdsCreditApplied, tdsAdjustments, invoiceGstFlags } = await this.prisma.$transaction(
+    // The bank-file rows (one per bank-paid outlet, NET of DEDUCT TDS). Built INSIDE the tx below so the rows' entry
+    // ids + amounts are stored with the download (PAYOUT_DOWNLOAD_FILE_SNAPSHOT); the per-outlet cells come from
+    // bankSnapshots (frozen on the download). "Download again" (owner 2026-12-22) then gives the same rows and amounts
+    // later, whatever has changed since (phone, bank details, statuses, re-banking).
+    const buildBankRows = (dedByOutlet: Map<string, bigint>, codes: string[]): PayoutBatchRow[] =>
+      codes.map((code) => {
+        const info = outletMap.get(code)!;
+        const o = outletDbMap.get(code);
+        const snapshot = snapshotMap.get(code)!;
+        // Display value only — non-approved codes were already excluded into heldEntries; the gate
+        // above uses ?? null (never ?? 'APPROVED'), so a no-submission partner is held, not paid.
+        const kycStatus = resolveEffectiveKycStatus(o?.partner?.kycSubmissions ?? []) ?? 'APPROVED';
+        return {
+          outletId: code,
+          outletName: info.outletName,
+          // Prefer the KYC partner phone (the number that actually receives the payout WhatsApp);
+          // the master-file Outlet.phone is usually null. Mirrors the payout-WhatsApp recipient pick.
+          phone: snapshot.phone,
+          bankName: snapshot.bankName,
+          accountNumber: snapshot.accountNumber,
+          ifscCode: snapshot.ifscCode,
+          upiId: snapshot.upiId,
+          kycStatus,
+          // amount in the Excel file is rupees; NET of any DEDUCT-method TDS withheld this file.
+          amount: paiseToRupees(info.amountPaise - Number(dedByOutlet.get(code) ?? 0n)),
+          isDeactivated: snapshot.isDeactivated,
+          utrStatus: 'PENDING',
+          entryIds: info.entryIds,
+        };
+      });
+    const { rec: download, deductionByOutlet, fullyWithheldCodes, tdsCreditApplied, tdsAdjustments, invoiceGstFlags, fileRows } = await this.prisma.$transaction(
       async (tx) => {
         // A-M3: all advisory locks in ONE round-trip (sorted → deadlock-safe ordering).
         await lockAdvisoryKeys(tx, sortedLockKeys);
@@ -4546,6 +4588,31 @@ export class CreditsService {
             },
           });
         }
+
+        // "Download again" (owner 2026-12-22): the bank-file rows' entry ids + amounts (no personal data), stored
+        // atomically with the download so a later copy has the same rows and amounts. Only when there IS a bank file
+        // (A-L3: none when all withheld).
+        const fwSet = new Set(fullyWithheldCodes);
+        const fileRows = buildBankRows(tdsPlan.deductionByOutlet, payableCodes.filter((code) => !fwSet.has(code)));
+        if (fileRows.length > 0) {
+          await tx.auditLog.create({
+            data: {
+              action: 'EXPORT',
+              entityType: PAYOUT_FILE_SNAPSHOT_ENTITY,
+              entityId: rec.id,
+              actorId: user.sub,
+              metadata: fileSnapshotMetadata({
+                clientId: user.clientId,
+                downloadCode,
+                period,
+                groupType,
+                fieldId: fieldId ?? null,
+                fieldName: fieldName ?? null,
+                rows: fileRows,
+              }),
+            },
+          });
+        }
         return {
           rec,
           deductionByOutlet: tdsPlan.deductionByOutlet,
@@ -4553,6 +4620,7 @@ export class CreditsService {
           tdsCreditApplied: adj.credit,
           tdsAdjustments: adj.adjustments,
           invoiceGstFlags,
+          fileRows,
         };
       },
       { timeout: 180_000, maxWait: 20_000 },
@@ -4581,31 +4649,8 @@ export class CreditsService {
         `(outlet${fullyWithheld.length === 1 ? '' : 's'} ${boundedList(fullyWithheld.map((f) => f.outletId))}).`
       : null;
 
-    const rows: PayoutBatchRow[] = bankCodes.map((code) => {
-      const info = outletMap.get(code)!;
-      const o = outletDbMap.get(code);
-      const snapshot = snapshotMap.get(code)!;
-      // Display value only — non-approved codes were already excluded into heldEntries; the gate
-      // above uses ?? null (never ?? 'APPROVED'), so a no-submission partner is held, not paid.
-      const kycStatus = resolveEffectiveKycStatus(o?.partner?.kycSubmissions ?? []) ?? 'APPROVED';
-      return {
-        outletId: code,
-        outletName: info.outletName,
-        // Prefer the KYC partner phone (the number that actually receives the payout WhatsApp);
-        // the master-file Outlet.phone is usually null. Mirrors the payout-WhatsApp recipient pick.
-        phone: o?.partner?.phone ?? o?.phone ?? '',
-        bankName: snapshot.bankName,
-        accountNumber: snapshot.accountNumber,
-        ifscCode: snapshot.ifscCode,
-        upiId: snapshot.upiId,
-        kycStatus,
-        // amount in the Excel file is rupees; NET of any DEDUCT-method TDS withheld this file.
-        amount: paiseToRupees(netPaiseFor(code)),
-        isDeactivated: !(o?.isActive ?? true),
-        utrStatus: 'PENDING',
-        entryIds: info.entryIds,
-      };
-    });
+    // The rows built (and stored) inside the tx — the same committed net amounts; bankCodes order.
+    const rows: PayoutBatchRow[] = fileRows;
     const totalAmountPaise = bankCodes.reduce((s, code) => s + netPaiseFor(code), 0);
 
     const payoutBatch: PayoutBatch = {
@@ -4709,6 +4754,21 @@ export class CreditsService {
       // §14-3: only when an outlet in this file cannot be invoiced on its group's GSTIN (flag-ON tenants only).
       ...(invoiceGstFlags.length > 0 ? { invoiceGstFlags } : {}),
     };
+  }
+
+  // ─── GET /v1/admin/credits/payout-downloads/:id/copy-preview · …/:id/file ("Download again") ────────
+  /** What a copy of a past bank file would contain + how many of its rows have since changed. Reads only. */
+  async payoutDownloadCopyPreview(user: JwtPayload, id: string): Promise<PayoutCopyPreview> {
+    return payoutDownloadCopyPreview(this.prisma, user, id);
+  }
+
+  /** The copy of a past bank file — same rows and amounts, no state change; acknowledgement required; audited. */
+  async payoutDownloadCopyFile(
+    user: JwtPayload,
+    id: string,
+    ack: { acknowledgeChanged?: boolean; acknowledgeSent?: boolean } = {},
+  ) {
+    return payoutDownloadCopyFile(this.prisma, user, id, ack);
   }
 
   // ─── GET /v1/admin/credits/payout-downloads/:id/summary · …/latest-summary ──────────────────────────

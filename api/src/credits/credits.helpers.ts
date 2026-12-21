@@ -73,7 +73,18 @@ export const PAYOUT_FILE_HEADERS = [
   'Remarks',
 ];
 
-export function generatePayoutFileBuffer(batch: PayoutBatch): Buffer {
+/** Title-row prefix of a MARKED copy ("Download again" when rows changed) — the UTR upload refuses such a file. */
+export const PAYOUT_COPY_TITLE_PREFIX = 'COPY of ';
+export const PAYOUT_COPY_STATUS_HEADER = 'Status now';
+
+/**
+ * `copyMark` (owner 2026-12-22, "Download again" when rows changed since): replaces the title row with the COPY
+ * warning and adds a "Status now" column. Absent → the file is exactly the original bank file.
+ */
+export function generatePayoutFileBuffer(
+  batch: PayoutBatch,
+  copyMark?: { title: string; statusNow: string[] },
+): Buffer {
   const label = new Date(batch.period + '-01').toLocaleDateString('en-IN', {
     month: 'long',
     year: 'numeric',
@@ -81,12 +92,13 @@ export function generatePayoutFileBuffer(batch: PayoutBatch): Buffer {
 
   const wsData: (string | number | boolean)[][] = [
     [
-      `Payout File — ${label}${
-        batch.groupType === 'SEPARATE' ? ` (${batch.fieldName ?? batch.fieldId})` : ''
-      } — ${batch.id}`,
+      copyMark?.title ??
+        `Payout File — ${label}${
+          batch.groupType === 'SEPARATE' ? ` (${batch.fieldName ?? batch.fieldId})` : ''
+        } — ${batch.id}`,
     ],
-    PAYOUT_FILE_HEADERS,
-    ...batch.rows.map((r) => [
+    copyMark ? [...PAYOUT_FILE_HEADERS, PAYOUT_COPY_STATUS_HEADER] : PAYOUT_FILE_HEADERS,
+    ...batch.rows.map((r, i) => [
       batch.id,
       r.outletId,
       r.outletName,
@@ -102,6 +114,7 @@ export function generatePayoutFileBuffer(batch: PayoutBatch): Buffer {
       '', // Payment Date — operator fills (blank = defaults to apply time)
       '', // Success/Failure
       '', // Remarks
+      ...(copyMark ? [copyMark.statusNow[i] ?? ''] : []),
     ]),
   ];
 
@@ -122,6 +135,7 @@ export function generatePayoutFileBuffer(batch: PayoutBatch): Buffer {
     { wch: 16 }, // Payment Date
     { wch: 16 },
     { wch: 30 },
+    ...(copyMark ? [{ wch: 26 }] : []),
   ];
 
   const wb = XLSX.utils.book_new();
@@ -474,6 +488,24 @@ export function parseUtrUpload(
   if (allRows.length < 2) {
     return {
       headerError: 'File has no header row.',
+      rows: [],
+      hasErrors: false,
+      canProceed: false,
+      noop: false,
+      summary: { total: 0, ok: 0, skipped: 0, errors: 0, paidCount: 0, failedCount: 0 },
+    };
+  }
+
+  // "Download again" (owner 2026-12-22): a MARKED copy (rows paid/changed since) is never a results file.
+  // Belt-and-braces (re-audit I1): the "Status now" column exists ONLY in a marked copy, so a copy whose title row was
+  // edited or replaced is still refused.
+  if (
+    String(allRows[0]?.[0] ?? '').trim().startsWith(PAYOUT_COPY_TITLE_PREFIX) ||
+    (allRows[1] ?? []).some((h) => String(h ?? '').trim() === PAYOUT_COPY_STATUS_HEADER)
+  ) {
+    return {
+      headerError:
+        'This is a COPY of a payout file ("Download again"), made after some rows were already paid or changed — it cannot be used to upload UTR results. Fill in and upload the ORIGINAL file of this download.',
       rows: [],
       hasErrors: false,
       canProceed: false,
