@@ -220,7 +220,7 @@ export interface TrackerSummary {
   zoneBsc: BscLine[]; // zones with retail OR WS outlets (same list as zoneNotBilling) (+ Total last)
   zoneNotBilling: NotBillingLine[]; // zones incl. South (+ Total last)
   smRlp: RlpLine[]; // one per SM HQ, grouped by zone order (+ Total last)
-  smBsc: BscLine[]; // SM RLP list + WS-only SMs, same order / labels (= smNotBilling list) (+ Total last)
+  smBsc: BscLine[]; // exactly the SM RLP list + order, then WS-only SMs by zone (+ Total last)
   smNotBilling: NotBillingLine[];
   bottomAsm: RlpLine[]; // 10 lowest-score ASM HQs, WORST FIRST (rank = position among ALL ASM HQs)
   totals: { retailPayout: number; wsPoints: number; retailOutlets: number; wsOutlets: number };

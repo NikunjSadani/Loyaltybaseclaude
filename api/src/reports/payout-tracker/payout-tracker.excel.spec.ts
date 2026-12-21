@@ -216,6 +216,11 @@ describe('writeTrackerWorkbook', () => {
       }
     });
 
+    it('freezes the title row + label column; prints landscape, 1 page wide, A4 (audit 2026-12-21)', () => {
+      expect(ws.views[0]).toMatchObject({ state: 'frozen', xSplit: 1, ySplit: 1 });
+      expect(ws.pageSetup).toMatchObject({ orientation: 'landscape', paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 });
+    });
+
     it('exact Zone RLP (+ retail ₹0) and BSC header text (Bajaj mock 2026-12-21)', () => {
       expect(zoneRlpHeaders()).toEqual([...rlpHeaders('Zone'), 'Retail on ₹0 (this month)', 'Retail %', 'Last month ₹0 - Retail']);
       expect(bscHeaders('SM HQ')).toEqual([

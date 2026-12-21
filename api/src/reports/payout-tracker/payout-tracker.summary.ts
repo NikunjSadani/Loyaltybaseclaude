@@ -150,9 +150,8 @@ function assignRanks(lines: Array<{ score: number | null; rank: number | null }>
 }
 
 function notBillingLine(label: string, retail: RetailRow[], ws: WsRow[]): NotBillingLine {
-  const lmZero = (v: number | null) => v === null || v <= 0;
-  const retailZero = retail.filter((r) => num(r.cells['Total Ach']) <= 0).length;
-  const wsZero = ws.filter((w) => num(w.meta.totalAch) <= 0).length;
+  const retailZero = retailZeroCount(retail);
+  const wsZero = wsZeroCount(ws);
   return {
     label,
     retailOutlets: retail.length,
@@ -208,6 +207,19 @@ function smGroups(retail: RetailRow[], ws: WsRow[]): SmGroup[] {
   );
 }
 
+/** SM BSC rows: EXACTLY the SM RLP list + order (an SM with no wholesalers = a 0-outlet line), then the wholesale-only
+ *  SMs (e.g. South, "(no SM)") appended, sorted by zone then label — so no wholesaler in the Total is missing a row. */
+function smBscGroups(retail: RetailRow[], ws: WsRow[]): Array<{ label: string; ws: WsRow[] }> {
+  const wsBySm = groupBy(ws, (w) => w.meta.smKey);
+  const rlpGroups = smGroups(retail, []);
+  const inRlp = new Set(rlpGroups.map((g) => g.key));
+  const wsOnly = smGroups([], ws.filter((w) => !inRlp.has(w.meta.smKey)));
+  return [
+    ...rlpGroups.map((g) => ({ label: g.label, ws: wsBySm.get(g.key) ?? [] })),
+    ...wsOnly.map((g) => ({ label: g.label, ws: g.ws })),
+  ];
+}
+
 export function buildSummary(rows: TrackerRows): TrackerSummary {
   const retail = rows.retail.filter((r) => r.meta.approved === true);
   const ws = rows.ws.filter((w) => w.meta.approved === true);
@@ -228,16 +240,15 @@ export function buildSummary(rows: TrackerRows): TrackerSummary {
   const zoneNotBilling = allZones.map((z) => notBillingLine(z, retailByZone.get(z) ?? [], wsByZone.get(z) ?? []));
   zoneNotBilling.push(notBillingLine(TOTAL_LABEL, retail, ws));
 
-  // SM RLP (retail-only groups) + SM BSC / SM not-billing (retail + ws groups: the SM RLP list in the same order with
-  // the WS-only SMs slotted in by zone, so no wholesaler is left out of the rows while counted in the Total)
+  // SM RLP (retail-only groups) + SM BSC (SM RLP list, then WS-only SMs — smBscGroups) + SM not-billing (retail + ws
+  // groups, sorted by each SM's best zone)
   const smRlp = smGroups(retail, []).map((g) => rlpLine(g.label, g.retail));
   assignRanks(smRlp);
   smRlp.push(rlpLine(TOTAL_LABEL, retail));
-  const smAll = smGroups(retail, ws);
-  const smBsc = smAll.map((g) => bscLine(g.label, g.ws));
+  const smBsc = smBscGroups(retail, ws).map((g) => bscLine(g.label, g.ws));
   assignRanks(smBsc);
   smBsc.push(bscLine(TOTAL_LABEL, ws));
-  const smNotBilling = smAll.map((g) => notBillingLine(g.label, g.retail, g.ws));
+  const smNotBilling = smGroups(retail, ws).map((g) => notBillingLine(g.label, g.retail, g.ws));
   smNotBilling.push(notBillingLine(TOTAL_LABEL, retail, ws));
 
   // Bottom ASM: rank across ALL ASM HQs, return the 10 lowest scores, worst first (ties by label).

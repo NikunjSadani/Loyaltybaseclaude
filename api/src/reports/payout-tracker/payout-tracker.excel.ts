@@ -384,7 +384,12 @@ export function summaryHeaderText(h: string, input: Pick<TrackerWorkbookInput, '
 }
 
 function writeSummarySheet(wb: ExcelJS.Workbook, input: TrackerWorkbookInput, summary: TrackerSummary): void {
-  const ws = wb.addWorksheet('Summary');
+  // Audit 2026-12-21: freeze the title row + the label column (the tables are up to 18 columns wide; each table has its
+  // own header row, so no header row can be frozen); print landscape, 1 page wide (as many pages tall as needed), A4.
+  const ws = wb.addWorksheet('Summary', {
+    views: [{ state: 'frozen', xSplit: 1, ySplit: 1 }],
+    pageSetup: { orientation: 'landscape', paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
+  });
   const widths: number[] = [];
   const track = (ci: number, n: number) => {
     widths[ci] = Math.max(widths[ci] ?? 0, n);

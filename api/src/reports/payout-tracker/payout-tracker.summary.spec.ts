@@ -132,7 +132,8 @@ describe('buildSummary — main multi-zone fixture', () => {
     expectLine(s.zoneBsc[1], bsc('East', [0, 0, 0, 0], [null, null], null, null, [0, null, 0]));
     expectLine(s.zoneBsc[2], bsc('South', [1, 0, 0, 0], [0, null], 0, 1, [1, 1, 1])); // w4 unapproved excluded
     expectLine(s.zoneBsc[5], bsc('Total', [3, 0, 0, 1000], [0, null], 0, null, [2, 2 / 3, 2]));
-    expect(s.smBsc.map((l) => l.label)).toEqual(s.smNotBilling.map((l) => l.label));
+    // SM RLP order first, then the wholesale-only SM (South) appended
+    expect(s.smBsc.map((l) => l.label)).toEqual(['SM Agra', 'SM Delhi', 'SM Kolkata', 'SM Alpha', 'SM Bhopal', 'SM Chennai', 'Total']);
     expect(s.smBsc[6]).toEqual(s.zoneBsc[5]);
   });
 
@@ -242,7 +243,7 @@ describe('buildSummary — BSC (wholesale) tables (owner 2026-12-21)', () => {
   const r1 = (o: { zone: string; sm: string; smLabel: string }) =>
     retail({ ...o, ...U, asm: 'A', tt: 1, ta: 1, woa: 0, working: 0, avp: 0, lt: 0, la: 0, payout: 0, lm: 1 });
   const rows: TrackerRows = {
-    retail: [r1(N1), r1(N2), r1(E1), r1(W1)], // N2 + W1 have NO wholesalers
+    retail: [r1(N1), r1(N2), r1(E1), r1(VAC), r1(W1)], // N2 + W1 have NO wholesalers
     ws: [
       ws({ ...N1, t: 1000, totalAch: 1200, woa: 1, lm: 500, fp: 0 }),
       ws({ ...N1, t: 1000, totalAch: 500, woa: 0, lm: 0, fp: 0 }),
@@ -268,11 +269,10 @@ describe('buildSummary — BSC (wholesale) tables (owner 2026-12-21)', () => {
     expectLine(s.zoneBsc[4], bsc('Total', [6, 3, 2700, 2250], [0.5, 2250 / 2700], 0.25 + 0.5 * (2250 / 2700), null, [2, 1 / 3, 3]));
   });
 
-  it('smBsc: the SM RLP list in the same order (incl. the vacant SM + retail-only SMs as blank lines), WS-only SMs slotted in by zone', () => {
+  it('smBsc: exactly the SM RLP list + order (incl. the vacant SM; retail-only SMs as blank lines), then WS-only SMs', () => {
     const rlpLabels = s.smRlp.map((l) => l.label);
-    expect(rlpLabels).toEqual(['SM Agra', 'SM Delhi', 'SM Kolkata', 'SM Pune', 'Total']);
+    expect(rlpLabels).toEqual(['SM Agra', 'SM Delhi', 'Orissa — Vacant', 'SM Kolkata', 'SM Pune', 'Total']);
     expect(s.smBsc.map((l) => l.label)).toEqual(['SM Agra', 'SM Delhi', 'Orissa — Vacant', 'SM Kolkata', 'SM Pune', 'SM Chennai', 'Total']);
-    expect(s.smBsc.map((l) => l.label).filter((l) => rlpLabels.includes(l))).toEqual(rlpLabels); // RLP order preserved
     expectLine(s.smBsc[0], bsc('SM Agra', [0, 0, 0, 0], [null, null], null, null, [0, null, 0]));
     expectLine(s.smBsc[1], bsc('SM Delhi', [2, 1, 2000, 1700], [0.5, 0.85], 0.675, 2, [0, 0, 1]));
     expectLine(s.smBsc[2], bsc('Orissa — Vacant', [2, 1, 200, 50], [0.5, 0.25], 0.375, 3, [1, 0.5, 1]));
@@ -284,9 +284,28 @@ describe('buildSummary — BSC (wholesale) tables (owner 2026-12-21)', () => {
 
   it('BSC ₹0 columns equal the not-billing table WS columns for every zone / SM + Total', () => {
     for (const [b, n] of [[s.zoneBsc, s.zoneNotBilling], [s.smBsc, s.smNotBilling]] as const) {
-      expect(b.map((l) => [l.label, l.outlets, l.wsZero, l.wsZeroPct, l.lmZeroWs])).toEqual(
-        n.map((l) => [l.label, l.wsOutlets, l.wsZero, l.wsZeroPct, l.lmZeroWs]),
+      expect(new Map(b.map((l) => [l.label, [l.outlets, l.wsZero, l.wsZeroPct, l.lmZeroWs]]))).toEqual(
+        new Map(n.map((l) => [l.label, [l.wsOutlets, l.wsZero, l.wsZeroPct, l.lmZeroWs]])),
       );
     }
+  });
+
+  it('smBsc keeps an SM in its RLP position even when it has a wholesaler in an earlier zone (retail West, WS North)', () => {
+    const s2 = buildSummary({
+      retail: [r1(N1), r1(W1), r1(E1)],
+      ws: [
+        ws({ zone: 'North', sm: W1.sm, smLabel: W1.smLabel, t: 100, totalAch: 100, woa: 1, lm: 1, fp: 0 }),
+        ws({ ...S1, t: 100, totalAch: 0, woa: 0, lm: 0, fp: 0 }),
+        ws({ zone: '(no zone)', sm: '(no SM)', smLabel: '(no SM)', t: 100, totalAch: 50, woa: 0, lm: 1, fp: 0 }),
+      ],
+      exceptions: [],
+    });
+    expect(s2.smRlp.map((l) => l.label)).toEqual(['SM Delhi', 'SM Kolkata', 'SM Pune', 'Total']);
+    // RLP order untouched (Pune stays after Kolkata); WS-only SMs appended by zone (South, then the unknown zone)
+    expect(s2.smBsc.map((l) => l.label)).toEqual(['SM Delhi', 'SM Kolkata', 'SM Pune', 'SM Chennai', '(no SM)', 'Total']);
+    expectLine(s2.smBsc[2], bsc('SM Pune', [1, 1, 100, 100], [1, 1], 1, 1, [0, 0, 0]));
+    expect(s2.smBsc[5].outlets).toBe(3);
+    // the not-billing table keeps its own (best-zone) ordering — unchanged
+    expect(s2.smNotBilling.map((l) => l.label)).toEqual(['SM Delhi', 'SM Pune', 'SM Kolkata', 'SM Chennai', '(no SM)', 'Total']);
   });
 });
