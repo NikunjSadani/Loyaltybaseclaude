@@ -1824,10 +1824,15 @@ export class AdminCoreService {
       dto.value = !explicitlyOff;
     }
 
-    // Upload negative-points deductions switch (UPLOAD-NEGATIVE-DEDUCTIONS-DESIGN.md): a strict boolean money switch.
-    // FAIL TOWARD OFF: only an explicit `true` / 'true' turns deductions on; anything else is stored as false.
+    // Upload negative-points deductions switch (UPLOAD-NEGATIVE-DEDUCTIONS-DESIGN.md): an OWNER-ONLY money switch,
+    // written ONLY through the dedicated, strict-boolean, audited GIFSY_ADMIN endpoint
+    // (PUT /v1/gifsy/clients/:slug/credit-deductions — Gifsy console client page, owner decision 2026-12-21).
+    // Refused here so the generic PUT /v1/admin/settings — reachable by a GIFSY_STAFF holding
+    // tenancy:write_finance — can never switch it. No allowPlatformOnlyKey bypass.
     if (dto.key === CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY) {
-      dto.value = dto.value === true || dto.value === 'true';
+      throw new ForbiddenException(
+        'Credits-upload deductions can only be switched on or off by a Gifsy Admin on the client page in the Gifsy console. Nothing was changed.',
+      );
     }
 
     // Same-store growth new-outlet cut-off (owner 2026-12-05): a real calendar date 'YYYY-MM-DD' (KYC approved on or

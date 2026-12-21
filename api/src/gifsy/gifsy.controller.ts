@@ -21,6 +21,7 @@ import {
   UpdateOutletTypeConfigDto,
   UpdateWalletSettingsDto,
   SetTicketRemarksEmailDto,
+  SetCreditDeductionsDto,
 } from './dto/gifsy.dto';
 
 /**
@@ -148,6 +149,28 @@ export class GifsyController {
     @Body() dto: SetTicketRemarksEmailDto,
   ) {
     return this.gifsy.setTicketRemarksEmail(user, slug, dto);
+  }
+
+  /**
+   * GET/PUT /v1/gifsy/clients/:slug/credit-deductions — the client's credits-upload negative-points deductions
+   * money switch (`creditUploadNegativeDeductions`), read/written for the PATH :slug. GIFSY_ADMIN ONLY:
+   * deliberately NO @RequirePermission, so a GIFSY_STAFF can never reach these routes; the service re-checks
+   * the role. PUT body { enabled: boolean } (strict); every change audit-logged before → after.
+   */
+  @Get('clients/:slug/credit-deductions')
+  @Roles('GIFSY_ADMIN')
+  getCreditDeductions(@CurrentUser() user: JwtPayload, @Param('slug') slug: string) {
+    return this.gifsy.getCreditDeductions(user, slug);
+  }
+
+  @Put('clients/:slug/credit-deductions')
+  @Roles('GIFSY_ADMIN')
+  setCreditDeductions(
+    @CurrentUser() user: JwtPayload,
+    @Param('slug') slug: string,
+    @Body() dto: SetCreditDeductionsDto,
+  ) {
+    return this.gifsy.setCreditDeductions(user, slug, dto);
   }
 
   /**

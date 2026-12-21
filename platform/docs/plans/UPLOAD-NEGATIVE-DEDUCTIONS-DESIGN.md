@@ -28,11 +28,26 @@ returns exceeded sales) **deducts** those points from the outlet's wallet instea
 | Default | `false` (absent row, a read error, anything but a strict `true` → OFF) |
 | Read on the money path | `TenantSettingsService.getCreditUploadNegativeDeductionsUncached(clientId)` — uncached (like the visibility / GSTIN switches); the confirm reads it only when a batch carries a negative row; the upload preview (every client) reads it to report `deductionsEnabled` |
 | Read by the screen | `EffectiveSettings.creditUploadNegativeDeductions` via `GET /v1/settings` (admins only — omitted for partner / sales, like `creditsPayouts`) |
-| Write | the generic Gifsy-admin settings PUT; coerced to a strict boolean (only `true` / `"true"` turns it on) |
+| Write | **ONLY** `PUT /v1/gifsy/clients/:slug/credit-deductions` body `{"enabled": true\|false}` — GIFSY_ADMIN only (no permission path: a GIFSY_STAFF is refused), strict JSON boolean (`"true"`, `1`, `null` → 400; the DTO reads the raw value so the pipe's implicit conversion can't turn `"false"` into `true`), written for the PATH client (never the caller's JWT tenant), audit row `CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS` (entityId = slug, `oldValues`/`newValues` `{enabled}`, actor), settings cache busted. The generic `PUT /v1/admin/settings` **refuses** this key (403, no bypass) since 2026-12-21 |
+| Read by the console | `GET /v1/gifsy/clients/:slug/credit-deductions` → `{ slug, enabled, lastChange: { byName, at, enabled } \| null }` (GIFSY_ADMIN only; reads the row directly so a DB error shows as an error, never as a misleading OFF) |
 
-Turning it on for Bajaj (Gifsy admin, assumed into the Bajaj tenant):
-`PUT /v1/admin/settings` body `{"key":"creditUploadNegativeDeductions","value":true,"category":"creditsPayouts"}`.
-No UI toggle (deliberately — a Gifsy money switch, set once).
+### How to switch it on (or off)
+
+Owner decision 2026-12-21 — a real on/off switch replaced the old raw API call:
+
+1. Sign in to the Gifsy console as a **Gifsy Admin** (owner). GIFSY_STAFF do not see the section.
+2. **Clients → <client> → "Credits upload deductions"** (deep link `/gifsy/clients/<slug>#credit-deductions`).
+3. The switch *"Deduct negative points from wallets (credits upload)"* shows the client's current state (ON / OFF) and the
+   last change (who, when). Click it → a confirmation names the client and the effect → **Yes, turn ON / OFF for <client>**.
+4. A green note confirms the new state; a refusal or failure shows the reason in red and re-reads the real state (a lost
+   reply says the change "may or may not have been saved").
+
+ON → negative points in that client's credits uploads are deducted from outlet wallets (a wallet may go below zero and
+is repaid from future earnings). OFF → any upload with a negative points row is refused. Turning it OFF does not undo
+deductions already applied. Component: `platform/src/components/operator/credit-deductions-section.tsx`; service:
+`GifsyService.getCreditDeductions / setCreditDeductions` (`api/src/gifsy/gifsy.service.ts`); tests
+`api/src/gifsy/credit-deductions.spec.ts`, `platform/src/components/operator/__tests__/credit-deductions-section.test.tsx`,
+`platform/src/app/gifsy/clients/[slug]/__tests__/credit-deductions-section.test.tsx`.
 
 ## 3. The ledger path reused (no parallel ledger)
 

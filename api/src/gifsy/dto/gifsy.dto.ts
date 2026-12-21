@@ -14,6 +14,7 @@ import {
   Min,
   ValidateIf,
 } from 'class-validator';
+import { Transform } from 'class-transformer';
 
 /**
  * Body for POST /v1/gifsy/clients — onboard a new tenant.
@@ -308,6 +309,18 @@ export class UpdateOutletTypeConfigDto {
  * (empty lists clear), or the legacy `{ email }` (one address / '' / null — CC kept as is).
  * Shape is checked here; the email + list rules live in parseTicketRemarksRecipientsInput.
  */
+/**
+ * Body for PUT /v1/gifsy/clients/:slug/credit-deductions: `{ enabled: true | false }` — a STRICT JSON boolean.
+ * The global ValidationPipe runs class-transformer with enableImplicitConversion, which would turn the STRING
+ * "false" into `true` (Boolean("false")) for a `boolean`-typed field. @Transform hands the validator the RAW
+ * request value instead, so "true"/"false"/1/0/null are all refused with a 400 (the service re-checks typeof too).
+ */
+export class SetCreditDeductionsDto {
+  @Transform(({ obj }) => (obj as Record<string, unknown>)?.enabled)
+  @IsBoolean({ message: 'enabled must be true or false (a JSON boolean). Nothing was changed.' })
+  enabled!: boolean;
+}
+
 export class SetTicketRemarksEmailDto {
   @IsOptional()
   @IsString()

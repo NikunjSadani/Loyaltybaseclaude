@@ -20,6 +20,7 @@ import { ScratchSetupButton } from '@/components/operator/scratch-setup-button';
 import { Modal } from '@/components/ui/modal';
 import { TicketRemarksEmailCard } from '@/components/operator/ticket-remarks-email-card';
 import { ProgramTermsSection } from '@/components/operator/program-terms-section';
+import { CreditDeductionsSection } from '@/components/operator/credit-deductions-section';
 import { FundConsoleSection } from '@/components/operator/fund-console-section';
 import { NotificationTemplatesEditor, UNSAVED_NOTIFICATIONS_MESSAGE } from '@/components/operator/notification-templates-editor';
 import { useUnsavedChangesGuard } from '@/lib/use-unsaved-changes-guard';
@@ -625,6 +626,14 @@ function ClientConfigEditor({ initialConfig }: { initialConfig: ClientConfig }) 
       <Section icon={Wallet} title="Wallet Settings">
         <WalletSettingsSection slug={config.slug} />
       </Section>
+
+      {/* Credits-upload negative-points deductions money switch (GIFSY_ADMIN only; API-enforced — GIFSY_STAFF never
+          sees it). GET/PUT /api/gifsy/clients/:slug/credit-deductions. Deep link: /gifsy/clients/<slug>#credit-deductions. */}
+      {isGifsyAdmin && (
+        <Section icon={Wallet} title="Credits upload deductions" id="credit-deductions">
+          <CreditDeductionsSection slug={config.slug} clientName={config.branding.displayName} />
+        </Section>
+      )}
 
       <Section icon={ShoppingBag} title="Outlet Type Configuration">
         <OutletTypeConfigSection clientId={config.slug} />

@@ -21,7 +21,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { StorageService } from '../storage/storage.service';
 import { AdminCoreService } from '../admin-core/admin-core.service';
 import { TenantService } from '../tenant/tenant.service';
-import { TenantSettingsService } from '../tenant/tenant-settings.service';
+import { CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY, TenantSettingsService } from '../tenant/tenant-settings.service';
 import { sniffFileType } from '../common/file-signature';
 import { isLocationRequired, LOCATION_REQUIRED_FEATURE } from '../common/location-gate.helper';
 import { isGovRegistrationEnabled } from '../common/gov-registration';
@@ -361,6 +361,9 @@ type BrandingAssetKind = keyof typeof BRANDING_ASSET_FIELDS;
 const HOSTNAME_RE =
   /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
 
+/** AuditLog.entityType for the per-client credits-upload deductions switch (entityId = client slug). */
+export const CREDIT_DEDUCTIONS_AUDIT = 'CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS';
+
 @Injectable()
 export class GifsyService {
   private readonly logger = new Logger(GifsyService.name);
@@ -531,6 +534,99 @@ export class GifsyService {
       });
     });
     return this.ticketRemarksEmailView(slug);
+  }
+
+  // ── Credits-upload negative-points deductions switch (per client; owner decision 2026-12-21) ──────────
+  // The money switch `creditUploadNegativeDeductions` (UPLOAD-NEGATIVE-DEDUCTIONS-DESIGN.md): ON → a negative
+  // POINTS row in a credits upload is deducted from the outlet's wallet (wallets may go below zero, repaid from
+  // future earnings); OFF (default) → negative rows are refused. GIFSY_ADMIN ONLY (strict role check, no
+  // permission path — a GIFSY_STAFF never reads or writes it). Read/written for the PATH :slug, never the
+  // caller's JWT tenant. Strict boolean; every change audit-logged (before → after, actor). The generic
+  // PUT /v1/admin/settings refuses this key, so this is the ONLY write path.
+
+  private assertOwnerForDeductions(user: JwtPayload): void {
+    if (user.role !== 'GIFSY_ADMIN') {
+      throw new ForbiddenException('Only a Gifsy Admin can view or change the credits-upload deductions switch.');
+    }
+  }
+
+  private async creditDeductionsView(slug: string) {
+    // Read the row DIRECTLY (not the fail-closed money-path reader): a DB error must surface as an error on
+    // the console, never be shown as a misleading "OFF". Same semantics as the reader: only a stored JSON
+    // `true` is ON.
+    const [row, last] = await Promise.all([
+      this.prisma.programSetting.findUnique({
+        where: { clientId_settingKey: { clientId: slug, settingKey: CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY } },
+        select: { settingValue: true },
+      }),
+      this.prisma.auditLog.findFirst({
+        where: { entityType: CREDIT_DEDUCTIONS_AUDIT, entityId: slug },
+        orderBy: { createdAt: 'desc' },
+        select: { createdAt: true, newValues: true, actor: { select: { name: true } } },
+      }),
+    ]);
+    const lastTo = (last?.newValues as { enabled?: unknown } | null)?.enabled;
+    return {
+      slug,
+      enabled: row?.settingValue === true,
+      lastChange: last
+        ? { byName: last.actor?.name ?? 'Unknown', at: last.createdAt, enabled: lastTo === true }
+        : null,
+    };
+  }
+
+  /** GET /v1/gifsy/clients/:slug/credit-deductions */
+  async getCreditDeductions(user: JwtPayload, slug: string) {
+    this.assertOwnerForDeductions(user);
+    await this.assertClientExists(slug);
+    return this.creditDeductionsView(slug);
+  }
+
+  /** PUT /v1/gifsy/clients/:slug/credit-deductions { enabled: boolean } */
+  async setCreditDeductions(user: JwtPayload, slug: string, dto: { enabled?: unknown }) {
+    this.assertOwnerForDeductions(user);
+    // Defence in depth over the DTO: only a real JSON boolean is accepted — never "true"/1/null.
+    if (typeof dto?.enabled !== 'boolean') {
+      throw new BadRequestException('enabled must be true or false (a JSON boolean). Nothing was changed.');
+    }
+    const next = dto.enabled;
+    await this.assertClientExists(slug);
+    const where = { clientId_settingKey: { clientId: slug, settingKey: CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY } };
+    const prior = await this.prisma.programSetting.findUnique({ where, select: { settingValue: true } });
+    const before = prior?.settingValue === true;
+    // Unchanged (and already stored as a clean boolean) → no write, no audit row.
+    if (prior && prior.settingValue === next) return this.creditDeductionsView(slug);
+    if (!prior && next === false) return this.creditDeductionsView(slug);
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.programSetting.upsert({
+        where,
+        create: {
+          clientId: slug,
+          settingKey: CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY,
+          settingValue: next,
+          category: 'creditsPayouts',
+          description: 'Credits upload: deduct negative points from outlet wallets (wallets may go below zero)',
+          updatedById: user.sub,
+        },
+        update: { settingValue: next, updatedById: user.sub },
+      });
+      await tx.auditLog.create({
+        data: {
+          action: 'UPDATE',
+          entityType: CREDIT_DEDUCTIONS_AUDIT,
+          entityId: slug,
+          actorId: user.sub,
+          oldValues: { enabled: before },
+          newValues: { enabled: next },
+          metadata: { slug, key: CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY },
+        },
+      });
+    });
+    // Bust the typed settings cache so the client's credits-upload screen sees the change at once
+    // (the money path itself reads the switch uncached).
+    this.tenantSettings.invalidate(slug);
+    return this.creditDeductionsView(slug);
   }
 
   /** Confirm the target tenant exists (404 otherwise) — shared by GET + PUT. */
