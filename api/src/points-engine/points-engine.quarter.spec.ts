@@ -149,8 +149,14 @@ describe('BSC consistency bonus (quarterly rule, 120% cap per month)', () => {
     expect(evaluateRule(rule, qctx([[1000, 1000, 0], [1000, 1000, 0], [1000, 1000, 0]]))).toMatchObject({
       status: 'OK', points: 0, reason: 'No BSC cases in Oct–Dec 2026',
     });
+    // Net-negative quarter cases (returns): still 0 (the gate fails) — and, since 2026-12-21, the row says returns did it.
     expect(evaluateRule(rule, qctx([[1000, 1000, 5], [1000, 1000, -10], [1000, 1000, 2]]))).toMatchObject({
-      status: 'OK', points: 0, reason: 'No BSC cases in Oct–Dec 2026',
+      status: 'OK', points: 0, reason: 'No BSC cases in Oct–Dec 2026 · Held at 0 — returns exceeded sales',
+      negativeFromReturns: { applied: false },
+    });
+    // The gate stays a gate with the tenant opt-in ON: never a negative quarter bonus.
+    expect(evaluateRule(rule, qctx([[1000, 1000, 5], [1000, 1000, -10], [1000, 1000, 2]]), { allowNegativeRatePoints: true })).toMatchObject({
+      status: 'OK', points: 0,
     });
   });
 

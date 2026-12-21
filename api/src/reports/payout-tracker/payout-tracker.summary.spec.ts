@@ -194,6 +194,20 @@ describe('buildSummary — edge cases', () => {
     expect(s.totals).toEqual({ retailPayout: 70, wsPoints: 9, retailOutlets: 0, wsOutlets: 0 });
   });
 
+  it('negative Final Points (engine deduction, owner 2026-12-21) are summed SIGNED; not-billing counts stay on sales, not points', () => {
+    const s = buildSummary({
+      retail: [],
+      ws: [
+        ws({ ...N1, totalAch: 500, lm: 5, fp: 120 }),
+        ws({ ...N1, totalAch: -200, lm: 5, fp: -50 }), // returns exceeded sales → deduction
+        ws({ ...N1, totalAch: 100, lm: 5, fp: -10 }),
+      ],
+      exceptions: [],
+    });
+    expect(s.totals.wsPoints).toBe(60);
+    expect(s.zoneNotBilling[0].wsZero).toBe(1); // only the negative-SALES outlet — a negative-points outlet with sales is billing
+  });
+
   it('known zones are ordered case-insensitively; unknowns alphabetically after them', () => {
     const z = (zone: string) => ws({ zone, sm: `sm-${zone}`, smLabel: `SM ${zone}`, totalAch: 1, lm: 1, fp: 0 });
     const s = buildSummary({ retail: [], ws: ['Zeta', 'south', 'Beta', 'EAST', 'North', 'west'].map(z), exceptions: [] });

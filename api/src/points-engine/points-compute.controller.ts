@@ -214,8 +214,11 @@ export class PointsComputeController {
   @Post('simulate')
   @Roles('GIFSY_ADMIN', 'CLIENT_ADMIN')
   @RequirePermission('points_rules:read')
-  simulate(@CurrentUser() user: JwtPayload, @Body() dto: SimulateComputeDto) {
-    return this.compute.simulate(user, dto);
+  async simulate(@CurrentUser() user: JwtPayload, @Body() dto: SimulateComputeDto) {
+    // The tenant's "returns can make rate points negative" setting (owner 2026-12-21) — so the simulator shows what a
+    // real run would (cached read; display only, no money).
+    const s = await this.tenantSettings.getEffectiveSettings(user.clientId);
+    return this.compute.simulate(user, dto, { allowNegativeRatePoints: s.pointsEngine.allowNegativeRatePoints === true });
   }
 
   /**

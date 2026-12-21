@@ -45,6 +45,10 @@ import {
   assertNotPaidAgain,
   confirmReleaseReady,
   assertUnfilteredRun,
+  creditedInPortalBySameRun,
+  deductionPairsOf,
+  deductionsOnlyPreview,
+  loadPriorReleases,
   lockReleases,
   recordRelease,
   voidFailedBuildRelease,
@@ -176,18 +180,25 @@ function pointsKind(opts: {
       // build is not feasible). It turns LIVE only when the worker marks the file READY (`onReady`); a build the worker
       // records FAILED voids it (`onFailed`) — never from inside run(), so a stop / requeue keeps it PENDING and the
       // retried build completes it (audit MED-2). A re-download of the same run (same key) is always allowed.
+      // The preview the FILE is built from — normally the run itself. Credit-upload file of a run whose credits are
+      // already in THIS run's in-portal batch (owner 2026-12-21: direct credit never deducts): the deductions-only file.
+      let filePreview = preview;
       if (opts.release) {
         const route = opts.release;
         await ctx.prisma.$transaction(async (tx) => {
           await lockReleases(tx, ctx.clientId, preview.period);
           await assertStillOwnBuild(tx, ctx);
-          await assertNotPaidAgain(tx, ctx.user, preview, route, (m) => new ExportRefusedException(m), { lockHeld: true });
-          return recordRelease(tx, ctx.user, preview, route, { exportRequestId: ctx.requestId ?? null });
+          if (route === 'creditUpload' && deductionPairsOf(preview).size > 0) {
+            const batch = creditedInPortalBySameRun(await loadPriorReleases(tx, ctx.clientId, preview.period, ctx.user), preview.sourceKey);
+            if (batch) filePreview = deductionsOnlyPreview(preview, batch.batchCode);
+          }
+          await assertNotPaidAgain(tx, ctx.user, filePreview, route, (m) => new ExportRefusedException(m), { lockHeld: true });
+          return recordRelease(tx, ctx.user, filePreview, route, { exportRequestId: ctx.requestId ?? null });
         });
       }
       let rowCount: number;
       try {
-        rowCount = await opts.write(preview, out);
+        rowCount = await opts.write(filePreview, out);
       } catch (e) {
         if (opts.requiresVisibilityAcceptance) {
           await PointsComputeService.recordImportedMonthsOutcome(ctx.prisma, ctx.user, preview, confirmationId, {

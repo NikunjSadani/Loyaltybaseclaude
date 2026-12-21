@@ -1061,3 +1061,145 @@ describe('PE-R4: fix round 4 (audit L1 / L3)', () => {
     expect(screen.queryByText('STALE ANSWER')).not.toBeInTheDocument();
   });
 });
+
+describe('PE-N: returns exceeded sales — negative rate points (owner 2026-12-21)', () => {
+  const DEDUCTION_ROW: ComputePreviewRow = {
+    outletCode: 'OUT-020', outletName: 'Returns Store', kpiCode: 'CASES_SOLD', status: 'OK', awardType: 'POINTS',
+    points: -50, achievement: -10, target: 100, returns: 'DEDUCTION', returnsWouldBe: -50,
+    reason: 'Deduction — returns exceeded sales', explanation: '−10 × 5 = −50',
+  };
+  const HELD_ROW: ComputePreviewRow = {
+    outletCode: 'OUT-021', outletName: 'Held Store', kpiCode: 'CASES_SOLD', status: 'OK', awardType: 'POINTS',
+    points: 0, achievement: -4, target: 100, returns: 'HELD_AT_ZERO', returnsWouldBe: -20,
+    reason: 'Held at 0 — returns exceeded sales', explanation: '−4 × 5 = −20 → 0',
+  };
+  const HELD_PAYOUT_ROW: ComputePreviewRow = {
+    outletCode: 'OUT-022', kpiCode: 'CASES_SOLD', status: 'OK', awardType: 'PAYOUT', payoutRupees: 0,
+    achievement: -3, target: 100, returns: 'HELD_AT_ZERO', returnsWouldBe: -40,
+    reason: 'Held at 0 — returns exceeded sales (−₹40 not deducted — ₹ payouts can\'t be negative)', explanation: '→ ₹0',
+  };
+  const NEG_PREVIEW = () =>
+    makePreview({
+      clientId: 'bajaj',
+      counts: { total: 4, ok: 4, skip: 0, error: 0, noRule: 0 },
+      totalPoints: 1300,
+      rows: [POINTS_ROW, DEDUCTION_ROW, HELD_ROW, HELD_PAYOUT_ROW],
+      allowNegativeRatePoints: true,
+      deductions: { rows: 1, outlets: 1, points: 50, netPoints: 1250 },
+      heldAtZero: { rows: 2, outlets: 2, pointsNotDeducted: 0, payoutRupeesNotDeducted: 40 },
+    });
+
+  it('PE-N1: totals split into Credited / Deductions / Net (never only a net number) + the loud info box', async () => {
+    previewMock.mockResolvedValue({ success: true, data: NEG_PREVIEW() });
+    render(<ComputePage />);
+    await runPreview();
+    expect(await screen.findByTestId('total-credited')).toHaveTextContent('+1,300Credited points');
+    expect(screen.getByTestId('total-deductions')).toHaveTextContent('−50Deductions1 row / 1 outlet');
+    expect(screen.getByTestId('total-net')).toHaveTextContent('1,250Net points');
+    expect(screen.queryByText('Total points')).not.toBeInTheDocument();
+    const box = screen.getByTestId('deductions-info');
+    expect(box).toHaveTextContent('1 deduction row (−50 pts) — returns exceeded sales on rate rules.');
+    expect(box).toHaveTextContent(
+      'They are NOT deducted by Credit in portal; download the credit file and upload it in Credits & Payouts → Upload to deduct (the client\'s deduction switch must be on).',
+    );
+    expect(screen.getByTestId('held-at-zero-info')).toHaveTextContent('2 rows (2 outlets) held at 0 — returns exceeded sales.');
+    expect(screen.getByTestId('held-payout-not-deducted')).toHaveTextContent('−₹40 not deducted — ₹ payouts can\'t be negative');
+  });
+
+  it('PE-N2: a deduction row shows red −50 + its label; a held row shows 0 + the reason + would-be (never a bare 0)', async () => {
+    previewMock.mockResolvedValue({ success: true, data: NEG_PREVIEW() });
+    render(<ComputePage />);
+    await runPreview();
+    const okGroup = await screen.findByTestId('group-OK');
+    const ded = within(okGroup).getByTestId('row-deduction-amount');
+    expect(ded).toHaveTextContent('−50');
+    expect(ded.className).toMatch(/text-red-600/);
+    expect(within(okGroup).getByTestId('ok-group-deduction-count')).toHaveTextContent('1 of them is a deduction');
+    const reasons = within(okGroup).getAllByTestId('row-reason').map((n) => n.textContent);
+    expect(reasons).toContain('Deduction — returns exceeded sales —');
+    expect(reasons).toContain('Held at 0 — returns exceeded sales —');
+    expect(within(okGroup).getByTestId('row-held-amount')).toHaveTextContent('0');
+    expect(within(okGroup).getByTestId('row-held-would-be')).toHaveTextContent('would be −20');
+    // The held PAYOUT row: ₹0 + would be −₹40 + the server's reason.
+    const payoutGroup = await screen.findByTestId('group-PAYOUT');
+    expect(within(payoutGroup).getByTestId('row-held-amount')).toHaveTextContent('₹0');
+    expect(within(payoutGroup).getByTestId('row-held-would-be')).toHaveTextContent('would be −₹40');
+    expect(within(payoutGroup).getByTestId('row-reason')).toHaveTextContent(/−₹40 not deducted/);
+  });
+
+  it('PE-N3: the direct-credit copy names the deduction rows; the done card shows deductionsNotApplied prominently', async () => {
+    previewMock.mockResolvedValue({ success: true, data: NEG_PREVIEW() });
+    commitMock.mockResolvedValue({
+      success: true,
+      data: {
+        ...COMMIT_RESULT,
+        deductionsNotApplied: {
+          rows: 1, outlets: 1, points: 50,
+          message: '1 deduction rows not applied — download the credit file and upload it to deduct',
+        },
+      },
+    });
+    render(<ComputePage />);
+    await runPreview();
+    expect(await screen.findByTestId('direct-credit-with-deductions')).toHaveTextContent(
+      'The 1 deduction row is NOT applied here — download the credit file and upload it to deduct.',
+    );
+    fireEvent.click(screen.getByRole('button', { name: /credit in portal/i }));
+    const note = await screen.findByTestId('commit-deductions-not-applied');
+    expect(note).toHaveAttribute('role', 'alert');
+    expect(note).toHaveTextContent('1 deduction rows not applied — download the credit file and upload it to deduct');
+    expect(note).toHaveTextContent('(−50 pts, 1 outlet)');
+    // The credit file stays downloadable after the in-portal credit (the server builds a deductions-only file).
+    expect(screen.getByRole('button', { name: /download credit-upload file/i })).not.toBeDisabled();
+  });
+
+  it('PE-N4: a run with ONLY deductions offers no Credit in portal — explains, and keeps the credit file', async () => {
+    previewMock.mockResolvedValue({
+      success: true,
+      data: makePreview({
+        counts: { total: 1, ok: 1, skip: 0, error: 0, noRule: 0 },
+        totalPoints: 0,
+        rows: [DEDUCTION_ROW],
+        allowNegativeRatePoints: true,
+        deductions: { rows: 1, outlets: 1, points: 50, netPoints: -50 },
+      }),
+    });
+    render(<ComputePage />);
+    await runPreview();
+    expect(await screen.findByTestId('direct-credit-only-deductions')).toHaveTextContent(
+      'Nothing to credit in portal — this run has only deduction rows',
+    );
+    expect(screen.queryByRole('button', { name: /credit in portal/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /download credit-upload file/i })).not.toBeDisabled();
+    expect(screen.getByTestId('total-net')).toHaveTextContent('−50Net points');
+  });
+
+  it('PE-N5: the KYC banner names the deductions not applied', async () => {
+    previewMock.mockResolvedValue({
+      success: true,
+      data: makePreview({
+        kycExcluded: { outlets: 1, rows: 1, codes: ['OUT-7'], byReason: [{ reason: 'KYC not approved', outlets: 1 }], withheldPoints: 0, withheldPayoutRupees: 0, withheldDeductionPoints: 30 },
+      }),
+    });
+    render(<ComputePage />);
+    await runPreview();
+    expect(await screen.findByTestId('kyc-excluded-deductions')).toHaveTextContent('· −30 pts of deductions not applied (KYC)');
+  });
+
+  it('PE-N6: a preview WITHOUT the new fields renders as before (Deoleo)', async () => {
+    previewMock.mockResolvedValue({ success: true, data: makePreview() });
+    render(<ComputePage />);
+    await runPreview();
+    expect(await screen.findByText('Total points')).toBeInTheDocument();
+    for (const id of [
+      'total-credited', 'total-deductions', 'total-net', 'deductions-info', 'held-at-zero-info', 'row-deduction-amount',
+      'row-held-amount', 'ok-group-deduction-count', 'direct-credit-with-deductions', 'direct-credit-only-deductions',
+    ]) {
+      expect(screen.queryByTestId(id)).not.toBeInTheDocument();
+    }
+    expect(screen.getByRole('button', { name: /credit in portal/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /credit in portal/i }));
+    expect(await screen.findByTestId('commit-result')).toBeInTheDocument();
+    expect(screen.queryByTestId('commit-deductions-not-applied')).not.toBeInTheDocument();
+  });
+});

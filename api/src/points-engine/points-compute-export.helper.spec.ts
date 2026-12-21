@@ -469,3 +469,109 @@ describe('KYC_NOT_APPROVED rows in the exports', () => {
     expect(s['Total Payout (INR)']).toBe(5200);
   });
 });
+
+describe('returns exceeded sales — deduction rows in the exports (owner 2026-12-21)', () => {
+  const ded = {
+    outletCode: 'O9', outletName: 'Outlet Nine', program: 'GOLD', kpiCode: 'CASES_SOLD', ruleId: 'rule_cases_q3', ruleVersion: 7,
+    awardType: 'POINTS' as const, fieldId: 'cf_a', fieldName: 'Scheme Q3', status: 'OK' as const, points: -50,
+    returns: 'DEDUCTION' as const, returnsWouldBe: -50, reason: 'Deduction — returns exceeded sales', explanation: 'rate "n1": -10 × 5 → -50 → -50 pts',
+  };
+  const held = {
+    outletCode: 'O8', outletName: 'Outlet Eight', program: 'GOLD', kpiCode: 'CASES_SOLD', ruleId: 'rule_cases_q3', ruleVersion: 7,
+    awardType: 'POINTS' as const, fieldId: 'cf_a', fieldName: 'Scheme Q3', status: 'OK' as const, points: 0,
+    returns: 'HELD_AT_ZERO' as const, returnsWouldBe: -20, reason: 'Held at 0 — returns exceeded sales', explanation: '… → 0 pts',
+  };
+  const withDeduction = () => {
+    const base = samplePreview();
+    return samplePreview({
+      rows: [...base.rows, ded, held],
+      deductions: { rows: 1, outlets: 1, points: 50, netPoints: 1800 },
+      heldAtZero: { rows: 1, outlets: 1, pointsNotDeducted: 20, payoutRupeesNotDeducted: 0 },
+      allowNegativeRatePoints: true,
+    });
+  };
+  const sheetNames = (buf: Buffer) => XLSX.read(buf, { type: 'buffer' }).SheetNames;
+  const aboutLines = (buf: Buffer) => {
+    const wb = XLSX.read(buf, { type: 'buffer' });
+    return (XLSX.utils.sheet_to_json<(string | number)[]>(wb.Sheets.About, { header: 1, defval: '' }) as (string | number)[][]).map((r) => String(r[0]));
+  };
+
+  it('the credit-upload file carries the negative cell + its narration; the About sheet (2nd sheet) explains it', async () => {
+    const buf = await buildCreditUploadXlsx(withDeduction());
+    const aoa = readCreditAoa(buf);
+    const header = aoa[1].map((h) => String(h));
+    const o9 = aoa.slice(2).find((r) => r[0] === 'O9')!;
+    expect(o9[header.indexOf('Scheme Q3')]).toBe(-50);
+    expect(o9[header.indexOf('Scheme Q3 Narration')]).toBe('Deduction — returns exceeded sales');
+    // a held-at-0 row is written as before (0 — the parser skips it)
+    expect(aoa.slice(2).find((r) => r[0] === 'O8')![header.indexOf('Scheme Q3')]).toBe(0);
+    // positive cells keep a blank narration (unchanged)
+    expect(aoa.slice(2).find((r) => r[0] === 'O1')![header.indexOf('Scheme Q3 Narration')]).toBe('');
+    // the upload reads sheet[0]; About is second
+    expect(sheetNames(buf)).toEqual(['Credits & Payouts', 'About']);
+    const about = aboutLines(buf).join('\n');
+    expect(about).toContain('Negative values are DEDUCTIONS — sales returns exceeded sales on rate rules');
+    expect(about).toContain('Credited: 3 cells, +1,850 pts · Deducted: 1 cell, −50 pts · Net: 1,800 pts.');
+    expect(about).toContain('Nothing has been deducted yet');
+    expect(about).toContain('If it is OFF the upload refuses the negative rows ("Amount cannot be negative")');
+    expect(about).not.toContain('DEDUCTIONS ONLY');
+  });
+
+  it('a file without deductions is unchanged: one sheet, no About', async () => {
+    expect(sheetNames(await buildCreditUploadXlsx(samplePreview()))).toEqual(['Credits & Payouts']);
+  });
+
+  it('the deductions-only file (credits already in this run\'s in-portal batch) says so', async () => {
+    const p = { ...withDeduction(), rows: [ded], deductionsOnlyAfterBatch: { batchCode: 'CB-2026-07-001' } };
+    const buf = await buildCreditUploadXlsx(p);
+    expect(readCreditAoa(buf).slice(2).map((r) => r[0])).toEqual(['O9']);
+    expect(aboutLines(buf)[1]).toContain("DEDUCTIONS ONLY — this run's credits were already put in the in-portal credit batch CB-2026-07-001");
+  });
+
+  it('the preview report shows the negative points + reason and splits credited / deducted / net in the Summary', async () => {
+    const buf = await buildPreviewReportXlsx(withDeduction());
+    const rows = readSheet(buf, 'Preview Rows');
+    const o9 = rows.find((r) => r['Outlet Code'] === 'O9')!;
+    expect(o9.Points).toBe(-50);
+    expect(String(o9['Reason / Explanation'])).toMatch(/^Deduction — returns exceeded sales — /);
+    expect(String(rows.find((r) => r['Outlet Code'] === 'O8')!['Reason / Explanation'])).toMatch(/^Held at 0 — returns exceeded sales/);
+    const s = readSheet(buf, 'Summary')[0];
+    expect(s['Total Points']).toBe(1850);
+    expect(s['Points Credited (positive rows)']).toBe(1850);
+    expect(s['Points Deducted (returns exceeded sales)']).toBe(-50);
+    expect(s['Deduction Rows']).toBe(1);
+    expect(s['Net Points']).toBe(1800);
+    expect(s['Rows Held at 0 (returns exceeded sales)']).toBe(1);
+  });
+
+  it('the preview report Summary is unchanged without deductions / held rows', async () => {
+    const s = readSheet(await buildPreviewReportXlsx(samplePreview()), 'Summary')[0];
+    expect(Object.keys(s)).not.toContain('Net Points');
+    expect(Object.keys(s)).not.toContain('Rows Held at 0 (returns exceeded sales)');
+  });
+
+  it('KYC: a withheld deduction is never counted as "points not paid"; it is its own column', async () => {
+    const p = samplePreview({
+      rows: [
+        { outletCode: 'K1', kpiCode: 'CASES_SOLD', awardType: 'POINTS', fieldId: 'cf_a', fieldName: 'Scheme Q3', status: 'SKIP', skipKind: 'KYC_NOT_APPROVED', withheldAmount: 300, reason: 'KYC' },
+        { outletCode: 'K2', kpiCode: 'CASES_SOLD', awardType: 'POINTS', fieldId: 'cf_a', fieldName: 'Scheme Q3', status: 'SKIP', skipKind: 'KYC_NOT_APPROVED', withheldAmount: -40, reason: 'KYC' },
+      ],
+    });
+    const s = readSheet(await buildPreviewReportXlsx(p), 'Summary')[0];
+    expect(s['Points Not Paid (KYC)']).toBe(300);
+    expect(s['Deductions Not Applied (KYC)']).toBe(-40);
+  });
+
+  it('the payout report names the ₹ held at 0 (informational) only when the would-be amount is carried', async () => {
+    const pay = {
+      outletCode: 'P1', kpiCode: 'TOTAL', awardType: 'PAYOUT' as const, fieldId: 'cf_p', fieldName: 'Payout', status: 'OK' as const,
+      payoutRupees: 0, returns: 'HELD_AT_ZERO' as const, returnsWouldBe: -1200,
+      reason: "Held at 0 — returns exceeded sales (−₹1,200 not deducted — ₹ payouts can't be negative)",
+    };
+    const s = readSheet(await buildPayoutReportXlsx(samplePreview({ rows: [pay] })), 'Summary')[0];
+    expect(s['Rows Held at 0 (returns exceeded sales)']).toBe(1);
+    expect(s["Payout Not Deducted (₹) — ₹ payouts can't be negative"]).toBe(1200);
+    const off = readSheet(await buildPayoutReportXlsx(samplePreview({ rows: [{ ...pay, returnsWouldBe: undefined }] })), 'Summary')[0];
+    expect(Object.keys(off)).not.toContain("Payout Not Deducted (₹) — ₹ payouts can't be negative");
+  });
+});

@@ -10,7 +10,7 @@
  */
 
 import { useCallback, useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2, Info, Loader2, Sparkles, Wallet } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Info, Loader2, Sparkles, TrendingDown, Wallet } from 'lucide-react';
 import { useAdminSession } from '@/lib/admin-session';
 import { getSettings, setSettings } from '@/lib/points-engine/api';
 import type { PointsEngineSettings } from '@/lib/points-engine/types';
@@ -59,6 +59,8 @@ export default function PointsEngineSettingsPage() {
   const [saved, setSaved] = useState(false);
   /** True only after the admin edits the first live month on this page (else it is never sent). */
   const [firstLiveChanged, setFirstLiveChanged] = useState(false);
+  /** True only after the admin flips "returns can make points negative" on this page (else it is never sent). */
+  const [negativeChanged, setNegativeChanged] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -73,7 +75,9 @@ export default function PointsEngineSettingsPage() {
     void load();
   }, [load]);
 
-  const patch = (p: Partial<Pick<PointsEngineSettings, 'enabled' | 'directCreditEnabled' | 'firstLiveMonth'>>) => {
+  const patch = (
+    p: Partial<Pick<PointsEngineSettings, 'enabled' | 'directCreditEnabled' | 'firstLiveMonth' | 'allowNegativeRatePoints'>>,
+  ) => {
     setSettingsState((s) => (s ? { ...s, ...p } : s));
     setSaved(false);
     setSaveError(null);
@@ -92,10 +96,13 @@ export default function PointsEngineSettingsPage() {
       // Sent ONLY when the admin changed it on this page — otherwise omitted, so the server keeps the stored month and a
       // stale page can never overwrite a newer value set elsewhere. Cleared → null (no guard).
       ...(firstLiveChanged ? { firstLiveMonth: settings.firstLiveMonth || null } : {}),
+      // Same rule: sent ONLY when flipped on this page, so a stale tab never overwrites a newer value.
+      ...(negativeChanged ? { allowNegativeRatePoints: !!settings.allowNegativeRatePoints } : {}),
     });
     if (res.success) {
       setSettingsState(res.data);
       setFirstLiveChanged(false);
+      setNegativeChanged(false);
       setSaved(true);
     } else {
       setSaveError(res.error ?? 'Failed to save settings');
@@ -184,6 +191,31 @@ export default function PointsEngineSettingsPage() {
             disabled={!canEdit || !settings.enabled || saving}
             label="Allow in-portal direct crediting"
             onChange={(v) => patch({ directCreditEnabled: v })}
+          />
+        </div>
+
+        {/* allowNegativeRatePoints — returns can make rate-rule points negative (owner 2026-12-21, default OFF) */}
+        <div className="flex items-start justify-between gap-4 p-5">
+          <div className="flex gap-3">
+            <TrendingDown className="mt-0.5 h-5 w-5 text-[var(--brand-primary)]" />
+            <div>
+              <p className="text-sm font-semibold text-gray-900">Returns can make points negative (rate rules)</p>
+              <p className="mt-0.5 text-sm text-gray-500" data-testid="negative-points-help">
+                When returns are more than sales, a rate rule can give negative points (e.g. −10 cases × 5 = −50 points).
+                Rules with a gate still give 0, and ₹ payouts never go negative. Nothing is deducted automatically —
+                &ldquo;Credit in portal&rdquo; never deducts; deductions happen only when you download the credit-upload file
+                and upload it in Credits &amp; Payouts → Upload (this client&apos;s credit-upload deduction switch must be on).
+              </p>
+            </div>
+          </div>
+          <Toggle
+            checked={!!settings.allowNegativeRatePoints}
+            disabled={!canEdit || saving}
+            label="Returns can make points negative (rate rules)"
+            onChange={(v) => {
+              patch({ allowNegativeRatePoints: v });
+              setNegativeChanged(true);
+            }}
           />
         </div>
 

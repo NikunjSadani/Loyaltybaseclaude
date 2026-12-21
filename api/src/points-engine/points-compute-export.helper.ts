@@ -129,18 +129,70 @@ export async function writeCreditUploadXlsx(preview: ComputePreview, out: XlsxSt
 
   // Data rows: one per outlet. Value = whole points (blank when this outlet has no such field).
   // Narration cells are present but blank — the parser treats them as optional display text.
+  // Returns (owner 2026-12-21): a NEGATIVE cell (deduction — tenant opt-in) carries the narration
+  // "Deduction — returns exceeded sales" (it reaches the passbook line when the file is uploaded).
+  const totals = { creditedCells: 0, credited: 0, deductedCells: 0, deducted: 0 };
   for (const code of outletOrder) {
     const byField = cell.get(code) ?? new Map<string, number>();
     const row: (string | number)[] = [code, outletName.get(code) ?? code];
     for (const f of fieldOrder) {
       const v = byField.get(f);
       row.push(v === undefined ? '' : v);
+      if (typeof v === 'number' && v > 0) {
+        totals.creditedCells++;
+        totals.credited += v;
+      } else if (typeof v === 'number' && v < 0) {
+        totals.deductedCells++;
+        totals.deducted += -v;
+      }
     }
     const byFieldN = narr.get(code);
-    for (const f of fieldOrder) row.push(byFieldN?.get(f) ?? '');
+    for (const f of fieldOrder) {
+      const v = byField.get(f);
+      row.push(typeof v === 'number' && v < 0 ? (byFieldN?.get(f) ? `${DEDUCTION_NARRATION} · ${byFieldN.get(f)}` : DEDUCTION_NARRATION) : byFieldN?.get(f) ?? '');
+    }
     await sheet.addRow(row);
   }
+  // The About sheet is written ONLY when the file deducts (a file without deductions is byte-identical to before).
+  // It is the SECOND sheet — the credits upload reads only the first.
+  if (totals.deductedCells > 0 || preview.deductionsOnlyAfterBatch) {
+    await writeDeductionAboutSheet(preview, out, totals);
+  }
   return outletOrder.length;
+}
+
+/** Narration of a deduction cell in the credit-upload file. */
+export const DEDUCTION_NARRATION = 'Deduction — returns exceeded sales';
+
+/**
+ * "About" sheet of a credit-upload file that DEDUCTS (owner 2026-12-21): what the negative cells are, the totals
+ * (credited / deducted / net, by cell), how to apply them and what the upload does when the client's deduction
+ * switch is off. Plain words, one line per row.
+ */
+async function writeDeductionAboutSheet(
+  preview: ComputePreview,
+  out: XlsxStreamWriter,
+  t: { creditedCells: number; credited: number; deductedCells: number; deducted: number },
+): Promise<void> {
+  const g = (n: number) => Math.round(n).toLocaleString('en-IN');
+  const about = await out.addSheet('About', ['About this file']);
+  const lines: string[] = [];
+  if (preview.deductionsOnlyAfterBatch) {
+    lines.push(
+      `DEDUCTIONS ONLY — this run's credits were already put in the in-portal credit batch${
+        preview.deductionsOnlyAfterBatch.batchCode ? ` ${preview.deductionsOnlyAfterBatch.batchCode}` : ''
+      }, which never deducts. This file carries only the deductions that batch left out.`,
+    );
+  }
+  lines.push(
+    `Negative values are DEDUCTIONS — sales returns exceeded sales on rate rules (narration "${DEDUCTION_NARRATION}").`,
+    `Credited: ${g(t.creditedCells)} cell${t.creditedCells === 1 ? '' : 's'}, +${g(t.credited)} pts · Deducted: ${g(t.deductedCells)} cell${t.deductedCells === 1 ? '' : 's'}, −${g(t.deducted)} pts · Net: ${t.credited - t.deducted < 0 ? '−' : ''}${g(Math.abs(t.credited - t.deducted))} pts.`,
+    'Rows of the same outlet and credit field are added into one cell, so a credit and a deduction on the same field show as their net value.',
+    'Nothing has been deducted yet. The points are deducted only when this file is uploaded in Credits & Payouts → Upload and the batch is confirmed.',
+    "Deductions are applied only when this client's credit-upload deduction switch is ON. If it is OFF the upload refuses the negative rows (\"Amount cannot be negative\") — remove them or ask Gifsy to turn deductions on.",
+    "A deduction can take an outlet's wallet below zero; it is then repaid from future points.",
+  );
+  for (const line of lines) await about.addRow([line]);
 }
 
 // ─── Preview report (human review) ─────────────────────────────────────────────
@@ -175,10 +227,26 @@ function kycExcludedOutlets(rows: ComputePreviewRow[]): number {
   return new Set(rows.filter((r) => r.skipKind === 'KYC_NOT_APPROVED').map((r) => r.outletCode)).size;
 }
 
-/** Σ what the KYC-withheld rows of `rows` would have paid. */
+/** Σ what the KYC-withheld rows of `rows` would have paid (credits only — a withheld deduction is summed apart). */
 function kycWithheld(rows: ComputePreviewRow[]): number {
-  return rows.reduce((s, r) => s + (r.skipKind === 'KYC_NOT_APPROVED' ? r.withheldAmount ?? 0 : 0), 0);
+  return rows.reduce((s, r) => s + (r.skipKind === 'KYC_NOT_APPROVED' && (r.withheldAmount ?? 0) > 0 ? r.withheldAmount ?? 0 : 0), 0);
 }
+
+/** Σ magnitudes of the KYC-withheld DEDUCTION rows (negative points never charged to a non-payable outlet). */
+function kycWithheldDeductions(rows: ComputePreviewRow[]): number {
+  return rows.reduce((s, r) => s + (r.skipKind === 'KYC_NOT_APPROVED' && (r.withheldAmount ?? 0) < 0 ? -(r.withheldAmount as number) : 0), 0);
+}
+
+/** Summary columns added ONLY when the run has deduction / held-at-0 rows (owner 2026-12-21; else unchanged). */
+export const DEDUCTION_SUMMARY_COLUMNS = {
+  credited: 'Points Credited (positive rows)',
+  deducted: 'Points Deducted (returns exceeded sales)',
+  deductionRows: 'Deduction Rows',
+  net: 'Net Points',
+  kycDeductions: 'Deductions Not Applied (KYC)',
+  held: 'Rows Held at 0 (returns exceeded sales)',
+  payoutNotDeducted: "Payout Not Deducted (₹) — ₹ payouts can't be negative",
+} as const;
 
 /** Column headers of the "Summary" sheet. */
 export const PREVIEW_SUMMARY_COLUMNS = [
@@ -269,6 +337,19 @@ export async function writePreviewReportXlsx(preview: ComputePreview, out: XlsxS
     'Engine Disabled': preview.engineDisabled,
     [KYC_EXCLUDED_COLUMN]: kycExcludedOutlets(pointsRows),
     [KYC_POINTS_COLUMN]: kycWithheld(pointsRows),
+    // Returns (owner 2026-12-21): positive, negative and net shown separately — present only when there are any.
+    ...(preview.deductions
+      ? {
+          [DEDUCTION_SUMMARY_COLUMNS.credited]: preview.totalPoints,
+          [DEDUCTION_SUMMARY_COLUMNS.deducted]: -preview.deductions.points,
+          [DEDUCTION_SUMMARY_COLUMNS.deductionRows]: preview.deductions.rows,
+          [DEDUCTION_SUMMARY_COLUMNS.net]: preview.deductions.netPoints,
+        }
+      : {}),
+    ...(kycWithheldDeductions(pointsRows) > 0 ? { [DEDUCTION_SUMMARY_COLUMNS.kycDeductions]: -kycWithheldDeductions(pointsRows) } : {}),
+    ...(pointsRows.some((r) => r.status === 'OK' && r.returns === 'HELD_AT_ZERO')
+      ? { [DEDUCTION_SUMMARY_COLUMNS.held]: pointsRows.filter((r) => r.status === 'OK' && r.returns === 'HELD_AT_ZERO').length }
+      : {}),
   });
   await summary.end();
   return written;
@@ -345,6 +426,8 @@ export async function writePayoutReportXlsx(preview: ComputePreview, out: XlsxSt
 
   // Payout-specific counts (the preview counts cover ALL rows, points + payout).
   const counts = statusCounts(payoutRows);
+  const heldPayout = payoutRows.filter((r) => r.status === 'OK' && r.returns === 'HELD_AT_ZERO');
+  const payoutNotDeducted = heldPayout.reduce((s, r) => s + Math.round(Math.abs(r.returnsWouldBe ?? 0)), 0);
   const summary = new JsonSheet(out, 'Summary');
   await summary.add({
     Client: preview.clientId,
@@ -357,6 +440,10 @@ export async function writePayoutReportXlsx(preview: ComputePreview, out: XlsxSt
     'Total Payout (INR)': preview.totalPayoutRupees,
     [KYC_EXCLUDED_COLUMN]: kycExcludedOutlets(payoutRows),
     [KYC_PAYOUT_COLUMN]: kycWithheld(payoutRows),
+    // Returns (owner 2026-12-21): payout rows held at 0 and the ₹ the maths would have deducted (informational only).
+    ...(heldPayout.length > 0 ? { [DEDUCTION_SUMMARY_COLUMNS.held]: heldPayout.length } : {}),
+    // The ₹ would-be amount is carried only for tenants that allow negative rate points (returnsWouldBe on PAYOUT rows).
+    ...(payoutNotDeducted > 0 ? { [DEDUCTION_SUMMARY_COLUMNS.payoutNotDeducted]: payoutNotDeducted } : {}),
   });
   await summary.end();
   return written;

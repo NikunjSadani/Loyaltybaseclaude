@@ -42,8 +42,8 @@ describe('Points Engine settings page', () => {
     render(<SettingsPage />);
     expect(await screen.findByRole('button', { name: /save changes/i })).toBeInTheDocument();
     const switches = await screen.findAllByRole('switch');
-    expect(switches).toHaveLength(2);
-    expect(switches.every((s) => !s.hasAttribute('disabled'))).toBe(true); // engine on → both enabled
+    expect(switches).toHaveLength(3);
+    expect(switches.every((s) => !s.hasAttribute('disabled'))).toBe(true); // engine on → all enabled
   });
 
   it('PE-S2: CLIENT_ADMIN sees a read-only managed-by-Gifsy view, no Save', async () => {
@@ -109,5 +109,62 @@ describe('Points Engine settings — first live month (imported-months guard)', 
     fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
     await waitFor(() => expect(setSettings).toHaveBeenCalledTimes(2));
     expect((setSettings as unknown as ReturnType<typeof vi.fn>).mock.calls[1][0]).toEqual(expect.objectContaining({ firstLiveMonth: '2026-12' }));
+  });
+});
+
+describe('Points Engine settings — returns can make points negative (owner 2026-12-21)', () => {
+  const NEG = 'Returns can make points negative (rate rules)';
+
+  it('PE-S7: GIFSY_ADMIN can toggle it; untouched = NOT sent, flipped = sent', async () => {
+    asGifsy();
+    (getSettings as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({
+      success: true, data: { clientId: 'bajaj', enabled: true, directCreditEnabled: false, allowNegativeRatePoints: false },
+    });
+    (setSettings as unknown as ReturnType<typeof vi.fn>).mockImplementation(async (b: Record<string, unknown>) => ({
+      success: true, data: { clientId: 'bajaj', enabled: true, directCreditEnabled: false, allowNegativeRatePoints: b.allowNegativeRatePoints ?? false },
+    }));
+    render(<SettingsPage />);
+    const toggle = await screen.findByRole('switch', { name: NEG });
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+    expect(toggle).not.toBeDisabled();
+    expect(screen.getByTestId('negative-points-help').textContent).toMatch(/−10 cases × 5 = −50/);
+    expect(screen.getByTestId('negative-points-help').textContent).toMatch(/Nothing is deducted automatically/);
+
+    // Save without touching it → the field is omitted (server keeps the stored value).
+    fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
+    await waitFor(() => expect(setSettings).toHaveBeenCalledTimes(1));
+    expect((setSettings as unknown as ReturnType<typeof vi.fn>).mock.calls[0][0]).not.toHaveProperty('allowNegativeRatePoints');
+    await screen.findByText(/^saved$/i);
+
+    fireEvent.click(screen.getByRole('switch', { name: NEG }));
+    expect(screen.getByRole('switch', { name: NEG })).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
+    await waitFor(() => expect(setSettings).toHaveBeenCalledTimes(2));
+    expect((setSettings as unknown as ReturnType<typeof vi.fn>).mock.calls[1][0]).toEqual(
+      expect.objectContaining({ allowNegativeRatePoints: true }),
+    );
+    // After a successful save the "changed" flag resets → the next save omits it again.
+    await screen.findByText(/^saved$/i);
+    fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
+    await waitFor(() => expect(setSettings).toHaveBeenCalledTimes(3));
+    expect((setSettings as unknown as ReturnType<typeof vi.fn>).mock.calls[2][0]).not.toHaveProperty('allowNegativeRatePoints');
+  });
+
+  it('PE-S8: CLIENT_ADMIN sees the current state read-only', async () => {
+    asClient();
+    (getSettings as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({
+      success: true, data: { clientId: 'bajaj', enabled: true, directCreditEnabled: false, allowNegativeRatePoints: true },
+    });
+    render(<SettingsPage />);
+    const toggle = await screen.findByRole('switch', { name: NEG });
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    expect(toggle).toBeDisabled();
+    expect(screen.queryByRole('button', { name: /save changes/i })).not.toBeInTheDocument();
+  });
+
+  it('PE-S9: a response without the field shows it OFF (older server / default)', async () => {
+    asGifsy();
+    render(<SettingsPage />);
+    expect(await screen.findByRole('switch', { name: NEG })).toHaveAttribute('aria-checked', 'false');
   });
 });

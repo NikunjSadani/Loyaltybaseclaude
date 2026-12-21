@@ -116,12 +116,63 @@ function paidPairs(rows: ComputePreviewRow[], payout: boolean): string[] {
     .map((r) => `${r.outletCode}\t${r.fieldId}`);
 }
 
+/** The run's deduction pairs (OK POINTS rows with negative points — returns exceeded sales), same format. */
+function deductionPairs(rows: ComputePreviewRow[]): string[] {
+  return rows
+    .filter((r) => r.status === 'OK' && !!r.fieldId && r.awardType !== 'PAYOUT' && (r.points ?? 0) < 0)
+    .map((r) => `${r.outletCode}\t${r.fieldId}`);
+}
+
 /** Poll a queued payment file this often (ms) and at most this many times, then refresh the releases once. */
 const EXPORT_POLL_MS = 5000;
 const EXPORT_POLL_MAX = 120;
 
 function num(n: number | null | undefined): string {
   return n == null ? '—' : n.toLocaleString('en-IN');
+}
+
+/** A negative amount with a real minus sign ("−50"); non-negative as num(). */
+function signed(n: number): string {
+  return n < 0 ? `−${Math.abs(n).toLocaleString('en-IN')}` : n.toLocaleString('en-IN');
+}
+
+/**
+ * Returns exceeded sales (owner 2026-12-21) — the points / payout cell. Keyed on the structured `returns` flag only.
+ * A DEDUCTION row shows its negative points in red; a HELD_AT_ZERO row shows 0 + what it would have been.
+ * Only used when `r.returns` is set — rows without it render exactly as before (the caller keeps its old cell).
+ */
+function ReturnsAmount({ r, payout }: { r: ComputePreviewRow; payout: boolean }) {
+  const value = (payout ? r.payoutRupees : r.points) ?? 0;
+  if (r.returns === 'DEDUCTION') {
+    return (
+      <span className="text-red-600" data-testid="row-deduction-amount">
+        {payout && value < 0 ? `−₹${Math.abs(value).toLocaleString('en-IN')}` : signed(value)}
+      </span>
+    );
+  }
+  return (
+    <>
+      <span data-testid="row-held-amount">{payout ? `₹${num(value)}` : num(value)}</span>
+      {r.returnsWouldBe != null && r.returnsWouldBe < 0 && (
+        <span className="block text-[11px] font-normal text-gray-400" data-testid="row-held-would-be">
+          would be {payout ? `−₹${Math.abs(r.returnsWouldBe).toLocaleString('en-IN')}` : signed(r.returnsWouldBe)}
+        </span>
+      )}
+    </>
+  );
+}
+
+/** The explanation-column reason: red for a deduction, amber otherwise (unchanged). */
+function RowReason({ r }: { r: ComputePreviewRow }) {
+  if (!r.reason) return null;
+  return (
+    <span
+      className={`mr-1 font-semibold ${r.returns === 'DEDUCTION' ? 'text-red-700' : 'text-amber-700'}`}
+      data-testid="row-reason"
+    >
+      {r.reason} —
+    </span>
+  );
 }
 
 type Step = 'select' | 'preview' | 'act';
@@ -293,6 +344,8 @@ function VoidRelease({ id, onVoided }: { id: string; onVoided: () => void }) {
 function OkGroup({ rows, engineDisabled }: { rows: ComputePreviewRow[]; engineDisabled: boolean }) {
   if (rows.length === 0) return null;
   const shown = rows.slice(0, ROWS_PER_GROUP);
+  // Full count (shown rows are capped): rows whose points are a deduction (returns exceeded sales).
+  const deductionRows = rows.filter((r) => r.returns === 'DEDUCTION').length;
   return (
     <div className="overflow-hidden rounded-xl border border-gray-200 bg-white" data-testid="group-OK">
       <div className="flex items-center gap-2 border-b border-emerald-100 bg-emerald-50 px-4 py-3 text-emerald-800">
@@ -300,6 +353,12 @@ function OkGroup({ rows, engineDisabled }: { rows: ComputePreviewRow[]; engineDi
         <p className="text-xs font-semibold">
           {rows.length.toLocaleString('en-IN')} row{rows.length !== 1 ? 's' : ''} to credit
         </p>
+        {deductionRows > 0 && (
+          <p className="text-xs font-semibold text-red-700" data-testid="ok-group-deduction-count">
+            · {deductionRows.toLocaleString('en-IN')} of them {deductionRows === 1 ? 'is a deduction' : 'are deductions'} (returns
+            exceeded sales) — applied only through the credit-upload file
+          </p>
+        )}
       </div>
       <div className="max-h-96 overflow-auto">
         <table className="w-full text-left">
@@ -323,12 +382,14 @@ function OkGroup({ rows, engineDisabled }: { rows: ComputePreviewRow[]; engineDi
                 <td className="px-2 py-2.5 font-mono text-xs text-gray-500">{r.kpiCode}</td>
                 <td className="px-2 py-2.5 text-right text-gray-700">{num(r.achievement)}</td>
                 <td className="px-2 py-2.5 text-right text-gray-700">{num(r.target)}</td>
-                <td className="px-2 py-2.5 text-right font-semibold text-gray-900">{num(r.points)}</td>
+                <td className="px-2 py-2.5 text-right font-semibold text-gray-900">
+                  {r.returns ? <ReturnsAmount r={r} payout={false} /> : num(r.points)}
+                </td>
                 <td className="px-4 py-2.5 text-xs text-gray-500">
                   {r.narration && (
                     <span className="mb-0.5 block font-semibold text-violet-700" data-testid="row-narration">Credit narration: {r.narration}</span>
                   )}
-                  {r.reason && <span className="mr-1 font-semibold text-amber-700" data-testid="row-reason">{r.reason} —</span>}
+                  <RowReason r={r} />
                   {r.explanation ?? '—'}
                 </td>
               </tr>
@@ -380,12 +441,14 @@ function PayoutOkGroup({ rows }: { rows: ComputePreviewRow[] }) {
                 <td className="px-2 py-2.5 font-mono text-xs text-gray-500">{r.kpiCode}</td>
                 <td className="px-2 py-2.5 text-right text-gray-700">{num(r.achievement)}</td>
                 <td className="px-2 py-2.5 text-right text-gray-700">{num(r.target)}</td>
-                <td className="px-2 py-2.5 text-right font-semibold text-indigo-700">₹{num(r.payoutRupees)}</td>
+                <td className="px-2 py-2.5 text-right font-semibold text-indigo-700">
+                  {r.returns ? <ReturnsAmount r={r} payout /> : <>₹{num(r.payoutRupees)}</>}
+                </td>
                 <td className="px-4 py-2.5 text-xs text-gray-500">
                   {r.narration && (
                     <span className="mb-0.5 block font-semibold text-violet-700" data-testid="row-narration">Credit narration: {r.narration}</span>
                   )}
-                  {r.reason && <span className="mr-1 font-semibold text-amber-700" data-testid="row-reason">{r.reason} —</span>}
+                  <RowReason r={r} />
                   {r.explanation ?? '—'}
                 </td>
               </tr>
@@ -556,6 +619,7 @@ export default function PointsComputePage() {
       pointsPaid: paidPairs(cur.preview.rows, false),
       payoutPaid: paidPairs(cur.preview.rows, true),
       filtered: !!(cur.applied.program || cur.applied.kpiCode),
+      ...(cur.preview.deductions ? { pointsDeductions: deductionPairs(cur.preview.rows) } : {}),
     });
     if (res?.success) setReleases(res.data.items.length > 0 ? res.data : null);
     if (recheck && cur.preview.payoutReportFormat === 'CLIENT_TRACKER') await runCheck(cur.applied.period, cur.preview.payoutKey, true);
@@ -723,7 +787,12 @@ export default function PointsComputePage() {
   ];
   // Direct credit is offered only when the engine is on AND Gifsy has enabled in-portal crediting AND
   // there are POINTS rows to credit — known from the preview BEFORE the click (the backend still enforces it).
-  const canDirectCredit = !!preview && !preview.engineDisabled && preview.directCreditEnabled && hasPointsOkRows;
+  // Returns exceeded sales: deduction rows are never applied in portal. A run whose ONLY non-zero points rows are deductions
+  // has nothing to credit in portal (the server answers 400) — explain instead of offering the button.
+  const deductionRowCount = pointsOkRows.filter((r) => r.returns === 'DEDUCTION').length;
+  const creditablePointsRows = pointsOkRows.length - deductionRowCount;
+  const onlyDeductions = !!preview?.deductions && !pointsOkRows.some((r) => r.returns !== 'DEDUCTION' && (r.points ?? 0) > 0);
+  const canDirectCredit = !!preview && !preview.engineDisabled && preview.directCreditEnabled && hasPointsOkRows && !onlyDeductions;
   // Engine on + POINTS OK rows but Gifsy hasn't turned on in-portal crediting → explain, point to Export.
   const directCreditOffByGifsy = !!preview && !preview.engineDisabled && !preview.directCreditEnabled && hasPointsOkRows;
   // The SELECT inputs stay editable; if they drift from the previewed snapshot, block Export/Credit (which
@@ -972,6 +1041,11 @@ export default function PointsComputePage() {
                       are not paid {notPaid || 'anything'} for {monthLabel(applied.period)}. Re-running this period later — even
                       after their KYC is approved — will not pay them. They are left out of the totals, the credit file, the
                       payout amounts and in-portal credit; each is listed under Skipped with its reason.
+                      {(k.withheldDeductionPoints ?? 0) > 0 && (
+                        <span className="font-semibold" data-testid="kyc-excluded-deductions">
+                          {' '}· −{(k.withheldDeductionPoints ?? 0).toLocaleString('en-IN')} pts of deductions not applied (KYC)
+                        </span>
+                      )}
                     </p>
                   </div>
                   <ul className="mt-1 list-disc pl-5" data-testid="kyc-excluded-reasons">
@@ -1158,13 +1232,29 @@ export default function PointsComputePage() {
           {/* Summary cards */}
           {(() => {
             const showPayoutCard = hasAnyPayoutRows || preview.totalPayoutRupees > 0;
-            const cards: { label: string; value: string; color: string }[] = [
+            const ded = preview.deductions;
+            const cards: { label: string; value: string; color: string; sub?: string; testId?: string }[] = [
               { label: 'OK', value: preview.counts.ok.toLocaleString('en-IN'), color: 'text-emerald-600' },
               { label: 'Skipped', value: preview.counts.skip.toLocaleString('en-IN'), color: 'text-amber-600' },
               { label: 'Errors', value: preview.counts.error.toLocaleString('en-IN'), color: 'text-red-600' },
               { label: 'No rule', value: preview.counts.noRule.toLocaleString('en-IN'), color: 'text-gray-500' },
-              { label: 'Total points', value: preview.totalPoints.toLocaleString('en-IN'), color: 'text-[var(--brand-primary)]' },
             ];
+            if (ded) {
+              // Returns exceeded sales: credited, deductions and net shown SEPARATELY — never only a net number.
+              cards.push(
+                { label: 'Credited points', value: `+${preview.totalPoints.toLocaleString('en-IN')}`, color: 'text-[var(--brand-primary)]', testId: 'total-credited' },
+                {
+                  label: 'Deductions',
+                  value: `−${ded.points.toLocaleString('en-IN')}`,
+                  color: 'text-red-600',
+                  sub: `${ded.rows.toLocaleString('en-IN')} row${ded.rows === 1 ? '' : 's'} / ${ded.outlets.toLocaleString('en-IN')} outlet${ded.outlets === 1 ? '' : 's'}`,
+                  testId: 'total-deductions',
+                },
+                { label: 'Net points', value: signed(ded.netPoints), color: 'text-gray-900', testId: 'total-net' },
+              );
+            } else {
+              cards.push({ label: 'Total points', value: preview.totalPoints.toLocaleString('en-IN'), color: 'text-[var(--brand-primary)]' });
+            }
             if (showPayoutCard) {
               cards.push({
                 label: 'Total payout',
@@ -1173,16 +1263,50 @@ export default function PointsComputePage() {
               });
             }
             return (
-              <div className={`grid grid-cols-2 gap-3 ${showPayoutCard ? 'sm:grid-cols-6' : 'sm:grid-cols-5'}`}>
+              <div className={`grid grid-cols-2 gap-3 ${ded ? 'sm:grid-cols-4' : showPayoutCard ? 'sm:grid-cols-6' : 'sm:grid-cols-5'}`}>
                 {cards.map((c) => (
-                  <div key={c.label} className="rounded-xl border border-gray-200 bg-white p-3 text-center">
+                  <div key={c.label} className="rounded-xl border border-gray-200 bg-white p-3 text-center" data-testid={c.testId}>
                     <p className={`text-xl font-bold ${c.color}`}>{c.value}</p>
                     <p className="mt-0.5 text-xs text-gray-500">{c.label}</p>
+                    {c.sub && <p className="text-[11px] text-gray-400">{c.sub}</p>}
                   </div>
                 ))}
               </div>
             );
           })()}
+
+          {/* Returns exceeded sales (owner 2026-12-21): deductions are NEVER applied by Credit in portal. */}
+          {preview.deductions && (
+            <div className="flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4" data-testid="deductions-info" role="alert">
+              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
+              <div className="text-xs text-amber-800">
+                <p className="text-sm font-semibold">
+                  {preview.deductions.rows.toLocaleString('en-IN')} deduction row{preview.deductions.rows === 1 ? '' : 's'} (−
+                  {preview.deductions.points.toLocaleString('en-IN')} pts) — returns exceeded sales on rate rules.
+                </p>
+                <p className="mt-0.5">
+                  They are NOT deducted by Credit in portal; download the credit file and upload it in Credits &amp; Payouts →
+                  Upload to deduct (the client&apos;s deduction switch must be on). If this period was already credited in portal
+                  by this same run, the credit file then holds only the deductions.
+                </p>
+              </div>
+            </div>
+          )}
+          {preview.heldAtZero && preview.heldAtZero.rows > 0 && (
+            <div className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 text-xs text-gray-700" data-testid="held-at-zero-info">
+              <p>
+                <Info className="mr-1 inline h-3.5 w-3.5 align-[-2px] text-gray-500" />
+                {preview.heldAtZero.rows.toLocaleString('en-IN')} row{preview.heldAtZero.rows === 1 ? '' : 's'} (
+                {preview.heldAtZero.outlets.toLocaleString('en-IN')} outlet{preview.heldAtZero.outlets === 1 ? '' : 's'}) held at 0 —
+                returns exceeded sales. Each is marked in its row.
+              </p>
+              {preview.heldAtZero.payoutRupeesNotDeducted > 0 && (
+                <p className="mt-0.5 font-semibold text-gray-800" data-testid="held-payout-not-deducted">
+                  −₹{preview.heldAtZero.payoutRupeesNotDeducted.toLocaleString('en-IN')} not deducted — ₹ payouts can&apos;t be negative
+                </p>
+              )}
+            </div>
+          )}
 
           {/* Rule versions used */}
           {preview.ruleVersionsUsed.length > 0 && (
@@ -1422,11 +1546,23 @@ export default function PointsComputePage() {
               <div className="space-y-3 border-t border-gray-100 pt-4">
                 <div className="flex items-start gap-2">
                   <Wallet className="mt-0.5 h-4 w-4 shrink-0 text-[var(--brand-primary)]" />
-                  <p className="text-xs text-gray-500">
-                    Or credit the {pointsOkRows.length.toLocaleString('en-IN')} OK points row
-                    {pointsOkRows.length !== 1 ? 's' : ''} directly. This creates a <strong>pending</strong> batch
-                    you then review &amp; confirm in Credits &amp; Payouts — wallets are only credited there.
-                  </p>
+                  {deductionRowCount > 0 ? (
+                    <p className="text-xs text-gray-500" data-testid="direct-credit-with-deductions">
+                      Or credit the {creditablePointsRows.toLocaleString('en-IN')} OK points row
+                      {creditablePointsRows !== 1 ? 's' : ''} directly. This creates a <strong>pending</strong> batch
+                      you then review &amp; confirm in Credits &amp; Payouts — wallets are only credited there.{' '}
+                      <strong className="text-red-700">
+                        The {deductionRowCount.toLocaleString('en-IN')} deduction row{deductionRowCount !== 1 ? 's are' : ' is'} NOT
+                        applied here — download the credit file and upload it to deduct.
+                      </strong>
+                    </p>
+                  ) : (
+                    <p className="text-xs text-gray-500">
+                      Or credit the {pointsOkRows.length.toLocaleString('en-IN')} OK points row
+                      {pointsOkRows.length !== 1 ? 's' : ''} directly. This creates a <strong>pending</strong> batch
+                      you then review &amp; confirm in Credits &amp; Payouts — wallets are only credited there.
+                    </p>
+                  )}
                 </div>
                 <button
                   onClick={() => void handleCommit()}
@@ -1446,6 +1582,17 @@ export default function PointsComputePage() {
                     </div>
                   </div>
                 )}
+              </div>
+            )}
+
+            {/* Only deductions in this run → nothing to credit in portal (the server would refuse it too). */}
+            {onlyDeductions && !preview.engineDisabled && preview.directCreditEnabled && !commitResult && (
+              <div className="flex items-start gap-2 border-t border-gray-100 pt-4 text-xs text-amber-800" data-testid="direct-credit-only-deductions">
+                <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                <span>
+                  Nothing to credit in portal — this run has only deduction rows (returns exceeded sales). Download the credit
+                  file and upload it in Credits &amp; Payouts → Upload to deduct.
+                </span>
               </div>
             )}
 
@@ -1479,6 +1626,23 @@ export default function PointsComputePage() {
                     </p>
                   </div>
                 </div>
+
+                {commitResult.deductionsNotApplied && (
+                  <div
+                    className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900"
+                    data-testid="commit-deductions-not-applied"
+                    role="alert"
+                  >
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                    <span>
+                      <strong>{commitResult.deductionsNotApplied.message}</strong>
+                      {' '}(−{commitResult.deductionsNotApplied.points.toLocaleString('en-IN')} pts,{' '}
+                      {commitResult.deductionsNotApplied.outlets.toLocaleString('en-IN')} outlet
+                      {commitResult.deductionsNotApplied.outlets === 1 ? '' : 's'}). Upload it in Credits &amp; Payouts → Upload — the
+                      file will hold only the deductions, because this batch already has the credits.
+                    </span>
+                  </div>
+                )}
 
                 {commitResult.priorBatchesThisPeriod > 0 && (() => {
                   const list = commitResult.priorBatches ?? [];

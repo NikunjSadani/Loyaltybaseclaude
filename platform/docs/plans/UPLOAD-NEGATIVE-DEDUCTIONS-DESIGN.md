@@ -7,6 +7,11 @@
 > skipped / rounded / not-applied ticks and the row guards (no zero / negative payout rows; negative points refused when
 > deductions are off) — decided in ONE place, `api/src/credits/upload-ack-scope.ts` (§11–§12).
 
+> **2026-12-21 (branch `feat/engine-negative-rate-points`, not deployed):** the points engine can now produce these
+> negative rows itself (tenant opt-in `pointsEngine.allowNegativeRatePoints` — returns exceeded sales on rate rules). Its
+> credit-upload file carries them with narration "Deduction — returns exceeded sales" and an About sheet; this upload is
+> the ONLY place they are applied (engine direct credit never deducts). See POINTS-COMPUTE-ENGINE-DESIGN.md §3h.
+
 ## 1. What it does
 
 In **Credits & Payouts → Upload**, a **negative POINTS value** (e.g. a target-achievement row of −320 because sales

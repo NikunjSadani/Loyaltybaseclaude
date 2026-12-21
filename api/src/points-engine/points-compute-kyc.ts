@@ -159,6 +159,7 @@ export function applyKycGate(
   let withheldRows = 0;
   let withheldPoints = 0;
   let withheldPayoutRupees = 0;
+  let withheldDeductionPoints = 0;
   for (const r of rows) {
     if (r.status !== 'OK') continue;
     const p = payability.get(r.outletCode) ?? { payable: false, reason: 'KYC not approved (no KYC submitted)' };
@@ -173,13 +174,19 @@ export function applyKycGate(
     }
     r.status = 'SKIP';
     r.skipKind = 'KYC_NOT_APPROVED';
-    r.reason = `${reason} — not paid for ${periodLabel}; the rule would have paid ${isPayout ? fmtRupees(amount) : fmtPoints(amount)}`;
+    // A DEDUCTION row (negative points — returns exceeded sales, tenant opt-in 2026-12-21) of an outlet that is not paid
+    // for the period is not charged either: withheld like a credit, named as a deduction, summed apart.
+    r.reason =
+      amount < 0
+        ? `${reason} — deduction not applied for ${periodLabel}; the rule computed ${fmtPoints(amount)} (returns exceeded sales)`
+        : `${reason} — not paid for ${periodLabel}; the rule would have paid ${isPayout ? fmtRupees(amount) : fmtPoints(amount)}`;
     r.withheldAmount = amount;
     r.points = undefined;
     r.payoutRupees = undefined;
     r.explanation = undefined;
     withheldRows++;
     if (isPayout) withheldPayoutRupees += amount;
+    else if (amount < 0) withheldDeductionPoints += -amount;
     else withheldPoints += amount;
     codes.add(r.outletCode);
     reasonByCode.set(r.outletCode, reason);
@@ -196,5 +203,6 @@ export function applyKycGate(
       .map(([reason, outlets]) => ({ reason, outlets })),
     withheldPoints,
     withheldPayoutRupees,
+    ...(withheldDeductionPoints > 0 ? { withheldDeductionPoints } : {}),
   };
 }

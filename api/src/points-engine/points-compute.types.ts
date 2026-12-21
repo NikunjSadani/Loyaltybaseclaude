@@ -39,8 +39,22 @@ export interface ComputePreviewRow {
    */
   fieldName?: string;
   status: PreviewRowStatus;
-  /** Present only when status === 'OK' AND awardType === 'POINTS' — whole, non-negative, safe integer. */
+  /**
+   * Present only when status === 'OK' AND awardType === 'POINTS' — whole, safe integer; NON-NEGATIVE unless
+   * `returns === 'DEDUCTION'` (tenant opt-in `pointsEngine.allowNegativeRatePoints`, owner 2026-12-21).
+   */
   points?: number;
+  /**
+   * Returns exceeded sales on a rate / formula rule (owner 2026-12-21). Consumers use THIS, never the reason text:
+   *  - 'DEDUCTION'    — OK POINTS row whose `points` is NEGATIVE. Applied ONLY when the admin uploads the credit-upload
+   *                     file (the credits upload's deduction switch must be on); direct credit never deducts.
+   *  - 'HELD_AT_ZERO' — the rule's maths went below 0 because of returns but the row is held at 0 (setting off, a ₹
+   *                     payout rule, a floor, or a failed gate). `returnsWouldBe` = the negative amount (points, or
+   *                     whole ₹ for a PAYOUT row) when the maths ran; reason "Held at 0 — returns exceeded sales".
+   */
+  returns?: 'DEDUCTION' | 'HELD_AT_ZERO';
+  /** With `returns`: what the maths gave (< 0, rounded toward zero). Absent when a gate stopped the rule first. */
+  returnsWouldBe?: number;
   /**
    * Present only when status === 'OK' AND awardType === 'PAYOUT' — the computed payout in WHOLE INR
    * (rupees, rounded off; never paise). PAYOUT is COMPUTE-TO-REPORT only: the engine never credits or
@@ -131,6 +145,11 @@ export interface ComputeCommitResult {
   }>;
   /** Quarter commits: which quarter the batch credits (it is filed under the quarter's last month). */
   quarter?: { key: string; label: string };
+  /**
+   * Present ONLY when the run had deduction rows: direct credit NEVER deducts, so they were left out of the batch.
+   * `message` = "N deduction rows not applied — download the credit file and upload it to deduct".
+   */
+  deductionsNotApplied?: { rows: number; outlets: number; points: number; message: string };
 }
 
 /** A full compute run's preview for one (clientId × period), before any crediting. */
@@ -164,8 +183,26 @@ export interface ComputePreview {
   /** Optional filters the run was scoped to. */
   filter?: { program?: string | null; kpiCode?: string | null };
   counts: { total: number; ok: number; skip: number; error: number; noRule: number };
-  /** Σ points over OK POINTS rows (whole). */
+  /** Σ points over OK POINTS rows with points > 0 (whole) — what is credited. Deductions are in `deductions`. */
   totalPoints: number;
+  /**
+   * Present ONLY when the run has deduction rows (`returns === 'DEDUCTION'`, tenant opt-in): `points` = Σ of their
+   * magnitudes (a POSITIVE number), `netPoints` = totalPoints − points. Deducted only via the credit-upload file.
+   */
+  deductions?: { rows: number; outlets: number; points: number; netPoints: number };
+  /**
+   * Present ONLY when some rows were held at 0 because returns exceeded sales (`returns === 'HELD_AT_ZERO'`) — every
+   * tenant, display only. `payoutRupeesNotDeducted` = Σ magnitudes of the would-be negative ₹ PAYOUT rows (not deducted:
+   * ₹ payouts can't be negative); `pointsNotDeducted` = the same for POINTS rows held at 0.
+   */
+  heldAtZero?: { rows: number; outlets: number; pointsNotDeducted: number; payoutRupeesNotDeducted: number };
+  /** True when the tenant setting `pointsEngine.allowNegativeRatePoints` is ON (present only then). */
+  allowNegativeRatePoints?: boolean;
+  /**
+   * INTERNAL (never on a preview response): set only on the derived preview the credit-upload file is built from when
+   * this same run's credits are already in an in-portal batch — the file then carries ONLY the deduction rows.
+   */
+  deductionsOnlyAfterBatch?: { batchCode: string | null };
   /** Σ payoutRupees over OK PAYOUT rows (whole INR). Report-only — never credited (see payoutRupees). */
   totalPayoutRupees: number;
   rows: ComputePreviewRow[];
@@ -246,4 +283,9 @@ export interface KycExcludedSummary {
   withheldPoints: number;
   /** What the withheld PAYOUT rows would have paid (whole INR) — never reported as payable. */
   withheldPayoutRupees: number;
+  /**
+   * Present ONLY when deduction rows of non-payable outlets were withheld too: Σ their magnitudes (POSITIVE number) —
+   * never deducted (an outlet that is not paid for the period is not charged for it either). Not in withheldPoints.
+   */
+  withheldDeductionPoints?: number;
 }

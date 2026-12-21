@@ -2,12 +2,15 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import {
   BUILD_FAILED_VOID_REASON,
+  DEDUCTIONS_ONLY_SUFFIX,
   GIFSY_TEAM,
   RELEASE_ENTITY,
   RELEASE_VOID_ENTITY,
   UNFILTERED_ONLY_MESSAGE,
   assertNotPaidAgain,
   assertUnfilteredRun,
+  creditedInPortalBySameRun,
+  deductionsOnlyPreview,
   describeReleases,
   findConflicts,
   loadPriorReleases,
@@ -673,3 +676,57 @@ describe('fix round 7 — failStaleBuilds re-read', () => {
   });
 });
 
+
+describe('returns exceeded sales — deduction rows and pay-once (owner 2026-12-21)', () => {
+  const run = () => preview([pts('A', 200), pts('B', -50)], { sourceKey: 'pe_run' });
+
+  it('the credit-upload FILE releases its deduction pairs too; in-portal credit never carries them', () => {
+    expect([...runReleaseOf(run(), 'creditUpload').paid].sort()).toEqual([P('A'), P('B')]);
+    expect([...runReleaseOf(run(), 'directCredit').paid]).toEqual([P('A')]);
+    // a file that ONLY deducts still pays something → it is recorded / locks the period
+    expect(runReleaseOf(preview([pts('B', -50)]), 'creditUpload').paid.size).toBe(1);
+  });
+
+  it('deductionsOnlyPreview: drops the credited rows, keys "<sourceKey>#deductions", names the batch', () => {
+    const d = deductionsOnlyPreview(run(), 'CB-2026-11-001');
+    expect(d.rows.map((r) => r.outletCode)).toEqual(['B']);
+    expect(d.sourceKey).toBe(`pe_run${DEDUCTIONS_ONLY_SUFFIX}`);
+    expect(d.deductionsOnlyAfterBatch).toEqual({ batchCode: 'CB-2026-11-001' });
+    expect([...runReleaseOf(d, 'creditUpload').paid]).toEqual([P('B')]);
+  });
+
+  it('after THIS run\'s in-portal batch the deductions-only file is allowed; a full file / another run\'s file is still refused', () => {
+    const batch = prior({ id: 'batch:b1', route: 'directCredit', key: 'pe_run', batchCode: 'CB-1', batchStatus: 'CONFIRMED', paid: new Set([P('A')]) });
+    expect(creditedInPortalBySameRun([batch], 'pe_run')).toBe(batch);
+    expect(creditedInPortalBySameRun([batch], 'pe_other')).toBeUndefined();
+    expect(findConflicts([batch], 'creditUpload', `pe_run${DEDUCTIONS_ONLY_SUFFIX}`, true)).toEqual([]);
+    expect(findConflicts([batch], 'creditUpload', 'pe_run', true)).toEqual([batch]); // the FULL file would credit twice
+    expect(findConflicts([batch], 'creditUpload', `pe_other${DEDUCTIONS_ONLY_SUFFIX}`, true)).toEqual([batch]);
+    // the deductions-only file, once released, does not lock an idempotent re-commit of the same run…
+    const dedFile = prior({ id: 'r2', route: 'creditUpload', key: `pe_run${DEDUCTIONS_ONLY_SUFFIX}`, paid: new Set([P('B')]) });
+    expect(findConflicts([batch, dedFile], 'directCredit', 'pe_run', true)).toEqual([]);
+    // …but it does lock a DIFFERENT run's in-portal credit or file
+    expect(findConflicts([batch, dedFile], 'directCredit', 'pe_other', true)).toEqual([batch, dedFile]);
+    expect(findConflicts([dedFile], 'creditUpload', 'pe_other', true)).toEqual([dedFile]);
+  });
+
+  it('describeReleases: after the same run\'s batch the credit file is NOT refused when the run has deductions (refused when it has none)', async () => {
+    const d = db({ batches: [{ id: 'b1', batchCode: 'CB-1', status: 'CONFIRMED', uploadedBy: 'u1', createdAt: new Date(), rows: [{ outletId: 'A', fieldId: 'cf1', amount: 200 }], sourceKey: 'pe_run' }] });
+    const withDed = await describeReleases(d as never, admin, runFactsOf(run()));
+    expect(withDed!.refused.creditUpload).toBeUndefined();
+    const noDed = await describeReleases(d as never, admin, runFactsOf(preview([pts('A', 200)], { sourceKey: 'pe_run' })));
+    expect(noDed!.refused.creditUpload).toMatch(/already been paid by credit batch CB-1/);
+  });
+
+  it('void: a credit-upload file whose DEDUCTION rows sit in a batch looks used (refused); a payout report ignores them', async () => {
+    const rec = (metadata: Record<string, unknown>) => ({ id: 'r1', metadata: { clientId: 'bajaj', period: '2026-11', ...metadata } });
+    const d = db({ batches: [{ id: 'bu', batchCode: 'CB-2026-11-009', status: 'CONFIRMED', rows: [{ outletId: 'B', fieldId: 'cf1', amount: -50 }] }] });
+    d.auditLog.findFirst.mockResolvedValueOnce(rec({ route: 'creditUpload', paid: { cf1: ['B'] } })).mockResolvedValueOnce(null);
+    await expect(voidRelease(inTx(d), gifsy, 'r1', 'not used for payment at all')).rejects.toThrow(
+      'This file looks uploaded — batch CB-2026-11-009 (Nov 2026) contains 1 of its outlets (B); reverse that batch instead of voiding.',
+    );
+    const d2 = db({ batches: [{ id: 'bu', batchCode: 'CB-2026-11-009', status: 'CONFIRMED', rows: [{ outletId: 'B', fieldId: 'cf_p', amount: -50 }] }] });
+    d2.auditLog.findFirst.mockResolvedValueOnce(rec({ route: 'payoutReport', paid: { cf_p: ['B'] } })).mockResolvedValueOnce(null);
+    await expect(voidRelease(inTx(d2), gifsy, 'r1', 'not used for payment at all')).resolves.toEqual({ voided: true });
+  });
+});

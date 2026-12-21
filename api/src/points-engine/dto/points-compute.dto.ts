@@ -151,6 +151,16 @@ export class ReleasesStatusDto {
 
   @IsBoolean()
   filtered!: boolean;
+
+  /**
+   * The run's DEDUCTION pairs (negative points, "<outlet>\t<fieldId>"; owner 2026-12-21) — after this same run's
+   * in-portal credit the credit file is the deductions-only file. Optional (older pages send none).
+   */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(200_000)
+  @IsString({ each: true })
+  pointsDeductions?: string[];
 }
 
 /** POST /v1/admin/points-compute/payout-tracker/check — the client-format payment file pre-check for a month. */

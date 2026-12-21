@@ -115,6 +115,8 @@ export function releasesStatus(body: {
   pointsPaid: string[];
   payoutPaid: string[];
   filtered: boolean;
+  /** The run's deduction pairs (negative points) — after this run's in-portal credit the credit file holds only these. */
+  pointsDeductions?: string[];
 }): Promise<ApiResponse<NonNullable<ComputePreview['releases']>>> {
   return api.post<NonNullable<ComputePreview['releases']>>(`${COMPUTE}/releases/status`, body);
 }

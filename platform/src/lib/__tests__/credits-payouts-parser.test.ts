@@ -824,3 +824,40 @@ describe('N — negative values: deductions behind the negativeDeductions option
     expect(r.summary.totalDeductedPoints).toBe(0);
   });
 });
+
+// ─── O — the points engine's credit-upload file with DEDUCTION rows (returns exceeded sales, 2026-12-21) ──────
+
+describe('O — engine credit file with deduction rows (2nd "About" sheet, deduction narration)', () => {
+  /** The exact layout writeCreditUploadXlsx emits when a run has a deduction: data sheet first, About second. */
+  function engineFile(): ArrayBuffer {
+    const ws = XLSX.utils.aoa_to_sheet([
+      ['Credits & Payouts Data — May 2026'],
+      ['Outlet ID', 'Outlet Name', 'Volume', 'Volume Narration'],
+      ['WS-001', 'Anand Wholesale', 200, ''],
+      ['WS-002', 'Second Wholesale', -50, 'Deduction — returns exceeded sales'],
+    ]);
+    const about = XLSX.utils.aoa_to_sheet([['About this file'], ['Negative values are DEDUCTIONS — sales returns exceeded sales on rate rules.']]);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Credits & Payouts');
+    XLSX.utils.book_append_sheet(wb, about, 'About');
+    return XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+  }
+  const opts = { ...DEFAULT_OPTS, fields: [FIELD_VOL], outlets: [...OUTLETS, { id: 'WS-002', name: 'Second Wholesale', type: 'WHOLESALER' }] };
+
+  it('O1: deduction switch ON — the credit + the deduction parse OK; the narration carries the label; About is ignored', async () => {
+    const { parseCreditUpload } = await import('../credits-payouts-parser');
+    const r = parseCreditUpload(engineFile(), { ...opts, negativeDeductions: true });
+    expect(r.headerError ?? null).toBeNull();
+    expect(r.rows.map((x) => [x.outletId, x.status, x.amount])).toEqual([['WS-001', 'OK', 200], ['WS-002', 'OK', -50]]);
+    expect(r.rows[1].narration).toBe('Deduction — returns exceeded sales');
+    expect(r.canProceed).toBe(true);
+  });
+
+  it('O2: deduction switch OFF — the negative row is refused with the existing message; the upload cannot proceed', async () => {
+    const { parseCreditUpload } = await import('../credits-payouts-parser');
+    const r = parseCreditUpload(engineFile(), opts);
+    expect(r.rows[1].status).toBe('ERROR');
+    expect(r.rows[1].errors).toContain('Amount cannot be negative (got -50).');
+    expect(r.canProceed).toBe(false);
+  });
+});

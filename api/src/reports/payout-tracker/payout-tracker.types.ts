@@ -102,6 +102,18 @@ export interface TrackerNote {
   text: string;
 }
 
+/**
+ * Client note when the report carries engine DEDUCTION rows (negative points — owner 2026-12-21, tenant opt-in
+ * `pointsEngine.allowNegativeRatePoints`). `points` = Σ the deduction rows' magnitudes (a positive number). Emitted by
+ * the data collector ONLY when such rows reach the report — a run without them prints nothing new.
+ */
+export function deductionClientNote(outlets: number, points: number): string {
+  return (
+    `Negative points = sales returns exceeded sales on rate rules (${outlets.toLocaleString('en-IN')} outlet(s), ` +
+    `−${points.toLocaleString('en-IN')} pts). They are deducted only when the credit file is uploaded — nothing is deducted automatically.`
+  );
+}
+
 /** The client-facing note texts (email box + About sheet). Tolerates a missing / malformed list. */
 export function clientNoteTexts(notes: unknown): string[] {
   return noteList(notes).filter((n) => n.audience === 'client').map((n) => n.text);

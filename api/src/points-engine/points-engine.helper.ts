@@ -21,8 +21,10 @@
  *      BEFORE floor/cap — so a floor can never resurrect a gated-out row).
  *   3. Accrual nodes (`rate`, `slab`, `milestone`, `formula`) in listed order, accumulating points.
  *   4. `floor` then `cap` — ALWAYS that order (cap-before-floor could land below the floor).
- *   5. A SINGLE rounding at the very end per `rule.rounding`, then clamp to ≥ 0.
- *   6. Emit `{ status:'OK', points, trace }` (points = non-negative whole integer when scale 0).
+ *   5. A SINGLE rounding at the very end per `rule.rounding`, then clamp to ≥ 0 — EXCEPT (owner 2026-12-21, tenant
+ *      opt-in `allowNegativeRatePoints`, POINTS rules only) a result pushed below 0 by a negative rate / formula
+ *      measure (returns exceeded sales), which stays negative, rounded toward zero. Held-at-0 rows say why.
+ *   6. Emit `{ status:'OK', points, trace }` (points = whole integer when scale 0; ≥ 0 unless the opt-in above).
  */
 
 import {
@@ -39,6 +41,7 @@ import {
   SlabNode,
   SlabBand,
   RoundingSpec,
+  EvaluateOptions,
 } from './points-engine.types';
 import { EVALUATION_BASES } from './points-engine.types';
 
@@ -991,10 +994,64 @@ function step(
 const ACCRUAL_TYPES: ReadonlySet<string> = new Set(['rate', 'slab', 'milestone', 'formula']);
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Returns exceeded sales (owner 2026-12-21) — negative rate points / "held at 0" reason
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Row reason when a returns-driven negative result is kept at 0 (every tenant — display only). */
+export const RETURNS_HELD_REASON = 'Held at 0 — returns exceeded sales';
+/** Row reason when a returns-driven negative result is kept as a deduction (tenant opt-in, POINTS rules only). */
+export const RETURNS_DEDUCTION_REASON = 'Deduction — returns exceeded sales';
+
+/** Formula variables (bound input refs) a parsed expression reads. */
+function formulaVars(ast: Ast): Set<string> {
+  const out = new Set<string>();
+  walkAst(ast, (n) => {
+    if (n.t === 'var') out.add(n.name);
+  });
+  return out;
+}
+
+/** A NUMBER bound value below 0 (a net-negative measure — returns exceeded sales). */
+function isNegativeValue(v: unknown): boolean {
+  return typeof v === 'number' && Number.isFinite(v) && v < 0;
+}
+
+/**
+ * Did any RATE measure or FORMULA input of the pipeline read a negative value? Used when a hard gate stopped the rule
+ * before the accrual steps (display only — the result stays 0). Never throws.
+ */
+function pipelineReadsNegativeMeasure(pipeline: PipelineNode[], values: BoundValues): boolean {
+  for (const node of pipeline) {
+    try {
+      if (node.type === 'rate' && 'var' in node.measure && isNegativeValue(values[node.measure.var])) return true;
+      if (node.type === 'formula') {
+        for (const name of formulaVars(parseFormula(node.expr))) if (isNegativeValue(values[name])) return true;
+      }
+    } catch {
+      /* a malformed node is reported by the real evaluation, never here */
+    }
+  }
+  return false;
+}
+
+/** Round a NEGATIVE value toward zero at the rule's scale (−49.7 → −49): a deduction is never larger than the maths. */
+function roundTowardZero(x: number, spec: RoundingSpec | undefined): number {
+  const f = Math.pow(10, spec?.scale ?? 0);
+  // toFixed(9) absorbs float noise (−49.99999999997 must stay −50, not truncate to −49).
+  const r = Math.trunc(Number((x * f).toFixed(9))) / f;
+  return r === 0 ? 0 : r; // never −0
+}
+
+/** "Held at 0" reason, after any reason the rule already gave (a gate's failReason). */
+function withHeldReason(reason: string | undefined): string {
+  return reason ? `${reason} · ${RETURNS_HELD_REASON}` : RETURNS_HELD_REASON;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // evaluateRule — the pure entrypoint (EvaluateRule in the contract)
 // ─────────────────────────────────────────────────────────────────────────────
 
-export function evaluateRule(rule: PointsRuleConfig, ctx: EvalContext): EvalOutcome {
+export function evaluateRule(rule: PointsRuleConfig, ctx: EvalContext, opts: EvaluateOptions = {}): EvalOutcome {
   const trace: TraceStep[] = [];
   try {
     // A QUARTERLY rule reads only the quarter's per-month values — without them there is nothing honest to compute.
@@ -1077,16 +1134,29 @@ export function evaluateRule(rule: PointsRuleConfig, ctx: EvalContext): EvalOutc
         trace.push(
           step(node, points, 0, `${node.type} FAILED (${desc}) → ${failAs === 'zero' ? "failAs 'zero'" : "onFail 'zero'"}, rule → 0${failReason ? `: ${failReason}` : ''}`),
         );
+        // Returns (owner 2026-12-21, display only): a gated rule stays 0, but when its rate / formula measure was
+        // negative the row says so ("… · Held at 0 — returns exceeded sales") instead of a bare 0.
+        if (pipelineReadsNegativeMeasure(pipeline, values)) {
+          return { status: 'OK', points: roundNonNeg(0, rule.rounding), trace, reason: withHeldReason(failReason), negativeFromReturns: { applied: false } };
+        }
         return { status: 'OK', points: roundNonNeg(0, rule.rounding), trace, ...(failReason ? { reason: failReason } : {}) };
       }
       // skipNode / passthrough → no points change, continue.
       trace.push(step(node, points, points, `${node.type} failed (${desc}) → onFail '${node.onFail}', continue`));
     }
     if (quarterZeroed) {
-      return { status: 'OK', points: roundNonNeg(0, rule.rounding), trace, reason: [...new Set(quarterZeroFails)].join('; ') };
+      const qReason = [...new Set(quarterZeroFails)].join('; ');
+      if (pipelineReadsNegativeMeasure(pipeline, values)) {
+        return { status: 'OK', points: roundNonNeg(0, rule.rounding), trace, reason: withHeldReason(qReason), negativeFromReturns: { applied: false } };
+      }
+      return { status: 'OK', points: roundNonNeg(0, rule.rounding), trace, reason: qReason };
     }
 
     // ── 3. Accrual nodes (rate, slab, milestone, formula) in listed order ───────
+    // Returns (owner 2026-12-21): remember whether a RATE measure or a FORMULA input that took points DOWN was negative
+    // (net returns). Only such a rule may end below 0 (tenant opt-in), or say "Held at 0 — returns exceeded sales".
+    // Slabs and milestones add 0 below their first band / threshold, so they never mark it.
+    let negativeFromReturns = false;
     for (const node of pipeline) {
       if (!ACCRUAL_TYPES.has(node.type)) continue;
       const before = points;
@@ -1095,7 +1165,8 @@ export function evaluateRule(rule: PointsRuleConfig, ctx: EvalContext): EvalOutc
         const m = numOperand(node.measure, values, `rate "${node.id}" measure`);
         const delta = m * node.rate;
         points = before + delta;
-        trace.push(step(node, before, points, `rate "${node.id}": ${fmt(m)} × ${fmt(node.rate)} → +${fmt(delta)}`));
+        if (m < 0 && delta < 0) negativeFromReturns = true;
+        trace.push(step(node, before, points, `rate "${node.id}": ${fmt(m)} × ${fmt(node.rate)} → ${delta < 0 ? '' : '+'}${fmt(delta)}`));
       } else if (node.type === 'slab') {
         const { delta, detail } = evalSlab(node, values);
         points = before + delta;
@@ -1116,6 +1187,7 @@ export function evaluateRule(rule: PointsRuleConfig, ctx: EvalContext): EvalOutc
         const ast = parseFormula(node.expr); // FormulaParseError → ERROR
         const result = evalAst(ast, values); // RuleSkip (÷0) → SKIP; RuleError → ERROR
         points = combineFormula(before, result, node.output, node.id);
+        if (points < before && [...formulaVars(ast)].some((name) => isNegativeValue(values[name]))) negativeFromReturns = true;
         trace.push(
           step(node, before, points, `formula "${node.id}" (${node.output}): ${node.expr} = ${fmt(toNumLoose(result))} → ${fmt(points)}`),
         );
@@ -1155,6 +1227,23 @@ export function evaluateRule(rule: PointsRuleConfig, ctx: EvalContext): EvalOutc
     }
 
     // ── 5. Single final rounding + non-negative clamp ───────────────────────────
+    // Returns (owner 2026-12-21): a result below 0 caused by a negative rate / formula measure stays NEGATIVE only when
+    // the tenant opted in AND the rule pays POINTS (a ₹ payout can never be negative); it is rounded TOWARD ZERO (a
+    // deduction is never larger than the maths). Otherwise the existing clamp holds it at 0 and the row says why.
+    if (negativeFromReturns && points < 0) {
+      const wouldBe = roundTowardZero(points, rule.rounding);
+      if (wouldBe < 0 && Number.isFinite(wouldBe) && Math.abs(wouldBe) <= Number.MAX_SAFE_INTEGER) {
+        if (opts.allowNegativeRatePoints === true && rule.output?.awardType === 'POINTS') {
+          return { status: 'OK', points: wouldBe, trace, reason: RETURNS_DEDUCTION_REASON, negativeFromReturns: { applied: true, wouldBe } };
+        }
+        return { status: 'OK', points: 0, trace, reason: RETURNS_HELD_REASON, negativeFromReturns: { applied: false, wouldBe } };
+      }
+    } else if (negativeFromReturns && trace.some((s) => s.type === 'floor' && s.pointsBefore < 0 && s.pointsAfter > s.pointsBefore)) {
+      // A floor (the rule's own design) raised a returns-negative result to exactly 0 — say why the row is 0.
+      if (roundNonNeg(points, rule.rounding) === 0) {
+        return { status: 'OK', points: 0, trace, reason: RETURNS_HELD_REASON, negativeFromReturns: { applied: false } };
+      }
+    }
     const finalPoints = roundNonNeg(points, rule.rounding);
     // MONEY-SAFETY INVARIANT: the credit rail must NEVER receive NaN / Infinity / an overflowed value.
     // A config that overflows (e.g. a huge rate×measure with no cap) or otherwise produces a non-finite

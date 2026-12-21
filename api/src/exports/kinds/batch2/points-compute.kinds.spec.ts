@@ -611,6 +611,29 @@ describe('points-* export kinds', () => {
       );
     }, XLSX_TIMEOUT);
 
+    it('returns (2026-12-21): a credit file after THIS run\'s in-portal batch is the DEDUCTIONS-ONLY file (recorded under "<key>#deductions")', async () => {
+      const s = setup(preview(0, { rows: [okPts('A', 100), okPts('B', -40)], sourceKey: 'pe_run1' }));
+      s.prisma.creditBatch.findMany.mockResolvedValue([
+        { id: 'b1', batchCode: 'CB-2026-07-001', status: 'CONFIRMED', uploadedBy: 'u7', createdAt: new Date('2026-08-03T06:00:00Z'), sourceKey: 'pe_run1', rows: [{ outletId: 'A', fieldId: 'f0', amount: 100 }] },
+      ]);
+      s.prisma.user.findMany.mockResolvedValue([{ id: 'u7', name: 'Asha', role: 'CLIENT_ADMIN' }]);
+      const { buffer } = await renderKind(POINTS_CREDIT_UPLOAD_KIND, s.ctx, params());
+      const wb = XLSX.read(buffer, { type: 'buffer' });
+      const aoa = XLSX.utils.sheet_to_json<(string | number)[]>(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' }) as (string | number)[][];
+      expect(aoa.slice(2).map((r) => [r[0], r[2], r[3]])).toEqual([['B', -40, 'Deduction — returns exceeded sales']]);
+      expect(wb.SheetNames).toEqual(['Credits & Payouts', 'About']);
+      const rec = releaseCreates(s);
+      expect(rec).toHaveLength(1);
+      expect(rec[0][0].data.metadata).toEqual(expect.objectContaining({ route: 'creditUpload', key: 'pe_run1#deductions', paid: { f0: ['B'] } }));
+      // a run WITHOUT deductions after the same batch is still refused (unchanged — the paths are exclusive)
+      const s2 = setup(preview(0, { rows: [okPts('A', 100)], sourceKey: 'pe_run1' }));
+      s2.prisma.creditBatch.findMany.mockResolvedValue([
+        { id: 'b1', batchCode: 'CB-2026-07-001', status: 'CONFIRMED', uploadedBy: 'u7', createdAt: new Date('2026-08-03T06:00:00Z'), sourceKey: 'pe_run1', rows: [{ outletId: 'A', fieldId: 'f0', amount: 100 }] },
+      ]);
+      s2.prisma.user.findMany.mockResolvedValue([{ id: 'u7', name: 'Asha', role: 'CLIENT_ADMIN' }]);
+      await expect(renderKind(POINTS_CREDIT_UPLOAD_KIND, s2.ctx, params())).rejects.toThrow(/credit batch CB-2026-07-001/);
+    }, XLSX_TIMEOUT);
+
     it('MED-2: a build that fails inside run() leaves its PENDING release alone; the worker FAILED hook voids it', async () => {
       const s = setup(preview(0, { rows: [okPts('A', 100)], sourceKey: 'pe_run1' }));
       const ctx = { ...s.ctx, requestId: 'exp-3' };

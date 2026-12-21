@@ -179,6 +179,25 @@ engine award or an engine ERROR row. Zero earners (e.g. the 39 SSS_TOT "TOT" out
 ops notes instead. First real use: Bajaj November 2026 payout file sent from prod (export
 `cmx76lfsm009501s6pa78cpj1`, ₹12,27,788, 0 per-outlet mismatches).
 
+## 10a. Negative points — returns exceeded sales (owner 2026-12-21; branch `feat/engine-negative-rate-points`, not deployed)
+
+When the tenant turns on `pointsEngine.allowNegativeRatePoints` (POINTS-COMPUTE-ENGINE-DESIGN.md §3h), a BSC rate rule
+can give NEGATIVE points. The tracker shows exactly the engine's figure per outlet:
+- **Ws sheet:** Base / FB1 / FB2 / Consistency Bonus parts are laid out signed (an engine row with
+  `returns === 'DEDUCTION'` — never matched on reason text); Total / Final Points are the signed sum and may be negative;
+  the Reason column carries "Deduction — returns exceeded sales" (a negative bonus: "Consistency bonus −40: <reason>").
+  Gifsy Approval stays 0 for an outlet whose Final Points ≤ 0. Summary sums are signed. ₹ payouts (retail sheet) never go
+  negative. A held-at-0 row is an ordinary 0 with the engine reason "Held at 0 — returns exceeded sales" (every tenant).
+- **Data note (client audience — About sheet + email "Data notes"), only when deduction rows reach the report:**
+  "Negative points = sales returns exceeded sales on rate rules (N outlet(s), −Y pts). They are deducted only when the
+  credit file is uploaded — nothing is deducted automatically." (Y = Σ deduction-row magnitudes on the report; held-back
+  outlets are not counted.)
+- **Payment file:** an Exceptions-sheet outlet with a NEGATIVE engine award now blocks too ("could lose money" = any
+  non-zero award), so the file never hides a deduction. Pay-once paid pairs stay the retail ₹ payouts only (wholesale
+  points are not part of that release); the file hash covers Ws Final Points, so it follows the signed value.
+- The tracker's existing negative SALES display is unchanged. No deduction rows → nothing new (byte-identical).
+- Owner to confirm: the note's wording for the client ("credit file is uploaded"), Approval 0 for net-negative outlets.
+
 ## 10. Known traps
 
 - **Staging "already-done":** a run row from an earlier (old-code) run blocks today's send. 2026-11-27: the first test

@@ -114,3 +114,42 @@ describe('Simulator — reason', () => {
     expect((await screen.findByTestId('sim-reason')).textContent).toBe('Reason: No ADHO target');
   });
 });
+
+describe('Simulator — returns exceeded sales (owner 2026-12-21)', () => {
+  const RATE_DRAFT: RuleConfigDraft = {
+    effectiveFrom: '2026-11-01', effectiveTo: null, evaluationBasis: 'PERIOD_AGGREGATE',
+    attachsTo: { scope: 'program_kpi', program: null, programCategory: null, kpiCode: 'ADHO' },
+    output: { awardType: 'POINTS', fieldId: 'cf' }, rounding: { mode: 'half_up', scale: 0 },
+    inputs: [{ ref: 'ach', source: 'achievement:ADHO', type: 'number', nullAs: 'zero' }],
+    pipeline: [{ type: 'rate', id: 'r', measure: { var: 'ach' }, rate: 5 }],
+  };
+
+  it('G4: a negative outcome renders as a red deduction with its reason', async () => {
+    simulate.mockResolvedValue({
+      success: true,
+      data: {
+        valid: true, errors: [],
+        outcome: { status: 'OK', points: -50, trace: [], reason: 'Deduction — returns exceeded sales', negativeFromReturns: { applied: true } },
+      },
+    } as never);
+    render(<SimulatorPanel draft={RATE_DRAFT} />);
+    const box = await screen.findByTestId('sim-deduction');
+    expect(box.textContent).toMatch(/Points deducted/);
+    expect(box.textContent).toMatch(/−50/);
+    expect(screen.getByTestId('sim-reason').textContent).toBe('Reason: Deduction — returns exceeded sales');
+  });
+
+  it('G5: a held-at-0 outcome shows 0, the reason and what it would have been', async () => {
+    simulate.mockResolvedValue({
+      success: true,
+      data: {
+        valid: true, errors: [],
+        outcome: { status: 'OK', points: 0, trace: [], reason: 'Held at 0 — returns exceeded sales', negativeFromReturns: { applied: false, wouldBe: -50 } },
+      },
+    } as never);
+    render(<SimulatorPanel draft={RATE_DRAFT} />);
+    expect((await screen.findByTestId('sim-would-be')).textContent).toBe('Would be −50 — held at 0');
+    expect(screen.getByTestId('sim-reason').textContent).toBe('Reason: Held at 0 — returns exceeded sales');
+    expect(screen.queryByTestId('sim-deduction')).not.toBeInTheDocument();
+  });
+});

@@ -34,6 +34,14 @@ export class SetPointsEngineSettingsDto {
   @ValidateIf((_o, v) => v !== null)
   @Matches(/^\d{4}-(0[1-9]|1[0-2])$/, { message: 'firstLiveMonth must be a YYYY-MM month (or null to clear).' })
   firstLiveMonth?: string | null;
+
+  /**
+   * Returns can make RATE-rule points negative (owner 2026-12-21, Bajaj). OMITTED = keep the stored value (the page
+   * sends it only when the admin changed it there — a stale tab never flips it).
+   */
+  @IsOptional()
+  @IsBoolean()
+  allowNegativeRatePoints?: boolean;
 }
 
 /** GET query — optional tenant scope (GIFSY only; CLIENT_ADMIN is pinned to their own tenant). */

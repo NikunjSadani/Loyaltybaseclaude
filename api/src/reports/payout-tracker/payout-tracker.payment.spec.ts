@@ -99,6 +99,32 @@ describe('prepareTrackerPayment', () => {
     expect(prep.notes.ops.some((n) => /1 outlet\(s\) on the Exceptions sheet earn nothing this month.*T0/.test(n))).toBe(true);
   });
 
+  it('negative points (engine deduction, owner 2026-12-21): an Exceptions-sheet outlet with a NEGATIVE award blocks (non-zero); paid pairs stay retail ₹ only; ws totals signed', async () => {
+    const bsc = (code: string, fp: number, over: Partial<OutletInput> = {}) =>
+      outlet(code, {
+        program: 'BSC', subProgram: 'BSC', payout: undefined,
+        bsc: { base: { amount: fp, reason: fp < 0 ? 'Deduction — returns exceeded sales' : null }, fb1: { amount: 0, reason: null }, fb2: { amount: 0, reason: null } },
+        ...over,
+      });
+    const ded = (code: string, points: number): ComputePreviewRow => ({
+      outletCode: code, kpiCode: 'TOTAL', status: 'OK', awardType: 'POINTS', fieldId: 'f_pts', points, returns: 'DEDUCTION',
+    });
+    jest.spyOn(PayoutTrackerDataService.prototype, 'buildInputWithEngine').mockResolvedValue({
+      input: { ...INPUT, outlets: [outlet('U1'), bsc('W1', -50), bsc('W2', 80), outlet('T3', { program: 'TOT', subProgram: 'TOT', payout: undefined })] },
+      monthly: { ...MONTHLY, rows: [...MONTHLY.rows, ded('W1', -50), { ...ded('W2', 80), returns: undefined }, ded('T3', -20)] },
+      heldBack: [],
+    });
+    const prep = await prepareTrackerPayment(deps(), 'bajaj', '2026-11', NOW);
+    expect(prep.blockers.map((b) => [b.code, b.kind])).toEqual([['T3', 'EXCEPTION']]);
+    expect(prep.fileTotals).toMatchObject({ wsPoints: 30, wsOutlets: 2, retailPayout: 600 });
+    // The pay-once paid set is the retail ₹ payout rows only — a points deduction never enters it.
+    const paid = prep.release.rows.filter((r) => r.awardType === 'PAYOUT' && r.status === 'OK').map((r) => r.outletCode).sort();
+    expect(paid).toEqual(['U1', 'U1']);
+    expect(prep.fileKey).toBe(trackerFileKey('pp_nov', prep.pack));
+    const ws = prep.pack.rows.ws.find((r) => r.cells.CODE === 'W1')!;
+    expect(ws.cells['Final Points']).toBe(-50);
+  });
+
   it('names: format from the slug; blocker message lists outlets plainly', () => {
     expect(clientFormatName('bajaj')).toBe('Bajaj');
     expect(clientFormatName('acme-foods')).toBe('Acme Foods');

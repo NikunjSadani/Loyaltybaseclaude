@@ -44,6 +44,7 @@ export class PointsEngineSettingsController {
       enabled: s.pointsEngine.enabled,
       directCreditEnabled: s.pointsEngine.directCreditEnabled,
       firstLiveMonth: s.pointsEngine.firstLiveMonth ?? null,
+      allowNegativeRatePoints: s.pointsEngine.allowNegativeRatePoints === true,
     };
   }
 
@@ -73,12 +74,19 @@ export class PointsEngineSettingsController {
       dto.firstLiveMonth === undefined
         ? await this.tenantSettings.getPointsEngineFirstLiveMonthUncached(dto.clientId)
         : dto.firstLiveMonth;
+    // allowNegativeRatePoints omitted → keep the stored value (same rule as firstLiveMonth). Stored only when true, so
+    // every tenant that never turns it on keeps a byte-identical `pointsEngine` row.
+    const allowNegativeRatePoints =
+      dto.allowNegativeRatePoints === undefined
+        ? await this.tenantSettings.getPointsEngineAllowNegativeRatePointsUncached(dto.clientId)
+        : dto.allowNegativeRatePoints === true;
     const settingDto: UpsertSettingDto = {
       key: 'pointsEngine',
       value: {
         enabled: dto.enabled,
         directCreditEnabled: dto.directCreditEnabled,
         ...(firstLiveMonth ? { firstLiveMonth } : {}),
+        ...(allowNegativeRatePoints ? { allowNegativeRatePoints: true } : {}),
       },
       category: 'pointsEngine',
       description:
@@ -92,6 +100,7 @@ export class PointsEngineSettingsController {
       enabled: dto.enabled,
       directCreditEnabled: dto.directCreditEnabled,
       firstLiveMonth: firstLiveMonth ?? null,
+      allowNegativeRatePoints,
     };
   }
 }

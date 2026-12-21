@@ -28,6 +28,7 @@ import {
   type Section,
 } from './payout-tracker.format';
 import {
+  deductionClientNote,
   RETAIL_COLUMNS,
   wsColumns,
   type NotBillingLine,
@@ -321,6 +322,31 @@ describe('writeTrackerWorkbook', () => {
       expect(ws.getCell(2, col('Ach WOA')).numFmt).toBe('0');
       expect(ws.getCell(2, col('Consistency Bonus (Oct–Dec 2026)')).value).toBe('— (paid in December 2026)');
       expect(ws.getCell(2, col('FB1 Points')).value).toBeNull();
+    });
+
+    it('negative points (engine deduction) are written as signed NUMBERS in the points format, and the deduction note reaches About', async () => {
+      const note = deductionClientNote(1, 50);
+      const b = await load(
+        await writeTrackerWorkbook(
+          { ...INPUT, notes: [{ audience: 'client', text: note }] },
+          { ...ROWS, ws: [wsRow({ 'Base Points': -50, 'Total Points': -50, 'Final Points': -50, 'Gifsy Approval': 0, Reason: 'Deduction — returns exceeded sales' })] },
+          SUMMARY,
+          GENERATED,
+        ),
+      );
+      const s = b.getWorksheet('Ws')!;
+      for (const h of ['Base Points', 'Total Points', 'Final Points']) {
+        expect(s.getCell(2, col(h)).value).toBe(-50);
+        expect(s.getCell(2, col(h)).type).toBe(ExcelJS.ValueType.Number);
+        expect(s.getCell(2, col(h)).numFmt).toBe(FMT.MONEY);
+      }
+      expect(s.getCell(2, col('Reason')).value).toBe('Deduction — returns exceeded sales');
+      const col1: unknown[] = [];
+      b.getWorksheet('About')!.eachRow((r) => col1.push(r.getCell(1).value));
+      expect(col1[col1.indexOf('Data notes') + 1]).toBe(note);
+      expect(note).toBe(
+        'Negative points = sales returns exceeded sales on rate rules (1 outlet(s), −50 pts). They are deducted only when the credit file is uploaded — nothing is deducted automatically.',
+      );
     });
 
     it('writes a numeric code as text if the row builder passes a number', async () => {
