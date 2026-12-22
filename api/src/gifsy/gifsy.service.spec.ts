@@ -797,6 +797,32 @@ describe('GifsyService', () => {
       expect(mockPrisma.client.update).not.toHaveBeenCalled();
     });
 
+    it('teamBadgeSalesVsTarget (owner 2026-12-22): PATCH merges + echoes it; absent → OFF; non-boolean → 400', async () => {
+      const stored = { walletModule: true };
+      mockPrisma.client.findFirst.mockResolvedValue({
+        id: 'bajaj', internalName: 'Bajaj', status: 'ACTIVE', onboardedAt: new Date('2026-01-01'),
+        branding: {}, features: stored,
+      });
+      mockPrisma.client.update.mockImplementation(async ({ data }) => ({
+        id: 'bajaj', internalName: 'Bajaj', status: 'ACTIVE', onboardedAt: new Date('2026-01-01'),
+        branding: {}, features: data.features ?? stored,
+      }));
+      const on = await service.updateClient(gifsy, 'bajaj', { features: { teamBadgeSalesVsTarget: true } } as never);
+      expect(mockPrisma.client.update.mock.calls[0][0].data.features).toEqual({ ...stored, teamBadgeSalesVsTarget: true });
+      expect((on.features as Record<string, unknown>).teamBadgeSalesVsTarget).toBe(true);
+
+      const off = await service.updateClient(gifsy, 'bajaj', { status: 'ACTIVE' });
+      expect((off.features as Record<string, unknown>).teamBadgeSalesVsTarget).toBe(false);
+
+      mockPrisma.client.update.mockClear();
+      for (const v of ['true', 1, null]) {
+        await expect(
+          service.updateClient(gifsy, 'bajaj', { features: { teamBadgeSalesVsTarget: v } } as never),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      }
+      expect(mockPrisma.client.update).not.toHaveBeenCalled();
+    });
+
     it('kycGovRegistrationDoc: PATCH merges + echoes it; absent → OFF; non-boolean → 400', async () => {
       const stored = { walletModule: true };
       mockPrisma.client.findFirst.mockResolvedValue({

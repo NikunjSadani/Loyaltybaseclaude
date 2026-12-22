@@ -13,7 +13,7 @@
 import type { FeatureFlags } from './client-config';
 import { isLocationRequired } from '@/lib/location-required';
 
-export type BehaviourFlagKey = keyof Pick<FeatureFlags, 'outletMasterGeo' | 'soDeclarationKyc' | 'allowPayoutWithoutPan' | 'gifsyRejectFastTrack' | 'requireLocation' | 'kycGovRegistrationDoc'>;
+export type BehaviourFlagKey = keyof Pick<FeatureFlags, 'outletMasterGeo' | 'soDeclarationKyc' | 'allowPayoutWithoutPan' | 'gifsyRejectFastTrack' | 'requireLocation' | 'kycGovRegistrationDoc' | 'teamBadgeSalesVsTarget'>;
 
 export interface BehaviourFlagConfirmCopy { title: string; points: string[]; confirmLabel: string }
 
@@ -133,6 +133,12 @@ export const BEHAVIOUR_FLAG_META: Record<BehaviourFlagKey, BehaviourFlagMeta> = 
       ],
       confirmLabel: 'Yes, turn off',
     },
+  },
+  // Owner 2026-12-22 (Bajaj). Display + sort only — no confirm. Default OFF.
+  teamBadgeSalesVsTarget: {
+    label: 'My Team badge = ₹ sales vs target',
+    description:
+      "Sales app My Team (Overview): each member's % badge shows ₹ sales ÷ ₹ target from the card's ₹ line (counted outlets only) instead of the average of the KPI %s, and the sort offers Lowest / Highest achievement by that number. Members with no ₹ target show \"—\" and sort last. A single-KPI view is unchanged.",
   },
 };
 

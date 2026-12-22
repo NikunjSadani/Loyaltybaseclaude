@@ -476,6 +476,27 @@ export function scoreStatusOf(pct: number | null, withTarget: number): ScoreStat
   return withTarget > 0 ? 'NO_DATA' : 'NO_TARGET';
 }
 
+/**
+ * Tenant flag (clients.features, default OFF → every other tenant incl. Deoleo is byte-identical): the OVERVIEW
+ * member badge = ₹ sales ÷ ₹ target of the card's ₹ line instead of the average of the KPI %s (owner 2026-12-22, Bajaj).
+ */
+export const TEAM_BADGE_SALES_VS_TARGET_FEATURE = 'teamBadgeSalesVsTarget';
+const BADGE_INR_UNITS = new Set(['inr', '₹', 'rs', 'rs.', 'rupee', 'rupees']);
+/** The ₹ line exists only for an amount (SUM) money KPI in rupees — an OUTLET_COUNT / non-₹ KPI keeps the KPI average. */
+export function isRupeeMoneyKpi(k: { unit?: string | null; rollup?: string | null } | null | undefined): boolean {
+  return !!k && k.rollup !== 'OUTLET_COUNT' && BADGE_INR_UNITS.has((k.unit ?? '').trim().toLowerCase());
+}
+/**
+ * The ₹-line badge (owner 2026-12-22): achieved ÷ target of the SAME TeamMoney pair the card's ₹ line renders, floored
+ * like every target % (flooredTargetPct). No ₹ target → null + NO_TARGET ("—", sorts last — never Infinity/NaN);
+ * a target but no sales imported → null + NO_DATA ("No sales yet", the card's ₹ line then reads "Target ₹X").
+ */
+export function salesBadgeOf(total: TeamMoney | null | undefined): { pct: number | null; status: ScoreStatus } {
+  if (!total || total.target === null || !(total.target > 0)) return { pct: null, status: 'NO_TARGET' };
+  if (total.achieved === null) return { pct: null, status: 'NO_DATA' };
+  return { pct: flooredTargetPct(total.achieved, total.target), status: 'OK' };
+}
+
 @Injectable()
 export class SalesService {
   constructor(
@@ -837,6 +858,16 @@ export class SalesService {
    * One assignment batch over the root subtree + one target/achievement map pair; everything else
    * rolls up in memory (no per-member query, mirrors buildTeamRollups).
    */
+  /** `clients.features.teamBadgeSalesVsTarget === true` (Bajaj); any read failure → OFF (today's behaviour). */
+  private async teamBadgeSalesVsTargetOn(clientId: string): Promise<boolean> {
+    try {
+      const cfg = await this.tenant.resolveClient(clientId);
+      return (cfg?.features as unknown as Record<string, unknown> | undefined)?.[TEAM_BADGE_SALES_VS_TARGET_FEATURE] === true;
+    } catch {
+      return false;
+    }
+  }
+
   async getTeamView(
     user: JwtPayload,
     opts: { memberId?: string; outletType?: string; program?: string; kpi?: string } = {},
@@ -1048,6 +1079,9 @@ export class SalesService {
     if (overview) {
       const EMPTY = new Map<string, number>(); // counts are KPI-independent; aggregate only reads maps
       const rootAgg = aggregate(rootSubtree, EMPTY, EMPTY);
+      // ₹-line badge (tenant flag, owner 2026-12-22): only when the cards carry a ₹ line (amount KPI in rupees).
+      // Flag OFF / no ₹ line → no new keys, today's KPI-average badge + order (Deoleo byte-identical).
+      const salesBadge = isRupeeMoneyKpi(moneyKpi) && await this.teamBadgeSalesVsTargetOn(user.clientId);
 
       const ovMembers = directReports.map((m) => {
         const subtree = memberSubtrees.get(m.id) ?? new Set<string>();
@@ -1079,6 +1113,8 @@ export class SalesService {
         const score = flooredScore(nonNull);
         const scoreStatus: ScoreStatus = score !== null ? 'OK'
           : Object.values(kpiStatuses).includes('NO_DATA') ? 'NO_DATA' : 'NO_TARGET';
+        // The ₹-line badge reads the SAME `total` pair the card's ₹ line renders (one source of truth).
+        const badge = salesBadge ? salesBadgeOf(total) : null;
         return {
           id: m.id,
           name: m.user.name,
@@ -1095,17 +1131,32 @@ export class SalesService {
           scoreStatus,
           // The money line: the primary ("Total") KPI's absolute pair (null = no primary KPI).
           total,
+          // ₹-line badge (flag ON + ₹ line only): ₹ sales ÷ ₹ target of `total`, floored; null → status says why.
+          ...(badge ? { salesPct: badge.pct, salesPctStatus: badge.status } : {}),
         };
       });
 
-      // Ascending by score (worst first); no-targeted-outlet-for-any-KPI (null) sorts last; tie-break name.
-      ovMembers.sort((a, b) => {
-        if (a.score === null && b.score === null) return a.name.localeCompare(b.name);
-        if (a.score === null) return 1;
-        if (b.score === null) return -1;
-        if (a.score !== b.score) return a.score - b.score;
-        return a.name.localeCompare(b.name);
-      });
+      if (salesBadge) {
+        // Ascending by the ₹-line badge (worst first); then "No sales yet" (target, no sales); then no ₹ target
+        // LAST; tie-break name (deterministic, so the FE's stable re-sorts keep it).
+        const rank = (s: ScoreStatus | undefined) => (s === 'OK' ? 0 : s === 'NO_DATA' ? 1 : 2);
+        ovMembers.sort((a, b) => {
+          const ra = rank(a.salesPctStatus);
+          const rb = rank(b.salesPctStatus);
+          if (ra !== rb) return ra - rb;
+          if (ra === 0 && a.salesPct !== b.salesPct) return (a.salesPct as number) - (b.salesPct as number);
+          return a.name.localeCompare(b.name);
+        });
+      } else {
+        // Ascending by score (worst first); no-targeted-outlet-for-any-KPI (null) sorts last; tie-break name.
+        ovMembers.sort((a, b) => {
+          if (a.score === null && b.score === null) return a.name.localeCompare(b.name);
+          if (a.score === null) return 1;
+          if (b.score === null) return -1;
+          if (a.score !== b.score) return a.score - b.score;
+          return a.name.localeCompare(b.name);
+        });
+      }
 
       const memberScores = ovMembers
         .map((m) => m.score)
@@ -1142,6 +1193,9 @@ export class SalesService {
         members: ovMembers,
         filterOptions,
         moneyKpi,
+        // Present only when the member badges are the ₹-line % (tenant flag ON + ₹ line) — the FE keys the badge,
+        // the sort labels and the "Highest" order on it; absent → today's KPI-average behaviour.
+        ...(salesBadge ? { badgeBasis: 'SALES_VS_TARGET' as const } : {}),
       };
     }
 
