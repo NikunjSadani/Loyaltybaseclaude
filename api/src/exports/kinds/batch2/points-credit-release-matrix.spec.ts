@@ -341,7 +341,7 @@ describe('one credit file per month — the release state machine through the re
   it('S4 deductions while the client\'s upload switch is OFF → the file is refused (never a file that drops them); nothing recorded', async () => {
     const w = new World();
     const R = run('S1', [pts('A', 100), pts('C', -20)], { deductionsNotExportable: true, deductions: { rows: 1, outlets: 1, points: 20, netPoints: 80 } });
-    await refused(w.download(R), /^Turn on credit-upload deductions for Bajaj \(a Gifsy setting — ask Gifsy\), or these 1 deduction would be lost\./);
+    await refused(w.download(R), /^Turn on credit-upload deductions for Bajaj \(Gifsy console → Clients → Bajaj → Credits upload deductions\), or these 1 deduction would be lost\.$/);
     expect(w.releases()).toHaveLength(0);
     await w.assertInvariants();
   }, TIMEOUT);

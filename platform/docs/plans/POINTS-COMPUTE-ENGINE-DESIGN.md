@@ -579,10 +579,10 @@ at 0" (only when present); the payout report adds held rows + "Payout Not Deduct
   −20). In-portal credit can't deduct — download the credit file instead." (`commitCompute`, before anything is
   recorded; the releases panel shows the same refusal.)
 - **Upload switch OFF ⇒ the credit file download is refused** — never a file that silently drops deductions: "Turn on
-  credit-upload deductions for <client> (a Gifsy setting — ask Gifsy), or these N deductions would be lost. …"
-  (preview flag `deductionsNotExportable`; the page disables the button with a red box). The settings precondition stays:
-  the opt-in can only be turned ON while the switch is ON. (There is no Gifsy-console toggle for the switch today — it is
-  set through the settings API; owner to decide whether to add one.)
+  credit-upload deductions for <client> (Gifsy console → Clients → <client> → Credits upload deductions), or these N
+  deductions would be lost." (preview flag `deductionsNotExportable`; the page disables the button with a red box; the
+  console toggle ships with `feat/deduction-switch-ui` in the same release). The settings precondition stays: the opt-in
+  can only be turned ON while the switch is ON.
 - **Pay once, strict (unchanged rule, now with exact wording):** any LIVE / PENDING release of the period (credit file or
   in-portal batch) locks the points class. The identical run (same `sourceKey`, which covers credits AND deductions)
   re-downloads / retries freely (linked to the same release). A different run is refused; for an opted-in tenant the

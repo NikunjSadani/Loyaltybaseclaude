@@ -262,8 +262,7 @@ async function deductionsSwitchOffMessage(ctx: ExportRunContext, preview: Comput
     /* the name is only for the message */
   }
   return (
-    `Turn on credit-upload deductions for ${name} (a Gifsy setting — ask Gifsy), or these ${n.toLocaleString('en-IN')} deduction${n === 1 ? '' : 's'} would be lost. ` +
-    'The credit file carries the whole month (credits and deductions together), so it is not prepared without them.'
+    `Turn on credit-upload deductions for ${name} (Gifsy console → Clients → ${name} → Credits upload deductions), or these ${n.toLocaleString('en-IN')} deduction${n === 1 ? '' : 's'} would be lost.`
   );
 }
 
