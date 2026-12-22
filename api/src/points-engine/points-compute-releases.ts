@@ -1034,7 +1034,9 @@ export async function voidRelease(
       const { creditPeriod } = batchScope(m.period);
       const months = [shiftMonth(creditPeriod, -1), creditPeriod, shiftMonth(creditPeriod, 1)];
       const batches = await tx.creditBatch.findMany({
-        where: { clientId: user.clientId, period: { in: months } },
+        // A DISCARDED batch was never credited/deducted and can never be confirmed or reversed — it must not
+        // count as "uploaded" (else a discarded upload would block the void forever; integration audit 2026-12-22).
+        where: { clientId: user.clientId, period: { in: months }, status: { not: 'DISCARDED' } },
         select: { id: true, batchCode: true, status: true, rows: true, period: true },
         orderBy: { createdAt: 'asc' },
       });

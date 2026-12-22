@@ -264,7 +264,10 @@ describe('voidRelease (GIFSY ADMIN, reasoned, in the release lock, refused when 
     await expect(voidRelease(inTx(d), gifsy, 'r1', '  not used for payment — data was wrong  ')).resolves.toEqual({ voided: true });
     expect(d.$executeRaw).toHaveBeenCalled(); // the per-(tenant, credit month) lock
     // ANY source / status, the credit month AND its neighbours (a file can be uploaded under another month).
-    expect(d.creditBatch.findMany.mock.calls[0][0].where).toEqual({ clientId: 'bajaj', period: { in: ['2026-10', '2026-11', '2026-12'] } });
+    // DISCARDED batches never count as uploaded (never credited, can't be reversed — integration audit 2026-12-22).
+    expect(d.creditBatch.findMany.mock.calls[0][0].where).toEqual({
+      clientId: 'bajaj', period: { in: ['2026-10', '2026-11', '2026-12'] }, status: { not: 'DISCARDED' },
+    });
     expect(d.auditLog.create.mock.calls[0][0]).toMatchObject({
       data: { action: 'REJECT', entityType: RELEASE_VOID_ENTITY, entityId: 'r1', actorId: 'g1', metadata: { reason: 'not used for payment — data was wrong', automatic: false } },
     });

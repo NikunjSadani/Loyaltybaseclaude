@@ -3210,7 +3210,8 @@ export class SalesService {
     clientId: string,
     // K2: the VIEWER (the caller) + the request's hierarchy — decides whether the owner's latest KYC can be
     // OPENED by this caller (R5). Absent → every row links as before.
-    // tokenRole: the caller's role FROM THE REQUEST TOKEN — what the approve guard checks (pendingKyc.awaitingYou).
+    // tokenRole: kept for callers; no longer used — "awaiting you" = the viewer IS the live approver (same person check
+    // as the approve guard / canAct), whatever their token role.
     viewer?: { salesUserId: string; edges: SalesHierarchyNode[]; tokenRole?: string },
   ) {
     const ids = Array.isArray(salesUserId) ? salesUserId : [salesUserId];

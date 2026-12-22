@@ -181,6 +181,9 @@ adding a notification event is a platform-wide change (open question for the own
 - Held opening balance not yet posted for a deduction outlet → whole confirm refused (existing rule).
 - Retry / double confirm → guarded claim; no double deduction.
 - Setting turned OFF while a batch with deductions is pending → (OFF path is unchanged, see §10).
+- Setting turned OFF while the client's points-engine "Returns can make points negative (rate rules)" is ON → **refused
+  (409, nothing changed)** — turn that points-engine setting off first (2026-12-22). The reverse also holds: the
+  points-engine setting can only be turned ON while this switch is ON. Both take the same `CDEDUCT|<client>` lock.
 - A credit reversed in a later batch after a deduction: the credit's reversal cap is its own credit position; a later
   deduction does not reduce it (cross-batch, operator judgement — open question).
 
