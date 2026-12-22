@@ -119,6 +119,8 @@ export function releasesStatus(body: {
   pointsDeductions?: string[];
   /** The run's credit amount per pair ("<outlet>\t<fieldId>" → points) — the deductions-only check compares them. */
   pointsCredits?: Record<string, number>;
+  /** The run's deduction magnitude per pair — deductions are released once per pair and amount. */
+  pointsDeductionAmounts?: Record<string, number>;
 }): Promise<ApiResponse<NonNullable<ComputePreview['releases']>>> {
   return api.post<NonNullable<ComputePreview['releases']>>(`${COMPUTE}/releases/status`, body);
 }

@@ -9,7 +9,7 @@ import {
   UNFILTERED_ONLY_MESSAGE,
   assertNotPaidAgain,
   assertUnfilteredRun,
-  deductionFollowUp,
+  planCreditFile,
   deductionsOnlyPreview,
   describeReleases,
   findConflicts,
@@ -707,26 +707,41 @@ describe('returns exceeded sales — deduction rows and pay-once (owner 2026-12-
     const dedFile = prior({ id: 'r2', route: 'creditUpload', key: `pe_x${DEDUCTIONS_ONLY_SUFFIX}`, paid: new Set([P('B')]), deducted: new Set([P('B')]) });
     expect(findConflicts([batch, dedFile], 'creditUpload', K, true, new Set([P('B')]))).toEqual([dedFile]);
     // audit 4ae46fa1 #3: a deductions-only file never locks a credit release (in-portal or a full file) — a full file
-    // built after it leaves out the deductions it released instead (releasedDeductionsExcluded)
+    // built after it leaves out the deductions it released instead (planCreditFile → FULL_EXCL)
     expect(findConflicts([dedFile], 'directCredit', 'pe_other', true)).toEqual([]);
     expect(findConflicts([dedFile], 'creditUpload', 'pe_other', true)).toEqual([]);
   });
 
-  it('re-audit #2: deductionFollowUp — after ANY live points release (OFF-switch credit file / confirmed batch); pending batch → none; nothing left → refusal', () => {
-    const offFile = prior({ id: 'r1', route: 'creditUpload', key: 'pe_off', paid: new Set([P('A')]) });
-    const fu = deductionFollowUp([offFile], 'pe_on', new Set([P('B')]), '2026-11');
-    expect(fu && 'remaining' in fu && [...fu.remaining]).toEqual([P('B')]);
-    expect(deductionFollowUp([], 'pe_on', new Set([P('B')]), '2026-11')).toBeNull();
-    const pending = prior({ id: 'batch:b', route: 'directCredit', key: 'pe_on', batchCode: 'CB-2', batchStatus: 'PENDING_CONFIRM' });
-    expect(deductionFollowUp([pending], 'pe_x', new Set([P('B')]), '2026-11')).toBeNull();
-    const dedFile = prior({ id: 'r2', route: 'creditUpload', key: `pe_on${DEDUCTIONS_ONLY_SUFFIX}`, paid: new Set([P('B')]), deducted: new Set([P('B')]) });
-    const again = deductionFollowUp([offFile, dedFile], 'pe_on2', new Set([P('B')]), '2026-11');
-    expect(again && 'refusal' in again && again.refusal).toMatch(
-      /^Nothing left to deduct for Nov 2026 — every deduction row of this run was already released by the credit-upload file prepared on/,
-    );
-    // a NEW deduction pair (data changed) is still released; the old one is not repeated
-    const more = deductionFollowUp([offFile, dedFile], 'pe_on2', new Set([P('B'), P('C')]), '2026-11');
-    expect(more && 'remaining' in more && [...more.remaining]).toEqual([P('C')]);
+  it('planCreditFile — follow-up after ANY live points release; pending batch / no deductions → NORMAL; nothing left / changed deduction → REFUSED; own files reproduced', () => {
+    const offFile = prior({ id: 'r1', route: 'creditUpload', key: 'pe_off', paid: new Set([P('A')]), amounts: new Map([[P('A'), 100]]) });
+    const input = (key: string, ded: Array<[string, number]>, credits: Array<[string, number]> = [[P('A'), 100]]) => ({
+      sourceKey: key, period: '2026-11', credits: new Map(credits), deductions: new Map(ded),
+    });
+    const fu = planCreditFile([offFile], input('pe_on', [[P('B'), 20]]));
+    expect(fu.kind === 'DEDUCTIONS_ONLY' && [...fu.remaining]).toEqual([P('B')]);
+    expect(planCreditFile([], input('pe_on', [[P('B'), 20]]))).toEqual({ kind: 'NORMAL' });
+    expect(planCreditFile([offFile], input('pe_on', []))).toEqual({ kind: 'NORMAL' }); // standard refusal follows
+    const pending = prior({ id: 'batch:b', route: 'directCredit', key: 'pe_on', batchCode: 'CB-2', batchStatus: 'PENDING_CONFIRM', amounts: new Map([[P('A'), 100]]) });
+    expect(planCreditFile([pending], input('pe_x', [[P('B'), 20]]))).toEqual({ kind: 'NORMAL' });
+    const dedFile = prior({ id: 'r2', route: 'creditUpload', key: `pe_on${DEDUCTIONS_ONLY_SUFFIX}`, paid: new Set([P('B')]), deducted: new Set([P('B')]), deductedAmounts: new Map([[P('B'), 20]]) });
+    const again = planCreditFile([offFile, dedFile], input('pe_on2', [[P('B'), 20]]));
+    expect(again.kind === 'REFUSED' && again.message).toMatch(/^Nothing left to deduct for Nov 2026 — every deduction row of this run was already released by the credit-upload file prepared on/);
+    // a NEW deduction pair is still released, the old one not repeated
+    const more = planCreditFile([offFile, dedFile], input('pe_on2', [[P('B'), 20], [P('C'), 5]]));
+    expect(more.kind === 'DEDUCTIONS_ONLY' && [...more.remaining]).toEqual([P('C')]);
+    // round 4 #3: the same pair with a CHANGED amount → refused loudly (never silently dropped)
+    const changed = planCreditFile([offFile, dedFile], input('pe_on3', [[P('B'), 30]]));
+    expect(changed.kind === 'REFUSED' && changed.message).toMatch(/deductions changed since an earlier credit-upload file \(B deducted 20 by .*, now 30\)/);
+    // round 4 #1 / #2: this run's OWN full file (S or S#excl:) and own deductions-only file are reproduced, never re-planned
+    const ownFull = prior({ id: 'f', route: 'creditUpload', key: 'pe_on', paid: new Set([P('A'), P('B')]), deducted: new Set([P('B')]), amounts: new Map([[P('A'), 100]]) });
+    expect(planCreditFile([ownFull], input('pe_on', [[P('B'), 20]]))).toEqual({ kind: 'NORMAL' });
+    const ownExcl = prior({ id: 'e', route: 'creditUpload', key: 'pe_on#excl:abc', paid: new Set([P('A')]), amounts: new Map([[P('A'), 100]]) });
+    const repro = planCreditFile([dedFile, ownExcl], input('pe_on', [[P('B'), 20]]));
+    expect(repro).toEqual({ kind: 'FULL_EXCL', key: 'pe_on#excl:abc', excluded: new Set([P('B')]) });
+    expect(planCreditFile([offFile, dedFile], input('pe_on', [[P('B'), 20]]))).toMatchObject({ kind: 'DEDUCTIONS_ONLY', key: `pe_on${DEDUCTIONS_ONLY_SUFFIX}` });
+    // own deductions-only file but the credits it followed are gone (voided) → the full file without its deduction
+    const after = planCreditFile([dedFile], input('pe_on', [[P('B'), 20]]));
+    expect(after.kind === 'FULL_EXCL' && [...after.excluded]).toEqual([P('B')]);
   });
 
   it('describeReleases: after the same run\'s batch the credit file is NOT refused when the run has deductions (refused when it has none)', async () => {
@@ -746,6 +761,10 @@ describe('returns exceeded sales — deduction rows and pay-once (owner 2026-12-
     const d2 = db({ batches: [credits, { id: 'b2', batchCode: 'CB-2', status: 'CONFIRMED', rows: [{ outletId: 'B', fieldId: 'cf1', amount: -50 }] }] });
     d2.auditLog.findFirst.mockResolvedValueOnce(rec).mockResolvedValueOnce(null);
     await expect(voidRelease(inTx(d2), gifsy, 'r9', 'not used for payment at all')).rejects.toThrow(/This file looks uploaded — batch CB-2/);
+    // round 4 nit: ANY negative row on one of its outlets counts, whatever the field (conservative)
+    const d3 = db({ batches: [credits, { id: 'b3', batchCode: 'CB-3', status: 'CONFIRMED', rows: [{ outletId: 'B', fieldId: 'cf_other', amount: -50 }] }] });
+    d3.auditLog.findFirst.mockResolvedValueOnce(rec).mockResolvedValueOnce(null);
+    await expect(voidRelease(inTx(d3), gifsy, 'r9', 'not used for payment at all')).rejects.toThrow(/This file looks uploaded — batch CB-3/);
   });
 
   it('audit I3: upload switch OFF (deductionsNotExportable) → deduction pairs are not released and there is no deductions file', () => {

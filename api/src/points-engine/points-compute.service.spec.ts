@@ -1500,4 +1500,12 @@ describe('PointsComputeService — returns exceeded sales (negative rate points,
       "1 deduction row not applied — the client's credit-upload deduction switch is OFF, so they cannot be exported or applied",
     );
   });
+
+  it('round 4 nit: releasesStatus caps the credit / deduction amount maps like the pair lists', async () => {
+    const big: Record<string, number> = {};
+    for (let i = 0; i < 200_001; i++) big[`O${i}\tcf1`] = 1;
+    await expect(
+      service.releasesStatus(clientAdmin, { period: '2026-02', sourceKey: 'k', payoutKey: 'p', pointsPaid: [], payoutPaid: [], filtered: false, pointsCredits: big }),
+    ).rejects.toThrow('pointsCredits must contain at most 200000 entries');
+  });
 });

@@ -1299,6 +1299,11 @@ describe('returns exceeded sales — negative rate points (tenant opt-in) + "hel
     expect(o.points).toBe(0);
     expect(o.reason).toBe("Held at 0 — returns share couldn't be worked out");
     expect(o.negativeFromReturns).toEqual({ applied: false });
+    // round 4 nit: a tenant WITHOUT the setting keeps the plain clamp (no new reason)
+    const off = expectOk(evaluateRule(f, ctx({ achievements: { CASES_SOLD: -50 } }), R));
+    expect(off.points).toBe(0);
+    expect(off.reason).toBeUndefined();
+    expect(off.negativeFromReturns).toBeUndefined();
   });
 
   it('audit I2: a negative value that is NOT a Sales-Import sales / returns measure never counts (target gap, %, other KPI)', () => {

@@ -676,6 +676,26 @@ at 0" (only when present); the payout report adds held rows + "Payout Not Deduct
 - **Returns share unknown:** when re-evaluating a formula with its returns inputs at 0 fails (e.g. ÷0), the row is held at
   0 with "Held at 0 — returns share couldn't be worked out" (never a silent 0).
 
+**Round-4 audit (2026-12-22) — ONE planner replaces the follow-up / exclusion helpers above.** `planCreditFile`
+(`points-compute-releases.ts`) decides what the credit-upload file of run S is, for the file build AND the releases panel:
+1. **This run's own live file is reproduced exactly** (identical re-download / worker retry): an own `S` release → the run
+   as is; an own `S#excl:<h>` → the same full file without the pairs it left out; an own `S#deductions` → the same
+   deductions-only file — but only while the credits it followed are still released (earlier file voided / batch reversed
+   in full → the full file WITHOUT the deductions it released, `S#excl:`).
+2. Otherwise, against the OTHER live releases: deductions are released once per pair AND amount (credit-upload releases
+   record `deductedAmounts`; a changed / unrecorded amount → loud refusal "<period>'s deductions changed since an earlier
+   credit-upload file (B deducted 20 …, now 30) …"); no credit lock → the run (or `S#excl:` when some deductions were
+   released before); a pending batch or a run without deductions → the standard pay-once refusal; credits changed →
+   refusal; nothing left → refusal; else `S#deductions`.
+A deductions-only file's void is refused when ANY negative row on one of its outlets sits in a batch (any field).
+`releases/status` takes `pointsDeductionAmounts` too; both amount maps are capped at 200,000 entries. "Held at 0 — returns
+share couldn't be worked out" is shown only to tenants with the setting ON (others keep the plain clamp).
+**State-machine spec** `exports/kinds/batch2/points-credit-release-matrix.spec.ts` walks the REAL kind / void / commit
+helpers over an in-memory store — full file with and without deductions → re-download → worker retry → changed run →
+void → re-run; switch OFF file → deductions-only → re-download / retry → nothing left / changed deduction → void → `#excl`
+→ re-download / retry; in-portal pending / confirmed / reversed-in-full; void of a deductions-only file — asserting after
+every step: no pair credited twice, none deducted twice, no live release's credits undelivered, every refusal loud.
+
 Code: `points-engine.helper.ts` (evaluator), `points-compute.service.ts` (`returnsReason` / `returnsFields`, totals,
 commit), `points-compute-kyc.ts`, `points-compute-releases.ts` (`deductionsOnlyPreview`, `creditedInPortalBySameRun`,
 `DEDUCTIONS_ONLY_SUFFIX`), `points-compute-export.helper.ts` (About sheet, summary columns),

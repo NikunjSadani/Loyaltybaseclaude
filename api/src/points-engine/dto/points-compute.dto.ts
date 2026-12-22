@@ -166,6 +166,11 @@ export class ReleasesStatusDto {
   @IsOptional()
   @IsObject()
   pointsCredits?: Record<string, number>;
+
+  /** The run's DEDUCTION magnitude per pair — deductions are released once per pair AND amount. Capped like the lists. */
+  @IsOptional()
+  @IsObject()
+  pointsDeductionAmounts?: Record<string, number>;
 }
 
 /** POST /v1/admin/points-compute/payout-tracker/check — the client-format payment file pre-check for a month. */

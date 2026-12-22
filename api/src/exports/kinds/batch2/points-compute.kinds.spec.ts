@@ -652,17 +652,17 @@ describe('points-* export kinds', () => {
       wire(s2, [off]);
       expect(readRows((await renderKind(POINTS_CREDIT_UPLOAD_KIND, s2.ctx, params())).buffer)).toEqual([['B', -40]]);
       expect(releaseCreates(s2)[0][0].data.metadata).toEqual(
-        expect.objectContaining({ route: 'creditUpload', key: 'pe_on#deductions', paid: { f0: ['B'] }, deducted: { f0: ['B'] } }),
+        expect.objectContaining({ route: 'creditUpload', key: 'pe_on#deductions', paid: { f0: ['B'] }, deducted: { f0: ['B'] }, deductedAmounts: { f0: { B: 40 } } }),
       );
       // 3. any later run with the same deduction: nothing left to deduct → refused
       const s3 = setup(preview(0, { rows: [okPts('A', 100), okPts('B', -40)], sourceKey: 'pe_on2' }));
-      wire(s3, [off, record('r2', { route: 'creditUpload', key: 'pe_on#deductions', paid: { f0: ['B'] }, deducted: { f0: ['B'] } })]);
+      wire(s3, [off, record('r2', { route: 'creditUpload', key: 'pe_on#deductions', paid: { f0: ['B'] }, deducted: { f0: ['B'] }, deductedAmounts: { f0: { B: 40 } } })]);
       await expect(renderKind(POINTS_CREDIT_UPLOAD_KIND, s3.ctx, params())).rejects.toThrow(/^Nothing left to deduct for Jul 2026/);
       expect(releaseCreates(s3)).toHaveLength(0);
       // 4. audit 4ae46fa1 #2: the IDENTICAL re-download / a worker retry of the deductions-only file (its own release
       //    exists) rebuilds the same file — never "nothing left" — and records no second release
       const s4 = setup(preview(0, { rows: [okPts('A', 100), okPts('B', -40)], sourceKey: 'pe_on' }));
-      wire(s4, [off, record('r2', { route: 'creditUpload', key: 'pe_on#deductions', paid: { f0: ['B'] }, deducted: { f0: ['B'] } })]);
+      wire(s4, [off, record('r2', { route: 'creditUpload', key: 'pe_on#deductions', paid: { f0: ['B'] }, deducted: { f0: ['B'] }, deductedAmounts: { f0: { B: 40 } } })]);
       expect(readRows((await renderKind(POINTS_CREDIT_UPLOAD_KIND, s4.ctx, params())).buffer)).toEqual([['B', -40]]);
       expect(releaseCreates(s4)).toHaveLength(0);
       // 5. audit 4ae46fa1 #3: F0 voided → the full file of the ON run credits A normally and leaves out B (already
@@ -670,7 +670,7 @@ describe('points-* export kinds', () => {
       const s5 = setup(preview(0, { rows: [okPts('A', 100), okPts('B', -40)], sourceKey: 'pe_on' }));
       wire(
         s5,
-        [off, record('r2', { route: 'creditUpload', key: 'pe_on#deductions', paid: { f0: ['B'] }, deducted: { f0: ['B'] } })],
+        [off, record('r2', { route: 'creditUpload', key: 'pe_on#deductions', paid: { f0: ['B'] }, deducted: { f0: ['B'] }, deductedAmounts: { f0: { B: 40 } } })],
         [{ entityId: 'r1', metadata: { reason: 'not used for payment' } }],
       );
       expect(readRows((await renderKind(POINTS_CREDIT_UPLOAD_KIND, s5.ctx, params())).buffer)).toEqual([['A', 100]]);

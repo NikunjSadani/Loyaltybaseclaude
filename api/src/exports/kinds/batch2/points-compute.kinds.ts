@@ -45,12 +45,10 @@ import {
   assertNotPaidAgain,
   confirmReleaseReady,
   assertUnfilteredRun,
-  deductionFollowUp,
-  deductionPairsOf,
-  releasedDeductionsExcluded,
-  runReleaseOf,
-  withoutDeductions,
-  deductionsOnlyPreview,
+  failStaleBuilds,
+  planCreditFile,
+  planInputOf,
+  previewForPlan,
   loadPriorReleases,
   lockReleases,
   recordRelease,
@@ -191,20 +189,14 @@ function pointsKind(opts: {
         await ctx.prisma.$transaction(async (tx) => {
           await lockReleases(tx, ctx.clientId, preview.period);
           await assertStillOwnBuild(tx, ctx);
-          // Re-audit #2: the full credit file is locked by an earlier points release of the period → the DEDUCTIONS-ONLY
-          // follow-up (deduction rows no earlier release deducted; never credits), or a plain "nothing left" refusal.
-          const ded = route === 'creditUpload' ? deductionPairsOf(preview) : new Set<string>();
-          if (ded.size > 0) {
+          // Round 4: the credit file's plan — reproduce this run's own file (re-download / worker retry), a full file
+          // leaving out deductions released before (#excl), the deductions-only follow-up, or a loud refusal.
+          if (route === 'creditUpload') {
             const priors = await loadPriorReleases(tx, ctx.clientId, preview.period, ctx.user);
-            const credits = runReleaseOf(preview, 'creditUpload').amounts ?? new Map<string, number>();
-            const fu = deductionFollowUp(priors, preview.sourceKey, ded, preview.period, credits);
-            if (fu && 'refusal' in fu) throw new ExportRefusedException(fu.refusal);
-            if (fu) filePreview = deductionsOnlyPreview(preview, fu.remaining, fu.after);
-            else {
-              // Audit 4ae46fa1 #3: a full file after a deductions-only file leaves out the deductions it released.
-              const ex = releasedDeductionsExcluded(priors, preview.sourceKey, ded);
-              if (ex) filePreview = withoutDeductions(preview, ex.excluded, ex.key);
-            }
+            await failStaleBuilds(tx, ctx.clientId, priors);
+            const plan = planCreditFile(priors, planInputOf(preview));
+            if (plan.kind === 'REFUSED') throw new ExportRefusedException(plan.message);
+            filePreview = previewForPlan(preview, plan);
           }
           await assertNotPaidAgain(tx, ctx.user, filePreview, route, (m) => new ExportRefusedException(m), { lockHeld: true });
           return recordRelease(tx, ctx.user, filePreview, route, { exportRequestId: ctx.requestId ?? null });

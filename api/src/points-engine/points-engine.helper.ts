@@ -1286,7 +1286,8 @@ export function evaluateRule(rule: PointsRuleConfig, ctx: EvalContext, opts: Eva
         // Held at 0 — also a result between −1 and 0 that rounds to 0 (audit N5): still say why it is 0.
         return { status: 'OK', points: 0, trace, reason: RETURNS_HELD_REASON, negativeFromReturns: { applied: false, ...(wouldBe < 0 ? { wouldBe } : {}) } };
       }
-    } else if (shareUnknown && points < 0) {
+    } else if (shareUnknown && points < 0 && opts.allowNegativeRatePoints === true) {
+      // (Tenants without the setting keep the plain clamp — round 4 nit.)
       // Audit nit #4: returns pushed a formula below 0 but its share could not be worked out → held at 0, said loudly.
       return { status: 'OK', points: 0, trace, reason: RETURNS_SHARE_UNKNOWN_REASON, negativeFromReturns: { applied: false } };
     } else if (returnsNeg < 0 && trace.some((s) => s.type === 'floor' && s.pointsBefore < 0 && s.pointsAfter > s.pointsBefore)) {

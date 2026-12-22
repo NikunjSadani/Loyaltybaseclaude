@@ -1170,7 +1170,7 @@ export class PointsComputeService {
    * The releases panel REFRESHED after a download / commit (audit L2) without re-running the whole compute: the page
    * sends the previewed run's keys + whether each path pays anything (strict pay-once needs nothing more).
    */
-  releasesStatus(
+  async releasesStatus(
     user: JwtPayload,
     q: {
       period: string;
@@ -1181,11 +1181,20 @@ export class PointsComputeService {
       filtered: boolean;
       pointsDeductions?: string[];
       pointsCredits?: Record<string, number>;
+      pointsDeductionAmounts?: Record<string, number>;
     },
   ): Promise<ComputeReleasesView | undefined> {
     // The exact paid pairs (not a placeholder) so the "held back for KYC … not paid, ever" lines stay in the refusal.
     const run = (pairs: string[]) => ({ paid: new Set(pairs), withheld: new Set<string>(), fieldNames: {} });
     const deductions = new Set(q.pointsDeductions ?? []);
+    // Round 4 nit: the amount maps are capped like the pair lists (200,000 entries).
+    const amountMap = (o: Record<string, number> | undefined, what: string) => {
+      const entries = Object.entries(o ?? {});
+      if (entries.length > 200_000) throw new BadRequestException(`${what} must contain at most 200000 entries`);
+      return new Map(entries.filter(([, v]) => typeof v === 'number' && Number.isFinite(v)));
+    };
+    const credits = amountMap(q.pointsCredits, 'pointsCredits');
+    const deductionAmounts = amountMap(q.pointsDeductionAmounts, 'pointsDeductionAmounts');
     const facts: RunFacts = {
       period: q.period,
       filtered: q.filtered,
@@ -1195,9 +1204,9 @@ export class PointsComputeService {
         run: {
           ...run([...q.pointsPaid, ...deductions]),
           // Credit amounts per pair (finite numbers only) — the deductions-only check compares them (audit 4ae46fa1 #1).
-          amounts: new Map(Object.entries(q.pointsCredits ?? {}).filter(([, v]) => typeof v === 'number' && Number.isFinite(v))),
+          amounts: credits,
         },
-        ...(deductions.size ? { deductions } : {}),
+        ...(deductions.size ? { deductions, ...(deductionAmounts.size ? { deductionAmounts } : {}) } : {}),
       },
       payout: { key: q.payoutKey, run: run(q.payoutPaid) },
     };
