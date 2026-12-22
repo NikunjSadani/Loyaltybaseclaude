@@ -131,6 +131,8 @@ interface KYCDetail {
   // GIFSY-reject fast-track (Bajaj flag gifsyRejectFastTrack): this resubmission went straight to
   // GIFSY, skipping manager approval. null/absent = normal flow (nothing extra rendered).
   fastTrack?: KycFastTrack | null;
+  // Live hierarchy (2026-12-22): nobody live is left above the rep — the server's loud message (null = someone can act).
+  noActiveApproverMessage?: string | null;
   // Government Registration Document summary — present ONLY for a kycGovRegistrationDoc tenant (null → not rendered).
   govRegistration?: GovRegistrationView | null;
 }
@@ -262,6 +264,9 @@ interface ApiSalesKYC {
     fileName?: string | null; metadata?: unknown }[];
   // GIFSY-reject fast-track marker; null/absent for every normal submission (older API too).
   fastTrack?: { previousSubmissionId: string; previousRejectedAt: string } | null;
+  // Live hierarchy (2026-12-22): present only when nobody live is left above the rep.
+  noActiveApprover?: boolean;
+  awaitingMessage?: string | null;
 }
 
 /** Mimes safe to RENDER in a top-level tab. A doc's mime is client-supplied at upload,
@@ -549,6 +554,7 @@ function mapApiSalesKYC(s: ApiSalesKYC): KYCDetail {
       .map(d => ({ label: docLabel(d.documentType), url: d.viewUrl as string, documentType: d.documentType })),
     approvalHistory: [],
     fastTrack: parseFastTrack(s.fastTrack),
+    noActiveApproverMessage: s.noActiveApprover === true ? (s.awaitingMessage || 'No active manager above this rep — Gifsy/admin action needed') : null,
   };
 }
 
@@ -2032,6 +2038,15 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
             </div>
           </CardContent>
         </Card>
+      )}
+
+      {/* Live hierarchy (2026-12-22): nobody live is left above the submitting rep — said LOUDLY (nobody in the field
+          can approve this; Gifsy/admin action needed). */}
+      {kyc.noActiveApproverMessage && (
+        <div role="alert" data-testid="kyc-no-active-approver" className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 flex items-start gap-2">
+          <AlertTriangle className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
+          <p className="text-sm font-semibold text-red-800">{kyc.noActiveApproverMessage}</p>
+        </div>
       )}
 
       {/* Pending Gifsy notice. GIFSY-reject fast-track: ONE extra line inside this same box (no second

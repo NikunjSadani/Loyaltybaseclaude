@@ -1,7 +1,8 @@
 import {
-  loadPendingKycs, routedApproverCandidates, presentPendingKyc, kycDuplicatePendingMessage, KYC_DUPLICATE_PENDING_MESSAGE,
+  loadPendingKycs, presentPendingKyc, kycDuplicatePendingMessage, KYC_DUPLICATE_PENDING_MESSAGE,
   type PendingKycRecord,
 } from './kyc-pending.helper';
+import { lastFieldApproverUserId, liveApproverId, NO_ACTIVE_APPROVER_MESSAGE } from './kyc-live-approver';
 import type { SalesHierarchyNode } from '../sales/sales-hierarchy.loader';
 
 const node = (id: string, reportingToId: string | null, extra: Partial<SalesHierarchyNode> = {}): SalesHierarchyNode => ({
@@ -10,19 +11,21 @@ const node = (id: string, reportingToId: string | null, extra: Partial<SalesHier
 
 // ISR → SO → ASM → RSM
 const NODES = [node('rsm', null), node('asm', 'rsm'), node('so', 'asm'), node('isr', 'so')];
-const PEOPLE: Record<string, { name: string; role: string; level: string }> = {
-  so: { name: 'Sunil', role: 'SALES_SO', level: 'Sales Officer' },
-  asm: { name: 'Anita', role: 'SALES_ASM', level: 'Area Sales Manager' },
-  rsm: { name: 'Ravi', role: 'SALES_STATE_HEAD', level: 'Regional Sales Manager' },
+const PEOPLE: Record<string, { name: string; role: string; code: string; level: string }> = {
+  so: { name: 'Sunil', role: 'SALES_SO', code: 'SO', level: 'Sales Officer' },
+  asm: { name: 'Anita', role: 'SALES_ASM', code: 'ASM', level: 'Area Sales Manager' },
+  rsm: { name: 'Ravi', role: 'SALES_STATE_HEAD', code: 'RSM', level: 'Regional Sales Manager' },
 };
 
-function fakePrisma(rows: unknown[]) {
+function fakePrisma(rows: unknown[], history: unknown[] = []) {
   return {
     kycSubmission: { findMany: jest.fn().mockResolvedValue(rows) },
+    kycStatusHistory: { findMany: jest.fn().mockResolvedValue(history) },
     salesUser: {
       findMany: jest.fn().mockImplementation(async (a: { where: { id: { in: string[] } } }) =>
         a.where.id.in.filter((id) => PEOPLE[id]).map((id) => ({
-          id, user: { name: PEOPLE[id].name, role: PEOPLE[id].role }, hierarchyLevel: { name: PEOPLE[id].level },
+          id, userId: `u-${id}`, user: { name: PEOPLE[id].name, role: PEOPLE[id].role },
+          hierarchyLevel: { code: PEOPLE[id].code, name: PEOPLE[id].level },
         })),
       ),
     },
@@ -41,21 +44,42 @@ describe('kyc-pending.helper', () => {
     );
   });
 
-  describe('routedApproverCandidates (KycService.assertRoutedApprover walk)', () => {
-    it('single-stage: the first ACTIVE manager (skips a vacant SO)', () => {
-      const nodes = [node('rsm', null), node('asm', 'rsm'), node('so', 'asm', { isActive: false }), node('isr', 'so')];
-      expect(routedApproverCandidates(nodes[3], [], nodes, false)).toEqual(['asm']);
+  // "Follow the LIVE hierarchy" (owner 2026-12-22) — the approver walk the approve / reject guard uses.
+  describe('liveApproverId / lastFieldApproverUserId (kyc-live-approver)', () => {
+    it('single-stage: the first live manager above the submitter (skips an inactive / vacant-login SO)', () => {
+      for (const so of [node('so', 'asm', { isActive: false }), node('so', 'asm', { vacantLogin: true })]) {
+        const nodes = [node('rsm', null), node('asm', 'rsm'), so, node('isr', 'so')];
+        expect(liveApproverId({ submitter: nodes[3], chain: [], nodes, multiLevel: false, lastApproverNodeId: null })).toBe('asm');
+      }
     });
-    it('multi-level: every live+active manager up the chain, nearest first (walks THROUGH a deleted one)', () => {
-      const nodes = [node('rsm', null), node('asm', 'rsm'), node('so', 'asm', { deletedAt: new Date() }), node('isr', 'so')];
-      expect(routedApproverCandidates(nodes[3], [], nodes, true)).toEqual(['asm', 'rsm']);
+    it('multi-level: above the LAST approver (SO approved → ASM); nobody approved yet → above the submitter', () => {
+      expect(liveApproverId({ submitter: NODES[3], chain: [], nodes: NODES, multiLevel: true, lastApproverNodeId: 'so' })).toBe('asm');
+      expect(liveApproverId({ submitter: NODES[3], chain: [], nodes: NODES, multiLevel: true, lastApproverNodeId: null })).toBe('so');
     });
-    it('removed submitter with a snapshot chain → the snapshot, not the live links', () => {
+    it('removed submitter with a snapshot chain → the snapshot (single: first live; multi: first live after the last approver)', () => {
       const nodes = [node('rsm', null), node('asm', 'rsm'), node('so2', 'asm'), node('isr', 'so2', { deletedAt: new Date() })];
-      expect(routedApproverCandidates(nodes[3], ['so-old', 'asm'], nodes, false)).toEqual(['asm']);
+      expect(liveApproverId({ submitter: nodes[3], chain: ['so-old', 'asm', 'rsm'], nodes, multiLevel: false, lastApproverNodeId: null })).toBe('asm');
+      expect(liveApproverId({ submitter: nodes[3], chain: ['so-old', 'asm', 'rsm'], nodes, multiLevel: true, lastApproverNodeId: 'asm' })).toBe('rsm');
     });
-    it('unknown submitter → nobody', () => {
-      expect(routedApproverCandidates(undefined, [], NODES, false)).toEqual([]);
+    it('nobody live above → null; unknown submitter → null', () => {
+      const nodes = [
+        node('rsm', null, { deletedAt: new Date() }), node('asm', 'rsm', { vacantLogin: true }),
+        node('so', 'asm', { isActive: false }), node('isr', 'so'),
+      ];
+      expect(liveApproverId({ submitter: nodes[3], chain: [], nodes, multiLevel: false, lastApproverNodeId: null })).toBeNull();
+      expect(liveApproverId({ submitter: undefined, chain: [], nodes: NODES, multiLevel: false, lastApproverNodeId: null })).toBeNull();
+    });
+    it('the last approver of THIS cycle only: a rejection / bounce ends the cycle', () => {
+      const fa = (to: string, by: string) => ({ toStatus: to, changedByUserId: by, metadata: { stage: 'FIRST_APPROVER' } });
+      expect(lastFieldApproverUserId([fa('PENDING_ASM_APPROVAL', 'u-so')])).toBe('u-so');
+      expect(
+        lastFieldApproverUserId([
+          { toStatus: 'PENDING_SO_APPROVAL', changedByUserId: 'u-isr', metadata: null },
+          fa('REJECTED', 'u-asm'),
+          fa('PENDING_ASM_APPROVAL', 'u-so'),
+        ]),
+      ).toBeNull();
+      expect(lastFieldApproverUserId([])).toBeNull();
     });
   });
 
@@ -68,21 +92,22 @@ describe('kyc-pending.helper', () => {
       expect(m.get('cp1')).toEqual({
         kycId: 'k-PENDING_SO_APPROVAL', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-01T00:00:00.000Z',
         submittedByName: 'Ishaan', awaitingName: 'Sunil', awaitingRole: 'Sales Officer', genericRole: 'SO',
-        outletId: 'o1', outletName: 'Store One', outletCode: 'OC1',
+        outletId: 'o1', outletName: 'Store One', outletCode: 'OC1', noActiveApprover: false,
       });
     });
 
-    it('PENDING_ASM_APPROVAL after the SO approved (multi-level) → the ASM, not the SO', async () => {
-      const prisma = fakePrisma([sub('PENDING_ASM_APPROVAL')]);
+    it('PENDING_ASM_APPROVAL after the SO approved (multi-level, from the history) → the ASM, not the SO', async () => {
+      const prisma = fakePrisma([sub('PENDING_ASM_APPROVAL')], [
+        { kycSubmissionId: 'k-PENDING_ASM_APPROVAL', toStatus: 'PENDING_ASM_APPROVAL', changedByUserId: 'u-so', metadata: { stage: 'FIRST_APPROVER' } },
+      ]);
       const m = await loadPendingKycs(prisma, { ...base, multiLevel: async () => true });
-      expect(m.get('cp1')).toMatchObject({ awaitingName: 'Anita', awaitingRole: 'Area Sales Manager' });
+      expect(m.get('cp1')).toMatchObject({ status: 'PENDING_ASM_APPROVAL', awaitingName: 'Anita', awaitingRole: 'Area Sales Manager' });
     });
 
-    it('no eligible person (role ↔ status mismatch, single-stage) → name null + the level label', async () => {
-      // single-stage: first active manager is the SO, but the status asks for the ASM → nobody the guard accepts.
+    it('live hierarchy: stored level ≠ live approver → the LIVE person + level (stored ASM, SO now live → the SO)', async () => {
       const prisma = fakePrisma([sub('PENDING_ASM_APPROVAL')]);
       const m = await loadPendingKycs(prisma, { ...base, multiLevel: async () => false });
-      expect(m.get('cp1')).toMatchObject({ awaitingName: null, awaitingRole: 'ASM' });
+      expect(m.get('cp1')).toMatchObject({ status: 'PENDING_SO_APPROVAL', awaitingName: 'Sunil', awaitingRole: 'Sales Officer', genericRole: 'SO' });
     });
 
     it('PENDING_GIFSY / SUBMITTED → the Gifsy KYC team; no hierarchy or flag read', async () => {
@@ -96,27 +121,34 @@ describe('kyc-pending.helper', () => {
       expect(prisma.salesUser.findMany).not.toHaveBeenCalled();
     });
 
-    // Vacant logins (owner-approved PLATFORM-WIDE 2026-12-22): XSR → SO position held by a vacant login (no real
-    // phone / "Vacant") → real ASM. The panel names the ASM — the person who can actually approve.
-    it('vacant SO login (vacantLogin) → the panel names the ASM for a KYC routed to the ASM (single-stage + multi-level)', async () => {
+    // The prod stuck case: XSR → SO position held by a vacant login (no real phone / "Vacant") → real ASM.
+    it('vacant SO login → the panel names the ASM, whether the KYC is stored at SO (pre-fix routing) or at ASM', async () => {
       const nodes = [node('rsm', null), node('asm', 'rsm'), node('so', 'asm', { vacantLogin: true }), node('isr', 'so')];
-      for (const multi of [false, true]) {
-        const prisma = fakePrisma([sub('PENDING_ASM_APPROVAL')]);
-        const m = await loadPendingKycs(prisma, { ...base, nodes, multiLevel: async () => multi });
-        expect(m.get('cp1')).toMatchObject({ awaitingName: 'Anita', awaitingRole: 'Area Sales Manager' });
+      for (const stored of ['PENDING_SO_APPROVAL', 'PENDING_ASM_APPROVAL']) {
+        for (const multi of [false, true]) {
+          const prisma = fakePrisma([sub(stored)]);
+          const m = await loadPendingKycs(prisma, { ...base, nodes, multiLevel: async () => multi });
+          expect(m.get('cp1')).toMatchObject({
+            status: 'PENDING_ASM_APPROVAL', awaitingName: 'Anita', awaitingRole: 'Area Sales Manager', noActiveApprover: false,
+          });
+        }
       }
-      expect(routedApproverCandidates(nodes[3], [], nodes, false)).toEqual(['asm']);
-      expect(routedApproverCandidates(nodes[3], [], nodes, true)).toEqual(['asm', 'rsm']);
-      // A removed submitter's snapshot chain skips the vacant login too.
-      const removed = node('isr', 'so', { deletedAt: new Date() });
-      expect(routedApproverCandidates(removed, ['so', 'asm', 'rsm'], [...nodes.slice(0, 3), removed], false)).toEqual(['asm']);
     });
 
-    it('a KYC still parked at PENDING_SO_APPROVAL on a vacant SO login (pre-fix routing) → no name, generic "SO" — needs the re-route data fix', async () => {
-      const nodes = [node('rsm', null), node('asm', 'rsm'), node('so', 'asm', { vacantLogin: true }), node('isr', 'so')];
+    it('nobody live above the rep → the LOUD no-approver state (staff); an outlet owner gets only the generic level', async () => {
+      const nodes = [
+        node('rsm', null, { deletedAt: new Date() }), node('asm', 'rsm', { isActive: false }),
+        node('so', 'asm', { vacantLogin: true }), node('isr', 'so'),
+      ];
       const prisma = fakePrisma([sub('PENDING_SO_APPROVAL')]);
-      const m = await loadPendingKycs(prisma, { ...base, nodes, multiLevel: async () => false });
-      expect(m.get('cp1')).toMatchObject({ awaitingName: null, awaitingRole: 'SO' });
+      const rec = (await loadPendingKycs(prisma, { ...base, nodes, multiLevel: async () => false })).get('cp1')!;
+      expect(rec).toMatchObject({ awaitingName: null, awaitingRole: NO_ACTIVE_APPROVER_MESSAGE, noActiveApprover: true });
+      expect(presentPendingKyc(rec, { forOutletId: 'o1', canOpen: true, canSeeNames: true })).toMatchObject({
+        noActiveApprover: true, awaitingRole: NO_ACTIVE_APPROVER_MESSAGE,
+      });
+      const owner = presentPendingKyc(rec, { forOutletId: 'o1', canOpen: true, canSeeNames: false });
+      expect(owner).toMatchObject({ awaitingRole: 'SO' });
+      expect(owner).not.toHaveProperty('noActiveApprover');
     });
 
     it('a flag read failure degrades to single-stage (like KycService.isMultiLevelApproval)', async () => {
@@ -166,6 +198,7 @@ describe('kyc-pending.helper', () => {
     const rec: PendingKycRecord = {
       kycId: 'k1', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-01T00:00:00.000Z', submittedByName: 'Ishaan',
       awaitingName: 'Sunil', awaitingRole: 'Sales Officer', genericRole: 'SO', outletId: 'o1', outletName: 'Store One', outletCode: 'OC1',
+      noActiveApprover: false,
     };
     it('openable staff view → full names + link; same outlet → no filedVia', () => {
       expect(presentPendingKyc(rec, { forOutletId: 'o1', canOpen: true, canSeeNames: true })).toEqual({

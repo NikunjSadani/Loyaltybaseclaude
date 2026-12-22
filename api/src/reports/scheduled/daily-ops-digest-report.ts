@@ -185,6 +185,11 @@ export function attentionItems(t: TenantDigest): AttentionItem[] {
     if (ftField > 0) {
       push(`${plural(ftField, 'fast-tracked KYC', 'fast-tracked KYCs')} at a field stage — not on the field SLA, check by hand`, ftField);
     }
+    // Live hierarchy (owner 2026-12-22): nobody live above the rep → nobody in the field can act.
+    const noApprover = t.kyc.data.fieldNoActiveApprover ?? 0;
+    if (noApprover > 0) {
+      push(`${plural(noApprover, 'KYC has', 'KYCs have')} no active manager above the rep — Gifsy/admin action needed`, noApprover);
+    }
   }
 
   failed('Points', t.points);
@@ -600,7 +605,8 @@ const kycEmpty = (k: KycSection) =>
   k.rejected === 0 &&
   k.field.pending === 0 &&
   k.gifsy.pending === 0 &&
-  k.fieldFastTrackedExcluded === 0;
+  k.fieldFastTrackedExcluded === 0 &&
+  (k.fieldNoActiveApprover ?? 0) === 0;
 
 /** Digest note for an emergency-off tenant (features.requireLocation === false). */
 export const LOCATION_SWITCHED_OFF_NOTE =
@@ -772,6 +778,12 @@ function tenantSections(t: TenantDigest): string {
       (k.fieldFastTrackedExcluded > 0
         ? note(
             `${plural(k.fieldFastTrackedExcluded, 'fast-tracked KYC is', 'fast-tracked KYCs are')} at a field stage — left out of the field SLA (they skipped the field chain).`,
+            '#b91c1c',
+          )
+        : '') +
+      ((k.fieldNoActiveApprover ?? 0) > 0
+        ? note(
+            `${plural(k.fieldNoActiveApprover ?? 0, 'KYC has', 'KYCs have')} no active manager above the rep — nobody in the field can approve ${(k.fieldNoActiveApprover ?? 0) === 1 ? 'it' : 'them'}. Gifsy/admin action needed.`,
             '#b91c1c',
           )
         : ''),

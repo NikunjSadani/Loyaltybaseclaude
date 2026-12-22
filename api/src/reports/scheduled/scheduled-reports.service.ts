@@ -49,6 +49,8 @@ import {
 import { HUBBLE_NO_ORDER_REFUND_REASON } from '../../rewards/rewards.service';
 import { blockedWalletsWhere, unsequencedWithHistoryWhere } from '../../wallet/wallet.service';
 import { buildDailyOpsDigest, failedSections, kycPendingBuckets, MAX_FAILED_REDEMPTION_ROWS } from './daily-ops-digest-report';
+import { FIELD_APPROVAL_STATUSES, resolveLiveApprovals } from '../../kyc/kyc-live-approver';
+import { loadSalesHierarchy } from '../../sales/sales-hierarchy.loader';
 import {
   DIGEST_RUN_STATE_KEY,
   DigestRunState,
@@ -689,7 +691,23 @@ export class ScheduledReportsService {
       .map((o) => o.partner?.kycSubmissions?.[0])
       .filter((s): s is NonNullable<typeof s> => !!s);
     const rollup = kycPendingBuckets(pendingRows as never, targets, holidays, nowMs);
-    return { submitted, approved, rejected, ...rollup };
+    // Live hierarchy (owner 2026-12-22): field-stage KYCs nobody in the field can act on (no live manager above the rep).
+    const fieldRows = await this.prisma.kycSubmission.findMany({
+      where: { user: { clientId }, status: { in: [...FIELD_APPROVAL_STATUSES] } },
+      select: { id: true, status: true, userId: true, submitterManagerChain: true },
+    });
+    let fieldNoActiveApprover = 0;
+    if ((fieldRows ?? []).length > 0) {
+      const live = await resolveLiveApprovals(this.prisma, clientId, fieldRows, {
+        nodes: () => loadSalesHierarchy(this.prisma, clientId),
+        multiLevel: async () => {
+          const c = await this.prisma.client.findUnique({ where: { id: clientId }, select: { features: true } });
+          return ((c?.features ?? {}) as Record<string, unknown>).multiLevelApproval === true;
+        },
+      });
+      fieldNoActiveApprover = [...live.values()].filter((l) => l.noActiveApprover).length;
+    }
+    return { submitted, approved, rejected, ...rollup, fieldNoActiveApprover };
   }
 
   private async points(clientId: string, w: DigestWindow): Promise<PointsSection> {

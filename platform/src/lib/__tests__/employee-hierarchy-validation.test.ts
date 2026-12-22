@@ -23,6 +23,7 @@ import {
   isVacantDisplayName,
   VACANT_NO_PHONE_WARNING,
   VACANT_NAME_PHONE_WARNING,
+  VACANT_NAME_WARNING,
 } from '../employee-hierarchy';
 
 // ─── Shared fixtures ──────────────────────────────────────────────────────────
@@ -554,7 +555,7 @@ describe('Utility functions', () => {
 
 // ─── Vacant logins (owner-approved PLATFORM-WIDE 2026-12-22) ──────────────────────────────────────────────────────────
 describe('V1–V5 — rows the server will save as VACANT are warned about BEFORE the upload', () => {
-  it('V1: a name but no phone → WARNING (saved as vacant), still uploadable', () => {
+  it('V1: a name but no phone → informational WARNING (cannot log in / approve until a phone is added), still uploadable', () => {
     const result = validateEmployeeUpload([makeRow({ employeeId: 'ISR-NP1', employeeName: 'Ramesh', employeePhone: '' })], BASE_EMPLOYEES, config);
     expect(result.canProceed).toBe(true);
     expect(result.rows[0].status).toBe('WARNING');
@@ -568,13 +569,13 @@ describe('V1–V5 — rows the server will save as VACANT are warned about BEFOR
     expect(result.rows[0].warnings).toContain(VACANT_NAME_PHONE_WARNING);
   });
 
-  it('V3: an existing row re-uploaded as "Vacant" with no phone → WARNING (update)', () => {
+  it('V3: an existing row re-uploaded as "Vacant" with no phone → the VACANT-name warning (update)', () => {
     const result = validateEmployeeUpload(
       [makeRow({ employeeId: 'ISR-M001', employeeName: 'Vacant', employeePhone: '' })],
       BASE_EMPLOYEES.map((e) => (e.id === 'ISR-M001' ? { ...e, hasOutlets: false } : e)),
       config,
     );
-    expect(result.rows[0].warnings).toContain(VACANT_NO_PHONE_WARNING);
+    expect(result.rows[0].warnings).toEqual([VACANT_NAME_WARNING]);
   });
 
   it('V4: a real person (name + phone, incl. "Vacanti Rao") → OK, no vacant warning', () => {

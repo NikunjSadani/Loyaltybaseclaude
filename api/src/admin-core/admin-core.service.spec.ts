@@ -1202,21 +1202,22 @@ describe('AdminCoreService', () => {
       });
     });
 
-    it('vacant logins (2026-12-22): rows saved as VACANT despite a name / phone are called out LOUDLY (message + vacantWarning + list)', async () => {
+    it('vacant logins (2026-12-22): "named Vacant" positions + no-phone employees are called out LOUDLY (message + vacantWarning + lists)', async () => {
       const treatedAsVacant = [
-        { employeeCode: 'SO9', roleCode: 'SO', name: 'Vacant', reason: 'NO_PHONE', phoneIgnored: false },
-        { employeeCode: 'ASM4', roleCode: 'ASM', name: 'VACANT_ASM', reason: 'VACANT_NAME', phoneIgnored: true },
+        { employeeCode: 'SO9', roleCode: 'SO', name: 'Vacant', phoneIgnored: false },
+        { employeeCode: 'ASM4', roleCode: 'ASM', name: 'VACANT_ASM', phoneIgnored: true },
       ];
+      const noPhone = [{ employeeCode: 'XSR7', roleCode: 'XSR', name: 'Ramesh' }];
       mockPrisma.$transaction.mockImplementationOnce(async () => ({
-        levelsUpserted: 6, usersUpserted: 2, salesUsersUpserted: 2, reportingLinksSet: 1, placeholders: 2,
-        treatedAsVacant, vacatedUserIds: [],
+        levelsUpserted: 6, usersUpserted: 3, salesUsersUpserted: 3, reportingLinksSet: 1, placeholders: 2,
+        treatedAsVacant, noPhone, vacatedUserIds: [],
       }));
       const res = (await service.saveHierarchyConfig(clientAdmin, { employees: [] } as never)) as Record<string, any>;
-      expect(res.vacantWarning).toContain('2 positions treated as vacant');
-      expect(res.vacantWarning).toContain('SO9');
-      expect(res.vacantWarning).toContain('ASM4 (ASM) — phone not saved');
+      expect(res.vacantWarning).toContain('2 positions named Vacant treated as vacant: SO9 (SO), ASM4 (ASM) — phone not saved');
+      expect(res.vacantWarning).toContain("1 employee has no phone — they can't log in or approve until a phone is added: XSR7 Ramesh (XSR)");
       expect(res.message).toBe(`Employee hierarchy saved. ${res.vacantWarning}`);
       expect(res.persisted.treatedAsVacant).toEqual(treatedAsVacant);
+      expect(res.persisted.noPhone).toEqual(noPhone);
     });
 
     it('rejects an unknown action', async () => {

@@ -55,6 +55,11 @@ export interface KycSection {
    * (same rule as the admin dashboard's field-chain exclusion) and called out here instead of being aged.
    */
   fieldFastTrackedExcluded: number;
+  /**
+   * Live hierarchy (owner 2026-12-22): field-stage KYCs with NO live manager above the rep (everyone above left / is a
+   * vacant login) — nobody in the field can act; Gifsy/admin action needed. Optional (absent on older callers = 0).
+   */
+  fieldNoActiveApprover?: number;
 }
 
 export interface PointsSection {

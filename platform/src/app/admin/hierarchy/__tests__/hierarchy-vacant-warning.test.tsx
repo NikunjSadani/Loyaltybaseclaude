@@ -4,14 +4,14 @@
  * VACANT (no phone / named "Vacant"): a per-row WARNING before the upload, and the server's `vacantWarning` as an amber
  * alert after it (never folded into the green success line, never silent).
  *
- * VW1: a "Vacant" SO row with no phone → the preview row carries the vacant warning
+ * VW1: a "Vacant" SO row → the preview names it as saved VACANT; VW1b: a named no-phone row → "can't log in or approve"
  * VW2: after Confirm, the server's vacantWarning is shown in an amber alert and the list is re-read
  * VW3: no vacantWarning in the response → no amber alert
  */
 import React from 'react';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { vi, describe, it, expect, beforeEach } from 'vitest';
-import { DEOLEO_HIERARCHY, getHierarchyChainHeaders, VACANT_NO_PHONE_WARNING } from '@/lib/employee-hierarchy';
+import { DEOLEO_HIERARCHY, getHierarchyChainHeaders, VACANT_NAME_WARNING, VACANT_NO_PHONE_WARNING } from '@/lib/employee-hierarchy';
 
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn(), prefetch: vi.fn() }),
@@ -55,7 +55,7 @@ vi.mock('xlsx', () => ({
 
 import HierarchyPage from '../page';
 
-const WARNING = '1 position treated as vacant — no phone: S1 (SO). Nobody can sign in to a vacant position, so KYC approvals for their team go to the next manager up.';
+const WARNING = '1 position named Vacant treated as vacant: S1 (SO). KYC approvals for their team go to the next manager up; enter the person\'s real name to give the position to someone.';
 
 function mockFetch(putData: Record<string, unknown>) {
   const calls: Array<{ url: string; method: string }> = [];
@@ -88,11 +88,28 @@ describe('hierarchy upload — vacant positions are called out loudly', () => {
     await uploadFile();
     // Up-front summary naming the position…
     const preview = await screen.findByTestId('hierarchy-vacant-preview');
-    expect(preview).toHaveTextContent('1 position will be saved as VACANT');
+    expect(preview).toHaveTextContent('1 position named “Vacant” will be saved as VACANT');
     expect(preview).toHaveTextContent('S1');
+    expect(preview).not.toHaveTextContent('no phone');
     // …and the row's own reason when opened.
     fireEvent.click(screen.getByText('S1').closest('button')!);
-    expect(await screen.findByText(VACANT_NO_PHONE_WARNING)).toBeInTheDocument();
+    expect(await screen.findByText(VACANT_NAME_WARNING)).toBeInTheDocument();
+  });
+
+  it('VW1b: a NAMED person with no phone is NOT vacant — the preview says they can\'t log in or approve until a phone is added', async () => {
+    mockFetch({ message: 'Employee hierarchy saved', persisted: {} });
+    ROW[HEADERS[3 + 1]] = 'Ramesh'; // the SO row's name (SO is the 2nd level: columns 3..5)
+    try {
+      render(<HierarchyPage />);
+      await uploadFile();
+      const preview = await screen.findByTestId('hierarchy-vacant-preview');
+      expect(preview).toHaveTextContent("1 employee has no phone — they can't log in or approve until a phone is added: S1");
+      expect(preview).not.toHaveTextContent('will be saved as VACANT');
+      fireEvent.click(screen.getByText('S1').closest('button')!);
+      expect(await screen.findByText(VACANT_NO_PHONE_WARNING)).toBeInTheDocument();
+    } finally {
+      ROW[HEADERS[3 + 1]] = 'Vacant';
+    }
   });
 
   it('VW2: after Confirm, the server vacantWarning shows in an amber alert and the list is re-read', async () => {
@@ -101,7 +118,7 @@ describe('hierarchy upload — vacant positions are called out loudly', () => {
     fireEvent.click(await uploadFile());
     const alert = await screen.findByTestId('hierarchy-vacant-warning', {}, { timeout: 4000 });
     expect(alert).toHaveAttribute('role', 'alert');
-    expect(alert).toHaveTextContent('1 position treated as vacant');
+    expect(alert).toHaveTextContent('1 position named Vacant treated as vacant');
     expect(alert).toHaveTextContent('S1 (SO)');
     await waitFor(() => expect(calls.filter((c) => c.url === '/api/admin/hierarchy-config' && c.method === 'GET').length).toBeGreaterThanOrEqual(2));
     fireEvent.click(screen.getByRole('button', { name: /dismiss vacant positions notice/i }));

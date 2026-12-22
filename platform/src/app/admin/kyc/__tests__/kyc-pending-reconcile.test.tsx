@@ -150,3 +150,37 @@ describe('KYC — "Pending — Gifsy" filter (awaiting Gifsy review)', () => {
     expect(screen.getByText(/showing 1 of 3/i)).toBeInTheDocument();
   });
 });
+
+// "Follow the LIVE hierarchy" (owner 2026-12-22): a field-stage KYC with nobody live above the rep is shown LOUDLY.
+describe('KYC — no active manager above the rep (live hierarchy)', () => {
+  function mockRows(rows: unknown[]) {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ success: true, data: { submissions: rows, pagination: { page: 1, limit: 500, total: rows.length, pages: 1 }, statusCounts: {} } }),
+    }));
+  }
+  const row = (id: string, name: string, extra: Record<string, unknown> = {}) => ({
+    id, status: 'PENDING_SO_APPROVAL', submittedAt: '2026-05-01T00:00:00.000Z',
+    user: { id: `u-${id}`, name: 'Rep', phone: '9820184321' }, partner: { id: `p-${id}`, businessName: name }, documents: [], ...extra,
+  });
+
+  it('NA1: a banner with the count + a red tag on the row; rows with an approver get neither', async () => {
+    mockRows([
+      row('N1', 'Orphan Store', { noActiveApprover: true, awaitingMessage: 'No active manager above this rep — Gifsy/admin action needed' }),
+      row('N2', 'Normal Store', { awaitingApprover: { name: 'Real ASM', level: 'ASM' } }),
+    ]);
+    render(<KYCPage />);
+    await screen.findByText('Orphan Store');
+    expect(screen.getByTestId('kyc-no-approver-banner')).toHaveTextContent(
+      '1 KYC has no active manager above the rep — nobody in the field can approve it. Gifsy/admin action needed.',
+    );
+    expect(screen.getAllByTestId('kyc-row-no-approver')).toHaveLength(1);
+  });
+
+  it('NA2: no such rows → no banner', async () => {
+    mockRows([row('N2', 'Normal Store')]);
+    render(<KYCPage />);
+    await screen.findByText('Normal Store');
+    expect(screen.queryByTestId('kyc-no-approver-banner')).not.toBeInTheDocument();
+  });
+});

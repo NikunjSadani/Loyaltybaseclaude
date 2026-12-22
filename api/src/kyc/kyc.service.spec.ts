@@ -222,7 +222,9 @@ function primeSalesNodes(
   nodes: {
     id: string; reportingToId: string | null; userId: string; isActive?: boolean; deletedAt?: Date | null;
     /** Vacant logins (2026-12-22): the joined login row (name / phone / status) — omitted = a normal person. */
-    user?: { name: string | null; phone: string | null; status: string };
+    user?: { name: string | null; phone: string | null; status: string; role?: string };
+    /** Live hierarchy (2026-12-22): the position's level code (the live approver's level → the level shown / stored). */
+    level?: string;
   }[],
 ): void {
   mockPrisma.salesUser.findFirst.mockImplementation((args: { where?: { userId?: string; deletedAt?: null } }) => {
@@ -246,6 +248,7 @@ function primeSalesNodes(
           isActive: n.isActive ?? true,
           deletedAt: n.deletedAt ?? null,
           ...(n.user ? { user: n.user } : {}),
+          ...(n.level ? { hierarchyLevel: { code: n.level, name: n.level } } : {}),
         })),
     ),
   );
@@ -4645,6 +4648,38 @@ describe('KycService', () => {
       });
     });
 
+    // "Follow the LIVE hierarchy" (owner 2026-12-22): rows, tab counts and a level filter use the LIVE approver's level.
+    it('live hierarchy: a KYC stored at PENDING_SO whose SO left reads as PENDING_ASM (row + counts + level filter); no-approver is loud', async () => {
+      const ca: JwtPayload = { sub: 'ca1', role: 'CLIENT_ADMIN', clientId: 'deoleo', phone: '', name: '' };
+      primeSalesNodes([
+        { id: 'asm-su', reportingToId: null, userId: 'asm1', level: 'ASM', user: { name: 'Real ASM', phone: '9900000003', status: 'ACTIVE' } },
+        { id: 'so-su', reportingToId: 'asm-su', userId: 'so1', level: 'SO', deletedAt: new Date('2026-12-01') },
+        { id: 'isr-su', reportingToId: 'so-su', userId: 'isr1', level: 'XSR' },
+        { id: 'orphan-su', reportingToId: null, userId: 'isr2', level: 'XSR' }, // nobody above
+      ]);
+      const row = (id: string, userId: string) => ({
+        id, userId, status: 'PENDING_SO_APPROVAL', submitterManagerChain: [], user: { id: userId, name: 'n', phone: 'p', clientId: 'deoleo' },
+        partner: null, documents: [], statusHistory: [],
+      });
+      mockPrisma.kycSubmission.findMany.mockResolvedValue([row('k1', 'isr1'), row('k2', 'isr2')]);
+      mockPrisma.kycSubmission.count.mockResolvedValue(2);
+      mockPrisma.kycSubmission.groupBy.mockResolvedValue([{ status: 'PENDING_SO_APPROVAL', _count: { status: 2 } }]);
+      const res = (await service.list(ca, {})) as { submissions: Array<Record<string, unknown>>; statusCounts: Record<string, number> } & Record<string, unknown>;
+      const k1 = res.submissions.find((s) => s.id === 'k1')!;
+      const k2 = res.submissions.find((s) => s.id === 'k2')!;
+      expect(k1).toMatchObject({ status: 'PENDING_ASM_APPROVAL', awaitingApprover: { name: 'Real ASM', level: 'ASM' } });
+      expect(k2).toMatchObject({ status: 'PENDING_SO_APPROVAL', noActiveApprover: true, awaitingMessage: 'No active manager above this rep — Gifsy/admin action needed' });
+      expect(res.statusCounts).toEqual({ PENDING_SO_APPROVAL: 1, PENDING_ASM_APPROVAL: 1 });
+      expect(res).toMatchObject({ noActiveApprover: 1 });
+
+      // Level filter (tenant-wide): PENDING_ASM matches the LIVE level → id filter, not the stored status.
+      mockPrisma.kycSubmission.findMany.mockClear();
+      await service.list(ca, { status: 'PENDING_ASM_APPROVAL' as never });
+      const pageWhere = mockPrisma.kycSubmission.findMany.mock.calls[1][0].where;
+      expect(pageWhere.id).toEqual({ in: ['k1'] });
+      expect(pageWhere.status).toBeUndefined();
+    });
+
     it('keeps MIS_USER tenant-wide (NOT sales-subtree scoped) — read-only observer', async () => {
       mockPrisma.kycSubmission.findMany.mockResolvedValue([]);
       mockPrisma.kycSubmission.count.mockResolvedValue(0);
@@ -5762,8 +5797,13 @@ describe('KycService', () => {
           features: { multiLevelApproval: true },
         });
         primeSalesNodes(TREE);
+        // Live hierarchy: PENDING_ASM after the SO approved (the history says so) → the next live manager above the SO.
+        mockPrisma.kycStatusHistory.findMany.mockResolvedValue([
+          { kycSubmissionId: 's1', toStatus: 'PENDING_ASM_APPROVAL', changedByUserId: 'so1', metadata: { stage: 'FIRST_APPROVER' } },
+        ]);
         filed('PENDING_ASM_APPROVAL');
         await expect(service.firstApprove(asm, 's1', {})).resolves.toBeDefined();
+        mockPrisma.kycStatusHistory.findMany.mockResolvedValue([]);
         filed('PENDING_SO_APPROVAL');
         await expect(service.firstApprove(so2, 's1', {})).rejects.toBeInstanceOf(ForbiddenException);
       });
@@ -5829,6 +5869,128 @@ describe('KycService', () => {
       });
     });
 
+    // ── "Follow the LIVE hierarchy" (owner 2026-12-22, PLATFORM-WIDE) — the stored level never vetoes the live approver ──
+    describe('live hierarchy — approval follows the chain at the moment of action', () => {
+      const P = (name: string, phone: string) => ({ name, phone, status: 'ACTIVE' });
+      // rsm ← asm ← so ← isr ; levels drive the level shown / stored
+      const tree = (so: Partial<{ deletedAt: Date | null; isActive: boolean; user: ReturnType<typeof P> }> = {}) => [
+        { id: 'rsm-su', reportingToId: null, userId: 'rsm1', level: 'RSM', user: P('Real RSM', '9900000004') },
+        { id: 'asm-su', reportingToId: 'rsm-su', userId: 'asm1', level: 'ASM', user: P('Real ASM', '9900000003') },
+        { id: 'so-su', reportingToId: 'asm-su', userId: 'so1', level: 'SO', user: P('Real SO', '9900000002'), ...so },
+        { id: 'isr-su', reportingToId: 'so-su', userId: 'isr1', level: 'XSR', user: P('Ishaan', '9900000001') },
+      ];
+      const filed = (status: string) =>
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue({
+          id: 's1', userId: 'isr1', partnerId: null, outletId: null, status, partner: null,
+          documents: [], statusHistory: [], user: { name: 'n', phone: 'p' },
+        });
+      const multiLevel = () =>
+        (service as unknown as { tenant: { resolveClient: jest.Mock } }).tenant.resolveClient.mockResolvedValue({
+          features: { multiLevelApproval: true },
+        });
+      const history = () => mockTx.kycStatusHistory.create.mock.calls.at(-1)?.[0]?.data;
+      const liveAdmin: JwtPayload = { sub: 'ca1', role: 'CLIENT_ADMIN', clientId: 'deoleo', phone: '', name: '' };
+      afterEach(() => mockPrisma.kycStatusHistory.findMany.mockResolvedValue([]));
+
+      it('SO leaves AFTER the KYC was routed to them (stored PENDING_SO) → the ASM approves; the ASM level is recorded (single-stage)', async () => {
+        primeSalesNodes(tree({ deletedAt: new Date('2026-12-01') }));
+        filed('PENDING_SO_APPROVAL');
+        await expect(service.firstApprove(asm, 's1', {})).resolves.toMatchObject({ nextStatus: 'PENDING_GIFSY' });
+        expect(history()).toMatchObject({
+          fromStatus: 'PENDING_ASM_APPROVAL', toStatus: 'PENDING_GIFSY',
+          metadata: expect.objectContaining({ stage: 'FIRST_APPROVER', routedStatus: 'PENDING_SO_APPROVAL' }),
+        });
+      });
+
+      it('SO deactivated after submit → the ASM can also REJECT it; the RSM above the ASM cannot act (no widening)', async () => {
+        const rsm: JwtPayload = { sub: 'rsm1', role: 'SALES_STATE_HEAD', clientId: 'deoleo', phone: '', name: '' };
+        primeSalesNodes(tree({ isActive: false }));
+        filed('PENDING_SO_APPROVAL');
+        await expect(service.firstApprove(rsm, 's1', {})).rejects.toBeInstanceOf(ForbiddenException);
+        await expect(service.reject(asm, 's1', { reason: 'bad' })).resolves.toMatchObject({ message: 'KYC rejected successfully' });
+        expect(history()).toMatchObject({ fromStatus: 'PENDING_ASM_APPROVAL', metadata: expect.objectContaining({ routedStatus: 'PENDING_SO_APPROVAL' }) });
+      });
+
+      it('multi-level: SO leaves after submit → the ASM approves the stored PENDING_SO as the ASM stage → Gifsy (no extra climb)', async () => {
+        multiLevel();
+        primeSalesNodes(tree({ deletedAt: new Date('2026-12-01') }));
+        filed('PENDING_SO_APPROVAL');
+        await expect(service.firstApprove(asm, 's1', {})).resolves.toMatchObject({ nextStatus: 'PENDING_GIFSY' });
+      });
+
+      it('SO position FILLED after the KYC was routed to the ASM (stored PENDING_ASM) → the new SO approves; the ASM no longer can', async () => {
+        primeSalesNodes(tree());
+        filed('PENDING_ASM_APPROVAL');
+        await expect(service.firstApprove(asm, 's1', {})).rejects.toBeInstanceOf(ForbiddenException);
+        await expect(service.firstApprove(so, 's1', {})).resolves.toMatchObject({ nextStatus: 'PENDING_GIFSY' });
+        expect(history()).toMatchObject({ fromStatus: 'PENDING_SO_APPROVAL', metadata: expect.objectContaining({ routedStatus: 'PENDING_ASM_APPROVAL' }) });
+      });
+
+      it('Bajaj multi-level (the SO-Alwar case): SO approved → stored PENDING_ASM → the ASM approves → Gifsy; the SO is never asked again', async () => {
+        multiLevel();
+        primeSalesNodes(tree());
+        mockPrisma.kycStatusHistory.findMany.mockResolvedValue([
+          { kycSubmissionId: 's1', toStatus: 'PENDING_ASM_APPROVAL', changedByUserId: 'so1', metadata: { stage: 'FIRST_APPROVER' } },
+          { kycSubmissionId: 's1', toStatus: 'PENDING_SO_APPROVAL', changedByUserId: 'isr1', metadata: null },
+        ]);
+        filed('PENDING_ASM_APPROVAL');
+        await expect(service.firstApprove(so, 's1', {})).rejects.toBeInstanceOf(ForbiddenException);
+        await expect(service.firstApprove(asm, 's1', {})).resolves.toMatchObject({ nextStatus: 'PENDING_GIFSY' });
+        expect(history()).toMatchObject({ fromStatus: 'PENDING_ASM_APPROVAL' });
+        expect(history().metadata).not.toHaveProperty('routedStatus');
+      });
+
+      it('Bajaj multi-level: SO approved, then the ASM left → the RSM acts (the ASM stage moves up, the SO stage stays done)', async () => {
+        const rsm: JwtPayload = { sub: 'rsm1', role: 'SALES_STATE_HEAD', clientId: 'deoleo', phone: '', name: '' };
+        multiLevel();
+        primeSalesNodes(tree().map((n) => (n.id === 'asm-su' ? { ...n, deletedAt: new Date('2026-12-01') } : n)));
+        mockPrisma.kycStatusHistory.findMany.mockResolvedValue([
+          { kycSubmissionId: 's1', toStatus: 'PENDING_ASM_APPROVAL', changedByUserId: 'so1', metadata: { stage: 'FIRST_APPROVER' } },
+        ]);
+        filed('PENDING_ASM_APPROVAL');
+        await expect(service.firstApprove(so, 's1', {})).rejects.toBeInstanceOf(ForbiddenException);
+        await expect(service.firstApprove(rsm, 's1', {})).resolves.toMatchObject({ nextStatus: 'PENDING_GIFSY' });
+        expect(history()).toMatchObject({ fromStatus: 'PENDING_RSM_APPROVAL', metadata: expect.objectContaining({ routedStatus: 'PENDING_ASM_APPROVAL' }) });
+      });
+
+      it('a rejection ends the cycle: an OLD-cycle SO approval is ignored after a resubmission (the SO is asked again)', async () => {
+        multiLevel();
+        primeSalesNodes(tree());
+        mockPrisma.kycStatusHistory.findMany.mockResolvedValue([
+          { kycSubmissionId: 's1', toStatus: 'PENDING_SO_APPROVAL', changedByUserId: 'isr1', metadata: null },
+          { kycSubmissionId: 's1', toStatus: 'REJECTED', changedByUserId: 'asm1', metadata: { stage: 'FIRST_APPROVER' } },
+          { kycSubmissionId: 's1', toStatus: 'PENDING_ASM_APPROVAL', changedByUserId: 'so1', metadata: { stage: 'FIRST_APPROVER' } },
+        ]);
+        filed('PENDING_SO_APPROVAL');
+        await expect(service.firstApprove(asm, 's1', {})).rejects.toBeInstanceOf(ForbiddenException);
+        await expect(service.firstApprove(so, 's1', {})).resolves.toBeDefined();
+      });
+
+      it('NO live approver in the chain → every field manager is refused, and the detail says so LOUDLY (staff)', async () => {
+        const nobody = tree().map((n) => (n.id === 'isr-su' ? n : { ...n, deletedAt: new Date('2026-12-01') }));
+        primeSalesNodes(nobody);
+        filed('PENDING_SO_APPROVAL');
+        for (const u of [so, asm]) await expect(service.firstApprove(u, 's1', {})).rejects.toBeInstanceOf(ForbiddenException);
+        mockPrisma.salesUserAssignment.findFirst.mockResolvedValue(null);
+        const { submission } = (await service.getOne(liveAdmin, 's1')) as { submission: Record<string, unknown> };
+        expect(submission).toMatchObject({
+          status: 'PENDING_SO_APPROVAL',
+          noActiveApprover: true,
+          awaitingMessage: 'No active manager above this rep — Gifsy/admin action needed',
+          awaitingApprover: null,
+        });
+      });
+
+      it('the detail shows the LIVE level + approver (stored PENDING_SO, SO left → "PENDING_ASM_APPROVAL", Real ASM)', async () => {
+        primeSalesNodes(tree({ deletedAt: new Date('2026-12-01') }));
+        filed('PENDING_SO_APPROVAL');
+        mockPrisma.salesUserAssignment.findFirst.mockResolvedValue(null);
+        const { submission } = (await service.getOne(liveAdmin, 's1')) as { submission: Record<string, unknown> };
+        expect(submission).toMatchObject({ status: 'PENDING_ASM_APPROVAL', awaitingApprover: { name: 'Real ASM', level: 'ASM' } });
+        expect(submission).not.toHaveProperty('noActiveApprover');
+      });
+    });
+
     // ── K1 — a removed rep's KYC stays with the managers they had WHEN IT WAS FILED (snapshot chain) ──
     describe('K1 — removed submitter: the snapshot chain, not the frozen live link', () => {
       const DEL = new Date('2026-11-01');
@@ -5881,9 +6043,14 @@ describe('KycService', () => {
           features: { multiLevelApproval: true },
         });
         primeSalesNodes(TREE);
+        // M (the SO in the snapshot) approved → the next live manager after M in the SNAPSHOT chain (asm1).
+        mockPrisma.kycStatusHistory.findMany.mockResolvedValue([
+          { kycSubmissionId: 's1', toStatus: 'PENDING_ASM_APPROVAL', changedByUserId: 'm1', metadata: { stage: 'FIRST_APPROVER' } },
+        ]);
         filed('PENDING_ASM_APPROVAL', SNAPSHOT);
         await expect(service.firstApprove(asm2, 's1', {})).rejects.toBeInstanceOf(ForbiddenException);
         await expect(service.firstApprove(asm1, 's1', {})).resolves.toBeDefined();
+        mockPrisma.kycStatusHistory.findMany.mockResolvedValue([]);
       });
 
       it('single-stage: the routed approver is the FIRST live+active manager in the snapshot (M), not the new ASM', async () => {

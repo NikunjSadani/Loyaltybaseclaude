@@ -2921,6 +2921,24 @@ describe('SalesService', () => {
       expect(res.entries.every((e) => !('territory' in e))).toBe(true);
     });
 
+    it('N5 (2026-12-22): reportsTo uses the approver walks\' vacant-login rule — an ACTIVE "Vacant (X)" login or a no-phone login → \'\'', async () => {
+      const users = [
+        su('znm', 'user-znm', null, 'Sukanta Das', 'LZ'),
+        su('so-n', 'user-son', 'znm', 'Vacant (Paramesha)', 'L2', { user: { name: 'Vacant (Paramesha)', phone: '9811111111', status: 'ACTIVE' } }),
+        su('so-p', 'user-sop', 'znm', 'Ramesh', 'L2', { user: { name: 'Ramesh', phone: '__vacant__:SO9', status: 'ACTIVE' } }),
+        su('so-a', 'user-soa', 'znm', 'Ravi Kumar', 'L2', { user: { name: 'Ravi Kumar', phone: '9822222222', status: 'ACTIVE' } }),
+        su('su-me', 'user-mgr', 'so-a', 'Me', 'L1'),
+        su('isr-n', 'user-n', 'so-n', 'UnderNamedVacant', 'L1'),
+        su('isr-p', 'user-p', 'so-p', 'UnderNoPhone', 'L1'),
+      ];
+      wire({ caller: { id: 'su-me', userId: 'user-mgr', reportingToId: 'so-a', hierarchyLevelId: 'L1', region: 'North' }, users, kpis: PRIMARY });
+      const res = await service.getLeaderboard(caller, 'znm', '2026-06');
+      const r = (n: string) => res.entries.find((e) => e.name === n)!.reportsTo;
+      expect(r('Me')).toBe('Ravi Kumar');
+      expect(r('UnderNamedVacant')).toBe('');
+      expect(r('UnderNoPhone')).toBe('');
+    });
+
     it('reportsTo is \'\' for a national head (no manager)', async () => {
       wire({
         caller: { id: 'su-head', userId: 'user-mgr', reportingToId: null, hierarchyLevelId: 'L4', region: 'North' },

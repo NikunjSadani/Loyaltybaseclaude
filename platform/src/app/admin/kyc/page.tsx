@@ -45,6 +45,8 @@ interface KYCEntry {
   // i.e. exactly what the "Gifsy Review Sheet" export (review-dump) includes. Drives whether
   // that export button is enabled (an empty worksheet is confusing, so we disable + explain).
   awaitingGifsy: boolean;
+  // Live hierarchy (2026-12-22): a field-stage KYC with nobody live above the rep — admin action needed.
+  noActiveApprover: boolean;
 }
 
 /* ─── API mapping ────────────────────────────────────────────────────────────── */
@@ -68,6 +70,7 @@ interface ApiKycSub {
     outlets?: { name: string; outletCode: string; phone?: string; programName?: string }[];
   } | null;
   documents?: { id: string; documentType: string; status: string }[];
+  noActiveApprover?: boolean;
 }
 
 const DB_STATUS_MAP: Record<string, KYCStatusType> = {
@@ -108,6 +111,7 @@ function mapApiKyc(s: ApiKycSub, targets: KycSlaTargets, holidays: Set<string>):
     submittedDate: submittedAt.slice(0, 10),
     sla,
     awaitingGifsy: s.status === 'PENDING_GIFSY',
+    noActiveApprover: s.noActiveApprover === true,
   };
 }
 
@@ -215,6 +219,8 @@ export default function KYCPage() {
   // with a clear reason when the target set is empty, so an operator never gets a headers-only file.
   const rejectedMode = statusFilter === 'REJECTED';
   const gifsyCount = useMemo(() => kycList.filter((k) => k.awaitingGifsy).length, [kycList]);
+  // Live hierarchy (2026-12-22): field-stage KYCs nobody in the field can act on — shown LOUDLY above the list.
+  const noApproverCount = useMemo(() => kycList.filter((k) => k.noActiveApprover).length, [kycList]);
   const exportEmpty = rejectedMode ? stats.rejected === 0 : gifsyCount === 0;
   const exportDisabled = exportAction.blocked || exportEmpty;
   const exportLabel = downloadButtonLabel(exportAction, rejectedMode ? 'Export Rejected Outlets' : 'Export Gifsy Review Sheet');
@@ -284,6 +290,12 @@ export default function KYCPage() {
           );
         })}
       </div>
+
+      {noApproverCount > 0 && (
+        <div role="alert" data-testid="kyc-no-approver-banner" className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-sm font-semibold text-red-800">
+          {noApproverCount} KYC{noApproverCount === 1 ? ' has' : 's have'} no active manager above the rep — nobody in the field can approve {noApproverCount === 1 ? 'it' : 'them'}. Gifsy/admin action needed.
+        </div>
+      )}
 
       {/* Filters & actions */}
       <div className="bg-white rounded-xl border border-gray-200 p-4">
@@ -393,6 +405,9 @@ export default function KYCPage() {
                       <span className={`inline-flex items-center gap-1 text-xs font-medium px-2 py-0.5 rounded-full ${STATUS_STYLES[k.status]}`}>
                         {STATUS_LABELS[k.status]}
                       </span>
+                      {k.noActiveApprover && (
+                        <span data-testid="kyc-row-no-approver" className="mt-1 block text-xs font-semibold text-red-700">No active manager — admin action needed</span>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-sm text-gray-600">{k.submittedDate}</td>
                     <td className="px-4 py-3">

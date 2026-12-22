@@ -48,7 +48,7 @@ import { loadGovRegistrationDocs } from '../kyc/gov-registration-scope';
 import { resolveEffectiveKycStatus, type KycSubmissionCandidate } from '../kyc/kyc-eligibility';
 import { outletPayability } from '../points-engine/points-compute-kyc';
 import { govRegAcceptedSubmissionWhere } from '../kyc/gov-registration-uniqueness';
-import { displayablePhone, isVacantPlaceholderUser } from '../admin-core/hierarchy-persistence';
+import { displayablePhone, isVacantLogin } from '../admin-core/hierarchy-persistence';
 
 /** The re-entry statuses existingKyc is built for (mirrors the RE_ENTRY list in buildOutlets). */
 const GOV_REG_RE_ENTRY_STATUSES: string[] = ['DRAFT', 'REJECTED', 'RE_UPLOAD_REQUIRED', 'RESUBMISSION_REQUIRED', 'RE_KYC_REQUIRED'];
@@ -1725,6 +1725,24 @@ export class SalesService {
     // Target/TargetAchievement dropped — no achievement aggregate available.
     const targetPct = 0;
 
+    // Live hierarchy (2026-12-22): a field-stage KYC reads at its LIVE approver's level (same resolver as the KYC list /
+    // outlets list). Display only — a read failure falls back to the stored level (logged), never fails the page.
+    let liveStatusByKyc = new Map<string, string>();
+    try {
+      const pend = await loadPendingKycs(this.prisma, {
+        clientId: user.clientId,
+        partnerIds: outletAssignments.map((a) => a.outlet!.partner?.id ?? '').filter(Boolean),
+        nodes: edges,
+        multiLevel: async () => {
+          const cfg = await this.tenant.resolveClient(user.clientId);
+          return ((cfg.features ?? {}) as unknown as Record<string, unknown>).multiLevelApproval === true;
+        },
+      });
+      liveStatusByKyc = new Map([...pend.values()].map((p) => [p.kycId, p.status]));
+    } catch (err) {
+      this.logger.warn(`member outlets: live KYC level unavailable, showing the stored level: ${(err as Error)?.message ?? err}`);
+    }
+
     const outlets = outletAssignments.map((a) => {
       const outlet = a.outlet!;
       const partner = outlet.partner; // null until the outlet is KYC'd
@@ -1737,7 +1755,7 @@ export class SalesService {
         outletCode: outlet.outletCode,
         mobile: outlet.phone ?? '',
         kycId: latestKyc?.id ?? '',
-        kycStatus: latestKyc?.status ?? 'NOT_STARTED',
+        kycStatus: (latestKyc ? liveStatusByKyc.get(latestKyc.id) ?? latestKyc.status : null) ?? 'NOT_STARTED',
         targetPct: 0,
       };
     });
@@ -2675,7 +2693,8 @@ export class SalesService {
         const m = usersById.get(curId);
         if (!m) return '';
         if (m.deletedAt != null) { curId = m.reportingToId; continue; }
-        if (!m.isActive || isVacantPlaceholderUser(m.user) || /^\(vacant\)/i.test(m.user.name ?? '')) return '';
+        // N5 (2026-12-22): the SAME vacant-login rule as the approver walks (not ACTIVE / no real phone / vacant name).
+        if (!m.isActive || isVacantLogin(m.user)) return '';
         return m.user.name?.trim() ?? '';
       }
       return '';
@@ -3642,7 +3661,11 @@ export class SalesService {
               ? 'RE_KYC_REQUIRED'
               : outlet.kycIntent === 'NOT_INTERESTED'
                 ? 'NOT_INTERESTED'
-                : (latestKyc?.status ?? 'NOT_STARTED'),
+                : // Live hierarchy (2026-12-22): a field-stage KYC reads at its LIVE approver's level (the pending
+                  // record already carries it), matching the KYC list / detail and who can actually act.
+                  ((latestKyc && partner && pendingByPartner.get(partner.id)?.kycId === latestKyc.id
+                    ? pendingByPartner.get(partner.id)!.status
+                    : latestKyc?.status) ?? 'NOT_STARTED'),
             // G1: why "Not interested" is NOT available for this outlet (null = it is). Mirrors the server
             // refusal in KycService.notInterested: an APPROVED KYC on the partner (ever) wins over a KYC in
             // flight (the latest submission — the in-flight dup guard means an in-flight one is the newest).

@@ -2806,9 +2806,9 @@ export class AdminCoreService {
     // failures logged loudly + returned — same rule as resign / deactivate.
     const { vacatedUserIds = [], ...persisted } = result;
     const failures = await this.revokeSessionsAfterCommit(vacatedUserIds, 'hierarchy_placeholder');
-    // Vacant logins (owner 2026-12-22): rows saved as VACANT although the file named a person / gave a phone are
-    // called out LOUDLY in the response (message + list) — never a silent pass-through.
-    const vacantWarning = hierarchyVacantWarning(persisted.treatedAsVacant ?? []);
+    // Vacant logins (owner 2026-12-22): rows named "Vacant" (saved as vacant positions) and named people with no phone
+    // (can't log in / approve until a phone is added) are called out LOUDLY (message + lists) — never silent.
+    const vacantWarning = hierarchyVacantWarning(persisted.treatedAsVacant, persisted.noPhone);
     const base = failures.length
       ? `Employee hierarchy saved, but ${failures.length} vacated login(s) could not be signed out — log them out manually.`
       : 'Employee hierarchy saved';

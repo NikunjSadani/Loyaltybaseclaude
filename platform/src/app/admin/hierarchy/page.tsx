@@ -27,6 +27,7 @@ import {
   getHierarchyChainHeaders,
   buildHierarchyChainExportRows,
   VACANT_NO_PHONE_WARNING,
+  VACANT_NAME_WARNING,
   VACANT_NAME_PHONE_WARNING,
 } from '@/lib/employee-hierarchy';
 import { useClientConfig } from '@/lib/platform/client-config-context';
@@ -855,20 +856,32 @@ export default function HierarchyPage() {
                 {/* Vacant logins (2026-12-22): rows the server will save as VACANT — said up front, with the codes. */}
                 {(() => {
                   const vacantRows = validation.rows.filter((r) =>
-                    r.warnings.some((w) => w === VACANT_NO_PHONE_WARNING || w === VACANT_NAME_PHONE_WARNING),
+                    r.warnings.some((w) => w === VACANT_NAME_WARNING || w === VACANT_NAME_PHONE_WARNING),
                   );
-                  if (vacantRows.length === 0) return null;
+                  const noPhoneRows = validation.rows.filter((r) => r.warnings.includes(VACANT_NO_PHONE_WARNING));
+                  if (vacantRows.length === 0 && noPhoneRows.length === 0) return null;
                   return (
                     <div role="status" data-testid="hierarchy-vacant-preview" className="flex items-start gap-2 bg-amber-50 border border-amber-300 rounded-xl px-3 py-2.5">
                       <AlertTriangle className="h-4 w-4 text-amber-600 flex-shrink-0 mt-0.5" />
-                      <p className="text-xs text-amber-900">
-                        <span className="font-semibold">
-                          {vacantRows.length} position{vacantRows.length !== 1 ? 's' : ''} will be saved as VACANT
-                        </span>{' '}
-                        (no phone number, or named &ldquo;Vacant&rdquo;): {vacantRows.map((r) => r.employeeId).join(', ')}.
-                        Nobody can sign in to a vacant position, so KYC approvals for their team go to the next manager up.
-                        Open a row to see why.
-                      </p>
+                      <div className="text-xs text-amber-900 space-y-1">
+                        {vacantRows.length > 0 && (
+                          <p>
+                            <span className="font-semibold">
+                              {vacantRows.length} position{vacantRows.length !== 1 ? 's' : ''} named &ldquo;Vacant&rdquo; will be saved as VACANT
+                            </span>
+                            : {vacantRows.map((r) => r.employeeId).join(', ')}. KYC approvals for their team go to the next manager up.
+                          </p>
+                        )}
+                        {noPhoneRows.length > 0 && (
+                          <p>
+                            <span className="font-semibold">
+                              {noPhoneRows.length} employee{noPhoneRows.length !== 1 ? 's have' : ' has'} no phone
+                            </span>{' '}
+                            — they can&apos;t log in or approve until a phone is added: {noPhoneRows.map((r) => r.employeeId).join(', ')}.
+                          </p>
+                        )}
+                        <p>Open a row to see why.</p>
+                      </div>
                     </div>
                   );
                 })()}
