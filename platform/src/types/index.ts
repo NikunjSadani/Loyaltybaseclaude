@@ -1063,6 +1063,11 @@ export interface CreditUploadRow {
   errors:    string[];
   /** Human-readable reason a row was SKIP'd (NA for its outlet type, or blank/zero). Display-only. */
   skipReason?: string;
+  /**
+   * The field is Not Applicable (NA) for this outlet's type (a SKIP, or an ERROR for a negative value). `awardType` is a
+   * placeholder on such rows — show "NA", never "POINTS" / "Deduction". Display-only (these rows are never saved).
+   */
+  notApplicable?: true;
 }
 
 /** Full result from parsing a Credits & Payouts upload file */
@@ -1134,7 +1139,7 @@ export interface CreditPointsEntry {
 export interface CreditBatch {
   id:          string;
   period:      string;   // 'YYYY-MM'
-  status:      'PENDING_CONFIRM' | 'CONFIRMED' | 'PARTIALLY_REVERSED';
+  status:      'PENDING_CONFIRM' | 'CONFIRMED' | 'PARTIALLY_REVERSED' | 'DISCARDED';
   uploadedBy:  string;
   uploadedAt:  string;
   confirmedAt?: string;

@@ -96,6 +96,16 @@ describe('buildPayoutStatus', () => {
     expect(s.points).toEqual({ creditedRows: 1, creditedPoints: 100, notCreditedRows: 1, notCreditedPoints: 50, deductedRows: 1, deductedPoints: 20 });
     expect(s.overall.total.paise).toBe(0);
   });
+
+  it('a DISCARDED batch (2026-12-21) is never "confirmed": 0 credited points + a plain note', () => {
+    const rows = [{ status: 'OK', awardType: 'POINTS', amount: 100 }];
+    const s = buildPayoutStatus({ batch: batch({ status: 'DISCARDED', rows, totalPayoutPaise: 5000n }), entries: [], visibilityFieldIds: new Set(), notApplied: [] });
+    expect(s.points.creditedPoints).toBe(0);
+    expect(s.notes).toEqual(['This upload was discarded — it was never confirmed, so no points were credited and no payouts exist.']);
+    const waiting = buildPayoutStatus({ batch: batch({ status: 'PENDING_CONFIRM', rows }), entries: [], visibilityFieldIds: new Set(), notApplied: [] });
+    expect(waiting.points.creditedPoints).toBe(0);
+    expect(waiting.notes[0]).toMatch(/not confirmed yet/);
+  });
 });
 
 describe('Fund Reconciliation 194C TDS line — "TDS invoice only on success" (owner 2026-11-25)', () => {

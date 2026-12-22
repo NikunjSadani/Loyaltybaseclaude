@@ -200,6 +200,20 @@ describe('BYC — derivations', () => {
     const rows = Array.from({ length: 1164 }, (_, i) => row({ rowNum: i + 3, fieldId: `f${i}`, status: 'SKIP', amount: 0 }));
     expect(presentCategories(parse(rows), null)[0].label).toBe('I understand 1,164 rows will not be credited (blank, zero or not applicable)');
   });
+
+  it('BYC7b: skips that carry a value (NA field) are listed FIRST with their value + a description; blanks after', () => {
+    const blanks = Array.from({ length: 30 }, (_, i) => row({ rowNum: i + 3, fieldId: `b${i}`, status: 'SKIP', amount: 0, skipReason: 'Value is blank or zero — nothing to credit for this row.' }));
+    const naValue = row({
+      rowNum: 99, outletId: 'WS-9', fieldName: 'Adhoc', status: 'SKIP', amount: 0, originalAmount: 500, notApplicable: true,
+      skipReason: 'Value 500 NOT applied — Field "Adhoc" is set to Not Applicable (NA) for outlet type "WHOLESALER". Configure its award type in Field Configuration to credit this outlet, or remove the value.',
+    });
+    const cat = presentCategories(parse([...blanks, naValue]), null).find((c) => c.category === 'SKIPPED')!;
+    expect(cat.count).toBe(31);
+    expect(cat.items[0]).toMatchObject({ text: 'Row 99 · WS-9 · Adhoc', detail: expect.stringMatching(/^Value 500 NOT applied/) });
+    expect(cat.description).toBe('1 row has a value on a field that is Not Applicable for the outlet type — the value will NOT be applied (listed first).');
+    // No value-bearing NA skips → no description, order unchanged.
+    expect(presentCategories(parse(blanks), null)[0].description).toBeUndefined();
+  });
 });
 
 describe('BYC — UI', () => {

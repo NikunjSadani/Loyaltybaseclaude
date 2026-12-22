@@ -71,6 +71,13 @@ export const POINTS_REVERSAL_PAUSE_SETTING_KEY = 'pointsReversalApprovalsPaused'
 export const CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY = 'creditUploadNegativeDeductions';
 
 /**
+ * Advisory-lock key for the deductions switch of one client (pg_advisory_xact_lock*(hashtextextended(key, 0))). The
+ * Gifsy console toggle takes it EXCLUSIVELY around read-before → write → audit; a credits confirm that deducts takes it
+ * SHARED while it re-reads the switch, so a toggle (pg_try_advisory_xact_lock) is refused with a 409 while a confirm is in flight and later confirms see the new value.
+ */
+export const creditDeductionsLockKey = (clientId: string): string => `CDEDUCT|${clientId}`;
+
+/**
  * Per-tenant "new-outlet cut-off" (owner 2026-12-05, admin Overview → Same-store growth): an outlet that started
  * billing counts as NEWLY ONBOARDED when its KYC was approved ON OR AFTER this IST date; older outlets are RESTARTED.
  * A program_settings row holding 'YYYY-MM-DD', or '' = no cut-off (the default — no split, one "Started billing"

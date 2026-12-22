@@ -1291,14 +1291,17 @@ describe('AdminCoreService', () => {
       expect(mockTenantSettings.invalidate).toHaveBeenCalledWith('deoleo');
     });
 
-    // Upload deductions switch: stored as a strict boolean, failing toward OFF.
-    it.each([
-      [true, true], ['true', true], [false, false], ['false', false], ['yes', false], [1, false], [null, false],
-    ])('creditUploadNegativeDeductions %j is stored as %j', async (value, stored) => {
-      await service.upsertSetting(gifsy, { key: 'creditUploadNegativeDeductions', value });
-      const call = mockPrisma.programSetting.upsert.mock.calls.at(-1)[0];
-      expect(call.update.settingValue).toBe(stored);
-      expect(call.create.settingValue).toBe(stored);
+    // Upload deductions switch (owner 2026-12-21): written ONLY via the owner-only console endpoint
+    // PUT /v1/gifsy/clients/:slug/credit-deductions — the generic settings PUT refuses it (any value, no bypass).
+    it.each([true, 'true', false, null])('creditUploadNegativeDeductions %j is refused by the generic settings PUT', async (value) => {
+      const before = mockPrisma.programSetting.upsert.mock.calls.length;
+      await expect(service.upsertSetting(gifsy, { key: 'creditUploadNegativeDeductions', value })).rejects.toThrow(
+        /Gifsy Admin on the client page in the Gifsy console/,
+      );
+      await expect(
+        service.upsertSetting(gifsy, { key: 'creditUploadNegativeDeductions', value }, { allowPlatformOnlyKey: true }),
+      ).rejects.toThrow(/Nothing was changed/);
+      expect(mockPrisma.programSetting.upsert.mock.calls.length).toBe(before);
     });
 
     // Same-store growth new-outlet cut-off (owner 2026-12-05): a real YYYY-MM-DD date, or empty (stored as '') to clear.

@@ -26,13 +26,33 @@ returns exceeded sales) **deducts** those points from the outlet's wallet instea
 |---|---|
 | Key | `creditUploadNegativeDeductions` (row in `program_settings`, scalar boolean) |
 | Default | `false` (absent row, a read error, anything but a strict `true` → OFF) |
-| Read on the money path | `TenantSettingsService.getCreditUploadNegativeDeductionsUncached(clientId)` — uncached (like the visibility / GSTIN switches); the confirm reads it only when a batch carries a negative row; the upload preview (every client) reads it to report `deductionsEnabled` |
+| Read on the money path | `TenantSettingsService.getCreditUploadNegativeDeductionsUncached(clientId)` — uncached; create + the confirm pre-checks read it only when a batch carries a negative row; the upload preview (every client) reads it to report `deductionsEnabled`. **The confirm re-reads it INSIDE its transaction** under a SHARED advisory lock (`creditDeductionsLockKey(clientId)` = `CDEDUCT\|<client>`); the console toggle TRIES the same lock EXCLUSIVELY — so an OFF is refused (409, try again) while a confirm is in flight, and a confirm that starts after the OFF commits is refused ("Deductions were switched off for this client while this batch was waiting …", batch stays waiting) (dual audit 2026-12-21) |
 | Read by the screen | `EffectiveSettings.creditUploadNegativeDeductions` via `GET /v1/settings` (admins only — omitted for partner / sales, like `creditsPayouts`) |
-| Write | the generic Gifsy-admin settings PUT; coerced to a strict boolean (only `true` / `"true"` turns it on) |
+| Write | **ONLY** `PUT /v1/gifsy/clients/:slug/credit-deductions` body `{"enabled": true\|false}` (`CreditDeductionsService`, `api/src/gifsy/credit-deductions.service.ts`) — GIFSY_ADMIN only (no permission path: a GIFSY_STAFF is refused), strict JSON boolean (`"true"`, `1`, `null` → 400; the DTO reads the raw value so the pipe's implicit conversion can't turn `"false"` into `true`), written for the PATH client (never the caller's JWT tenant). Inside ONE transaction: exclusive advisory lock taken with pg_try_advisory_xact_lock — if a deducting confirm (or another save) holds it, a clear 409 "Another change to this setting or a credits confirm is in progress — try again in a minute. Nothing was changed." (shown as is in the console; never a lock wait that times out into a 500) → read the before-value → write → audit row `CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS` (entityId = slug, `oldValues`/`newValues` `{enabled}`, actor) — concurrent saves never write two audit rows for one change; unchanged = no write, no audit. Settings cache busted. The generic `PUT /v1/admin/settings` **refuses** this key (403, no bypass) since 2026-12-21 |
+| Read by the console | `GET /v1/gifsy/clients/:slug/credit-deductions` → `{ slug, enabled, canEdit, lastChange: { byName, at, enabled } \| null, pendingNegativeBatches }` — GIFSY_ADMIN (canEdit true); GIFSY_STAFF with `tenancy:read` + a tenant grant see it read-only (canEdit false, no pending count). Reads the row directly so a DB error shows as an error, never a misleading OFF. `lastChange` falls back to an older generic-settings `PROGRAM_SETTINGS` audit row for this client's setting. `pendingNegativeBatches` = waiting operator batches (newest 50) with a negative OK POINTS row, shown in the OFF confirmation |
 
-Turning it on for Bajaj (Gifsy admin, assumed into the Bajaj tenant):
-`PUT /v1/admin/settings` body `{"key":"creditUploadNegativeDeductions","value":true,"category":"creditsPayouts"}`.
-No UI toggle (deliberately — a Gifsy money switch, set once).
+### How to switch it on (or off)
+
+Owner decision 2026-12-21 — a real on/off switch replaced the old raw API call:
+
+1. Sign in to the Gifsy console as a **Gifsy Admin** (owner). GIFSY_STAFF (with `tenancy:read` + access to the client)
+   see the section read-only ("Read-only — only a Gifsy Admin can change this.").
+2. **Clients → <client> → "Credits upload deductions"** (deep link `/gifsy/clients/<slug>#credit-deductions`).
+3. The switch *"Deduct negative points from wallets (credits upload)"* shows the client's current state (ON / OFF) and the
+   last change (who, when). Click it → a confirmation (focus moves to Cancel; Escape cancels) names the client and the
+   effect — ON: wallets may go below zero, an outlet below zero can't redeem until back to zero or more, and a deduction
+   can be undone only until new points arrive; OFF: how many waiting batches have negative rows (they'll be refused at
+   confirm) → **Yes, turn ON / OFF for <client>**.
+4. A green note confirms the new state. A 4xx refusal says "The setting was not changed"; a 5xx / lost reply says the
+   change "may or may not have been saved"; both re-read the real state — if that re-read fails too, the old state is
+   cleared ("the current state is unknown" + Retry), never shown as current.
+
+ON → negative points in that client's credits uploads are deducted from outlet wallets (a wallet may go below zero and
+is repaid from future earnings). OFF → any upload with a negative points row is refused. Turning it OFF does not undo
+deductions already applied. Component: `platform/src/components/operator/credit-deductions-section.tsx`; service:
+`CreditDeductionsService.get / set` + `CreditDeductionsController` (`api/src/gifsy/credit-deductions.*.ts`); tests
+`api/src/gifsy/credit-deductions.spec.ts`, `platform/src/components/operator/__tests__/credit-deductions-section.test.tsx`,
+`platform/src/app/gifsy/clients/[slug]/__tests__/credit-deductions-section.test.tsx`.
 
 ## 3. The ledger path reused (no parallel ledger)
 
@@ -294,3 +314,98 @@ amount 0 are refused. `ALL_CLIENTS = true` (owner: every client, Deoleo included
 - **Expiry in "after" (U5):** the deduction expires due lots after the file's credits land, so after = balance + held +
   credits − min(due, max(0, balance + held + credits)) − deductions (preview `dueExpiry` is now the raw due total).
 - **Saved pending batch + hard block:** the screen says how to resolve it and retry — never "upload again".
+
+## 14. Values on a Not Applicable field (owner 2026-12-21, platform-wide approved — every client)
+
+Before: the parser's "field is Not Applicable (NA) for this outlet type" check ran BEFORE the negative check, so a
+negative value on an NA field was silently counted as one more skip, and a positive value on an NA field was a skip
+row with no value shown (buried among the blank cells). Now (`platform/src/lib/credits-payouts-parser.ts`, rule 8):
+
+- **Negative value on an NA field → ERROR, whatever the deductions switch:** *"Field "X" is set to Not Applicable (NA)
+  for outlet type "T" — a value (here −N) can't be applied; remove it."* With the switch OFF the usual *"Amount cannot
+  be negative (got −N)."* is listed too. It is never a deduction. Any error blocks the file, as before.
+- **Other non-zero value on an NA field → SKIP carrying the value:** `originalAmount` = the typed number and the reason
+  *"Value N NOT applied — Field "X" is set to Not Applicable … or remove the value."* (a non-numeric entry is named the
+  same way, quoted). In "Before you confirm" the SKIPPED list puts every value-bearing skip FIRST (so it is visible
+  within the panel limit) and adds a line *"N rows have a value on a field that is Not Applicable for the outlet type —
+  the value will NOT be applied (listed first)."* The downloaded report shows the value in "Typed Amount".
+- Zero / blank on an NA field: the plain skip, unchanged. An unknown outlet: the "not found" error, unchanged.
+- NA rows carry `notApplicable: true` (their `awardType` is a placeholder): the downloaded report shows them as Award
+  Type "NA (Not Applicable)" / Type "Not applied", never POINTS / Deduction (`platform/src/lib/credits-upload-report.ts`).
+  A float-noisy negative is trimmed in the message (−14.499999999999998 → −14.5).
+- **Server:** see §15 — the API now re-resolves every OK row's award type itself.
+
+## 15. Dual audit fixes (2026-12-21, platform-wide approved)
+
+- **Server-side award-type enforcement** (`CreditsService.assertAwardTypesMatchConfig`): at `createBatch` (operator
+  uploads — no `source`) AND inside the `confirmBatch` transaction (no `sourceKind`), every OK row's award type must equal
+  `field.outletTypeAwards[outlet's OutletType.code] ?? 'NA'` from the CURRENT Field Configuration (the same resolution the
+  parser mirrors). Refused with a 400 listing every outlet + field (first 10 + "…and N more", `details.awardTypeMismatches`):
+  POINTS vs PAYOUT, any row on an NA field (incl. a negative there), a field that no longer exists. At confirm this also
+  catches a pending batch whose field settings changed after it was saved (claim rolled back; batch stays waiting). An
+  outlet that can't be found is left to the existing OUTLET_NOT_FOUND skip. Points-engine batches are NOT checked (their
+  award type comes from the engine rule, not the field's per-type map). Rows that match pass untouched (Deoleo unchanged).
+- **Switch re-read inside the confirm transaction** + **audit before-value inside the toggle transaction** — §2.
+- **Console:** Gifsy staff see the switch read-only; focus/Escape handling; honest save-failure wording; stale state
+  cleared after a failed re-read; ON/OFF confirmation copy (redeem block, undo window, waiting batches) — §2 "How to
+  switch it on"; last change also from an older generic-settings audit row.
+
+### 15.1 Re-audit fixes (2026-12-21)
+
+- **No field = refused:** an OK row with an empty / missing `fieldId` is refused by the row check (and the upload-row DTO
+  now has `@IsNotEmpty` on `fieldId`).
+- **Outlets by `outlet.clientId`:** the row check looks outlets up by the outlet's own tenant tag (not via its partner), not
+  soft-deleted. A **PAYOUT** row whose outlet is unknown / deleted / has no partner is refused (a payout entry is created
+  for every PAYOUT row — it would be an orphan). A POINTS row whose outlet can't be resolved stays the listed
+  OUTLET_NOT_FOUND / not-linked skip (acknowledged before confirm). The refusal is one 400 with `details.code`
+  `UPLOAD_ROWS_STALE` + `details.rowProblems`.
+- **Toggle vs running confirm:** try-lock + 409 (§2) instead of waiting into Prisma's 5 s transaction timeout.
+- **Upload page:** on `UPLOAD_ROWS_STALE` (save or confirm) it says "Field settings changed — reload this page and upload
+  again", re-fetches fields + outlets, and — for a saved batch — tells the admin to leave the old batch unconfirmed (it is
+  never credited unless confirmed; there is no discard action for a waiting batch).
+- **createField** validates the award map exactly like patchField (shared `assertValidAwardMap`).
+
+### 15.2 Follow-up audit fixes (2026-12-21)
+
+- **Partner-less outlets are NOT refused** (corrects 15.1): a PAYOUT row for a pre-KYC outlet with no partner is accepted
+  and its payout entry is created at confirm — `createPayoutDownload` holds it (PARTNER_INACTIVE) until KYC links the
+  partner, exactly as before this branch. The only outlet refusal left is at CREATE: a PAYOUT row whose outlet code does
+  not exist for this tenant at all (`outlet.clientId`, deleted rows count as existing). At CONFIRM an outlet soft-deleted
+  after the save is not refused (held at download, as before).
+- **Refusal copy split by kind** (server + upload page): field-setting problems → "Field settings changed — reload this
+  page and upload again"; outlet problems → "These outlets aren't in the outlet master — remove the rows or add the
+  outlets first" (no "download a fresh template"). `details.fieldProblems` / `details.outletProblems`.
+- **Discard batch** (`POST /v1/admin/credits/batches/:id/discard` `{ reason }`, permission `credits:upload`): a WAITING
+  (PENDING_CONFIRM) manual-upload batch → new terminal status `DISCARDED` with `discardedAt` / `discardedBy` /
+  `discardReason` + an audit row (`CREDIT_BATCH_DISCARDED`), via the same guarded `status = PENDING_CONFIRM` flip the
+  confirm claim uses (a discard and a confirm can never both win). Points-engine batches are refused. A discarded batch
+  can never be confirmed or reversed and is excluded from the repeat-credit check (`priorCredits` / REPEAT_CREDIT), the
+  deductions-switch waiting-batch count and the sales-month "credit batches exist" warning; invoice checks read invoices
+  (a discarded batch never creates one). Migration `20261221100000_credit_batch_discard` (additive: one enum value + three
+  nullable columns). UI: "Discard batch" (reason required, confirmation) on each waiting manual batch in Payout Status
+  (status shows "Discarded" + reason) and on the upload page when a saved batch is refused as stale.
+- ⚠️ NOT changed (points-engine boundary for this branch): the points-engine "other batches this period" warning
+  (`points-compute.service.ts` `priorBatchesThisPeriod` / `priorBatches`) still counts a discarded batch — an
+  over-warning only, no money effect. Follow-up for the points-engine owner.
+- Toggle 409 wording: "Another change to this setting or a credits confirm is in progress — try again in a minute.
+  Nothing was changed."
+
+### 15.3 Discard hardening (2026-12-21)
+
+- **Permission:** discarding needs `credits:confirm_payout` (the same as confirming), not `credits:upload`.
+- **No 500 during a long confirm:** the discard transaction takes the batch row with `SELECT … FOR UPDATE NOWAIT`; while a
+  confirm of that batch is running (its claim holds the row) the discard answers a clean 409 "A confirm of this batch is
+  in progress, or it was confirmed or discarded a moment ago — reload Payout Status and try again. Nothing was changed."
+  A confirm that loses the race to a discard answers "Batch is already DISCARDED — this batch was discarded, so nothing
+  was credited." (the upload page shows its discarded message).
+- **DISCARDED handled everywhere:** the batch list returns `sourceKind` + `discardedAt` / `discardedBy` / `discardReason`
+  (no Discard button on engine batches; the expanded batch says "Discarded by X on <date> — <reason>" and shows no "To
+  credit / To deduct" line); the per-batch payout status treats only CONFIRMED / PARTIALLY_REVERSED as confirmed (a
+  discarded batch: 0 credited points + "This upload was discarded …"); evidence on a discarded batch can't be removed
+  (own message); the points-engine "other batches this period" count / list exclude DISCARDED (one-line filters — the
+  points-engine branch `feat/engine-negative-rate-points` touches the same file, so merge with care).
+- **Rollback note:** once ANY batch has been discarded, rolling the API back to a build without `DISCARDED` is NOT safe
+  as is (the old build's Prisma client does not know the value — any query returning a DISCARDED row, e.g. the batch list /
+  Payout Status, would error). Roll back = fix
+  forward, or first reset the DISCARDED rows (shown SQL, backup, owner OK) before deploying the older build. The
+  migration itself is additive (enum value + nullable columns) and needs no down-migration.

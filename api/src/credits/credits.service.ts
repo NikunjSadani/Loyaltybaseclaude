@@ -35,7 +35,11 @@ export interface UploadAck {
 export const CREDIT_BATCH_CONFIRM_ENTITY = 'CREDIT_BATCH_CONFIRM';
 /** Marker metadata.kind of a POINTS reversal that UNDOES an upload deduction (UPLOAD-NEGATIVE-DEDUCTIONS-DESIGN.md §6). */
 export const DEDUCTION_UNDO_MARKER_KIND = 'UPLOAD_DEDUCTION_UNDO';
-import { TenantSettingsService } from '../tenant/tenant-settings.service';
+import {
+  CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY,
+  TenantSettingsService,
+  creditDeductionsLockKey,
+} from '../tenant/tenant-settings.service';
 import { InvoicesService, type InvoiceGstFlag } from '../invoices/invoices.service';
 import { invoiceConflictMessage, liveServiceInvoices, type InvoiceConflict } from '../invoices/invoice-conflict';
 import { lockInvoiceMonths } from '../invoices/invoice-lock';
@@ -405,6 +409,44 @@ interface PayoutTdsPlan {
 /** Manual credit uploads: the oldest month allowed is this many months before the current IST month (owner 2026-12-16;
  *  the upload page's period picker offers the same range — platform/src/lib/credits-upload-period.ts). */
 export const MAX_UPLOAD_MONTHS_BACK = 3;
+
+/** `details.code` of the 400 refusing upload rows that no longer match the field settings / outlet master (the upload
+ *  page tells the admin to reload and upload again). */
+export const UPLOAD_ROWS_STALE_CODE = 'UPLOAD_ROWS_STALE';
+
+/** 409 when a discard meets a confirm of the same batch that is still running (row locked). */
+export const BATCH_BUSY_MESSAGE =
+  'A confirm of this batch is in progress, or it was confirmed or discarded a moment ago — reload Payout Status and try again. Nothing was changed.';
+
+/** Postgres 55P03 lock_not_available (FOR UPDATE NOWAIT), as surfaced through Prisma's raw-query error. */
+export function isLockNotAvailable(e: unknown): boolean {
+  const err = e as { code?: unknown; meta?: { code?: unknown }; message?: unknown } | null;
+  if (!err) return false;
+  if (err.code === '55P03' || err.meta?.code === '55P03') return true;
+  return typeof err.message === 'string' && /could not obtain lock|lock_not_available|55P03/i.test(err.message);
+}
+
+/**
+ * A field's per-outlet-type award map: every key a non-blank outlet-type code, every value POINTS / PAYOUT / NA. Used by
+ * createField AND patchField — the map decides whether an uploaded row becomes wallet POINTS or a bank PAYOUT, so a
+ * malformed map must never be stored (it would silently misroute money or make every row NA).
+ */
+export function assertValidAwardMap(map: unknown): void {
+  if (!map || typeof map !== 'object' || Array.isArray(map)) {
+    throw new BadRequestException('The award map must be an object of outlet type → POINTS, PAYOUT or NA.');
+  }
+  const VALID = new Set<string>([FieldAwardValue.POINTS, FieldAwardValue.PAYOUT, FieldAwardValue.NA]);
+  for (const [outletType, award] of Object.entries(map as Record<string, unknown>)) {
+    if (!outletType || outletType.trim() === '') {
+      throw new BadRequestException('Award map contains a blank outlet-type key.');
+    }
+    if (typeof award !== 'string' || !VALID.has(award)) {
+      throw new BadRequestException(
+        `Invalid award "${String(award)}" for outlet type "${outletType}". Must be POINTS, PAYOUT, or NA.`,
+      );
+    }
+  }
+}
 
 @Injectable()
 export class CreditsService {
@@ -2016,6 +2058,104 @@ export class CreditsService {
     }
   }
 
+  /**
+   * Row enforcement for OPERATOR uploads (dual audit + re-audits 2026-12-21, platform-wide approved). Every OK row must:
+   *   - name a field (an OK row with an empty / missing fieldId is refused — never skipped by this check);
+   *   - name a field that still exists, whose CURRENT per-outlet-type award (`field.outletTypeAwards[outlet type code] ??
+   *     'NA'`, the SAME resolution the upload parser mirrors) equals the row's awardType — POINTS vs PAYOUT mismatches and
+   *     any row on a field that is Not Applicable for the outlet type (incl. a negative there) are refused;
+   *   - at CREATE, for a PAYOUT row: name an outlet code that exists for THIS tenant (outlet.clientId) — a payout entry is
+   *     created for every PAYOUT row, so an unknown code would become an orphan payout.
+   * NOT refused (behaviour as before this check): a PAYOUT row for a partner-less (pre-KYC) outlet — its entry is held at
+   * download (PARTNER_INACTIVE) until KYC links the partner; at CONFIRM, an outlet soft-deleted after the save (held at
+   * download as before); a POINTS row whose outlet can't be resolved — the confirm skips it with OUTLET_NOT_FOUND /
+   * OUTLET_NOT_LINKED_TO_PARTNER and the upload preview lists it ("won't be applied", acknowledged before confirm).
+   * Refused with ONE 400 listing every row (first 10 + "…and N more"), split by kind: field-setting problems ("Field
+   * settings changed — reload …") vs outlet problems ("These outlets aren't in the outlet master — remove the rows or add
+   * the outlets first"). `details.code` UPLOAD_ROWS_STALE + `details.fieldProblems` / `details.outletProblems`.
+   * Run at create AND inside the confirm transaction, so a pending batch whose field settings changed after it was saved is
+   * refused too (claim rolled back, batch stays waiting). Programmatic batches (points engine, `sourceKind`) are not checked.
+   */
+  private async assertAwardTypesMatchConfig(
+    db: Pick<Prisma.TransactionClient, 'creditField' | 'outlet'>,
+    clientId: string,
+    rows: { outletId: string; outletName?: string; fieldId?: string; fieldName?: string; amount: number; awardType: string; status: string }[],
+    when: 'create' | 'confirm',
+  ): Promise<void> {
+    const ok = rows.filter((r) => r.status === 'OK');
+    if (ok.length === 0) return;
+    const fieldIds = [...new Set(ok.map((r) => r.fieldId).filter((f): f is string => typeof f === 'string' && f !== ''))];
+    const codes = [...new Set(ok.map((r) => r.outletId))];
+    const [fields, outlets] = await Promise.all([
+      fieldIds.length
+        ? db.creditField.findMany({ where: { clientId, id: { in: fieldIds } }, select: { id: true, name: true, outletTypeAwards: true } })
+        : Promise.resolve([] as { id: string; name: string; outletTypeAwards: Prisma.JsonValue }[]),
+      // Any outlet row of this tenant with the code (deleted ones too: "unknown" means the code does not exist here at all).
+      db.outlet.findMany({
+        where: { clientId, outletCode: { in: codes } },
+        select: { outletCode: true, deletedAt: true, outletType: { select: { code: true } } },
+      }),
+    ]);
+    const fieldById = new Map(fields.map((f) => [f.id, f]));
+    const typeByCode = new Map<string, string | null>();
+    for (const o of outlets) {
+      // Prefer a live row's type; a code that only exists as deleted rows still "exists".
+      if (!typeByCode.has(o.outletCode) || (!o.deletedAt && o.outletType?.code)) typeByCode.set(o.outletCode, o.outletType?.code ?? null);
+    }
+
+    const fieldProblems: string[] = [];
+    const outletProblems: string[] = [];
+    for (const r of ok) {
+      const who = `${r.outletName ? `${r.outletName} (${r.outletId})` : r.outletId} / field "${r.fieldName || r.fieldId || '?'}"`;
+      if (typeof r.fieldId !== 'string' || r.fieldId === '') {
+        fieldProblems.push(`${who}: the row names no field`);
+        continue;
+      }
+      const field = fieldById.get(r.fieldId);
+      if (!field) {
+        fieldProblems.push(`${who}: the field no longer exists in Field Configuration`);
+        continue;
+      }
+      const known = typeByCode.has(r.outletId);
+      if (!known && r.awardType === 'PAYOUT' && when === 'create') {
+        outletProblems.push(`${who}: outlet ${r.outletId} is not in this program's outlet master — a payout can't be created for it`);
+        continue;
+      }
+      const type = typeByCode.get(r.outletId);
+      if (!type) continue; // unresolved outlet → the confirm's listed skip (POINTS) / held at download (PAYOUT), as before
+      const awards = field.outletTypeAwards && typeof field.outletTypeAwards === 'object' && !Array.isArray(field.outletTypeAwards)
+        ? (field.outletTypeAwards as Record<string, unknown>)
+        : {};
+      const raw = awards[type];
+      const expected = raw === 'POINTS' || raw === 'PAYOUT' ? raw : 'NA';
+      if (expected === r.awardType) continue;
+      if (expected === 'NA') {
+        const value = r.awardType === 'PAYOUT' ? `₹${(r.amount / 100).toFixed(2)}` : `${r.amount} points`;
+        fieldProblems.push(`${who}: the field is Not Applicable for outlet type "${type}" — a value (here ${value}) can't be applied`);
+      } else {
+        fieldProblems.push(`${who}: sent as ${r.awardType}, but Field Configuration now says ${expected} for outlet type "${type}"`);
+      }
+    }
+    if (fieldProblems.length === 0 && outletProblems.length === 0) return;
+    const list = (xs: string[]) => xs.slice(0, 10).join('; ') + (xs.length > 10 ? `; …and ${xs.length - 10} more` : '');
+    const parts: string[] = [];
+    if (fieldProblems.length > 0) {
+      parts.push(`Field settings changed — reload this page and upload again. ${fieldProblems.length} row(s): ${list(fieldProblems)}.`);
+    }
+    if (outletProblems.length > 0) {
+      parts.push(`These outlets aren't in the outlet master — remove the rows or add the outlets first. ${outletProblems.length} row(s): ${list(outletProblems)}.`);
+    }
+    parts.push(
+      when === 'create'
+        ? 'Nothing was saved.'
+        : 'Nothing was credited and this batch is still waiting — discard this old batch (it is never credited unless confirmed) and upload the file again.',
+    );
+    throw new BadRequestException({
+      message: parts.join(' '),
+      details: { code: UPLOAD_ROWS_STALE_CODE, fieldProblems, outletProblems, rowProblems: [...fieldProblems, ...outletProblems] },
+    });
+  }
+
   /** The switch is read only when the batch carries a negative OK POINTS row (an ordinary batch makes no extra read). */
   private async deductionsOnFor(clientId: string, rows: { amount: number; awardType: string; status: string }[]): Promise<boolean> {
     if (!rows.some((r) => r.status === 'OK' && r.awardType === 'POINTS' && r.amount < 0)) return false;
@@ -2115,7 +2255,8 @@ export class CreditsService {
     if (want.size === 0) return [];
     const batches =
       (await db.creditBatch.findMany({
-        where: { clientId, period, ...(excludeBatchId ? { id: { not: excludeBatchId } } : {}) },
+        // A DISCARDED batch never credits anything → never a possible repeat (2026-12-21).
+        where: { clientId, period, status: { not: 'DISCARDED' }, ...(excludeBatchId ? { id: { not: excludeBatchId } } : {}) },
         select: { id: true, batchCode: true, status: true, period: true, rows: true, createdAt: true },
         orderBy: { createdAt: 'asc' },
       })) ?? [];
@@ -2415,6 +2556,11 @@ export class CreditsService {
           totalOutlets: true,
           totalPoints: true,
           totalPayoutPaise: true,
+          // Payout Status: hide "Discard batch" on points-engine batches; show who discarded a batch, when and why.
+          sourceKind: true,
+          discardedAt: true,
+          discardedBy: true,
+          discardReason: true,
         },
       }),
       this.prisma.creditBatch.count({ where }),
@@ -2463,6 +2609,8 @@ export class CreditsService {
     this.assertWholeUnitAmounts(dto.rows);
     // D1 (every tenant) + upload deductions (switch read only when a negative POINTS row is present).
     this.assertRowAmounts(dto.rows, await this.deductionsOnFor(user.clientId, dto.rows), creditsPayouts.safetyCapPoints);
+    // Award types must match the CURRENT Field Configuration (operator uploads; re-checked at confirm).
+    if (!source) await this.assertAwardTypesMatchConfig(this.prisma, user.clientId, dto.rows, 'create');
     // Owner 2026-12-16: a payout that would be invoiced for an outlet already holding this month's live SERVICE invoice
     // refuses the WHOLE batch (no partial, no silent attach) — nothing is created. Re-checked at confirm under the lock.
     const invoiceConflicts = await this.invoiceConflictsFor(this.prisma, user.clientId, dto.period, dto.rows);
@@ -2546,6 +2694,65 @@ export class CreditsService {
       ...(m ? { notApplied: Array.isArray(m.notApplied) ? m.notApplied : [], acknowledged: Array.isArray(m.acknowledged) ? m.acknowledged : [] } : {}),
       ...(deductionLines ? { deductionLines } : {}),
     };
+  }
+
+  // ─── POST /v1/admin/credits/batches/:id/discard ────────────────────────────
+  /**
+   * Discard a WAITING (PENDING_CONFIRM) manual-upload batch (dual audit 2026-12-21): status → DISCARDED (terminal) with
+   * discardedAt / discardedBy / discardReason + an audit row, in one transaction. The flip is a guarded updateMany on
+   * status PENDING_CONFIRM — the SAME guard the confirm claim uses — so a discard and a confirm can never both win.
+   * Points-engine batches (sourceKind) are refused (they belong to the engine's release / re-pay bookkeeping). A
+   * discarded batch is excluded from the repeat-credit check, the deductions-switch waiting-batch count and the
+   * sales-month artifacts, and can never be confirmed or reversed.
+   */
+  async discardBatch(user: JwtPayload, id: string, dto: { reason: string }) {
+    const reason = String(dto?.reason ?? '').trim();
+    if (reason.length < 3) throw new BadRequestException('Say briefly why this batch is being discarded (at least 3 characters).');
+    return this.prisma.$transaction(async (tx) => {
+      // Row lock WITHOUT waiting: a confirm of this batch holds the row (its guarded claim) for the whole — possibly long —
+      // confirm transaction. Waiting would run this transaction past Prisma's timeout into a 500; instead a clean 409.
+      try {
+        await tx.$queryRaw`SELECT id FROM "credit_batches" WHERE id = ${id} AND "clientId" = ${user.clientId} FOR UPDATE NOWAIT`;
+      } catch (e) {
+        if (isLockNotAvailable(e)) throw new ConflictException(BATCH_BUSY_MESSAGE);
+        throw e;
+      }
+      const batch = await tx.creditBatch.findFirst({
+        where: { id, clientId: user.clientId },
+        select: { id: true, batchCode: true, status: true, sourceKind: true, period: true },
+      });
+      if (!batch) throw new NotFoundException('Batch not found');
+      if (batch.sourceKind) {
+        throw new BadRequestException('A points-engine batch can\'t be discarded here — it is managed from the points engine screens.');
+      }
+      if (batch.status !== 'PENDING_CONFIRM') {
+        throw new BadRequestException(
+          batch.status === 'DISCARDED'
+            ? `Batch ${batch.batchCode} is already discarded.`
+            : `Batch ${batch.batchCode} is already ${batch.status} — only a waiting (unconfirmed) batch can be discarded.`,
+        );
+      }
+      const now = new Date();
+      const flipped = await tx.creditBatch.updateMany({
+        where: { id, clientId: user.clientId, status: 'PENDING_CONFIRM', sourceKind: null },
+        data: { status: 'DISCARDED', discardedAt: now, discardedBy: user.sub, discardReason: reason },
+      });
+      if (flipped.count === 0) {
+        throw new ConflictException(`Batch ${batch.batchCode} was confirmed or discarded a moment ago — reload Payout Status. Nothing was changed.`);
+      }
+      await tx.auditLog.create({
+        data: {
+          action: 'UPDATE',
+          entityType: 'CREDIT_BATCH',
+          entityId: id,
+          actorId: user.sub,
+          oldValues: { status: 'PENDING_CONFIRM' },
+          newValues: { status: 'DISCARDED' },
+          metadata: { event: 'CREDIT_BATCH_DISCARDED', clientId: user.clientId, batchCode: batch.batchCode, period: batch.period, reason },
+        },
+      });
+      return { id, batchCode: batch.batchCode, status: 'DISCARDED' as const, discardedAt: now, discardedBy: user.sub, discardReason: reason };
+    });
   }
 
   // ─── POST /v1/admin/credits/batches/:id/confirm ────────────────────────────
@@ -2753,7 +2960,32 @@ export class CreditsService {
         },
       });
       if (claimed.count === 0) {
+        // Lost the race: a concurrent confirm OR a discard (2026-12-21) flipped it first — say which.
+        const now = await tx.creditBatch.findFirst({ where: { id }, select: { status: true } });
+        if (now?.status === 'DISCARDED') {
+          throw new BadRequestException('Batch is already DISCARDED — this batch was discarded, so nothing was credited.');
+        }
         throw new BadRequestException('Batch already confirmed');
+      }
+
+      // Award types vs the CURRENT Field Configuration (operator uploads) — inside the transaction, so a pending batch
+      // whose field settings changed after it was saved is refused and the claim rolls back (batch stays waiting).
+      if (!batch.sourceKind) await this.assertAwardTypesMatchConfig(tx, user.clientId, rows, 'confirm');
+
+      // Deductions switch re-read INSIDE the transaction (dual audit 2026-12-21): a shared advisory lock on the client's
+      // switch, which the Gifsy console toggle takes EXCLUSIVELY — so an OFF can't land part-way through this confirm
+      // (the toggle TRIES the lock and answers 409 "try again" while a confirm holds it), and a confirm that starts after the OFF commits sees OFF here and is refused.
+      if (deductRows.length > 0) {
+        await tx.$queryRaw`SELECT 1 AS ok FROM (SELECT pg_advisory_xact_lock_shared(hashtextextended(${creditDeductionsLockKey(user.clientId)}, 0))) AS l`;
+        const sw = await tx.programSetting.findUnique({
+          where: { clientId_settingKey: { clientId: user.clientId, settingKey: CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY } },
+          select: { settingValue: true },
+        });
+        if (sw?.settingValue !== true) {
+          throw new BadRequestException(
+            'Deductions were switched off for this client while this batch was waiting — remove the negative rows or ask Gifsy. Nothing was credited and the batch is still waiting.',
+          );
+        }
       }
 
       // Re-read to get the full record back (updateMany does not return the row).
@@ -3157,6 +3389,9 @@ export class CreditsService {
     if (!batch) throw new NotFoundException('Batch not found');
     if (batch.status === 'PENDING_CONFIRM') {
       throw new BadRequestException('Cannot reverse a batch that has not been confirmed');
+    }
+    if (batch.status === 'DISCARDED') {
+      throw new BadRequestException('This batch was discarded — nothing was credited, so there is nothing to reverse.');
     }
 
     if (dto.requestedPaise > dto.originalPaise) {
@@ -3813,6 +4048,9 @@ export class CreditsService {
       where: { clientId: user.clientId, name: dto.name },
     });
     if (existing) throw new BadRequestException(`A field named "${dto.name}" already exists.`);
+    // Same strict award-map validation as patchField (re-audit 2026-12-21): the map decides POINTS vs PAYOUT vs NA, so a
+    // malformed value must never be stored at create either.
+    assertValidAwardMap(dto.outletTypeAwards ?? {});
 
     // Next order value.
     const maxOrderField = await this.prisma.creditField.findFirst({
@@ -3856,21 +4094,7 @@ export class CreditsService {
     }
 
     if (dto.outletTypeAwards !== undefined) {
-      const VALID = new Set<string>([
-        FieldAwardValue.POINTS,
-        FieldAwardValue.PAYOUT,
-        FieldAwardValue.NA,
-      ]);
-      for (const [outletType, award] of Object.entries(dto.outletTypeAwards)) {
-        if (!outletType || outletType.trim() === '') {
-          throw new BadRequestException('Award map contains a blank outlet-type key.');
-        }
-        if (!VALID.has(award)) {
-          throw new BadRequestException(
-            `Invalid award "${award}" for outlet type "${outletType}". Must be POINTS, PAYOUT, or NA.`,
-          );
-        }
-      }
+      assertValidAwardMap(dto.outletTypeAwards);
       data.outletTypeAwards = dto.outletTypeAwards as Prisma.InputJsonValue;
     }
 

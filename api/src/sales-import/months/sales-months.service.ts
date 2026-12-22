@@ -56,7 +56,8 @@ export async function downstreamArtifacts(
   const out = new Map<string, Downstream>(months.map((m) => [m, { ...NO_DOWNSTREAM }]));
   if (months.length === 0) return out;
   const [batches, exportRows] = await Promise.all([
-    db.creditBatch.groupBy({ by: ['period'], where: { clientId, period: { in: months } }, _count: { _all: true } }),
+    // A DISCARDED batch (2026-12-21) never credited anything — not a downstream artifact.
+    db.creditBatch.groupBy({ by: ['period'], where: { clientId, period: { in: months }, status: { not: 'DISCARDED' } }, _count: { _all: true } }),
     db.auditLog.groupBy({
       by: ['entityId'],
       where: { entityType: 'SALES_MONTH', action: 'EXPORT', entityId: { in: months.map((m) => salesMonthEntityId(clientId, m)) } },

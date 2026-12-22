@@ -227,7 +227,9 @@ export class CreditEvidenceService {
     const batch = await this.requireBatch(user, batchId);
     if (batch.status !== 'PENDING_CONFIRM') {
       throw new BadRequestException(
-        'This batch is already confirmed — evidence can be added but not removed (audit trail is locked).',
+        batch.status === 'DISCARDED'
+          ? 'This batch was discarded — its evidence is kept with the audit trail and can\'t be removed.'
+          : 'This batch is already confirmed — evidence can be added but not removed (audit trail is locked).',
       );
     }
     const row = await this.prisma.creditBatchAttachment.findFirst({

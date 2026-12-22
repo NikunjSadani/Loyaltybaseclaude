@@ -49,7 +49,10 @@ export class UploadRowDto {
   @IsString()
   outletName!: string;
 
+  // Non-empty (re-audit 2026-12-21): the server re-resolves every OK row's award type from this field — a row naming no
+  // field must be refused, never skipped by the check.
   @IsString()
+  @IsNotEmpty({ message: 'Every upload row must name its field (fieldId). Nothing was saved.' })
   fieldId!: string;
 
   @IsString()
@@ -156,6 +159,14 @@ export class UploadPreviewDto {
   @IsString()
   @MaxLength(64)
   excludeBatchId?: string;
+}
+
+/** POST /admin/credits/batches/:id/discard — why a waiting manual-upload batch is being discarded (2026-12-21). */
+export class DiscardBatchDto {
+  @IsString()
+  @MinLength(3, { message: 'Say briefly why this batch is being discarded (at least 3 characters).' })
+  @MaxLength(500)
+  reason!: string;
 }
 
 /** POST /admin/credits/batches/:id/confirm — the preview categories the admin acknowledged (owner rule 2026-11-25). */

@@ -59,6 +59,9 @@ exports[`MONTHLY compute — byte-identical to the pre-quarter service direct cr
             "not": "b1",
           },
           "period": "2026-02",
+          "status": {
+            "not": "DISCARDED",
+          },
         },
       },
     ],

@@ -205,7 +205,7 @@ describe('SalesMonthsService (K-4)', () => {
     expect(r.warnings).toHaveLength(2);
     expect(d.auditLog.create.mock.calls[0][0].data.metadata).toEqual(expect.objectContaining({ acknowledgedDownstream: true, downstream: { creditBatches: 2, exports: 3 } }));
     // the downstream lookup is tenant-scoped
-    expect(d.creditBatch.groupBy.mock.calls[0][0].where).toEqual({ clientId: 't1', period: { in: [OLD] } });
+    expect(d.creditBatch.groupBy.mock.calls[0][0].where).toEqual({ clientId: 't1', period: { in: [OLD] }, status: { not: 'DISCARDED' } }); // a discarded batch (2026-12-21) never credited anything
     expect(d.auditLog.groupBy.mock.calls[0][0].where).toEqual({ entityType: 'SALES_MONTH', action: 'EXPORT', entityId: { in: [`t1:${OLD}`] } });
   });
 

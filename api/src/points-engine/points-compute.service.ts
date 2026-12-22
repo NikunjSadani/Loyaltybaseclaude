@@ -1052,6 +1052,7 @@ export class PointsComputeService {
         clientId: user.clientId,
         period: batchPeriod,
         id: { not: batch.id },
+        status: { not: 'DISCARDED' }, // a discarded upload (2026-12-21) never credited anything
       },
     });
     // Which of them are a TRUE possible duplicate: the same kind of run (same quarter for a quarter run; a monthly
@@ -1135,7 +1136,7 @@ export class PointsComputeService {
     fieldIds: Set<string>,
   ): Promise<NonNullable<ComputeCommitResult['priorBatches']>> {
     const others = await this.prisma.creditBatch.findMany({
-      where: { clientId, period, id: { not: excludeId } },
+      where: { clientId, period, id: { not: excludeId }, status: { not: 'DISCARDED' } },
       select: { id: true, batchCode: true, sourceKind: true },
       orderBy: { createdAt: 'asc' },
       take: 50,

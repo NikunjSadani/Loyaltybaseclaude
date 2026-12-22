@@ -238,6 +238,9 @@ const day = (iso: string) => new Date(iso).toLocaleDateString('en-IN', { timeZon
 const n = (x: number) => x.toLocaleString('en-IN');
 const plural = (x: number, one: string, many: string) => `${n(x)} ${x === 1 ? one : many}`;
 const rowRef = (r: CreditUploadRow) => `Row ${r.rowNum} · ${r.outletId} · ${r.fieldName}`;
+/** A SKIP row that carries a typed value (the parser's "Value … NOT applied" / "Value … rounds to 0" skips). */
+const isValueSkip = (r: CreditUploadRow) =>
+  r.originalAmount !== undefined || /^Value .+ (NOT applied|rounds to 0) —/.test(r.skipReason ?? '');
 
 /**
  * `key` is the item's ACK KEY, built byte-identically to the server (sent in `ackItems` for a ticked category — the
@@ -274,10 +277,18 @@ export function presentCategories(
   const ack = new Set<AckCategory>(preview ? preview.ackCategories : ACK_ORDER);
   const out: CategoryInfo[] = [];
   const push = (c: Omit<CategoryInfo, 'required'>) => out.push({ ...c, required: ack.has(c.category) });
-  const skipped = pr.rows.filter((r) => r.status === 'SKIP');
+  // Skips that carry a typed VALUE (a value on a Not Applicable field, or one that rounds to 0) are listed FIRST, so they
+  // are never buried under thousands of blank cells past the panel limit (owner 2026-12-21: never just a count).
+  const allSkipped = pr.rows.filter((r) => r.status === 'SKIP');
+  const withValue = allSkipped.filter(isValueSkip);
+  const skipped = [...withValue, ...allSkipped.filter((r) => !isValueSkip(r))];
+  const naWithValue = withValue.filter((r) => r.notApplicable === true).length;
   if (skipped.length > 0) {
     push({
       category: 'SKIPPED', count: skipped.length,
+      ...(naWithValue > 0
+        ? { description: `${plural(naWithValue, 'row has a value', 'rows have a value')} on a field that is Not Applicable for the outlet type — the value will NOT be applied (listed first).` }
+        : {}),
       title: `${plural(skipped.length, 'row', 'rows')} will not be credited`,
       label: `I understand ${plural(skipped.length, 'row', 'rows')} will not be credited (blank, zero or not applicable)`,
       items: skipped.map((r) => ({ key: `s|${r.rowNum}|${r.fieldId}`, text: rowRef(r), detail: r.skipReason })),

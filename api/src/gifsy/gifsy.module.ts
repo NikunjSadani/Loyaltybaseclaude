@@ -11,6 +11,9 @@ import { GifsyPermissionsController } from './gifsy-permissions.controller';
 import { GifsyRolesService } from './gifsy-roles.service';
 import { GifsyStaffController } from './gifsy-staff.controller';
 import { GifsyStaffService } from './gifsy-staff.service';
+// Credits-upload deductions switch (owner 2026-12-21) — GifsyRoleService / GifsyTenantGrantService come from the @Global RbacModule.
+import { CreditDeductionsController } from './credit-deductions.controller';
+import { CreditDeductionsService } from './credit-deductions.service';
 
 @Module({
   // AdminCoreModule (exports AdminCoreService) lets the tenant-targeted wallet-settings
@@ -22,7 +25,8 @@ import { GifsyStaffService } from './gifsy-staff.service';
     GifsyRolesController,
     GifsyPermissionsController,
     GifsyStaffController,
+    CreditDeductionsController,
   ],
-  providers: [GifsyService, GifsyRolesService, GifsyStaffService],
+  providers: [GifsyService, GifsyRolesService, GifsyStaffService, CreditDeductionsService],
 })
 export class GifsyModule {}
