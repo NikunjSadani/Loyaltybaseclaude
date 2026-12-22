@@ -842,6 +842,16 @@ export class SalesService {
     return result;
   }
 
+  /** `clients.features.teamBadgeSalesVsTarget === true` (Bajaj); any read failure → OFF (today's behaviour). */
+  private async teamBadgeSalesVsTargetOn(clientId: string): Promise<boolean> {
+    try {
+      const cfg = await this.tenant.resolveClient(clientId);
+      return (cfg?.features as unknown as Record<string, unknown> | undefined)?.[TEAM_BADGE_SALES_VS_TARGET_FEATURE] === true;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * GET /v1/sales/team-view — the redesigned Team screen (filters + KPI league table).
    *
@@ -858,16 +868,6 @@ export class SalesService {
    * One assignment batch over the root subtree + one target/achievement map pair; everything else
    * rolls up in memory (no per-member query, mirrors buildTeamRollups).
    */
-  /** `clients.features.teamBadgeSalesVsTarget === true` (Bajaj); any read failure → OFF (today's behaviour). */
-  private async teamBadgeSalesVsTargetOn(clientId: string): Promise<boolean> {
-    try {
-      const cfg = await this.tenant.resolveClient(clientId);
-      return (cfg?.features as unknown as Record<string, unknown> | undefined)?.[TEAM_BADGE_SALES_VS_TARGET_FEATURE] === true;
-    } catch {
-      return false;
-    }
-  }
-
   async getTeamView(
     user: JwtPayload,
     opts: { memberId?: string; outletType?: string; program?: string; kpi?: string } = {},
@@ -1081,7 +1081,15 @@ export class SalesService {
       const rootAgg = aggregate(rootSubtree, EMPTY, EMPTY);
       // ₹-line badge (tenant flag, owner 2026-12-22): only when the cards carry a ₹ line (amount KPI in rupees).
       // Flag OFF / no ₹ line → no new keys, today's KPI-average badge + order (Deoleo byte-identical).
-      const salesBadge = isRupeeMoneyKpi(moneyKpi) && await this.teamBadgeSalesVsTargetOn(user.clientId);
+      const badgeFlag = await this.teamBadgeSalesVsTargetOn(user.clientId);
+      const salesBadge = badgeFlag && isRupeeMoneyKpi(moneyKpi);
+      // Flag ON but this filter's money KPI differs (never a silent pass-through — the FE states it):
+      //   KPI_AVERAGE     → no ₹ line under this filter, the badge stays the KPI average;
+      //   OTHER_RUPEE_KPI → the ₹ line (and badge) is a different ₹ KPI than the tenant's unfiltered primary.
+      const tenantPrimaryCode = (allKpiDefs.find((k) => k.isPrimary) ?? allKpiDefs[0])?.code ?? null;
+      const badgeFallback: 'KPI_AVERAGE' | 'OTHER_RUPEE_KPI' | null = !badgeFlag ? null
+        : !salesBadge ? 'KPI_AVERAGE'
+          : moneyKpi && moneyKpi.code !== tenantPrimaryCode ? 'OTHER_RUPEE_KPI' : null;
 
       const ovMembers = directReports.map((m) => {
         const subtree = memberSubtrees.get(m.id) ?? new Set<string>();
@@ -1202,6 +1210,7 @@ export class SalesService {
         // Present only when the member badges are the ₹-line % (tenant flag ON + ₹ line) — the FE keys the badge,
         // the sort labels and the "Highest" order on it; absent → today's KPI-average behaviour.
         ...(salesBadge ? { badgeBasis: 'SALES_VS_TARGET' as const } : {}),
+        ...(badgeFallback ? { badgeFallback } : {}),
       };
     }
 

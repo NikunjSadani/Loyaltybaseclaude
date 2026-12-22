@@ -2189,6 +2189,7 @@ describe('SalesService', () => {
           primeTwo({ t: 6530958, s: 3077012 }, { t: 100, s: 10 });
           const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
           expect(res).not.toHaveProperty('badgeBasis');
+          expect(res).not.toHaveProperty('badgeFallback');
           for (const m of res.members) { expect(m).not.toHaveProperty('salesPct'); expect(m).not.toHaveProperty('salesPctStatus'); }
           // Both average 50 (TOTAL 0 + LINES 100) → name order, exactly as before.
           expect(res.members.map((m: any) => m.id)).toEqual(['so1', 'so2']);
@@ -2203,6 +2204,7 @@ describe('SalesService', () => {
           ]);
           const nonRupee: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
           expect(nonRupee).not.toHaveProperty('badgeBasis');
+          expect(nonRupee.badgeFallback).toBe('KPI_AVERAGE'); // stated by the FE ("Badge shows KPI average …")
           expect(byId(nonRupee, 'so1')).not.toHaveProperty('salesPct');
           const single: any = await service.getTeamView(caller, { kpi: 'TOTAL' });
           expect(single.mode).toBe('SINGLE');
@@ -2225,6 +2227,22 @@ describe('SalesService', () => {
           const bsc: any = await service.getTeamView(caller, { kpi: 'OVERVIEW', program: 'BSC' });
           expect(bsc.summary.salesPct).toBeNull();
           expect(bsc.summary.salesPctStatus).toBe('NO_TARGET');
+        });
+
+        it('flag ON + a filter whose primary is a DIFFERENT ₹ KPI → badgeFallback OTHER_RUPEE_KPI; the usual primary → none', async () => {
+          flagOn();
+          primeTwo({ t: 6530958, s: 3077012 }, { t: 100, s: 10 });
+          mockPrisma.kpiDef.findMany.mockResolvedValue([
+            { code: 'TOTAL', label: 'Total', unit: 'INR', isPrimary: true, order: 1, outletTypes: ['WHOLESALER'] },
+            { code: 'SEC', label: 'Secondary', unit: 'INR', isPrimary: false, order: 2 },
+          ]);
+          const other: any = await service.getTeamView(caller, { kpi: 'OVERVIEW', outletType: 'SSS' });
+          expect(other.moneyKpi).toMatchObject({ code: 'SEC' });
+          expect(other.badgeBasis).toBe('SALES_VS_TARGET');
+          expect(other.badgeFallback).toBe('OTHER_RUPEE_KPI');
+          const usual: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+          expect(usual.moneyKpi).toMatchObject({ code: 'TOTAL' });
+          expect(usual).not.toHaveProperty('badgeFallback');
         });
 
         it('team tile: flag OFF → no summary.salesPct keys (Deoleo unchanged)', async () => {
