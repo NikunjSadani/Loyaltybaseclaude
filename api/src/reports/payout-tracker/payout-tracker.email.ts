@@ -2,14 +2,23 @@
  * Bajaj payout tracker — email renderer (PURE: no IO).
  *
  * renderTrackerEmail(meta, summary) → { subject, html, text }
- *  - html: complete document, ALL CSS inline (Gmail strips <style>), no images / external resources / JS.
+ *  - html: complete document, ALL CSS inline (Gmail strips <style>), no images / external resources / JS. Table markup
+ *    is deliberately compact (renderTableHtml) so Bajaj's full summary stays well under Gmail's 102 KB clip.
  *    Each table is wrapped in an overflow-x:auto div so phones scroll sideways (Outlook desktop ignores it).
  *  - text: plain-text fallback with the same headline and pipe-separated tables.
  *
  * Formatting: counts / ₹ = Indian digit grouping, no decimals; ratios (fractions) = 1-decimal %, rounded DOWN
  * (fmtPct1 / floorPct) — except lower-is-better Retail % / WS %, rounded UP (fmtPct1Up / ceilPct); score = 2 decimals (0.84321 → '0.84'); null / non-finite → '–'. ALL dynamic text is HTML-escaped.
  */
-import { clientNoteTexts, type NotBillingLine, type RlpLine, type TrackerInput, type TrackerSummary } from './payout-tracker.types';
+import {
+  clientNoteTexts,
+  type BscLine,
+  type NotBillingLine,
+  type RlpLine,
+  type TrackerInput,
+  type TrackerSummary,
+  type ZoneRlpLine,
+} from './payout-tracker.types';
 import {
   BAND_STYLE,
   BODY_TEXT,
@@ -101,7 +110,7 @@ export function fmtPct1Up(f: number | null | undefined): string {
   return `${(Math.round(ceilPct(f) * 1000) / 10).toFixed(1)}%`;
 }
 
-/** Score (weighted 0–1) → 2 decimals: 0.84321 → '0.84' — the same as the Excel Summary (not a %, so it isn't
+/** Score (weighted sum; can exceed 1 as Ach % is uncapped) → 2 decimals: 0.84321 → '0.84' — the same as the Excel Summary (not a %, so it isn't
  *  mistaken for an achievement figure; audit 2026-11-27). */
 export function fmtScore(f: number | null | undefined): string {
   if (f === null || f === undefined || !Number.isFinite(f)) return DASH;
@@ -144,7 +153,17 @@ export const NOT_BILLING_HEADERS_TAIL = [
   'Retail on ₹0 (this month)', 'Retail %', 'WS on ₹0 (this month)', 'WS %', 'Last month ₹0 - Retail', 'Last month ₹0 - WS',
 ] as const;
 
-export const SCORE_CAPTION = 'Score (0–1) = 30% WoA + 30% Ach % + 20% Approved % + 20% % Outlets. Rank 1 = best. Counts include only KYC-approved outlets.';
+/** Retail ₹0 columns appended to the Zone RLP table (owner 2026-12-21) — identical to excel ZONE_RLP_ZERO_HEADERS. */
+export const ZONE_RLP_ZERO_HEADERS_TAIL = ['Retail on ₹0 (this month)', 'Retail %', 'Last month ₹0 - Retail'] as const;
+
+/** BSC (wholesale) table headers after the label — identical to excel bscHeaders. */
+export const BSC_HEADERS_TAIL = [
+  'Outlet Count - As approved by Gifsy', 'Outlets > 100%', 'WoA', 'Value Target', 'Value Ach', 'Ach %',
+  'Score', 'Rank', 'WS on ₹0 (this month)', 'WS %', 'Last month ₹0 - WS',
+] as const;
+
+export const SCORE_CAPTION = 'Score = 30% WoA + 30% Ach % + 20% Approved % + 20% % Outlets. Rank 1 = best. Counts include only KYC-approved outlets.';
+export const BSC_SCORE_CAPTION = 'Wholesalers (BSC). Score = 50% WoA + 50% Ach %. Rank 1 = best. Counts include only KYC-approved outlets.';
 
 const isTotal = (label: string) => isTotalLabel(label); // shared with the Excel writer (exact TOTAL_LABEL)
 
@@ -187,6 +206,39 @@ function rlpTable(title: string, firstHeader: string, lines: RlpLine[]): TableSp
   };
 }
 
+function zoneRlpTable(title: string, lines: ZoneRlpLine[]): TableSpec {
+  return {
+    title,
+    headers: ['Zone', ...RLP_HEADERS_TAIL, ...ZONE_RLP_ZERO_HEADERS_TAIL],
+    rows: lines.map((l) => [
+      ...rlpCells(l),
+      fmtInt(l.retailZero), pct1For('Retail %')(l.retailZeroPct), fmtInt(l.lmZeroRetail),
+    ]),
+    values: lines.map((l) => [...rlpValues(l), ...[l.retailZero, l.retailZeroPct, l.lmZeroRetail].map(n)]),
+    totalRows: lines.map((l) => isTotal(l.label ?? '')),
+    caption: SCORE_CAPTION,
+  };
+}
+
+function bscTable(title: string, firstHeader: string, lines: BscLine[]): TableSpec {
+  return {
+    title,
+    headers: [firstHeader, ...BSC_HEADERS_TAIL],
+    rows: lines.map((l) => [
+      l.label ?? '',
+      fmtInt(l.outlets), fmtInt(l.outletsOver100), pct1For('WoA')(l.woa),
+      fmtMoney(l.valueTarget), fmtMoney(l.valueAch), pct1For('Ach %')(l.achPct),
+      fmtScore(l.score), fmtInt(l.rank),
+      fmtInt(l.wsZero), pct1For('WS %')(l.wsZeroPct), fmtInt(l.lmZeroWs),
+    ]),
+    values: lines.map((l) =>
+      [null, l.outlets, l.outletsOver100, l.woa, l.valueTarget, l.valueAch, l.achPct, l.score, l.rank, l.wsZero, l.wsZeroPct, l.lmZeroWs].map(n),
+    ),
+    totalRows: lines.map((l) => isTotal(l.label ?? '')),
+    caption: BSC_SCORE_CAPTION,
+  };
+}
+
 function notBillingTable(title: string, firstHeader: string, lines: NotBillingLine[]): TableSpec {
   return {
     title,
@@ -199,11 +251,14 @@ function notBillingTable(title: string, firstHeader: string, lines: NotBillingLi
 
 function buildTables(s: TrackerSummary): TableSpec[] {
   return [
-    rlpTable('1. Zone Summary – RLP', 'Zone', s.zoneRlp ?? []),
-    notBillingTable('2. Zone Summary – Outlets Not yet Started Billing', 'Zone', s.zoneNotBilling ?? []),
-    rlpTable('3. SM Summary – RLP', 'SM HQ', s.smRlp ?? []),
-    notBillingTable('4. SM Summary – Outlets Not yet Started Billing', 'SM HQ', s.smNotBilling ?? []),
-    rlpTable('5. Bottom 10 ASM HQs (by score)', 'ASM HQ', s.bottomAsm ?? []),
+    // Same order + numbering as the Excel Summary sheet (excel SUMMARY_TITLES; owner 2026-12-21).
+    zoneRlpTable('1. Zone Summary – RLP', s.zoneRlp ?? []),
+    bscTable('2. Zone Summary – BSC', 'Zone', s.zoneBsc ?? []),
+    notBillingTable('3. Zone Summary – Outlets Not yet Started Billing', 'Zone', s.zoneNotBilling ?? []),
+    rlpTable('4. SM Summary – RLP', 'SM HQ', s.smRlp ?? []),
+    bscTable('5. SM Summary – BSC', 'SM HQ', s.smBsc ?? []),
+    notBillingTable('6. SM Summary – Outlets Not yet Started Billing', 'SM HQ', s.smNotBilling ?? []),
+    rlpTable('7. Bottom 10 ASM HQs (by score)', 'ASM HQ', s.bottomAsm ?? []),
   ];
 }
 
@@ -213,7 +268,7 @@ const C_BORDER = '#d0d7e2';
 const C_TOTAL = `#${TOTAL_FILL}`;
 const C_MUTED = '#6b7280';
 
-const CELL = `padding:6px 8px;border:1px solid ${C_BORDER};`;
+const C_ROW = '#ffffff';
 
 /** Inline fill (+ text colour) for one summary VALUE cell, or null = plain. Never called for Total rows. */
 export function valueTone(
@@ -240,12 +295,22 @@ function columnRanges(t: TableSpec): Array<{ lo: number; hi: number } | null> {
   });
 }
 
+/**
+ * Compact table markup (audit 2026-12-21: at Bajaj's real row counts the old per-cell inline CSS made the email ~115 KB
+ * and Gmail clips at 102 KB, hiding the last tables + footer). Everything repeated lives ONCE on the table / row and
+ * only the HTML attributes every client (Gmail, Outlook's Word engine, Apple Mail) honours are used per cell:
+ *  - grid lines = the classic cellspacing="1" on a border-coloured table (bgcolor) with white rows — no per-cell border;
+ *  - padding = table cellpadding; nowrap / font / colour = table style (inherited by cells);
+ *  - per cell only align="right" on numbers, bgcolor (+ a short color style when the text isn't the body colour) on a
+ *    value-coloured cell, <b> on Total rows.
+ */
 function renderTableHtml(t: TableSpec): string {
   const head = t.headers
     .map((h, i) => {
-      const align = i === 0 ? 'text-align:left;white-space:nowrap;' : 'text-align:right;';
       const fill = `#${SECTION_FILL[summarySection(h, i)]}`;
-      return `<th bgcolor="${fill}" style="${CELL}background-color:${fill};color:#${HEADER_TEXT};font-weight:bold;${align}vertical-align:bottom;">${escapeHtml(h)}</th>`;
+      // Label header stays on one line (inherits nowrap); long value headers wrap.
+      const attrs = i === 0 ? `style="color:#${HEADER_TEXT}"` : `align="right" style="color:#${HEADER_TEXT};white-space:normal"`;
+      return `<th bgcolor="${fill}" valign="bottom" ${attrs}>${escapeHtml(h)}</th>`;
     })
     .join('');
   const ranges = columnRanges(t);
@@ -253,21 +318,20 @@ function renderTableHtml(t: TableSpec): string {
     ? t.rows
         .map((cells, r) => {
           const total = t.totalRows[r];
-          const rowStyle = total ? ` style="font-weight:bold;background-color:${C_TOTAL};"` : '';
           const tds = cells
             .map((c, i) => {
-              const align = i === 0 ? 'text-align:left;white-space:nowrap;' : 'text-align:right;white-space:nowrap;';
-              const bold = total ? 'font-weight:bold;' : '';
+              const align = i === 0 ? '' : ' align="right"';
+              const text = total ? `<b>${escapeHtml(c)}</b>` : escapeHtml(c);
               const tone = total ? null : valueTone(t.headers[i], i, t.values[r]?.[i] ?? null, ranges[i]);
-              return tone
-                ? `<td bgcolor="${tone.bg}" style="${CELL}${align}background-color:${tone.bg};color:${tone.fg};">${escapeHtml(c)}</td>`
-                : `<td style="${CELL}${align}${bold}">${escapeHtml(c)}</td>`;
+              if (!tone) return `<td${align}>${text}</td>`;
+              const fg = tone.fg.toLowerCase() === C_TEXT ? '' : ` style="color:${tone.fg}"`;
+              return `<td${align} bgcolor="${tone.bg}"${fg}>${text}</td>`;
             })
             .join('');
-          return `<tr${rowStyle}>${tds}</tr>`;
+          return `<tr bgcolor="${total ? C_TOTAL : C_ROW}">${tds}</tr>`;
         })
         .join('')
-    : `<tr><td colspan="${t.headers.length}" style="${CELL}text-align:left;color:${C_MUTED};">No data</td></tr>`;
+    : `<tr bgcolor="${C_ROW}"><td colspan="${t.headers.length}" style="color:${C_MUTED}">No data</td></tr>`;
 
   const caption = t.caption
     ? `<p style="margin:4px 0 0 0;font-size:12px;color:${C_MUTED};">${escapeHtml(t.caption)}</p>`
@@ -276,7 +340,7 @@ function renderTableHtml(t: TableSpec): string {
   return (
     `<p style="margin:24px 0 8px 0;font-weight:bold;font-size:15px;color:${C_TEXT};">${escapeHtml(t.title)}</p>` +
     `<div style="overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%">` +
-    `<table role="presentation" cellspacing="0" cellpadding="0" style="border-collapse:collapse;font-size:13px;min-width:600px;color:${C_TEXT};font-family:Arial,Helvetica,sans-serif;">` +
+    `<table role="presentation" cellspacing="1" cellpadding="6" border="0" bgcolor="${C_BORDER}" style="background-color:${C_BORDER};font-size:13px;min-width:600px;color:${C_TEXT};font-family:Arial,Helvetica,sans-serif;white-space:nowrap;">` +
     `<thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>` +
     caption
   );
@@ -323,7 +387,7 @@ export function renderTrackerEmail(
 
   const notes = dataNotesOf(meta);
   const notesBox = notes.length
-    ? `<div style="margin:24px 0 0 0;padding:10px 14px;background-color:#F4F6FA;border:1px solid ${C_BORDER};border-left:4px solid #D99A00;font-size:13px;color:${C_TEXT};">` +
+    ? `<div style="margin:16px 0 0 0;padding:10px 14px;background-color:#F4F6FA;border:1px solid ${C_BORDER};border-left:4px solid #D99A00;font-size:13px;color:${C_TEXT};">` +
       `<p style="margin:0 0 6px 0;font-weight:bold;">${escapeHtml(DATA_NOTES_HEADING)}</p>` +
       `<ul style="margin:0;padding:0 0 0 18px;">${notes.map((n) => `<li style="margin:0 0 4px 0;">${escapeHtml(n)}</li>`).join('')}</ul>` +
       '</div>'
@@ -340,9 +404,11 @@ export function renderTrackerEmail(
     `<div style="padding:16px;max-width:100%;font-family:Arial,Helvetica,sans-serif;font-size:14px;color:${C_TEXT};">` +
     `<p style="margin:0 0 12px 0;">Dear Team,</p>` +
     `<p style="margin:0 0 12px 0;">${escapeHtml(intro)}</p>` +
+    // Data notes sit right after the intro (audit 2026-12-21): a long email can be clipped by Gmail at 102 KB, and the
+    // notes must never be in the clipped tail.
+    notesBox +
     colourKey +
     tables.map(renderTableHtml).join('') +
-    notesBox +
     `<p style="margin:28px 0 0 0;font-size:12px;color:${C_MUTED};">${escapeHtml(FOOTER)}</p>` +
     '</div></body></html>';
 
@@ -365,9 +431,9 @@ function renderTableText(t: TableSpec): string {
 
 function renderText(meta: TrackerEmailMeta, intro: string, tables: TableSpec[]): string {
   const parts = [buildSubject(meta), '', 'Dear Team,', '', intro];
-  for (const t of tables) parts.push('', renderTableText(t));
   const notes = dataNotesOf(meta);
-  if (notes.length) parts.push('', DATA_NOTES_HEADING, ...notes.map((n) => `- ${n}`));
+  if (notes.length) parts.push('', DATA_NOTES_HEADING, ...notes.map((n) => `- ${n}`)); // same place as the HTML: before the tables
+  for (const t of tables) parts.push('', renderTableText(t));
   parts.push('', FOOTER);
   return parts.join('\n') + '\n';
 }

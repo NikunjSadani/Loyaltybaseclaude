@@ -177,6 +177,32 @@ export interface RlpLine {
   rank: number | null; // 1 = best score among non-Total lines
 }
 
+/** Zone RLP line = RlpLine + the retail ₹0 columns of the not-billing table (owner 2026-12-21, same definitions). */
+export interface ZoneRlpLine extends RlpLine {
+  retailZero: number; // approved retail with Total Ach ≤ 0 or none this month
+  retailZeroPct: number | null; // retailZero / outlets
+  lmZeroRetail: number; // last month TOTAL ≤ 0 or no record
+}
+
+/** BSC (wholesale) score weights — owner 2026-12-21: 50% WoA + 50% Ach %. */
+export const BSC_RANK_WEIGHTS = { woa: 0.5, ach: 0.5 } as const;
+
+/** One BSC (wholesaler) summary line — Zone / SM HQ / Total. Only APPROVED WS outlets count. */
+export interface BscLine {
+  label: string;
+  outlets: number; // approved WS outlets
+  outletsOver100: number; // 'Ach WOA' = 1 (Ach ≥ Target > 0)
+  woa: number | null; // outletsOver100 / outlets
+  valueTarget: number; // Σ Target (₹)
+  valueAch: number; // Σ Ach (₹)
+  achPct: number | null; // valueAch / valueTarget
+  score: number | null; // 0.5·woa + 0.5·achPct (null parts count 0); null when outlets = 0
+  rank: number | null; // 1 = best score among non-Total lines
+  wsZero: number; // Ach ≤ 0 or none this month
+  wsZeroPct: number | null; // wsZero / outlets
+  lmZeroWs: number; // last month TOTAL ≤ 0 or no record
+}
+
 export interface NotBillingLine {
   label: string;
   retailOutlets: number; // D — approved retail (RLP)
@@ -190,9 +216,11 @@ export interface NotBillingLine {
 }
 
 export interface TrackerSummary {
-  zoneRlp: RlpLine[]; // zones (+ Total last)
+  zoneRlp: ZoneRlpLine[]; // zones (+ Total last)
+  zoneBsc: BscLine[]; // zones with retail OR WS outlets (same list as zoneNotBilling) (+ Total last)
   zoneNotBilling: NotBillingLine[]; // zones incl. South (+ Total last)
   smRlp: RlpLine[]; // one per SM HQ, grouped by zone order (+ Total last)
+  smBsc: BscLine[]; // exactly the SM RLP list + order, then WS-only SMs by zone (+ Total last)
   smNotBilling: NotBillingLine[];
   bottomAsm: RlpLine[]; // 10 lowest-score ASM HQs, WORST FIRST (rank = position among ALL ASM HQs)
   totals: { retailPayout: number; wsPoints: number; retailOutlets: number; wsOutlets: number };

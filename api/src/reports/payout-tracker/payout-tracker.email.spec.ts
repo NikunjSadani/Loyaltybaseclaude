@@ -2,19 +2,27 @@ import * as fs from 'fs';
 import * as path from 'path';
 import {
   escapeHtml, fmtInt, fmtMoney, fmtPct, fmtPct1, fmtPct1Up, fmtScore, pct1For, renderTrackerEmail, RLP_HEADERS_TAIL, NOT_BILLING_HEADERS_TAIL,
+  BSC_HEADERS_TAIL, ZONE_RLP_ZERO_HEADERS_TAIL, BSC_SCORE_CAPTION,
 } from './payout-tracker.email';
-import type { NotBillingLine, RlpLine, TrackerSummary } from './payout-tracker.types';
+import type { BscLine, NotBillingLine, TrackerSummary, ZoneRlpLine } from './payout-tracker.types';
 import {
   BAND_STYLE, BODY_TEXT, COLOUR_KEY_INTRO, contrast, HEADER_TEXT, SCALE2_COLORS, SCALE3_COLORS, scale2Color, scale3Color,
   SECTION_FILL, summarySection, TOTAL_FILL, VALUE_RULES, type Scale3Rule, type RagRule, ragBand, isTotalLabel,
 } from './payout-tracker.format';
 import { valueTone } from './payout-tracker.email';
 
-function rlp(label: string, over: Partial<RlpLine> = {}): RlpLine {
+/** A ZoneRlpLine is also a valid RlpLine (SM / Bottom ASM tables just ignore the retail ₹0 fields). */
+function rlp(label: string, over: Partial<ZoneRlpLine> = {}): ZoneRlpLine {
   return {
     label, outlets: 120, outletsOver100: 48, woa: 0.4, valueTarget: 12345678, valueAch: 14444443, achPct: 1.17,
     visEligible: 100, visAttempted: 80, visApproved: 60, visApprovedPct: 0.75, linesOver100: 30, linesPct: 0.25,
-    score: 0.84321, rank: 1, ...over,
+    score: 0.84321, rank: 1, retailZero: 31, retailZeroPct: 0.2583, lmZeroRetail: 17, ...over,
+  };
+}
+function bsc(label: string, over: Partial<BscLine> = {}): BscLine {
+  return {
+    label, outlets: 70, outletsOver100: 21, woa: 0.3, valueTarget: 2345678, valueAch: 1876543, achPct: 0.8,
+    score: 0.55, rank: 1, wsZero: 9, wsZeroPct: 0.1286, lmZeroWs: 6, ...over,
   };
 }
 function nb(label: string, over: Partial<NotBillingLine> = {}): NotBillingLine {
@@ -26,8 +34,10 @@ function nb(label: string, over: Partial<NotBillingLine> = {}): NotBillingLine {
 
 const summary: TrackerSummary = {
   zoneRlp: [rlp('West 1 (MHG) — Sachin Shenoy'), rlp('North', { rank: 2, score: 0.5 }), rlp('Total', { rank: null, outlets: 240 })],
+  zoneBsc: [bsc('North', { rank: 2, score: 0.4 }), bsc('East', { score: 0.61 }), bsc('Orissa', { outlets: 0, outletsOver100: 0, woa: null, valueTarget: 0, valueAch: 0, achPct: null, score: null, rank: null, wsZero: 0, wsZeroPct: null, lmZeroWs: 0 }), bsc('Total', { rank: null, outlets: 140 })],
   zoneNotBilling: [nb('West 1'), nb('South', { retailZeroPct: null, wsZeroPct: null, retailOutlets: 0, wsOutlets: 0 }), nb('Total')],
   smRlp: [rlp('Pune & <Nashik> "HQ"', { woa: null, score: null, rank: null }), rlp('Total', { rank: null })],
+  smBsc: [bsc('Vacant SM — Vacant', { woa: 0.9, achPct: 1.25, score: 1.075 }), bsc('Total', { rank: null })],
   smNotBilling: [nb('Pune & <Nashik> "HQ"'), nb('Total')],
   bottomAsm: Array.from({ length: 10 }, (_, i) => rlp(`ASM HQ ${i + 1}`, { rank: 40 + i, score: 0.3 - i * 0.01 })),
   totals: { retailPayout: 5480610, wsPoints: 459659, retailOutlets: 1500, wsOutlets: 210 },
@@ -101,13 +111,15 @@ describe('renderTrackerEmail', () => {
     expect(prov.text).toBe(fin.text);
   });
 
-  it('all 5 titles in order + headers present', () => {
+  it('all 7 titles in order + headers present (owner 2026-12-21: BSC tables after each RLP table)', () => {
     const titles = [
       '1. Zone Summary – RLP',
-      '2. Zone Summary – Outlets Not yet Started Billing',
-      '3. SM Summary – RLP',
-      '4. SM Summary – Outlets Not yet Started Billing',
-      '5. Bottom 10 ASM HQs (by score)',
+      '2. Zone Summary – BSC',
+      '3. Zone Summary – Outlets Not yet Started Billing',
+      '4. SM Summary – RLP',
+      '5. SM Summary – BSC',
+      '6. SM Summary – Outlets Not yet Started Billing',
+      '7. Bottom 10 ASM HQs (by score)',
     ];
     let last = -1;
     for (const t of titles) {
@@ -116,18 +128,26 @@ describe('renderTrackerEmail', () => {
       last = i;
       expect(prov.text).toContain(t);
     }
-    for (const h of [...RLP_HEADERS_TAIL, ...NOT_BILLING_HEADERS_TAIL]) {
+    for (const h of [...RLP_HEADERS_TAIL, ...NOT_BILLING_HEADERS_TAIL, ...BSC_HEADERS_TAIL, ...ZONE_RLP_ZERO_HEADERS_TAIL]) {
       expect(prov.html).toContain(`>${escapeHtml(h)}</th>`);
     }
     expect(prov.html).toContain('>Zone</th>');
     expect(prov.html).toContain('>SM HQ</th>');
     expect(prov.html).toContain('>ASM HQ</th>');
-    expect((prov.html.match(/<table [^>]*min-width:600px/g) ?? []).length).toBe(5); // + 1 small colour-key table
-    expect((prov.html.match(/Score \(0–1\) = 30% WoA \+ 30% Ach % \+ 20% Approved % \+ 20% % Outlets\. Rank 1 = best\./g) ?? []).length).toBe(3);
-    // RLP header order exactly as the Excel
-    const thead = prov.html.slice(prov.html.indexOf('<thead>'), prov.html.indexOf('</thead>'));
-    const ths = [...thead.matchAll(/<th[^>]*>([^<]*)<\/th>/g)].map((m) => m[1]);
-    expect(ths).toEqual(['Zone', ...RLP_HEADERS_TAIL].map(escapeHtml));
+    expect((prov.html.match(/<table [^>]*min-width:600px/g) ?? []).length).toBe(7); // + 1 small colour-key table
+    expect((prov.html.match(/Score = 30% WoA \+ 30% Ach % \+ 20% Approved % \+ 20% % Outlets\. Rank 1 = best\./g) ?? []).length).toBe(3);
+    expect((prov.html.match(/Score = 50% WoA \+ 50% Ach %\. Rank 1 = best\./g) ?? []).length).toBe(2);
+    // header order exactly as the Excel, table by table
+    const theads = [...prov.html.matchAll(/<thead>(.*?)<\/thead>/g)].map((m) => [...m[1].matchAll(/<th[^>]*>([^<]*)<\/th>/g)].map((x) => x[1]));
+    expect(theads).toEqual([
+      ['Zone', ...RLP_HEADERS_TAIL, ...ZONE_RLP_ZERO_HEADERS_TAIL],
+      ['Zone', ...BSC_HEADERS_TAIL],
+      ['Zone', ...NOT_BILLING_HEADERS_TAIL],
+      ['SM HQ', ...RLP_HEADERS_TAIL],
+      ['SM HQ', ...BSC_HEADERS_TAIL],
+      ['SM HQ', ...NOT_BILLING_HEADERS_TAIL],
+      ['ASM HQ', ...RLP_HEADERS_TAIL],
+    ].map((hs) => hs.map(escapeHtml)));
   });
 
   it('cells formatted: Indian grouping, ₹, %, score, null → –', () => {
@@ -150,9 +170,10 @@ describe('renderTrackerEmail', () => {
   });
 
   it('Total row bold with light background', () => {
-    expect(prov.html).toMatch(/<tr style="font-weight:bold;background-color:#F4F6FA;"><td [^>]*font-weight:bold;[^>]*>Total<\/td>/);
-    const nonTotal = prov.html.match(/<tr[^>]*><td [^>]*>North<\/td>/)![0];
-    expect(nonTotal).not.toContain('font-weight:bold');
+    expect(prov.html).toMatch(/<tr bgcolor="#F4F6FA"><td><b>Total<\/b><\/td><td align="right"><b>/);
+    const north = prov.html.match(/<tr[^>]*><td>North<\/td>.*?<\/tr>/)![0];
+    expect(north.startsWith('<tr bgcolor="#ffffff">')).toBe(true);
+    expect(north).not.toContain('<b>');
   });
 
   it('mobile-safe document: viewport, text-size-adjust, inline CSS only, no style/script/img', () => {
@@ -167,11 +188,14 @@ describe('renderTrackerEmail', () => {
     expect(h).not.toMatch(/<img/i);
     expect(h).not.toMatch(/<link/i);
     expect(h).not.toMatch(/https?:\/\//i);
-    expect((h.match(/<div style="overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%">/g) ?? []).length).toBe(5);
-    expect(h).toContain('border-collapse:collapse;font-size:13px;min-width:600px');
-    expect(h).toContain(`bgcolor="#${SECTION_FILL.hierarchy}" style="padding:6px 8px;border:1px solid #d0d7e2;background-color:#${SECTION_FILL.hierarchy};color:#FFFFFF;font-weight:bold;`);
+    expect((h.match(/<div style="overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%">/g) ?? []).length).toBe(7);
+    // compact grid (audit 2026-12-21): cellspacing on a border-coloured table, padding + nowrap at table level
+    expect(h).toContain('<table role="presentation" cellspacing="1" cellpadding="6" border="0" bgcolor="#d0d7e2" style="background-color:#d0d7e2;font-size:13px;min-width:600px;color:#1f2933;font-family:Arial,Helvetica,sans-serif;white-space:nowrap;">');
+    expect(h).toContain(`<th bgcolor="#${SECTION_FILL.hierarchy}" valign="bottom" style="color:#FFFFFF">Zone</th>`);
+    expect(h).toContain(`<th bgcolor="#${SECTION_FILL.outlet}" valign="bottom" align="right" style="color:#FFFFFF;white-space:normal">Outlet Count - As approved by Gifsy</th>`);
     expect(h).not.toMatch(/class=|linear-gradient|display:\s*flex/i);
-    expect(h).toContain('padding:6px 8px;border:1px solid #d0d7e2;');
+    expect(h).not.toContain('padding:6px 8px;border:1px solid'); // no per-cell CSS
+    expect(h).toContain('<td align="right">120</td>'); // a plain number cell is just align
     expect(h).toContain('This is an automated report from Gifsy.');
   });
 
@@ -205,6 +229,11 @@ describe('renderTrackerEmail', () => {
     const box = r.html.indexOf('Data notes');
     expect(box).toBeGreaterThan(-1);
     expect(box).toBeLessThan(r.html.indexOf('This is an automated report from Gifsy.'));
+    // audit 2026-12-21: notes sit right after the intro, ABOVE the colour key + every table (never in a clipped tail)
+    expect(box).toBeGreaterThan(r.html.indexOf('Please find below'));
+    expect(box).toBeLessThan(r.html.indexOf(escapeHtml(COLOUR_KEY_INTRO)));
+    expect(box).toBeLessThan(r.html.indexOf('1. Zone Summary'));
+    expect(r.text.indexOf('Data notes')).toBeLessThan(r.text.indexOf('1. Zone Summary'));
     expect(r.html).toContain('2 outlets &lt;b&gt;left off&lt;/b&gt;');
     expect(r.html).toContain('bonus &amp; co');
     expect(r.html).not.toContain('<b>left off</b>');
@@ -220,15 +249,16 @@ describe('renderTrackerEmail', () => {
   describe('visual formatting (owner 2026-11-27)', () => {
     /** The <td> whose text is exactly `text` in the row whose label cell is `label` (first match). */
     const cellOf = (html: string, label: string, text: string): string => {
-      const row = html.match(new RegExp(`<tr[^>]*><td [^>]*>${label}</td>.*?</tr>`))![0];
-      return row.match(new RegExp(`<td [^>]*>${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}</td>`))![0];
+      const row = html.match(new RegExp(`<tr[^>]*><td[^>]*>${label}</td>.*?</tr>`))![0];
+      return row.match(new RegExp(`<td[^>]*>${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}</td>`))![0];
     };
 
     it('headers are coloured by section, inline + bgcolor, white text', () => {
       const thead = prov.html.slice(prov.html.indexOf('<thead>'), prov.html.indexOf('</thead>'));
-      const ths = [...thead.matchAll(/<th bgcolor="#([0-9A-F]{6})" style="[^"]*background-color:#\1;color:#FFFFFF;[^"]*">([^<]*)<\/th>/g)];
-      expect(ths.length).toBe(1 + RLP_HEADERS_TAIL.length);
-      ths.forEach((m, i) => expect([m[2], m[1]]).toEqual([m[2], SECTION_FILL[summarySection(i === 0 ? 'Zone' : RLP_HEADERS_TAIL[i - 1], i)]]));
+      const ths = [...thead.matchAll(/<th bgcolor="#([0-9A-F]{6})" valign="bottom" (?:align="right" )?style="color:#FFFFFF[^"]*">([^<]*)<\/th>/g)];
+      const zoneRlpTail = [...RLP_HEADERS_TAIL, ...ZONE_RLP_ZERO_HEADERS_TAIL];
+      expect(ths.length).toBe(1 + zoneRlpTail.length);
+      ths.forEach((m, i) => expect([m[2], m[1]]).toEqual([m[2], SECTION_FILL[summarySection(i === 0 ? 'Zone' : zoneRlpTail[i - 1], i)]]));
       expect(new Set(ths.map((m) => m[1])).size).toBe(6);
     });
 
@@ -242,18 +272,18 @@ describe('renderTrackerEmail', () => {
       };
       const h = renderTrackerEmail(meta, s).html;
       const g = BAND_STYLE.green, a = BAND_STYLE.amber, r = BAND_STYLE.red;
-      expect(cellOf(h, 'North', '117.0%')).toContain(`bgcolor="#${g.fill}" style="padding:6px 8px;border:1px solid #d0d7e2;text-align:right;white-space:nowrap;background-color:#${g.fill};color:#${g.text};"`);
-      expect(cellOf(h, 'East', '95.0%')).toContain(`background-color:#${a.fill};color:#${a.text};`);
-      expect(cellOf(h, 'West', '80.0%')).toContain(`background-color:#${r.fill};color:#${r.text};`);
+      expect(cellOf(h, 'North', '117.0%')).toBe(`<td align="right" bgcolor="#${g.fill}" style="color:#${g.text}">117.0%</td>`);
+      expect(cellOf(h, 'East', '95.0%')).toContain(`bgcolor="#${a.fill}" style="color:#${a.text}"`);
+      expect(cellOf(h, 'West', '80.0%')).toContain(`bgcolor="#${r.fill}" style="color:#${r.text}"`);
       // 99.6% (target missed) reads "99.6%", not "100%", and is amber — number and colour agree (owner 2026-11-27)
-      expect(cellOf(h, 'South', '99.6%')).toContain(`background-color:#${a.fill};`);
+      expect(cellOf(h, 'South', '99.6%')).toContain(`bgcolor="#${a.fill}"`);
       expect(cellOf(h, 'North', '40.0%')).toContain(`#${a.fill}`); // WoA 0.4 → amber (30–50%)
       expect(cellOf(h, 'North', '75.0%')).toContain(`#${a.fill}`); // Approved % 0.75 → amber (60–80%)
       expect(cellOf(h, 'North', '25.0%')).toContain(`#${r.fill}`); // % Outlets 0.25 → red (< 30%)
       expect(cellOf(prov.html, 'West 1', '20.0%')).toContain(`#${a.fill}`); // Retail % 0.2 → amber (lower is better)
       expect(cellOf(prov.html, 'West 1', '10.0%')).toContain(`#${g.fill}`); // WS % 0.1 → green (≤ 10%)
       // counts / rank stay plain
-      expect(cellOf(h, 'North', '120')).not.toContain('background-color');
+      expect(cellOf(h, 'North', '120')).not.toContain('bgcolor');
     });
 
     it('colour matches the PRINTED number: % rounds DOWN at 1 decimal and the band uses the same floored value', () => {
@@ -302,30 +332,30 @@ describe('renderTrackerEmail', () => {
       };
       const { html: h, text } = renderTrackerEmail(meta, s);
       expect(h).not.toContain('>100.0%<');
-      expect(cellOf(h, 'North', '99.9%')).toContain(`background-color:#${a.fill};`);
-      expect(cellOf(h, 'North', '29.9%')).toContain(`background-color:#${r.fill};`);
-      expect(cellOf(h, 'West 1', '10.1%')).toContain(`background-color:#${a.fill};`); // Retail % 0.10049 → UP, amber
-      expect(cellOf(h, 'West 1', '10.0%')).toContain(`background-color:#${g.fill};`); // WS % exactly 0.1 → green
+      expect(cellOf(h, 'North', '99.9%')).toContain(`bgcolor="#${a.fill}"`);
+      expect(cellOf(h, 'North', '29.9%')).toContain(`bgcolor="#${r.fill}"`);
+      expect(cellOf(h, 'West 1', '10.1%')).toContain(`bgcolor="#${a.fill}"`); // Retail % 0.10049 → UP, amber
+      expect(cellOf(h, 'West 1', '10.0%')).toContain(`bgcolor="#${g.fill}"`); // WS % exactly 0.1 → green
       // Total row rounds the same way (just not coloured)
-      const totalRows = h.match(/<tr style="font-weight:bold;background-color:#F4F6FA;">.*?<\/tr>/g)!;
+      const totalRows = h.match(/<tr bgcolor="#F4F6FA">.*?<\/tr>/g)!;
       const nbTotal = totalRows.find((tr) => tr.includes('>10.1%<'))!;
       expect(nbTotal).toBeDefined();
       expect(nbTotal).toContain('>10.0%<'); // WS % 0.1+0.2-0.2 → 10.0%
-      expect(nbTotal).not.toContain('background-color:#D1E7DD');
+      expect(nbTotal).not.toContain('bgcolor="#D1E7DD"');
       expect(text).toContain('10.1%');
     });
 
     it('one-data-row table: ₹ scale stays white (matches Excel, which writes no scale rule)', () => {
       const s: TrackerSummary = { ...summary, zoneRlp: [rlp('North'), rlp('Total', { rank: null })] };
       const h = renderTrackerEmail(meta, s).html;
-      expect(cellOf(h, 'North', '₹1,44,44,443')).toContain(`background-color:#${SCALE2_COLORS.min};`);
+      expect(cellOf(h, 'North', '₹1,44,44,443')).toContain(`bgcolor="#${SCALE2_COLORS.min}"`);
     });
 
     it('Total detection = exact "Total" label (shared helper with Excel)', () => {
       const s: TrackerSummary = { ...summary, zoneRlp: [rlp(' total '), rlp('Total', { rank: null })] };
       const h = renderTrackerEmail(meta, s).html;
-      expect((h.match(/<tr style="font-weight:bold;background-color:#F4F6FA;">/g) ?? []).length).toBe(
-        (renderTrackerEmail(meta, summary).html.match(/<tr style="font-weight:bold;background-color:#F4F6FA;">/g) ?? []).length,
+      expect((h.match(/<tr bgcolor="#F4F6FA">/g) ?? []).length).toBe(
+        (renderTrackerEmail(meta, summary).html.match(/<tr bgcolor="#F4F6FA">/g) ?? []).length,
       );
       expect(isTotalLabel('Total')).toBe(true);
       expect(isTotalLabel(' total ')).toBe(false);
@@ -335,14 +365,14 @@ describe('renderTrackerEmail', () => {
     it('Total rows are NEVER value-coloured (bold, light fill only); null ratios stay plain', () => {
       const s: TrackerSummary = { ...summary, zoneRlp: [rlp('North'), rlp('Total', { achPct: 0.5, rank: null })] };
       const h = renderTrackerEmail(meta, s).html;
-      const totalRow = h.match(/<tr style="font-weight:bold;background-color:#F4F6FA;">.*?<\/tr>/)![0];
-      expect(totalRow).toContain('>50.0%</td>');
-      expect(totalRow).not.toMatch(/bgcolor|<td [^>]*background-color/);
+      const totalRow = h.match(/<tr bgcolor="#F4F6FA">.*?<\/tr>/)![0];
+      expect(totalRow).toContain('><b>50.0%</b></td>');
+      expect(totalRow).not.toMatch(/<td[^>]*bgcolor/);
       for (const b of Object.values(BAND_STYLE)) expect(totalRow).not.toContain(b.fill);
       expect(`#${TOTAL_FILL}`).toBe('#F4F6FA');
       // SM row with woa=null + score=null: '–' cells, no colour
-      const pune = prov.html.match(/<tr[^>]*><td [^>]*>Pune &amp; &lt;Nashik&gt; &quot;HQ&quot;<\/td>.*?<\/tr>/)![0];
-      for (const td of pune.match(/<td [^>]*>–<\/td>/g)!) expect(td).not.toContain('background-color');
+      const pune = prov.html.match(/<tr[^>]*><td[^>]*>Pune &amp; &lt;Nashik&gt; &quot;HQ&quot;<\/td>.*?<\/tr>/)![0];
+      for (const td of pune.match(/<td[^>]*>–<\/td>/g)!) expect(td).not.toContain('bgcolor');
     });
 
     it('Score: fixed-anchor scale (0.40 red → 0.60 yellow → 0.80 green, clamped); ₹ = white → blue over the table', () => {
@@ -361,9 +391,9 @@ describe('renderTrackerEmail', () => {
       // in the rendered email: higher ₹ → the blue end, lower → white end (within the table, Total excluded)
       const s: TrackerSummary = { ...summary, zoneRlp: [rlp('North', { valueAch: 100 }), rlp('East', { valueAch: 900 }), rlp('Total', { valueAch: 1000, rank: null })] };
       const h = renderTrackerEmail(meta, s).html;
-      expect(cellOf(h, 'North', '₹100')).toContain(`background-color:#${SCALE2_COLORS.min};`);
-      expect(cellOf(h, 'East', '₹900')).toContain(`background-color:#${SCALE2_COLORS.max};`);
-      expect(cellOf(h, 'North', '0.84')).toContain('background-color:#'); // score coloured
+      expect(cellOf(h, 'North', '₹100')).toContain(`bgcolor="#${SCALE2_COLORS.min}"`);
+      expect(cellOf(h, 'East', '₹900')).toContain(`bgcolor="#${SCALE2_COLORS.max}"`);
+      expect(cellOf(h, 'North', '0.84')).toContain('bgcolor="#'); // score coloured
     });
 
     it('colour is never the only signal: numbers printed, colour key present; every text/fill pair ≥ 4.5:1', () => {
@@ -381,6 +411,80 @@ describe('renderTrackerEmail', () => {
       expect(prov.text).not.toContain(COLOUR_KEY_INTRO);
       expect(prov.text).not.toMatch(/#[0-9A-F]{6}|bgcolor|On track/);
     });
+  });
+
+  describe('BSC tables + Zone RLP retail ₹0 columns (owner 2026-12-21)', () => {
+    const rowOf = (html: string, label: string, nth = 0): string => [...html.matchAll(new RegExp(`<tr[^>]*><td[^>]*>${label}</td>.*?</tr>`, 'g'))][nth][0];
+    const tds = (tr: string) => [...tr.matchAll(/<td[^>]*>(?:<b>)?([^<]*)(?:<\/b>)?<\/td>/g)].map((m) => m[1]);
+
+    it('Zone RLP rows end with Retail on ₹0 · Retail % (rounded UP, RAG lower-is-better) · Last month ₹0', () => {
+      const north = tds(rowOf(prov.html, 'North')); // first North row = Zone RLP
+      expect(north).toHaveLength(1 + RLP_HEADERS_TAIL.length + 3);
+      expect(north.slice(-3)).toEqual(['31', '25.9%', '17']); // 0.2583 → UP → 25.9%
+      expect(rowOf(prov.html, 'North')).toContain(`bgcolor="#${BAND_STYLE.red.fill}" style="color:#${BAND_STYLE.red.text}">25.9%`); // 25.9% > 25% → red
+    });
+
+    it('BSC row: counts, WoA, ₹ target / ach, Ach %, score, rank, WS ₹0, WS % (UP), last month ₹0', () => {
+      const north = tds(rowOf(prov.html, 'North', 1)); // second North row = Zone BSC
+      expect(north).toEqual(['North', '70', '21', '30.0%', '₹23,45,678', '₹18,76,543', '80.0%', '0.40', '2', '9', '12.9%', '6']);
+      const tr = rowOf(prov.html, 'North', 1);
+      expect(tr).toContain(`bgcolor="#${BAND_STYLE.amber.fill}" style="color:#${BAND_STYLE.amber.text}">30.0%`); // WoA 30% amber
+      expect(tr).toContain(`bgcolor="#${BAND_STYLE.red.fill}" style="color:#${BAND_STYLE.red.text}">80.0%`); // Ach % < 90% red
+      expect(tr).toContain(`bgcolor="#${BAND_STYLE.amber.fill}" style="color:#${BAND_STYLE.amber.text}">12.9%`); // WS % amber
+    });
+
+    it('zero-outlet BSC line prints dashes for ratios / score / rank, uncoloured', () => {
+      const tr = rowOf(prov.html, 'Orissa');
+      expect(tds(tr)).toEqual(['Orissa', '0', '0', '–', '₹0', '₹0', '–', '–', '–', '0', '–', '0']);
+      for (const td of tr.match(/<td[^>]*>–<\/td>/g)!) expect(td).not.toContain('bgcolor');
+    });
+
+    it('BSC Total row bold, uncoloured; SM BSC lists the vacant SM', () => {
+      const totals = prov.html.match(/<tr bgcolor="#F4F6FA">.*?<\/tr>/g)!;
+      expect(totals).toHaveLength(6); // every table but Bottom 10
+      expect(totals.some((tr) => tds(tr)[1] === '140')).toBe(true);
+      expect(tds(rowOf(prov.html, 'Vacant SM — Vacant')).slice(0, 9)).toEqual(['Vacant SM — Vacant', '70', '21', '90.0%', '₹23,45,678', '₹18,76,543', '125.0%', (1.075).toFixed(2), '1']);
+      expect(prov.text).toContain(BSC_SCORE_CAPTION);
+      expect(prov.text).toContain('5. SM Summary – BSC');
+    });
+  });
+
+  it('Bajaj-scale email stays well under Gmail\'s 102 KB clip (< 90 KB), incl. footer + data notes (audit 2026-12-21)', () => {
+    // Bajaj December 2026 shape: 3 RLP zones (+ South in BSC / not-billing), 9 RLP SMs, 11 BSC / not-billing SMs incl.
+    // South + "(no SM)", 10 ASMs, real-length labels, worst-case-length figures, every value cell coloured.
+    const sms = [
+      'North 1 (DNUN) — Manoj Sharma', 'North 2 (EUPUK) — Sankalp Mangal', 'North 3 (WUP) — Saurabh Aggrwal',
+      'East 1 (WBNE) — Amit Neogy', 'East 2 (BHJHK) — Ashutosh Vettal', 'Orissa — Vacant', 'West 1 (MHG) — Juber Khan',
+      'West 2 (GUJ MP CG) — Pawan Mourya', 'West 3 (RAJ) — Gaurav Bhaduria',
+    ];
+    const smAll = [...sms, 'South — Jakkula Srikanth', '(no SM)'];
+    const big = { valueTarget: 18777394.42, valueAch: 9803099.45 };
+    const R = (l: string, i: number) => rlp(l, { ...big, outlets: 2298, outletsOver100: 412, woa: 0.179 + i / 100, achPct: 0.522, visEligible: 1930, visAttempted: 1157, visApproved: 970, visApprovedPct: 0.838, linesOver100: 650, linesPct: 0.282, score: 0.4346 + i / 50, rank: i + 1, retailZero: 1069, retailZeroPct: 0.456, lmZeroRetail: 480 });
+    const B = (l: string, i: number) => bsc(l, { ...big, outlets: 2347, outletsOver100: 455, woa: 0.194 + i / 100, achPct: 0.611, score: 0.4025 + i / 50, rank: i + 1, wsZero: 1069, wsZeroPct: 0.456, lmZeroWs: 497 });
+    const N = (l: string) => nb(l, { retailOutlets: 4114, wsOutlets: 2347, retailZero: 833, retailZeroPct: 0.203, wsZero: 1069, wsZeroPct: 0.456, lmZeroRetail: 480, lmZeroWs: 497 });
+    const tot = <T extends { rank: number | null }>(x: T): T => ({ ...x, rank: null });
+    const zones = ['North', 'East', 'West'];
+    const bajaj: TrackerSummary = {
+      zoneRlp: [...zones.map(R), tot(R('Total', 0))],
+      zoneBsc: [...[...zones, 'South'].map(B), tot(B('Total', 0))],
+      zoneNotBilling: [...[...zones, 'South'].map(N), N('Total')],
+      smRlp: [...sms.map(R), tot(R('Total', 0))],
+      smBsc: [...smAll.map(B), tot(B('Total', 0))],
+      smNotBilling: [...smAll.map(N), N('Total')],
+      bottomAsm: Array.from({ length: 10 }, (_, i) => R(`ASMKolkata Metro ${i + 1}`, 21 + i)),
+      totals: { retailPayout: 5480610, wsPoints: 459659, retailOutlets: 4114, wsOutlets: 2347 },
+    };
+    const notes = [
+      { audience: 'client' as const, text: '12 outlet(s) are held back this month because of a rule / configuration problem; Gifsy is fixing it.' },
+      { audience: 'client' as const, text: 'Consistency bonus (Oct–Dec 2026) not computed: October 2026 was imported from the previous system.' },
+    ];
+    const r = renderTrackerEmail({ ...meta, notes }, bajaj);
+    const bytes = Buffer.byteLength(r.html, 'utf8');
+    expect(bytes).toBeLessThan(90_000);
+    expect((r.html.match(/<table [^>]*min-width:600px/g) ?? []).length).toBe(7);
+    expect(r.html).toContain('7. Bottom 10 ASM HQs (by score)');
+    expect(r.html).toContain('This is an automated report from Gifsy.');
+    expect(r.html.indexOf('Data notes')).toBeLessThan(r.html.indexOf('1. Zone Summary'));
   });
 
   it('writes a preview fixture for humans', () => {
