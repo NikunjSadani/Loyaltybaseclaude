@@ -170,6 +170,9 @@ export interface OverviewResponse {
     /** TEAM totals over the root's UNIQUE outlets (not a sum of member rows — no double counting). */
     kpiValues?: Record<string, TeamMoney>;
     total?: TeamMoney | null;
+    /** badgeBasis SALES_VS_TARGET only: the team's ₹ sales ÷ ₹ target of `total` (server-floored); null → status says why. */
+    salesPct?: number | null;
+    salesPctStatus?: TeamScoreStatus;
   };
   members: OverviewMember[];
   filterOptions: TeamFilterOptions;

@@ -1189,6 +1189,12 @@ export class SalesService {
           avgScoreStatus,
           kpiValues: summaryKpiValues,
           total: moneyKpi ? summaryKpiValues[moneyKpi.code] ?? null : null,
+          // Team ₹-line % (flag ON + ₹ line only): ₹ sales ÷ ₹ target of `summary.total` — the team strip's pair over
+          // the root's UNIQUE counted outlets (same filters) — so the tile matches the strip, never a sum of the rows.
+          ...(salesBadge ? (() => {
+            const t = salesBadgeOf(moneyKpi ? summaryKpiValues[moneyKpi.code] : null);
+            return { salesPct: t.pct, salesPctStatus: t.status };
+          })() : {}),
         },
         members: ovMembers,
         filterOptions,

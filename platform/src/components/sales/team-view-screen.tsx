@@ -377,8 +377,14 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
     // phrase at text-base wrapped onto three lines in a quarter-width tile at 375 px (owner 2026-12-16).
     const pctTile = (pct: number | null, status: TeamScoreStatus | undefined) =>
       pct !== null ? { value: `${pct}%` } : { value: '—', caption: status === 'NO_DATA' ? noScoreText(status) : undefined };
+    // Flag ON (badgeBasis SALES_VS_TARGET): the tile is the TEAM's ₹ sales ÷ ₹ target (server, = the team strip's pair),
+    // consistent with the member badges; otherwise today's "Avg Score" (average of the members' KPI averages).
+    const salesTile = data?.mode === 'OVERVIEW' && data.badgeBasis === 'SALES_VS_TARGET';
     const fourth = !kpiActive
-      ? { label: 'Avg Score', ...(data && data.mode === 'OVERVIEW'
+      ? salesTile && data?.mode === 'OVERVIEW'
+        ? { label: 'Team achievement (₹ sales vs target)',
+            ...pctTile(data.summary.salesPct ?? null, data.summary.salesPctStatus ?? 'NO_TARGET') }
+        : { label: 'Avg Score', ...(data && data.mode === 'OVERVIEW'
           ? pctTile(data.summary.avgScore, data.summary.avgScoreStatus) : { value: '—' }) }
       : { label: 'Avg Target', ...(data && data.mode === 'SINGLE'
           ? pctTile(data.summary.avgTargetPct, data.summary.avgTargetStatus) : { value: '—' }) };

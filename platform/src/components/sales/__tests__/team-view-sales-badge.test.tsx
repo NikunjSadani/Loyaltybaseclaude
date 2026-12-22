@@ -52,7 +52,8 @@ const SALES = {
   kpis: KPIS,
   moneyKpi: { code: 'TOTAL', label: 'Total', unit: 'INR', rollup: 'SUM' as const },
   badgeBasis: 'SALES_VS_TARGET' as const,
-  summary: { outlets: 20, kycDone: 20, kycPending: 0, avgScore: 30, total: money(5000000, 10000000) },
+  // Server team pair 50,00,000 / 1,00,00,000 → salesPct 50 (the tile); avgScore 30 is the KPI-average tile (flag OFF).
+  summary: { outlets: 20, kycDone: 20, kycPending: 0, avgScore: 30, total: money(5000000, 10000000), salesPct: 50, salesPctStatus: 'OK' as const },
   members: [
     member('p', 'Priya', money(1000, 10000), 90, 10, 'OK'),
     member('m', 'Manoj Sharma', money(3077012, 6530958), 21, 47, 'OK'),
@@ -64,7 +65,8 @@ const SALES = {
   filterOptions: { outletTypes: [], programs: [], kpis: KPIS },
 };
 const { badgeBasis: _drop, ...DEOLEO_BASE } = SALES;
-const DEOLEO = { ...DEOLEO_BASE, members: SALES.members.map(({ salesPct: _a, salesPctStatus: _b, ...m }: any) => m) };
+const { salesPct: _sp, salesPctStatus: _ss, ...DEOLEO_SUMMARY } = SALES.summary;
+const DEOLEO = { ...DEOLEO_BASE, summary: DEOLEO_SUMMARY, members: SALES.members.map(({ salesPct: _a, salesPctStatus: _b, ...m }: any) => m) };
 
 function stub(data: unknown) {
   vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data }) })));
@@ -127,6 +129,29 @@ describe('My Team — ₹-line badge (teamBadgeSalesVsTarget)', () => {
     expect([...select.options].map((o) => o.textContent)).toEqual(['Lowest score (avg of all KPIs)', 'Most to go', 'Closest to target']);
     expect(select.value).toBe('LOWEST_PCT');
     expect(names()).toEqual(['Priya', 'Manoj Sharma', 'Ravi', 'Sunil', 'Neha', 'Zoya']); // the server order, untouched
+  });
+
+  it('SB6: flag ON → 4th tile "Team achievement (₹ sales vs target)" = the server team %; no ₹ target → "—"', async () => {
+    stub(SALES);
+    const { unmount } = render(<TeamViewScreen />);
+    await screen.findByText('Manoj Sharma');
+    const tile = screen.getByTestId('team-tile-Team achievement (₹ sales vs target)');
+    expect(tile).toHaveTextContent('50%');
+    expect(screen.queryByTestId('team-tile-Avg Score')).not.toBeInTheDocument();
+    unmount();
+    stub({ ...SALES, summary: { ...SALES.summary, total: money(2000, null), salesPct: null, salesPctStatus: 'NO_TARGET' } });
+    render(<TeamViewScreen />);
+    await screen.findByText('Manoj Sharma');
+    const t2 = screen.getByTestId('team-tile-Team achievement (₹ sales vs target)');
+    expect(t2.querySelector('[data-testid="team-tile-value"]')).toHaveTextContent(/^—$/);
+  });
+
+  it('SB7: Deoleo / flag OFF → 4th tile is today\'s "Avg Score" (KPI average)', async () => {
+    stub(DEOLEO);
+    render(<TeamViewScreen />);
+    await screen.findByText('Manoj Sharma');
+    expect(screen.getByTestId('team-tile-Avg Score').querySelector('[data-testid="team-tile-value"]')).toHaveTextContent(/^30%$/);
+    expect(screen.queryByTestId('team-tile-Team achievement (₹ sales vs target)')).not.toBeInTheDocument();
   });
 
   it('SB5: sortTeamMembers HIGHEST_PCT + option helpers', () => {

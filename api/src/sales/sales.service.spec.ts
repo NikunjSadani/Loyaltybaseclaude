@@ -2211,6 +2211,29 @@ describe('SalesService', () => {
           expect(byId(single, 'so1').achievedPct).toBe(0); // the KPI's outlets-at-target % — as before
         });
 
+        it('team tile: summary.salesPct = the TEAM pair (summary.total) ₹ sales ÷ ₹ target — not an average of member badges', async () => {
+          flagOn();
+          // so1: 30,77,012 / 65,30,958 (47%) ; so2: 29,22,988 / 34,69,042 (84%) → team 60,00,000 / 1,00,00,000 = 60%.
+          primeTwo({ t: 6530958, s: 3077012 }, { t: 3469042, s: 2922988 });
+          const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+          expect(res.members.map((m: any) => m.salesPct)).toEqual([47, 84]);
+          expect(res.summary.total).toMatchObject({ achieved: 6000000, target: 10000000 });
+          expect(res.summary.salesPct).toBe(60); // never (47 + 84) / 2 = 65
+          expect(res.summary.salesPctStatus).toBe('OK');
+          expect(res.summary.avgScore).toBe(50); // still sent, unchanged
+          // the programme filter narrows the team pair exactly like the strip (nothing BSC → no ₹ target → "—").
+          const bsc: any = await service.getTeamView(caller, { kpi: 'OVERVIEW', program: 'BSC' });
+          expect(bsc.summary.salesPct).toBeNull();
+          expect(bsc.summary.salesPctStatus).toBe('NO_TARGET');
+        });
+
+        it('team tile: flag OFF → no summary.salesPct keys (Deoleo unchanged)', async () => {
+          primeTwo({ t: 6530958, s: 3077012 }, { t: 3469042, s: 2922988 });
+          const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+          expect(res.summary).not.toHaveProperty('salesPct');
+          expect(res.summary).not.toHaveProperty('salesPctStatus');
+        });
+
         it('a tenant-config read failure → OFF (today\'s behaviour)', async () => {
           mockTenant.resolveClient.mockRejectedValue(new Error('db blip'));
           primeTwo({ t: 6530958, s: 3077012 }, { t: 100, s: 10 });

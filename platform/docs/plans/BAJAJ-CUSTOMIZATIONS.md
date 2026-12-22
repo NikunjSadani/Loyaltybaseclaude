@@ -475,7 +475,10 @@ the badge is ₹ sales ÷ ₹ target of that SAME ₹ line → 47%.
   line itself — same KYC-approved, active outlets, same month, same outlet-type / program filters), floored with
   `flooredTargetPct` like every target %. Only when the money KPI is an amount KPI in ₹ (`isRupeeMoneyKpi`; an
   OUTLET_COUNT or non-₹ primary keeps the KPI average). Response: `badgeBasis: 'SALES_VS_TARGET'` + per member
-  `salesPct` / `salesPctStatus`. `score` and the "Avg Score" tile are unchanged (still the KPI average).
+  `salesPct` / `salesPctStatus`. `score` is still sent (the KPI average) but no longer drives the badge.
+- **4th summary tile** (flag ON, Overview): "Team achievement (₹ sales vs target)" = `summary.salesPct` — ₹ sales ÷ ₹
+  target of the TEAM strip's pair (`summary.total`, the root's unique counted outlets, same filters — never an average
+  or sum of the member rows); no ₹ target → "—". Flag OFF → today's "Avg Score" (average of member KPI averages).
 - **No ₹ target** → "—", sorts last; **target, no sales yet** → "No sales yet", just before them. Never Infinity/NaN.
 - **Order:** server order = badge ascending (tie → name). Sort labels become "Lowest achievement (₹ sales vs target)"
   (= server order) and a new "Highest achievement (₹ sales vs target)" (badge descending, no-% members last, ties
