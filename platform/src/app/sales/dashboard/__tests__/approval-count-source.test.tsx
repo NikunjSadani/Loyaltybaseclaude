@@ -38,13 +38,13 @@ vi.stubGlobal('fetch', fetchMock);
 
 import SalesDashboardPage from '../page';
 
-// Two submissions both awaiting SO approval: one linked to an outlet, one with NO outlet.
+// Two submissions both awaiting the caller (server canAct — live hierarchy 2026-12-22): one linked to an outlet, one with NO outlet.
 const KYC_SUBS = {
   success: true,
   data: { submissions: [
-    { id: 'sub-patel', status: 'PENDING_SO_APPROVAL', updatedAt: '2026-06-25T00:00:00Z',
+    { id: 'sub-patel', status: 'PENDING_SO_APPROVAL', updatedAt: '2026-06-25T00:00:00Z', canAct: true,
       user: { name: 'Rep A' }, partner: { businessName: 'Patel Kirana', outlets: [{ name: 'Patel Kirana', outletCode: 'OUT-2026-002111' }] } },
-    { id: 'sub-anil',  status: 'PENDING_SO_APPROVAL', updatedAt: '2026-06-24T00:00:00Z',
+    { id: 'sub-anil',  status: 'PENDING_SO_APPROVAL', updatedAt: '2026-06-24T00:00:00Z', canAct: true,
       user: { name: 'Anil Sharma' }, partner: null }, // no linked outlet
   ] },
 };

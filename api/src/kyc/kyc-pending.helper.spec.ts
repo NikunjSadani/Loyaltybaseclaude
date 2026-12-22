@@ -2,7 +2,7 @@ import {
   loadPendingKycs, presentPendingKyc, kycDuplicatePendingMessage, KYC_DUPLICATE_PENDING_MESSAGE,
   type PendingKycRecord,
 } from './kyc-pending.helper';
-import { lastFieldApproverUserId, liveApproverId, NO_ACTIVE_APPROVER_MESSAGE } from './kyc-live-approver';
+import { lastFieldApproval, liveApproverId, NO_ACTIVE_APPROVER_MESSAGE } from './kyc-live-approver';
 import type { SalesHierarchyNode } from '../sales/sales-hierarchy.loader';
 
 const node = (id: string, reportingToId: string | null, extra: Partial<SalesHierarchyNode> = {}): SalesHierarchyNode => ({
@@ -45,41 +45,56 @@ describe('kyc-pending.helper', () => {
   });
 
   // "Follow the LIVE hierarchy" (owner 2026-12-22) — the approver walk the approve / reject guard uses.
-  describe('liveApproverId / lastFieldApproverUserId (kyc-live-approver)', () => {
+  describe('liveApproverId / lastFieldApproval (kyc-live-approver)', () => {
+    const RANK = new Map([['rsm', 4], ['asm', 3], ['asm1', 3], ['asm2', 3], ['so', 2], ['so1', 2], ['so2', 2], ['isr', 1]]);
     it('single-stage: the first live manager above the submitter (skips an inactive / vacant-login SO)', () => {
       for (const so of [node('so', 'asm', { isActive: false }), node('so', 'asm', { vacantLogin: true })]) {
         const nodes = [node('rsm', null), node('asm', 'rsm'), so, node('isr', 'so')];
-        expect(liveApproverId({ submitter: nodes[3], chain: [], nodes, multiLevel: false, lastApproverNodeId: null })).toBe('asm');
+        expect(liveApproverId({ submitter: nodes[3], chain: [], nodes, multiLevel: false })).toBe('asm');
       }
     });
-    it('multi-level: above the LAST approver (SO approved → ASM); nobody approved yet → above the submitter', () => {
-      expect(liveApproverId({ submitter: NODES[3], chain: [], nodes: NODES, multiLevel: true, lastApproverNodeId: 'so' })).toBe('asm');
-      expect(liveApproverId({ submitter: NODES[3], chain: [], nodes: NODES, multiLevel: true, lastApproverNodeId: null })).toBe('so');
+    it('multi-level: after an SO-level approval → the first live manager in the REP\'S chain above SO; nobody yet → above the rep', () => {
+      expect(liveApproverId({ submitter: NODES[3], chain: [], nodes: NODES, multiLevel: true, approvedRank: 2, rankOf: RANK })).toBe('asm');
+      expect(liveApproverId({ submitter: NODES[3], chain: [], nodes: NODES, multiLevel: true, approvedRank: null, rankOf: RANK })).toBe('so');
     });
-    it('removed submitter with a snapshot chain → the snapshot (single: first live; multi: first live after the last approver)', () => {
+    it('multi-level: the approving SO1 MOVED under ASM2 → ASM1 (the rep\'s chain), never ASM2', () => {
+      // SO1 approved, then moved under ASM2; the rep now reports to SO2 (under ASM1). The rep's chain: so2 → asm1 → rsm.
+      // SO2 is not asked (the SO stage is done); ASM1 is next — never ASM2 (outside the rep's chain).
+      const nodes = [node('rsm', null), node('asm1', 'rsm'), node('asm2', 'rsm'), node('so1', 'asm2'), node('so2', 'asm1'), node('isr', 'so2')];
+      expect(liveApproverId({ submitter: nodes[5], chain: [], nodes, multiLevel: true, approvedRank: 2, rankOf: RANK })).toBe('asm1');
+    });
+    it('multi-level: a restructure putting the SO under the REP → the rep is never the approver', () => {
+      // isr ← so1 (SO1 now reports to the ISR); isr → asm → rsm.
+      const nodes = [node('rsm', null), node('asm', 'rsm'), node('isr', 'asm'), node('so1', 'isr')];
+      expect(liveApproverId({ submitter: nodes[2], chain: [], nodes, multiLevel: true, approvedRank: 2, rankOf: RANK })).toBe('asm');
+      // …and with nobody live above the rep → null, still never the rep.
+      const lonely = [node('isr', null), node('so1', 'isr')];
+      expect(liveApproverId({ submitter: lonely[0], chain: [], nodes: lonely, multiLevel: true, approvedRank: 2, rankOf: RANK })).toBeNull();
+    });
+    it('removed submitter with a snapshot chain → the snapshot (single: first live; multi: first live above the approved level)', () => {
       const nodes = [node('rsm', null), node('asm', 'rsm'), node('so2', 'asm'), node('isr', 'so2', { deletedAt: new Date() })];
-      expect(liveApproverId({ submitter: nodes[3], chain: ['so-old', 'asm', 'rsm'], nodes, multiLevel: false, lastApproverNodeId: null })).toBe('asm');
-      expect(liveApproverId({ submitter: nodes[3], chain: ['so-old', 'asm', 'rsm'], nodes, multiLevel: true, lastApproverNodeId: 'asm' })).toBe('rsm');
+      expect(liveApproverId({ submitter: nodes[3], chain: ['so-old', 'asm', 'rsm'], nodes, multiLevel: false })).toBe('asm');
+      expect(liveApproverId({ submitter: nodes[3], chain: ['so-old', 'asm', 'rsm'], nodes, multiLevel: true, approvedRank: 3, rankOf: RANK })).toBe('rsm');
     });
     it('nobody live above → null; unknown submitter → null', () => {
       const nodes = [
         node('rsm', null, { deletedAt: new Date() }), node('asm', 'rsm', { vacantLogin: true }),
         node('so', 'asm', { isActive: false }), node('isr', 'so'),
       ];
-      expect(liveApproverId({ submitter: nodes[3], chain: [], nodes, multiLevel: false, lastApproverNodeId: null })).toBeNull();
-      expect(liveApproverId({ submitter: undefined, chain: [], nodes: NODES, multiLevel: false, lastApproverNodeId: null })).toBeNull();
+      expect(liveApproverId({ submitter: nodes[3], chain: [], nodes, multiLevel: false })).toBeNull();
+      expect(liveApproverId({ submitter: undefined, chain: [], nodes: NODES, multiLevel: false })).toBeNull();
     });
-    it('the last approver of THIS cycle only: a rejection / bounce ends the cycle', () => {
-      const fa = (to: string, by: string) => ({ toStatus: to, changedByUserId: by, metadata: { stage: 'FIRST_APPROVER' } });
-      expect(lastFieldApproverUserId([fa('PENDING_ASM_APPROVAL', 'u-so')])).toBe('u-so');
+    it('the last approval of THIS round only (who + at which level); a rejection / bounce ends the round', () => {
+      const fa = (to: string, by: string, from = 'PENDING_SO_APPROVAL') => ({ fromStatus: from, toStatus: to, changedByUserId: by, metadata: { stage: 'FIRST_APPROVER' } });
+      expect(lastFieldApproval([fa('PENDING_ASM_APPROVAL', 'u-so')])).toEqual({ userId: 'u-so', approvedRank: 2 });
       expect(
-        lastFieldApproverUserId([
+        lastFieldApproval([
           { toStatus: 'PENDING_SO_APPROVAL', changedByUserId: 'u-isr', metadata: null },
           fa('REJECTED', 'u-asm'),
           fa('PENDING_ASM_APPROVAL', 'u-so'),
         ]),
       ).toBeNull();
-      expect(lastFieldApproverUserId([])).toBeNull();
+      expect(lastFieldApproval([])).toBeNull();
     });
   });
 
@@ -98,7 +113,7 @@ describe('kyc-pending.helper', () => {
 
     it('PENDING_ASM_APPROVAL after the SO approved (multi-level, from the history) → the ASM, not the SO', async () => {
       const prisma = fakePrisma([sub('PENDING_ASM_APPROVAL')], [
-        { kycSubmissionId: 'k-PENDING_ASM_APPROVAL', toStatus: 'PENDING_ASM_APPROVAL', changedByUserId: 'u-so', metadata: { stage: 'FIRST_APPROVER' } },
+        { kycSubmissionId: 'k-PENDING_ASM_APPROVAL', fromStatus: 'PENDING_SO_APPROVAL', toStatus: 'PENDING_ASM_APPROVAL', changedByUserId: 'u-so', metadata: { stage: 'FIRST_APPROVER' } },
       ]);
       const m = await loadPendingKycs(prisma, { ...base, multiLevel: async () => true });
       expect(m.get('cp1')).toMatchObject({ status: 'PENDING_ASM_APPROVAL', awaitingName: 'Anita', awaitingRole: 'Area Sales Manager' });

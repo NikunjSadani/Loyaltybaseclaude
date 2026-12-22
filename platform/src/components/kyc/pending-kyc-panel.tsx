@@ -72,7 +72,10 @@ export function pendingKycSentence(p: PendingKyc): string {
   const via = p.filedViaOutlet ? [p.filedViaOutlet.name, p.filedViaOutlet.code].filter(Boolean).join(' · ') : '';
   const subject = p.filedViaOutlet ? `This owner's KYC${via ? ` (filed via ${via})` : ''}` : "This outlet's KYC";
   // Live hierarchy: nobody live above the rep — say so plainly (awaitingRole carries the server's loud message).
-  if (p.noActiveApprover) return `${subject} is already submitted${submitted}, but ${p.awaitingRole.charAt(0).toLowerCase()}${p.awaitingRole.slice(1)}.`;
+  if (p.noActiveApprover) {
+    const msg = p.awaitingRole.replace(/\.\s*$/, '');
+    return `${subject} is already submitted${submitted}, but ${msg.charAt(0).toLowerCase()}${msg.slice(1)}.`;
+  }
   return `${subject} is already submitted and waiting for approval by ${awaitingLabel(p)}${submitted}.`;
 }
 

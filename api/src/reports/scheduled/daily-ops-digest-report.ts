@@ -15,6 +15,7 @@ import { kycPendingAge } from '../../admin-core/dashboards/kyc-pending-sla';
 import { formatDateIST } from '../../common/ist-date';
 import { neutralFulfillerText } from '../../common/fulfiller-name';
 import { isFastTrackRow, type KycFastTrackHistoryRow } from '../../kyc/kyc-fast-track.helper';
+import { NO_ACTIVE_APPROVER_MESSAGE } from '../../kyc/kyc-live-approver';
 import { monthLabel } from '../../sales-import/months/month-state';
 import { emailShell, esc, intIN, rupees, sectionHeading, statRow, table } from './email-html';
 import { VISIBILITY_WORDS } from '../../visibility/visibility-report-labels';
@@ -188,7 +189,7 @@ export function attentionItems(t: TenantDigest): AttentionItem[] {
     // Live hierarchy (owner 2026-12-22): nobody live above the rep → nobody in the field can act.
     const noApprover = t.kyc.data.fieldNoActiveApprover ?? 0;
     if (noApprover > 0) {
-      push(`${plural(noApprover, 'KYC has', 'KYCs have')} no active manager above the rep — Gifsy/admin action needed`, noApprover);
+      push(`${plural(noApprover, 'KYC', 'KYCs')} waiting: ${NO_ACTIVE_APPROVER_MESSAGE}`, noApprover);
     }
   }
 
@@ -783,7 +784,7 @@ function tenantSections(t: TenantDigest): string {
         : '') +
       ((k.fieldNoActiveApprover ?? 0) > 0
         ? note(
-            `${plural(k.fieldNoActiveApprover ?? 0, 'KYC has', 'KYCs have')} no active manager above the rep — nobody in the field can approve ${(k.fieldNoActiveApprover ?? 0) === 1 ? 'it' : 'them'}. Gifsy/admin action needed.`,
+            `${plural(k.fieldNoActiveApprover ?? 0, 'KYC', 'KYCs')} waiting: ${NO_ACTIVE_APPROVER_MESSAGE}`,
             '#b91c1c',
           )
         : ''),

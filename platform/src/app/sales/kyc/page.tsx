@@ -54,6 +54,8 @@ interface KYCEntry {
   programName?: string;
   programCategory?: string;
   outletType?: string;
+  /** Live hierarchy (2026-12-22): the server says THIS caller is the live approver — drives "Approval Pending". */
+  canAct?: boolean;
 }
 
 interface TeamMember {
@@ -75,14 +77,6 @@ const PENDING_KYC_STATUSES = new Set<KYCStatus>([
   KYCStatus.PENDING,
   KYCStatus.DRAFT,
 ]);
-
-function getApprovalStatus(): KYCStatus | null {
-  const role = getRole();
-  if (role === 'SO')  return KYCStatus.PENDING_SO_APPROVAL;
-  if (role === 'ASM') return KYCStatus.PENDING_ASM_APPROVAL;
-  if (role === 'RSM') return KYCStatus.PENDING_RSM_APPROVAL;
-  return null;
-}
 
 const UNDER_REVIEW_STATUSES = new Set<KYCStatus>([
   KYCStatus.PENDING_SO_APPROVAL,
@@ -165,8 +159,8 @@ function dedupeByOutlet(entries: KYCEntry[]): KYCEntry[] {
 }
 
 /* ─── Row border by status ───────────────────────────────────────────────────── */
-function rowBorder(status: KYCStatus, approvalStatus: KYCStatus | null): string {
-  if (approvalStatus && status === approvalStatus) return 'border-l-4 border-l-blue-400';
+function rowBorder(status: KYCStatus, canAct: boolean): string {
+  if (canAct) return 'border-l-4 border-l-blue-400';
   if (REJECTED_STATUSES.has(status)) return 'border-l-4 border-l-red-400';
   if (status === KYCStatus.RE_KYC_REQUIRED) return 'border-l-4 border-l-purple-400';
   return '';
@@ -178,7 +172,6 @@ function KYCListContent() {
   const { label: outletTypeLabel } = useOutletTypeLabels();
   const searchParams = useSearchParams();
   const rawStatus = searchParams.get('status');
-  const approvalStatus = getApprovalStatus();
   const role = getRole();
   const canEnrollRole = canEnroll(role, slug);
 
@@ -217,6 +210,7 @@ function KYCListContent() {
       id: string; status: string; createdAt: string; updatedAt: string; userId: string;
       reviewerNotes?: string | null;
       filingBranchKeys?: string[];
+      canAct?: boolean;
       user: { id: string; name: string; phone: string };
       partner?: {
         id: string;
@@ -260,6 +254,7 @@ function KYCListContent() {
           programName:     s.partner?.outlets?.[0]?.programName ?? '',
           programCategory: s.partner?.outlets?.[0]?.programCategory ?? '',
           outletType:      s.partner?.outlets?.[0]?.outletType?.code ?? '',
+          canAct:          s.canAct === true,
         }));
       })
       .catch(() => [] as KYCEntry[]);
@@ -350,9 +345,13 @@ function KYCListContent() {
           sub.filingBranchKeys.forEach((k) => set.add(k));
           keysByCode.set(sub.outletCode, set);
         }
+        // Live hierarchy: canAct comes from the KYC list (the server's live-approver verdict) — carried onto the
+        // synthesised row of the same submission.
+        const actIds = new Set((subs ?? []).filter((s) => s.canAct).map((s) => s.id));
         const synth = synthRaw.map((e) => {
           const keys = e.outletCode ? keysByCode.get(e.outletCode) : undefined;
-          return keys ? { ...e, filingBranchKeys: [...new Set([...(e.filingBranchKeys ?? []), ...keys])] } : e;
+          const withAct = actIds.has(e.id) ? { ...e, canAct: true } : e;
+          return keys ? { ...withAct, filingBranchKeys: [...new Set([...(withAct.filingBranchKeys ?? []), ...keys])] } : withAct;
         });
         const subsNoCollision = (subs ?? []).filter((s) => !s.outletCode || !synthCodes.has(s.outletCode));
         setEntries([...synth, ...dedupeByOutlet(subsNoCollision)]);
@@ -402,8 +401,10 @@ function KYCListContent() {
       const matchesStatus =
         filter === 'ALL'                 ? true :
         filter === PENDING_KYC_KEY       ? PENDING_KYC_STATUSES.has(e.status) :
-        filter === APPROVAL_REQUIRED_KEY ? (approvalStatus ? e.status === approvalStatus : false) :
-        filter === UNDER_REVIEW_KEY      ? (UNDER_REVIEW_STATUSES.has(e.status) && e.status !== approvalStatus) :
+        // Live hierarchy (2026-12-22): "Approval Pending" = the KYCs the server says THIS caller can act on (canAct),
+        // at any level (an escalated ASM / RSM / NSM included) — never a role-vs-status guess.
+        filter === APPROVAL_REQUIRED_KEY ? e.canAct === true :
+        filter === UNDER_REVIEW_KEY      ? (UNDER_REVIEW_STATUSES.has(e.status) && e.canAct !== true) :
         filter === KYCStatus.REJECTED    ? REJECTED_STATUSES.has(e.status) :
         e.status === filter;
       const matchesSearch =
@@ -562,7 +563,7 @@ function KYCListContent() {
             <div className="divide-y divide-gray-50">
               {filtered.map((entry) => {
                 const { variant, label } = kycBadge[entry.status];
-                const borderClass = rowBorder(entry.status, approvalStatus);
+                const borderClass = rowBorder(entry.status, entry.canAct === true);
                 // Un-enrolled outlets have no submission to open → start enrollment instead,
                 // deep-linking the outlet so the new-KYC wizard pre-selects it (entry.id is the
                 // Outlet CUID for synthesised NOT_STARTED rows; the wizard reads ?outletId).

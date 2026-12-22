@@ -622,6 +622,9 @@ function kycExportNext(page: { createdAt: Date; id: string }[], take: number): K
   return page.length === take && last ? { createdAt: last.createdAt, id: last.id } : null;
 }
 
+/** 409 when an approve / reject loses a race (the KYC moved on since this request read it). */
+export const KYC_JUST_ACTED_MESSAGE = 'This KYC was just acted on — reload';
+
 /** Shared empty display-name map (per-tenant fallback) so `labelFor` always receives a Map. */
 const EMPTY_TYPE_DISPLAY: ReadonlyMap<string, string> = new Map<string, string>();
 
@@ -1834,13 +1837,29 @@ export class KycService {
     return out;
   }
 
-  /** The read-side fields of a live approval: names only for staff (I3 — an outlet-owner login gets none). */
-  private liveApprovalView(live: LiveApproval | undefined, canSeeNames: boolean) {
+  /**
+   * The caller's own live SalesUser id (null for a non-sales caller) — `canAct` compares it with the live approver.
+   * Only a SALES login can first-approve, so other roles never resolve one.
+   */
+  private async callerSalesUserId(user: JwtPayload): Promise<string | null> {
+    if (!String(user.role ?? '').startsWith('SALES')) return null;
+    const nodes = await this.tenantHierarchy(user);
+    return nodes.find((n) => n.userId === user.sub && n.deletedAt == null)?.id ?? null;
+  }
+
+  /**
+   * The read-side fields of a live approval: names only for staff (I3 — an outlet-owner login gets none). `canAct` =
+   * the caller IS the live approver (exactly what assertLiveApprover accepts) — the sales screens drive the Approve /
+   * Reject buttons and the "Approval Pending" queue from it, never from role-vs-status.
+   */
+  private liveApprovalView(live: LiveApproval | undefined, canSeeNames: boolean, callerSalesUserId: string | null = null) {
     if (!live || !canSeeNames) return {};
+    const canAct = !!callerSalesUserId && live.approverSalesUserId === callerSalesUserId;
     if (live.noActiveApprover) {
-      return { noActiveApprover: true as const, awaitingMessage: NO_ACTIVE_APPROVER_MESSAGE, awaitingApprover: null };
+      return { canAct: false, noActiveApprover: true as const, awaitingMessage: NO_ACTIVE_APPROVER_MESSAGE, awaitingApprover: null };
     }
     return {
+      canAct,
       awaitingApprover: { name: live.approverName, level: live.approverLevelName },
     };
   }
@@ -4123,14 +4142,22 @@ export class KycService {
     let scanned: Awaited<ReturnType<typeof scanField>> | null = null;
     const canSeeNames = this.canReadTenantWide(user.role) || user.role.startsWith('SALES');
 
-    if (q.status && this.canReadTenantWide(user.role)) {
+    const tenantWide = this.canReadTenantWide(user.role);
+    const noApproverFilter = tenantWide && q.noActiveApprover === 'true';
+    if (noApproverFilter) {
+      // Admin "No active manager" filter: exactly the field-stage KYCs with nobody live above the rep.
+      scanned = await scanField();
+      const ids = scanned.rows.filter((s) => scanned!.live.get(s.id)?.noActiveApprover).map((s) => s.id);
+      where.id = { in: ids };
+    }
+    if (q.status && tenantWide) {
       if (isFieldApprovalStatus(q.status)) {
-        scanned = await scanField();
+        scanned = scanned ?? (await scanField());
         const { rows: fieldScan, live: liveById } = scanned;
         // A level filter matches the LIVE level (a KYC stored at SO whose SO left is an ASM item now).
-        where.id = {
-          in: (fieldScan ?? []).filter((s) => (liveById.get(s.id)?.effectiveStatus ?? s.status) === q.status).map((s) => s.id),
-        };
+        const levelIds = (fieldScan ?? []).filter((s) => (liveById.get(s.id)?.effectiveStatus ?? s.status) === q.status).map((s) => s.id);
+        const prev = (where.id as { in?: string[] } | undefined)?.in;
+        where.id = { in: prev ? levelIds.filter((id) => prev.includes(id)) : levelIds };
       } else {
         where.status = q.status;
       }
@@ -4190,9 +4217,15 @@ export class KycService {
       _count: { status: true },
     });
 
-    // Live hierarchy: the field-stage scan (already run for a level filter, else run now — after the page query).
-    if (!scanned) scanned = await scanField();
-    const { rows: fieldScan, live: liveById } = scanned;
+    // Live hierarchy: the field-stage scan (already run for a filter, else run now — after the page query). Skipped when
+    // this read is a NON-field status tab (no field rows on the page; its counts stay stored) or when the scope has no
+    // field-stage KYC at all (the grouped counts say so) — then nothing needs a live level.
+    const fieldInScope = statusCounts.some((c) => isFieldApprovalStatus(c.status) && (c._count?.status ?? 0) > 0);
+    const nonFieldTab = !!q.status && tenantWide && !isFieldApprovalStatus(q.status);
+    if (!scanned && fieldInScope && !nonFieldTab) scanned = await scanField();
+    const fieldScan = scanned?.rows ?? [];
+    const liveById = scanned?.live ?? new Map<string, LiveApproval>();
+    const callerSu = await this.callerSalesUserId(user);
 
     // Display override: an admin re-KYC upload sets Outlet.reKycFlags but leaves the
     // latest submission APPROVED. Surface such rows as RE_KYC_REQUIRED so they appear
@@ -4237,7 +4270,7 @@ export class KycService {
         ...(fastTrackById ? { fastTrack: fastTrackById.get(s.id) ?? null } : {}),
         ...(filingBranchKeys ? { filingBranchKeys } : {}),
         // Live hierarchy: who it waits on now (staff only), or the loud no-approver state.
-        ...this.liveApprovalView(live, canSeeNames),
+        ...this.liveApprovalView(live, canSeeNames, callerSu),
       };
     });
 
@@ -4254,11 +4287,14 @@ export class KycService {
       counts[eff] = (counts[eff] ?? 0) + 1;
     }
     const noActiveApprover = [...liveById.values()].filter((l) => l.noActiveApprover).length;
+    // The "Approval Pending" count: field-stage KYCs in scope the CALLER can act on right now (canAct), across all pages.
+    const canActCount = callerSu ? [...liveById.values()].filter((l) => l.approverSalesUserId === callerSu).length : 0;
 
     return {
       submissions: mapped,
       pagination: { page, limit, total, pages: Math.ceil(total / limit) },
       statusCounts: counts,
+      ...(callerSu ? { canActCount } : {}),
       // Loud (staff only): field-stage KYCs in this scope with nobody live above the rep — admin action needed.
       ...(canSeeNames && noActiveApprover > 0 ? { noActiveApprover, noActiveApproverMessage: NO_ACTIVE_APPROVER_MESSAGE } : {}),
     };
@@ -4618,10 +4654,16 @@ export class KycService {
     // detail's `status` is that level (so the approve button matches who can act), plus who it waits on / the loud
     // no-approver state. The stored status is unchanged until someone acts.
     const detailCanSeeNames = this.canReadTenantWide(user.role) || user.role.startsWith('SALES');
-    const detailTenant = submission.partner?.clientId ?? (platformWide(user) ? null : user.clientId);
-    const detailLive = isFieldApprovalStatus(submission.status) && detailTenant
+    // The tenant is the SUBMITTER's (like list()) — a platform-wide Gifsy view (home clientId 'gifsy') still resolves it.
+    const detailTenant = !isFieldApprovalStatus(submission.status)
+      ? null
+      : platformWide(user)
+        ? ((await this.prisma.user.findUnique({ where: { id: submission.userId }, select: { clientId: true } }))?.clientId ?? null)
+        : user.clientId;
+    const detailLive = detailTenant
       ? (await this.liveApprovalsFor(user, [{ ...submission, clientId: detailTenant }])).get(submission.id)
       : undefined;
+    const detailCallerSu = detailLive ? await this.callerSalesUserId(user) : null;
 
     let outletPendingKyc: PendingKycInfo | null = null;
     const pendingClientId = submission.partner?.clientId ?? null;
@@ -4661,7 +4703,7 @@ export class KycService {
       submission: {
         ...submission,
         ...(detailLive ? { status: detailLive.effectiveStatus as typeof submission.status } : {}),
-        ...this.liveApprovalView(detailLive, detailCanSeeNames),
+        ...this.liveApprovalView(detailLive, detailCanSeeNames, detailCallerSu),
         partner,
         proposedPartner,
         removedRail,
@@ -5078,8 +5120,10 @@ export class KycService {
     }
 
     await this.prisma.$transaction(async (tx) => {
-      await tx.kycSubmission.update({
-        where: { id },
+      // Guarded write (2026-12-22): only while the submission is STILL in the status this request read — two approvers
+      // racing (or a double tap) can't both write: the loser gets a 409 and no second history row / declaration doc.
+      const guarded = await tx.kycSubmission.updateMany({
+        where: { id, status: submission.status },
         data: {
           status: nextStatus as never,
           reviewedAt: new Date(),
@@ -5100,6 +5144,7 @@ export class KycService {
             : {}),
         },
       });
+      if (guarded.count !== 1) throw new ConflictException(KYC_JUST_ACTED_MESSAGE);
 
       // SO Declaration: attach the final dual-signed PDF as a reviewable KycDocument so Gifsy
       // sees it via the existing getOne() viewUrl (type SO_DECLARATION, linked to this submission).
@@ -5522,10 +5567,12 @@ export class KycService {
     const stage = isGifsyAdmin ? 'GIFSY' : 'FIRST_APPROVER';
 
     await this.prisma.$transaction(async (tx) => {
-      await tx.kycSubmission.update({
-        where: { id },
+      // Guarded write (2026-12-22): only while still in the status this request read (no double reject / history row).
+      const guarded = await tx.kycSubmission.updateMany({
+        where: { id, status: submission.status },
         data: { status: status as never, rejectionReason: reason },
       });
+      if (guarded.count !== 1) throw new ConflictException(KYC_JUST_ACTED_MESSAGE);
 
       await tx.kycStatusHistory.create({
         data: {

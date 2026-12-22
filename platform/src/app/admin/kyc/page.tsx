@@ -14,6 +14,7 @@ import {
 import Link from 'next/link';
 import { Spinner } from '@/components/ui/spinner';
 import { authHeader } from '@/lib/api-client';
+import { HIERARCHY_FIX_HREF, NO_ACTIVE_APPROVER_TEXT } from '@/lib/kyc-live-approver';
 import { useAdminSession } from '@/lib/admin-session';
 import { fetchKycSlaTargets } from '@/lib/kyc-sla';
 import {
@@ -148,7 +149,12 @@ export default function KYCPage() {
   // 'AWAITING_GIFSY' is a SYNTHETIC filter (not a real KYC status): rows at the Gifsy-review
   // stage (awaitingGifsy === raw status PENDING_GIFSY). Lets an operator jump straight to the
   // submissions in Gifsy's court — the same set the "Gifsy Review Sheet" export covers.
-  const [statusFilter, setStatusFilter] = useState<KYCStatusType | 'ALL' | 'AWAITING_GIFSY'>('ALL');
+  const [statusFilter, setStatusFilter] = useState<KYCStatusType | 'ALL' | 'AWAITING_GIFSY' | 'NO_ACTIVE_APPROVER'>('ALL');
+  // Live hierarchy (2026-12-22): the SERVER's full count of field-stage KYCs with no live manager above the rep (not
+  // limited to the 500 loaded rows), and the exact list for the "No active manager" filter (fetched on demand).
+  const [serverNoApproverCount, setServerNoApproverCount] = useState(0);
+  const [noApproverRows, setNoApproverRows] = useState<KYCEntry[] | null>(null);
+  const [slaCtx, setSlaCtx] = useState<{ targets: KycSlaTargets; holidays: Set<string> } | null>(null);
   const [programFilter, setProgramFilter] = useState('');
   const exportAction = useDownloadAction();
 
@@ -164,12 +170,14 @@ export default function KYCPage() {
       fetchKycSlaTargets().catch(() => DEFAULT_TARGETS),
     ])
       .then(([json, holidays, targets]: [
-        { success: boolean; data?: { submissions: ApiKycSub[] }; error?: string },
+        { success: boolean; data?: { submissions: ApiKycSub[]; noActiveApprover?: number }; error?: string },
         Set<string>,
         KycSlaTargets,
       ]) => {
         if (json.success && json.data) {
           setKycList(json.data.submissions.map((s) => mapApiKyc(s, targets, holidays)));
+          setServerNoApproverCount(typeof json.data.noActiveApprover === 'number' ? json.data.noActiveApprover : 0);
+          setSlaCtx({ targets, holidays });
         } else {
           setError(json.error ?? 'Failed to load KYC submissions');
         }
@@ -192,8 +200,21 @@ export default function KYCPage() {
     [kycList],
   );
 
+  // "No active manager" filter: the EXACT server list (every such KYC in scope, not just the loaded 500).
+  useEffect(() => {
+    if (statusFilter !== 'NO_ACTIVE_APPROVER' || noApproverRows || !slaCtx) return;
+    fetch('/api/kyc?limit=500&noActiveApprover=true', { headers: { ...authHeader() } })
+      .then((r) => r.json())
+      .then((json: { success: boolean; data?: { submissions: ApiKycSub[] }; error?: string }) => {
+        if (json.success && json.data) setNoApproverRows(json.data.submissions.map((s) => mapApiKyc(s, slaCtx.targets, slaCtx.holidays)));
+        else setError(json.error ?? 'Failed to load the KYCs with no active manager');
+      })
+      .catch(() => setError('Failed to load the KYCs with no active manager'));
+  }, [statusFilter, noApproverRows, slaCtx]);
+
   const filtered = useMemo(() => {
-    return kycList.filter((k) => {
+    const base = statusFilter === 'NO_ACTIVE_APPROVER' ? noApproverRows ?? [] : kycList;
+    return base.filter((k) => {
       const matchSearch =
         !search ||
         k.outletName.toLowerCase().includes(search.toLowerCase()) ||
@@ -201,7 +222,7 @@ export default function KYCPage() {
         k.mobile.includes(search) ||
         k.salesUser.toLowerCase().includes(search.toLowerCase());
       const matchStatus =
-        statusFilter === 'ALL'
+        statusFilter === 'ALL' || statusFilter === 'NO_ACTIVE_APPROVER'
           ? true
           : statusFilter === 'AWAITING_GIFSY'
           ? k.awaitingGifsy
@@ -211,7 +232,7 @@ export default function KYCPage() {
       const matchProgram = !programFilter || k.programName === programFilter;
       return matchSearch && matchStatus && matchProgram;
     });
-  }, [search, statusFilter, programFilter, kycList]);
+  }, [search, statusFilter, programFilter, kycList, noApproverRows]);
 
   // Export button state. The button has TWO modes (see handleExport): on the Rejected filter it
   // downloads the "Rejected outlets" report; otherwise it downloads the GIFSY-stage review worksheet
@@ -219,8 +240,8 @@ export default function KYCPage() {
   // with a clear reason when the target set is empty, so an operator never gets a headers-only file.
   const rejectedMode = statusFilter === 'REJECTED';
   const gifsyCount = useMemo(() => kycList.filter((k) => k.awaitingGifsy).length, [kycList]);
-  // Live hierarchy (2026-12-22): field-stage KYCs nobody in the field can act on — shown LOUDLY above the list.
-  const noApproverCount = useMemo(() => kycList.filter((k) => k.noActiveApprover).length, [kycList]);
+  // Live hierarchy (2026-12-22): field-stage KYCs nobody in the field can act on — the server's FULL count.
+  const noApproverCount = serverNoApproverCount;
   const exportEmpty = rejectedMode ? stats.rejected === 0 : gifsyCount === 0;
   const exportDisabled = exportAction.blocked || exportEmpty;
   const exportLabel = downloadButtonLabel(exportAction, rejectedMode ? 'Export Rejected Outlets' : 'Export Gifsy Review Sheet');
@@ -292,8 +313,14 @@ export default function KYCPage() {
       </div>
 
       {noApproverCount > 0 && (
-        <div role="alert" data-testid="kyc-no-approver-banner" className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-sm font-semibold text-red-800">
-          {noApproverCount} KYC{noApproverCount === 1 ? ' has' : 's have'} no active manager above the rep — nobody in the field can approve {noApproverCount === 1 ? 'it' : 'them'}. Gifsy/admin action needed.
+        <div role="status" data-testid="kyc-no-approver-banner" className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-sm text-red-800">
+          <p className="font-semibold">
+            {noApproverCount} KYC{noApproverCount === 1 ? '' : 's'} waiting: {NO_ACTIVE_APPROVER_TEXT}
+          </p>
+          <div className="mt-1 flex flex-wrap gap-3 text-xs font-semibold">
+            <button type="button" className="underline" onClick={() => setStatusFilter('NO_ACTIVE_APPROVER')}>Show {noApproverCount === 1 ? 'it' : 'them'}</button>
+            <Link href={HIERARCHY_FIX_HREF} className="underline">Open Employee Hierarchy</Link>
+          </div>
         </div>
       )}
 
@@ -313,12 +340,13 @@ export default function KYCPage() {
             </div>
             <select
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value as KYCStatusType | 'ALL' | 'AWAITING_GIFSY')}
+              onChange={(e) => setStatusFilter(e.target.value as KYCStatusType | 'ALL' | 'AWAITING_GIFSY' | 'NO_ACTIVE_APPROVER')}
               className="border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary)]"
             >
               <option value="ALL">All Statuses</option>
               <option value="PENDING">Pending</option>
               <option value="AWAITING_GIFSY">Pending — Gifsy{gifsyCount ? ` (${gifsyCount})` : ''}</option>
+              <option value="NO_ACTIVE_APPROVER">No active manager{noApproverCount ? ` (${noApproverCount})` : ''}</option>
               <option value="UNDER_REVIEW">Under Review</option>
               <option value="APPROVED">Approved</option>
               <option value="REJECTED">Rejected</option>
@@ -406,7 +434,7 @@ export default function KYCPage() {
                         {STATUS_LABELS[k.status]}
                       </span>
                       {k.noActiveApprover && (
-                        <span data-testid="kyc-row-no-approver" className="mt-1 block text-xs font-semibold text-red-700">No active manager — admin action needed</span>
+                        <span data-testid="kyc-row-no-approver" className="mt-1 block max-w-xs text-xs font-semibold text-red-700">{NO_ACTIVE_APPROVER_TEXT}</span>
                       )}
                     </td>
                     <td className="px-4 py-3 text-sm text-gray-600">{k.submittedDate}</td>

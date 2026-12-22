@@ -1,10 +1,11 @@
 import type { Prisma } from '@prisma/client';
 import { statusForApproverCode } from './kyc-approval.helper';
-import { firstActiveApproverId, firstActiveInChain } from '../sales/sales-hierarchy-access.helper';
+import { firstActiveApproverId, firstActiveInChain, isLiveActiveNode, managerChainOf } from '../sales/sales-hierarchy-access.helper';
 import type { SalesHierarchyNode } from '../sales/sales-hierarchy.loader';
 
 /**
- * "Follow the LIVE hierarchy" (owner decision 2026-12-22, PLATFORM-WIDE approved).
+ * "Follow the LIVE hierarchy" (owner decision 2026-12-22, PLATFORM-WIDE approved) — design:
+ * platform/docs/plans/KYC-LIVE-HIERARCHY.md.
  *
  * A field-stage KYC (PENDING_SO / ASM / RSM_APPROVAL) is acted on by the person the reporting chain points to RIGHT
  * NOW — not by the level that was stored when it was routed. A manager who left, a position held by a vacant login
@@ -13,9 +14,10 @@ import type { SalesHierarchyNode } from '../sales/sales-hierarchy.loader';
  *
  *  - single-stage: the first live manager above the submitter (firstActiveApproverId; a REMOVED submitter with a
  *    snapshot chain → firstActiveInChain, K1);
- *  - multi-level (Bajaj `multiLevelApproval`): the first live manager above the LAST field approver of the current
- *    cycle (KycService.resolveNextActiveManagerLevel's walk), or above the submitter when nobody approved yet — an
- *    already-approved stage is never re-required.
+ *  - multi-level (Bajaj `multiLevelApproval`): nobody approved yet this round → as single-stage; after a field approval
+ *    → the first live manager IN THE SUBMITTER'S CHAIN (live links; the snapshot for a removed rep) whose level is ABOVE
+ *    the level that already approved this round. Never the submitter, never anyone outside the rep's chain, never a
+ *    re-ask of an approved stage — even when that approver has since moved / left the rep's chain.
  *
  * The stored status only says WHICH STAGE was reached; the level shown (and stored when someone acts) is the live
  * approver's level (`statusForApproverCode`). Nobody else may act (no widening) — admins keep their existing paths.
@@ -24,24 +26,40 @@ export const FIELD_APPROVAL_STATUSES = ['PENDING_SO_APPROVAL', 'PENDING_ASM_APPR
 const FIELD_SET = new Set<string>(FIELD_APPROVAL_STATUSES);
 export const isFieldApprovalStatus = (s: string | null | undefined): boolean => !!s && FIELD_SET.has(s);
 
-/** The loud line shown when nobody live is left above the rep (panel, list, detail, digest). */
-export const NO_ACTIVE_APPROVER_MESSAGE = 'No active manager above this rep — Gifsy/admin action needed';
+/**
+ * The ONE text shown when nobody live is left above the rep (KYC list banner + row tag, KYC details, pending panel,
+ * digest). Admin surfaces add a link to the Employee hierarchy page.
+ */
+export const NO_ACTIVE_APPROVER_MESSAGE =
+  "No active manager above this rep. Fix it in Hierarchy: add a phone/name to their manager's position, or change who the rep reports to.";
+
+/** Sales ladder rank by level code (the internal codes are the same on every tenant; Bajaj only relabels them). */
+const LEVEL_RANK: Record<string, number> = { XSR: 1, SO: 2, ASM: 3, RSM: 4, ZNM: 5, NSM: 6 };
+/** The rank of the level a field status is waiting for (PENDING_RSM = the RSM bucket). */
+const STATUS_RANK: Record<string, number> = { PENDING_SO_APPROVAL: 2, PENDING_ASM_APPROVAL: 3, PENDING_RSM_APPROVAL: 4 };
+export const levelRank = (code: string | null | undefined): number | null =>
+  code ? LEVEL_RANK[String(code).trim().toUpperCase()] ?? null : null;
 
 export interface ApprovalHistoryRow {
+  fromStatus?: string | null;
   toStatus: string;
   changedByUserId: string | null;
   metadata: unknown;
 }
 
 /**
- * The login id of the LAST field approver of the CURRENT approval cycle, from the history newest-first. A row INTO a
- * non-field status (a rejection / re-upload bounce / Gifsy step / the pre-routing states) ends the cycle → nobody.
+ * The LAST field approval of the CURRENT round, from the history newest-first: who approved and AT WHICH LEVEL (the
+ * row's `fromStatus` — the acted level since 2026-12-22, the routed level = the approver's level before). A row INTO a
+ * non-field status (a rejection / re-upload bounce / Gifsy step / the pre-routing states) ends the round → null.
  */
-export function lastFieldApproverUserId(rowsNewestFirst: ApprovalHistoryRow[]): string | null {
+export function lastFieldApproval(rowsNewestFirst: ApprovalHistoryRow[]): { userId: string; approvedRank: number } | null {
   for (const r of rowsNewestFirst) {
     if (!isFieldApprovalStatus(r.toStatus)) return null;
     const stage = (r.metadata as { stage?: unknown } | null)?.stage;
-    if (stage === 'FIRST_APPROVER' && r.changedByUserId) return r.changedByUserId;
+    if (stage === 'FIRST_APPROVER' && r.changedByUserId) {
+      const approvedRank = r.fromStatus ? STATUS_RANK[r.fromStatus] : undefined;
+      if (approvedRank) return { userId: r.changedByUserId, approvedRank };
+    }
   }
   return null;
 }
@@ -49,29 +67,34 @@ export function lastFieldApproverUserId(rowsNewestFirst: ApprovalHistoryRow[]): 
 /**
  * Pure: the live approver (SalesUser id) for ONE field-stage KYC, or null when nobody live is left in the chain.
  *
- * @param submitter            the submitter's node (deleted nodes included)
- * @param chain                the submission's `submitterManagerChain` snapshot (K1; empty = legacy)
- * @param nodes                the tenant hierarchy incl. deleted nodes, `vacantLogin`-flagged (loadSalesHierarchy)
- * @param multiLevel           the tenant's `multiLevelApproval` flag
- * @param lastApproverNodeId   multi-level only: the SalesUser id of the last field approver of this cycle
+ * @param submitter     the submitter's node (deleted nodes included)
+ * @param chain         the submission's `submitterManagerChain` snapshot (K1; empty = legacy)
+ * @param nodes         the tenant hierarchy incl. deleted nodes, `vacantLogin`-flagged (loadSalesHierarchy)
+ * @param multiLevel    the tenant's `multiLevelApproval` flag
+ * @param approvedRank  multi-level only: the rank of the level that already approved this round (null = nobody yet)
+ * @param rankOf        multi-level only: SalesUser id → level rank, for the submitter's chain
  */
 export function liveApproverId(args: {
   submitter: SalesHierarchyNode | undefined;
   chain: string[];
   nodes: SalesHierarchyNode[];
   multiLevel: boolean;
-  lastApproverNodeId: string | null;
+  approvedRank?: number | null;
+  rankOf?: Map<string, number>;
 }): string | null {
-  const { submitter, nodes, multiLevel, lastApproverNodeId } = args;
+  const { submitter, nodes, multiLevel } = args;
   if (!submitter) return null;
   const chain = args.chain ?? [];
   const useChain = submitter.deletedAt != null && chain.length > 0;
-  if (multiLevel && lastApproverNodeId) {
-    if (useChain) {
-      const i = chain.indexOf(lastApproverNodeId);
-      if (i >= 0) return firstActiveInChain(chain.slice(i + 1), nodes);
+  if (multiLevel && args.approvedRank != null) {
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    const repChain = (useChain ? chain : managerChainOf(submitter.id, nodes)).filter((id) => id !== submitter.id);
+    for (const id of repChain) {
+      const n = byId.get(id);
+      const rank = args.rankOf?.get(id);
+      if (n && isLiveActiveNode(n) && rank != null && rank > args.approvedRank) return id;
     }
-    return firstActiveApproverId(lastApproverNodeId, nodes);
+    return null;
   }
   if (useChain) return firstActiveInChain(chain, nodes);
   return firstActiveApproverId(submitter.id, nodes);
@@ -103,10 +126,13 @@ type LiveApprovalReader = {
 };
 
 /**
- * The live approval of every FIELD-STAGE submission given (others are skipped), for ONE tenant. Reads: the tenant
- * hierarchy (passed in / lazily loaded), the multi-level flag (only when a field-stage row exists), the cycle's history
- * (multi-level tenants only, one query) and the approvers' names + levels (one query). Never throws on a flag-read
- * failure (degrades to single-stage like KycService.isMultiLevelApproval).
+ * The live approval of every FIELD-STAGE submission given (others are skipped), for ONE tenant. Reads:
+ *  - the tenant hierarchy (passed in / lazily loaded) and the multi-level flag (only when a field-stage row exists);
+ *  - multi-level only, and only for rows PAST the first stage (a PENDING_SO row can't have an approval this round): the
+ *    history of those rows (minimal columns, one query) + the level of every node in those reps' chains (one query);
+ *  - the approvers' names + levels (one query).
+ * Bajaj scale (~hundreds of in-flight field KYCs, ~5 history rows each, chains ≤ 6): a few thousand small rows at most.
+ * Never throws on a flag-read failure (degrades to single-stage like KycService.isMultiLevelApproval).
  */
 export async function resolveLiveApprovals(
   prisma: LiveApprovalReader,
@@ -129,26 +155,51 @@ export async function resolveLiveApprovals(
   }
   const byUserId = new Map(nodes.map((n) => [n.userId, n]));
 
-  const lastByKyc = new Map<string, string | null>();
+  const approvedRankByKyc = new Map<string, number>();
+  const rankOf = new Map<string, number>();
   if (multiLevel) {
-    const rows =
-      ((await prisma.kycStatusHistory.findMany({
-        where: { kycSubmissionId: { in: field.map((s) => s.id) } },
-        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-        select: { kycSubmissionId: true, toStatus: true, changedByUserId: true, metadata: true },
-      })) ?? []) as Array<ApprovalHistoryRow & { kycSubmissionId: string }>;
-    const grouped = new Map<string, ApprovalHistoryRow[]>();
-    for (const r of rows) {
-      const arr = grouped.get(r.kycSubmissionId) ?? [];
-      arr.push(r);
-      grouped.set(r.kycSubmissionId, arr);
+    const pastFirst = field.filter((s) => s.status !== 'PENDING_SO_APPROVAL');
+    if (pastFirst.length > 0) {
+      const rows =
+        ((await prisma.kycStatusHistory.findMany({
+          where: { kycSubmissionId: { in: pastFirst.map((s) => s.id) } },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          select: { kycSubmissionId: true, fromStatus: true, toStatus: true, changedByUserId: true, metadata: true },
+        })) ?? []) as Array<ApprovalHistoryRow & { kycSubmissionId: string }>;
+      const grouped = new Map<string, ApprovalHistoryRow[]>();
+      for (const r of rows) {
+        const arr = grouped.get(r.kycSubmissionId) ?? [];
+        arr.push(r);
+        grouped.set(r.kycSubmissionId, arr);
+      }
+      const chainIds = new Set<string>();
+      for (const s of pastFirst) {
+        const last = lastFieldApproval(grouped.get(s.id) ?? []);
+        if (!last) continue;
+        approvedRankByKyc.set(s.id, last.approvedRank);
+        const sub = byUserId.get(s.userId);
+        if (!sub) continue;
+        const chain = sub.deletedAt != null && (s.submitterManagerChain ?? []).length > 0
+          ? s.submitterManagerChain ?? []
+          : managerChainOf(sub.id, nodes);
+        chain.forEach((id) => chainIds.add(id));
+      }
+      if (chainIds.size > 0) {
+        const levels =
+          ((await prisma.salesUser.findMany({
+            where: { id: { in: [...chainIds] }, clientId },
+            select: { id: true, hierarchyLevel: { select: { code: true } } },
+          })) ?? []) as Array<{ id: string; hierarchyLevel: { code: string } | null }>;
+        for (const l of levels) {
+          const r = levelRank(l.hierarchyLevel?.code);
+          if (r != null) rankOf.set(l.id, r);
+        }
+      }
     }
-    for (const s of field) lastByKyc.set(s.id, lastFieldApproverUserId(grouped.get(s.id) ?? []));
   }
 
   const approverBySubmission = new Map<string, string | null>();
   for (const s of field) {
-    const lastUserId = lastByKyc.get(s.id) ?? null;
     approverBySubmission.set(
       s.id,
       liveApproverId({
@@ -156,7 +207,8 @@ export async function resolveLiveApprovals(
         chain: s.submitterManagerChain ?? [],
         nodes,
         multiLevel,
-        lastApproverNodeId: lastUserId ? byUserId.get(lastUserId)?.id ?? null : null,
+        approvedRank: approvedRankByKyc.get(s.id) ?? null,
+        rankOf,
       }),
     );
   }

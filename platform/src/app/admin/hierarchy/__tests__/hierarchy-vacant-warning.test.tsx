@@ -57,7 +57,7 @@ import HierarchyPage from '../page';
 
 const WARNING = '1 position named Vacant treated as vacant: S1 (SO). KYC approvals for their team go to the next manager up; enter the person\'s real name to give the position to someone.';
 
-function mockFetch(putData: Record<string, unknown>) {
+function mockFetch(putData: Record<string, unknown>, employees: unknown[] = []) {
   const calls: Array<{ url: string; method: string }> = [];
   global.fetch = vi.fn(async (url: string, init?: RequestInit) => {
     calls.push({ url, method: init?.method ?? 'GET' });
@@ -65,7 +65,7 @@ function mockFetch(putData: Record<string, unknown>) {
       return new Response(JSON.stringify({ success: true, data: putData }), { status: 200 });
     }
     if (url === '/api/admin/hierarchy-config') {
-      return new Response(JSON.stringify({ success: true, data: { employees: [] } }), { status: 200 });
+      return new Response(JSON.stringify({ success: true, data: { employees } }), { status: 200 });
     }
     return new Response(JSON.stringify({ success: true, data: {} }), { status: 200 });
   }) as unknown as typeof fetch;
@@ -117,7 +117,7 @@ describe('hierarchy upload — vacant positions are called out loudly', () => {
     render(<HierarchyPage />);
     fireEvent.click(await uploadFile());
     const alert = await screen.findByTestId('hierarchy-vacant-warning', {}, { timeout: 4000 });
-    expect(alert).toHaveAttribute('role', 'alert');
+    expect(alert).toHaveAttribute('role', 'status'); // persistent notice → status, not alert
     expect(alert).toHaveTextContent('1 position named Vacant treated as vacant');
     expect(alert).toHaveTextContent('S1 (SO)');
     await waitFor(() => expect(calls.filter((c) => c.url === '/api/admin/hierarchy-config' && c.method === 'GET').length).toBeGreaterThanOrEqual(2));
@@ -131,5 +131,32 @@ describe('hierarchy upload — vacant positions are called out loudly', () => {
     fireEvent.click(await uploadFile());
     await screen.findByText(/Upload confirmed/i, {}, { timeout: 4000 });
     expect(screen.queryByTestId('hierarchy-vacant-warning')).not.toBeInTheDocument();
+  });
+  it('VW5: an EXISTING ACTIVE login named "Vacant" → named with a masked phone, "will be closed and signed out", Confirm needs the tick', async () => {
+    // The saved list already has S1 as an ACTIVE login named "Vacant" with a real-looking phone (the prod shape).
+    const saved = [
+      { id: 'S1', tenantId: 'deoleo', roleCode: 'SO', roleLabel: 'SO', reportsToId: 'A1', hierarchyPath: '/S1/', name: 'Vacant', mobile: '9811111111', status: 'ACTIVE' },
+    ];
+    mockFetch({ message: 'Employee hierarchy saved', persisted: {} }, saved);
+    render(<HierarchyPage />);
+    await screen.findByText('S1');
+    const confirm = await uploadFile();
+    const notice = await screen.findByTestId('hierarchy-closing-logins');
+    expect(notice).toHaveAttribute('role', 'status');
+    expect(notice).toHaveTextContent('1 active login will be closed because the name is “Vacant”');
+    expect(notice).toHaveTextContent('the phone will NOT be saved; their login will be closed and signed out');
+    expect(notice).toHaveTextContent('S1 · Vacant · ••••••••11');
+    expect(notice).not.toHaveTextContent('9811111111');
+    expect(confirm).toBeDisabled();
+    fireEvent.click(screen.getByTestId('hierarchy-closing-ack'));
+    expect(confirm).not.toBeDisabled();
+  });
+
+  it('VW6: no existing login named "Vacant" → no closing notice, Confirm enabled', async () => {
+    mockFetch({ message: 'Employee hierarchy saved', persisted: {} });
+    render(<HierarchyPage />);
+    const confirm = await uploadFile();
+    expect(screen.queryByTestId('hierarchy-closing-logins')).not.toBeInTheDocument();
+    expect(confirm).not.toBeDisabled();
   });
 });

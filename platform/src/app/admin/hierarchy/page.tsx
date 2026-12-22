@@ -29,7 +29,15 @@ import {
   VACANT_NO_PHONE_WARNING,
   VACANT_NAME_WARNING,
   VACANT_NAME_PHONE_WARNING,
+  isVacantDisplayName,
 } from '@/lib/employee-hierarchy';
+
+/** "******1234" → "••••••34" style: only the last 2 digits of a phone are shown in the upload preview. */
+function maskPhoneTail(phone: string | null | undefined): string {
+  const p = String(phone ?? '').trim();
+  if (!p) return '';
+  return `${'•'.repeat(Math.max(0, p.length - 2))}${p.slice(-2)}`;
+}
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { SCRATCH_PORTAL_HOME, useScratchOnlyAdminPage } from '@/lib/scratch-landing';
 import { useAuthClientId } from '@/lib/platform/use-auth-tenant';
@@ -409,6 +417,26 @@ export default function HierarchyPage() {
   const activeCount      = employees.filter(e => e.status === 'ACTIVE').length;
   const placeholderCount = employees.filter(e => e.status === 'PLACEHOLDER').length;
 
+  // ── Logins this save will CLOSE (2026-12-22) ───────────────────────────────
+  // The save re-sends the WHOLE list (saved positions + this file), and the server vacates every row whose name is
+  // "Vacant…" (hierarchy-persistence vacantRowReason). So an EXISTING ACTIVE position whose resulting name is vacant —
+  // renamed in this file, or already named so in the saved list — gets its login closed + signed out, phone dropped.
+  const closingLogins = useMemo(() => {
+    if (!chainResult || !validation?.canProceed) return [] as Array<{ id: string; name: string; phone: string }>;
+    const uploadById = new Map(chainResult.employeeRows.map((r) => [r.employeeId.trim(), r]));
+    return employees
+      .filter((e) => e.status === 'ACTIVE')
+      .map((e) => {
+        const row = uploadById.get(e.id);
+        const nextName = row ? row.employeeName.trim() : (e.name ?? '');
+        return { e, nextName };
+      })
+      .filter(({ nextName }) => isVacantDisplayName(nextName))
+      .map(({ e }) => ({ id: e.id, name: e.name ?? '', phone: maskPhoneTail(e.mobile) }));
+  }, [chainResult, validation, employees]);
+  const [ackClosing, setAckClosing] = useState(false);
+  useEffect(() => { setAckClosing(false); }, [chainResult]);
+
   // ── Filtered employee list ─────────────────────────────────────────────────
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -673,7 +701,7 @@ export default function HierarchyPage() {
       {/* Vacant logins (2026-12-22): positions the save treated as VACANT although the file named a person / gave a
           phone — shown LOUDLY (amber, stays until dismissed), never folded into the green success line. */}
       {vacantWarning && (
-        <div role="alert" data-testid="hierarchy-vacant-warning" className="flex items-start gap-2 bg-amber-50 border border-amber-300 rounded-xl px-4 py-3">
+        <div role="status" data-testid="hierarchy-vacant-warning" className="flex items-start gap-2 bg-amber-50 border border-amber-300 rounded-xl px-4 py-3">
           <AlertTriangle className="h-4 w-4 text-amber-600 flex-shrink-0 mt-0.5" />
           <p className="text-sm text-amber-900 font-medium">{vacantWarning}</p>
           <button
@@ -893,12 +921,38 @@ export default function HierarchyPage() {
                   ))}
                 </div>
 
+                {/* Logins this save will CLOSE (2026-12-22): an existing ACTIVE login whose name is "Vacant…" (in this file,
+                    or already in the saved list — every save re-sends the whole list) becomes a vacant position. Named,
+                    with a masked phone, and the admin must tick the box before Confirm. */}
+                {validation.canProceed && closingLogins.length > 0 && (
+                  <div role="status" data-testid="hierarchy-closing-logins" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-900 space-y-1.5">
+                    <p className="font-semibold">
+                      {closingLogins.length} active login{closingLogins.length !== 1 ? 's' : ''} will be closed because the name is &ldquo;Vacant&rdquo;
+                      — the phone will NOT be saved; their login will be closed and signed out:
+                    </p>
+                    <ul className="list-disc pl-5">
+                      {closingLogins.map((l) => (
+                        <li key={l.id}>{l.id} · {l.name || '(no name)'} · {l.phone || 'no phone'}</li>
+                      ))}
+                    </ul>
+                    <label className="flex items-center gap-2 font-semibold">
+                      <input
+                        type="checkbox"
+                        data-testid="hierarchy-closing-ack"
+                        checked={ackClosing}
+                        onChange={(e) => setAckClosing(e.target.checked)}
+                      />
+                      I understand these logins will be closed and signed out
+                    </label>
+                  </div>
+                )}
+
                 {/* Confirm button */}
                 {validation.canProceed && (
                   <button
                     data-testid="confirm-upload-btn"
                     onClick={confirmUpload}
-                    disabled={confirming}
+                    disabled={confirming || (closingLogins.length > 0 && !ackClosing)}
                     className="w-full py-2.5 rounded-xl bg-[var(--brand-primary)] text-white text-sm font-semibold hover:opacity-90 disabled:opacity-50 transition-opacity"
                   >
                     {confirming ? 'Applying changes…' : `Confirm Upload (${validation.summary.creates + validation.summary.updates} changes)`}
