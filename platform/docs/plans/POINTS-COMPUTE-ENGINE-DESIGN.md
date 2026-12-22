@@ -26,7 +26,7 @@ compute(outlet, params, targets, ruleVersion) → { points: wholeInt, trace: Ste
 
 evaluated over (tens of thousands of outlets) × (KPIs) × (months). That reframing is the key
 anti-over-engineering move: bounded typed inputs, a non-negative integer output + a trace, pure and
-snapshot-pinned. Everything downstream (versioning, preview, audit) is easy *only because* compute is pure.
+snapshot-pinned. (Since 2026-12-21 a tenant may opt in to negative RATE points when returns exceed sales — §3h.) Everything downstream (versioning, preview, audit) is easy *only because* compute is pure.
 
 **Non-negotiables baked in from the start:**
 - **Additive + opt-in per tenant.** The verbatim credits-upload path stays; a tenant either uploads final
@@ -526,6 +526,121 @@ One payment per period. The engine has three money paths — **in-portal credit*
   - **KYC = current status** ("Only outlets whose KYC is currently approved") — same rule as the engine's KYC gate.
   Not changed (shared code; owner to decide if the chain should be as-of month end).
 
+### 3h. Returns exceeded sales — negative RATE points (owner decision 2026-12-21, Bajaj; TENANT-SCOPED + a display-only part for all)
+
+Built on branch `feat/engine-negative-rate-points` (not on staging / prod yet).
+
+**Switch.** `pointsEngine.allowNegativeRatePoints` (in the `pointsEngine` ProgramSetting row; default **false** for every
+tenant; strict `true` only). Gifsy-admin toggle on the owner-only Points Engine **Settings** page ("Returns can make
+points negative (rate rules)"); the PUT sends it only when changed there (omitted → the stored value is kept,
+`getPointsEngineAllowNegativeRatePointsUncached`); stored only when true, so an OFF tenant's row is byte-identical.
+The compute reads it from the (cached) effective settings — the deduction itself is gated again, uncached, by the
+credits upload's own `creditUploadNegativeDeductions` switch.
+
+**Which rules may go negative (evaluator, `evaluateRule(rule, ctx, { allowNegativeRatePoints })`).** Only when ALL hold:
+the switch is ON; the rule pays **POINTS**; no hard gate failed; and the accrued result is below 0 because a **`rate`
+measure** or a **`formula` input** read a NEGATIVE value (net returns) and that step took points down. A rule that
+mixes a positive milestone and a negative rate part pays the SUM (may be negative). Slabs and milestones add 0 below
+their first band / threshold (unchanged). A formula that goes negative WITHOUT a negative input (config maths, e.g.
+`cases - 100`) keeps the old silent clamp. Floor / cap still apply (a `floor 0` holds it at 0). **Rounding:** a
+negative result is rounded **toward zero** at the rule's scale whatever the rule's mode (−7.5 → −7: never a deduction
+larger than the maths). Outcome: `points < 0`, `reason "Deduction — returns exceeded sales"`,
+`negativeFromReturns { applied: true, wouldBe }`.
+
+**Held at 0 — every tenant, display only (owner item 5).** When returns pushed a rule below 0 but it stays 0 (switch
+OFF, a ₹ PAYOUT rule, a floor, or a failed hard gate whose rate / formula measure was negative) the row says
+**"Held at 0 — returns exceeded sales"** (after a gate's own reason: "Below target · Held at 0 — returns exceeded
+sales") — never a bare 0. Points stay 0; no key changes (`sourceKey` / `payoutKey` hash amounts, not reasons). The rate
+trace now prints a negative delta as "−50" (was "+-50"). Row fields: `returns: 'DEDUCTION' | 'HELD_AT_ZERO'`,
+`returnsWouldBe` (consumers use these, never the reason text).
+
+**₹ PAYOUT rules never go negative.** Held at 0. When the switch is ON the row reason also names the amount
+"(−₹1,200 not deducted — ₹ payouts can't be negative)" and `heldAtZero.payoutRupeesNotDeducted` sums it (informational;
+**open question for the owner** whether ₹ payouts should ever carry a deduction).
+
+**Preview.** `totalPoints` = the POSITIVE credited total (unchanged meaning). Present only when non-empty:
+`deductions { rows, outlets, points (magnitude), netPoints }`, `heldAtZero { rows, outlets, pointsNotDeducted,
+payoutRupeesNotDeducted }`, `allowNegativeRatePoints: true`. The page shows Credited / Deductions / Net cards, an amber
+box ("N deduction rows … NOT deducted by Credit in portal; download the credit file and upload it …"), red negative
+cells, a grey held-at-0 line. Reports: preview report rows carry the negative points + reason; its Summary adds
+"Points Credited (positive rows)", "Points Deducted (returns exceeded sales)", "Deduction Rows", "Net Points", "Rows Held
+at 0" (only when present); the payout report adds held rows + "Payout Not Deducted (₹)".
+
+**Money paths — ONE credit file per month (owner decision 2026-12-22; replaces every earlier follow-up / "deductions-only"
+/ "#excl" design, which three audits broke).**
+- **The month's points go out as ONE credit-upload file carrying credits AND deductions together.** Negative cells carry
+  the narration "Deduction — returns exceeded sales" (a cell where a credit and a deduction of one outlet × field were
+  netted says "Net of credit +X and deduction −Y (returns)"). A SECOND sheet **About** (the upload reads only sheet 1) —
+  written only when the file carries a deduction — explains it: one file per month, credited / deducted / net by cell,
+  every netted cell, nothing deducted until the file is uploaded and confirmed, and the upload refuses negative rows
+  while the client's deduction switch is off. Traced on real bytes: the file parses in `parseCreditUpload` as OK
+  deduction rows with `negativeDeductions` ON and as ERROR rows ("Amount cannot be negative") when OFF.
+- **In-portal credit is refused for a run with ANY deduction** (it can't deduct): "<Month> has N deduction(s) (e.g. C
+  −20). In-portal credit can't deduct — download the credit file instead." (`commitCompute`, before anything is
+  recorded; the releases panel shows the same refusal.)
+- **Upload switch OFF ⇒ the credit file download is refused** — never a file that silently drops deductions: "Turn on
+  credit-upload deductions for <client> (Gifsy console → Clients → <client> → Credits upload deductions), or these N
+  deductions would be lost." (preview flag `deductionsNotExportable`; the page disables the button with a red box; the
+  console toggle ships with `feat/deduction-switch-ui` in the same release). The settings precondition stays: the opt-in
+  can only be turned ON while the switch is ON.
+- **Pay once, strict (unchanged rule, now with exact wording):** any LIVE / PENDING release of the period (credit file or
+  in-portal batch) locks the points class. The identical run (same `sourceKey`, which covers credits AND deductions)
+  re-downloads / retries freely (linked to the same release). A different run is refused; for an opted-in tenant the
+  refusal names every outlet × field that changed, both directions: "<Month>'s points were already released by <file /
+  batch>. Changed since: C (−20 → −30), A (100 → removed), E (new 50). If that credit-upload file was not used, a Gifsy
+  admin can void it … / Reverse that batch in full …". Opted-in runs record `amounts` (signed net per pair) on the release;
+  a file that carries deductions also records its `deducted` pairs. Every other tenant's release row and refusal text are
+  unchanged.
+- **Void:** unchanged rule (only an unused file). A file that carried deductions also looks used while a batch of the month
+  (± 1) still deducts one of its outlets (any field) — a PENDING batch by its negative rows; a confirmed one by WALLET
+  truth (what the wallet actually deducted for that batch, net of "Undo deduction" give-backs — the source the undo limit
+  uses; a row skipped at confirm deducted nothing — round 7). Files without deductions keep develop's rule exactly.
+  Refusal remedy: "Void the unused credit-upload file (…) — or, if it was uploaded, reverse that batch in full in Credits &
+  Payouts (and undo its deductions), then void the file on the Compute page, then download again."
+- **Uploaded without its deductions → loud warning (rounds 6–7):** the upload = EVERY confirmed operator batch of the month
+  holding one of a live deductions-carrying file's credits or deductions (a split upload is judged as one); "applied" =
+  what the wallet deducted for those batches. Any of the file's deductions not applied → "N deductions from <file> were not
+  applied by the uploaded batch(es) <codes> (…)" on the releases panel (`releases.warnings`). Not uploaded yet → none.
+- **Opt-in ON takes the switch's lock (round 7):** the settings PUT turning `allowNegativeRatePoints` ON try-locks
+  `creditDeductionsLockKey` in a transaction, reads the upload switch inside it and writes while holding it (409 "… try
+  again in a minute. Nothing was changed." when busy) — the console toggle takes the same lock, so they can't race.
+- **The upload-deduction switch can't be turned OFF while the opt-in is ON** (409 in the Gifsy console toggle, branch
+  `feat/deduction-switch-ui`); the opt-in can't be turned ON while the switch is OFF (this branch).
+- **Tenants without the opt-in are byte-identical to develop** for keys, files, blocking and void — proved by
+  `points-compute-off-tenant-parity.spec.ts` (diff against frozen copies of develop's release / export code) and the
+  monthly snapshot specs (keys + batch). Display-only differences for all tenants: the "Held at 0 — returns exceeded
+  sales" reason / summary column on rows held at 0 by returns (Sales-Import tenants only).
+- **State-machine spec** `exports/kinds/batch2/points-credit-release-matrix.spec.ts` walks the REAL kind / void / commit
+  helpers over an in-memory store (transactions roll back; createBatch's sourceKey idempotency) — full file with / without
+  deductions → re-download → retry → changed run refused → void → new file; in-portal batch (no deductions) → file refused
+  while live → reversed in full → new file; run with deductions → in-portal refused; switch OFF → refused; plus the audit-5
+  attack sequences X1–X8b — asserting after every step: no pair credited twice, none deducted twice, nothing
+  locked-but-undelivered, every refusal loud.
+- **KYC gate.** A deduction row of a non-payable outlet is withheld like a credit (SKIP `KYC_NOT_APPROVED`, "… — deduction
+  not applied for <period>; the rule computed −N pts (returns exceeded sales)"); counted apart
+  (`kycExcluded.withheldDeductionRows` / `withheldDeductionPoints`, report columns "Outlets With Deductions Not Applied
+  (KYC)" / "Deductions Not Applied (KYC)") — never in "not paid". (**Owner to confirm.**)
+- **Payout tracker** shows the same signed points (PAYOUT-TRACKER.md §10a).
+
+**Evaluator refinements (dual audit + re-audits 2026-12-21/22).**
+- **Only real sales / returns measures count:** a NUMBER input reading the ACHIEVEMENT (`kpiCode` / `achievement:<kpi>`)
+  of a KPI with an ENABLED Sales-Import definition measured AMOUNT or QUANTITY (read only when some achievement of the run
+  is negative). Targets, `pct:`, segments, visibility, PRODUCT_COUNT and uploaded KPIs never count — a tenant without
+  Sales Import never sees a deduction or the returns reason. A gated rule shows the reason only when its accrual would have
+  gone negative because of returns (a `max(x, 0)` guard or an outweighing milestone → plain gate reason).
+- **Only the returns-driven part is deducted:** `returnsNeg` = Σ the negative deltas caused by negative returns inputs
+  (inside a formula: re-evaluated with those inputs at 0, share = `min(0, actual − at-zero)`, bounded by the step's drop —
+  `NETSALES * 0.01 - 50` at −1000 → −10); deduction = `max(points, returnsNeg)`; an unrelated negative part clamps to 0.
+  A share that can't be worked out (÷0 at 0) → "Held at 0 — returns share couldn't be worked out" (opted-in tenants; others
+  keep the plain clamp). A result between −1 and 0 → 0 with the held reason. Would-be amounts only for opted-in tenants.
+- **Switches read uncached** when the cached setting says ON (preview, commit and export agree; OFF takes effect at once).
+- **Decimal scale:** `validateRule` already forces `rounding.scale 0` for POINTS / PAYOUT rules (re-validated on load).
+
+Code: `points-engine.helper.ts` (evaluator), `points-compute.service.ts` (`returnsReason` / `returnsFields`, totals,
+commit refusal), `points-compute-kyc.ts`, `points-compute-releases.ts` (`changedSinceMessage`, `inPortalDeductionsMessage`,
+amounts / deducted on releases, void rule), `points-compute-export.helper.ts` (About sheet, netting, summary columns),
+`exports/kinds/batch2/points-compute.kinds.ts` (switch-OFF refusal), settings controller / DTO / `tenant-settings.service.ts`.
+
 ---
 
 ## 4. Evaluation pipeline (fixed, documented order)
@@ -535,7 +650,8 @@ One payment per period. The engine has three money paths — **in-portal credit*
 2. **Gates & segment filters** — short-circuit to `onFail` if any fails (record which).
 3. **Accrual nodes** (`rate`, `slab`, `milestone`, `formula`) in listed order, accumulating points + trace.
 4. **Floor then cap** (always last, always that order — cap-before-floor can land below the floor).
-5. **Rounding** — single declared rounding at the very end, on integer points. Never mid-pipeline.
+5. **Rounding** — single declared rounding at the very end, on integer points. Never mid-pipeline. Then the clamp to ≥ 0
+   — except a returns-driven negative rate / formula result on a tenant that opted in (§3h: rounded toward zero).
 6. **Emit** `{ points, trace[], ruleVersionRef }`.
 
 A flat ordered list (vs a nested tree) is diffable in a UI, maps 1:1 to trace steps, and makes

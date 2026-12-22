@@ -426,6 +426,14 @@ export class ListKycQueryDto {
   @Min(1)
   @Max(KYC_LIST_MAX_LIMIT)
   limit?: number = 20;
+
+  /**
+   * Live hierarchy (2026-12-22): 'true' → ONLY the field-stage KYCs with no live manager above the rep (the admin KYC
+   * "No active manager" filter). Tenant-wide readers only (ignored for a sales / partner caller).
+   */
+  @IsOptional()
+  @IsIn(['true', 'false'])
+  noActiveApprover?: 'true' | 'false';
 }
 
 // POST /v1/kyc/:id/verify — per-field portal verification (Lane B, Gifsy-only)

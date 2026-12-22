@@ -106,7 +106,8 @@ function makePrisma() {
     },
     programSetting: makeSettingsStore(),
     outlet: { findMany: jest.fn().mockResolvedValue([]) },
-    kycSubmission: { count: jest.fn().mockResolvedValue(0) },
+    // findMany = the field-stage KYCs for the live-hierarchy "no active manager" count (none by default).
+    kycSubmission: { count: jest.fn().mockResolvedValue(0), findMany: jest.fn().mockResolvedValue([]) },
     kycStatusHistory: { count: jest.fn().mockResolvedValue(0) },
     pointsLedger: { groupBy: jest.fn().mockResolvedValue([]) },
     // upload deductions (L3): Σ deducted / given back in the window — none by default (section unchanged)

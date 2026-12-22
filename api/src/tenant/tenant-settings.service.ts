@@ -172,6 +172,12 @@ export interface PointsEngineSettings {
    * month BEFORE it (data imported from the old system) are refused for export / credit unless a Gifsy admin confirms.
    */
   firstLiveMonth?:     string | null;
+  /**
+   * GIFSY-set (owner 2026-12-21, Bajaj): when true a RATE / FORMULA POINTS rule whose measure is negative (sales returns
+   * exceeded sales) may give NEGATIVE points (−10 cases × 5 = −50). Default false (every tenant) → the clamp at 0 holds.
+   * Never deducts by itself: deductions happen only when the credit-upload file is uploaded (direct credit skips them).
+   */
+  allowNegativeRatePoints?: boolean;
 }
 
 export interface CreditsPayoutsSettings {
@@ -483,6 +489,7 @@ export class TenantSettingsService {
         enabled:             false,
         directCreditEnabled: false,
         firstLiveMonth:      null,
+        allowNegativeRatePoints: false,
       },
       // Upload negative POINTS → wallet deductions — OFF by default (owner 2026-11-25: Bajaj only).
       creditUploadNegativeDeductions: false,
@@ -634,6 +641,20 @@ export class TenantSettingsService {
     if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
     const m = (v as Record<string, unknown>).firstLiveMonth;
     return typeof m === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(m) ? m : null;
+  }
+
+  /**
+   * UNCACHED read of `pointsEngine.allowNegativeRatePoints` (strict `true` only; absent / error-free non-object → false)
+   * — the settings PUT keeps the stored value when the page omits it (a stale tab never flips it).
+   */
+  async getPointsEngineAllowNegativeRatePointsUncached(clientId: string): Promise<boolean> {
+    const row = await this.prisma.programSetting.findUnique({
+      where: { clientId_settingKey: { clientId, settingKey: 'pointsEngine' } },
+      select: { settingValue: true },
+    });
+    const v = row?.settingValue;
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+    return (v as Record<string, unknown>).allowNegativeRatePoints === true;
   }
 
   /**
@@ -874,6 +895,8 @@ export class TenantSettingsService {
               enabled:             this.bool(v.enabled,             base.pointsEngine.enabled),
               directCreditEnabled: this.bool(v.directCreditEnabled, base.pointsEngine.directCreditEnabled),
               firstLiveMonth:      typeof v.firstLiveMonth === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(v.firstLiveMonth) ? v.firstLiveMonth : null,
+              // Strict boolean true only (a money-shaping switch never turns on from a truthy string).
+              allowNegativeRatePoints: v.allowNegativeRatePoints === true,
             };
           }
           break;

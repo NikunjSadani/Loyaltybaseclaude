@@ -27,7 +27,7 @@ vi.mock('next/link', () => ({
 }));
 
 import { TeamViewScreen } from '../team-view-screen';
-import { sortTeamMembers, teamSortOptions, parseTeamSort, isTeamSortOffered } from '@/lib/sales-team';
+import { sortTeamMembers, teamSortOptions, parseTeamSort, isTeamSortOffered, salesBadgeLabel } from '@/lib/sales-team';
 
 const KPIS = [
   { code: 'TOTAL', label: 'Total', unit: 'INR', rollup: 'SUM' as const },
@@ -86,9 +86,12 @@ describe('My Team — ₹-line badge (teamBadgeSalesVsTarget)', () => {
     await screen.findByText('Manoj Sharma');
     expect(screen.getByTestId('team-money-m')).toHaveTextContent('₹30,77,012 of ₹65,30,958 sales · ₹34,53,946 to go');
     const b = badgeOf('Manoj Sharma');
-    expect(b).toHaveTextContent(/^47%$/);
+    expect(b).toHaveTextContent(/^₹47%$/); // tiny visible "₹" prefix sets it apart from the KPI chips
+    expect(b).toHaveAttribute('aria-label', '₹ sales vs target: 47%');
+    expect(b).toHaveAttribute('title', '₹ sales vs target: 47%');
+    expect(screen.getByRole('img', { name: '₹ sales vs target: 47%' })).toBe(b);
     expect(b.className).toMatch(/text-red-600/); // < 60 → red, as today
-    expect(badgeOf('Ravi')).toHaveTextContent(/^50%$/);
+    expect(badgeOf('Ravi')).toHaveTextContent(/^₹50%$/);
     // The KPI grid chips still show the per-KPI %s.
     expect(screen.getByTestId('team-kpi-chip-m-TOTAL')).toHaveTextContent('21%');
   });
@@ -97,8 +100,10 @@ describe('My Team — ₹-line badge (teamBadgeSalesVsTarget)', () => {
     stub(SALES);
     render(<TeamViewScreen />);
     await screen.findByText('Zoya');
-    expect(badgeOf('Zoya')).toHaveTextContent(/^—$/);
-    expect(badgeOf('Neha')).toHaveTextContent(/^No sales yet$/);
+    expect(badgeOf('Zoya')).toHaveTextContent(/^₹—$/);
+    expect(badgeOf('Zoya')).toHaveAttribute('aria-label', 'No ₹ target');
+    expect(badgeOf('Neha')).toHaveTextContent(/^No sales yet$/); // no "₹" before the words
+    expect(badgeOf('Neha')).toHaveAttribute('aria-label', '₹ sales vs target: No sales yet');
     expect(document.body.textContent).not.toMatch(/Infinity|NaN/);
   });
 
@@ -114,7 +119,7 @@ describe('My Team — ₹-line badge (teamBadgeSalesVsTarget)', () => {
     fireEvent.change(select, { target: { value: 'HIGHEST_PCT' } });
     expect(names()).toEqual(['Ravi', 'Sunil', 'Manoj Sharma', 'Priya', 'Neha', 'Zoya']);
     // The order matches the badges shown.
-    expect(names().map((n) => badgeOf(n!).textContent)).toEqual(['50%', '50%', '47%', '10%', 'No sales yet', '—']);
+    expect(names().map((n) => badgeOf(n!).textContent)).toEqual(['₹50%', '₹50%', '₹47%', '₹10%', 'No sales yet', '₹—']);
     expect(replace).toHaveBeenLastCalledWith('/sales/team?sort=HIGHEST_PCT', { scroll: false });
   });
 
@@ -125,36 +130,96 @@ describe('My Team — ₹-line badge (teamBadgeSalesVsTarget)', () => {
     await screen.findByText('Manoj Sharma');
     expect(badgeOf('Manoj Sharma')).toHaveTextContent(/^21%$/);
     expect(badgeOf('Zoya')).toHaveTextContent(/^60%$/);
+    expect(badgeOf('Manoj Sharma')).not.toHaveAttribute('aria-label'); // no ₹-badge markup when the flag is OFF
+    expect(screen.queryByTestId('team-sales-badge')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('team-badge-fallback-note')).not.toBeInTheDocument();
     const select = screen.getByLabelText('Sort team members') as HTMLSelectElement;
     expect([...select.options].map((o) => o.textContent)).toEqual(['Lowest score (avg of all KPIs)', 'Most to go', 'Closest to target']);
     expect(select.value).toBe('LOWEST_PCT');
     expect(names()).toEqual(['Priya', 'Manoj Sharma', 'Ravi', 'Sunil', 'Neha', 'Zoya']); // the server order, untouched
   });
 
-  it('SB6: flag ON → 4th tile "Team achievement (₹ sales vs target)" = the server team %; no ₹ target → "—"', async () => {
+  it('SB6: flag ON → 4th tile "₹ achieved" (full name in aria-label + title) = the server team %; no ₹ target → "—"', async () => {
     stub(SALES);
     const { unmount } = render(<TeamViewScreen />);
     await screen.findByText('Manoj Sharma');
-    const tile = screen.getByTestId('team-tile-Team achievement (₹ sales vs target)');
-    expect(tile).toHaveTextContent('50%');
+    const tile = screen.getByTestId('team-tile-team-achievement');
+    expect(tile.querySelector('[data-testid="team-tile-value"]')).toHaveTextContent(/^50%$/);
+    expect(tile).toHaveTextContent('₹ achieved');
+    expect(tile).toHaveAttribute('title', 'Team achievement (₹ sales vs target)');
+    expect(tile).toHaveAttribute('aria-label', 'Team achievement (₹ sales vs target): 50%');
     expect(screen.queryByTestId('team-tile-Avg Score')).not.toBeInTheDocument();
     unmount();
     stub({ ...SALES, summary: { ...SALES.summary, total: money(2000, null), salesPct: null, salesPctStatus: 'NO_TARGET' } });
     render(<TeamViewScreen />);
     await screen.findByText('Manoj Sharma');
-    const t2 = screen.getByTestId('team-tile-Team achievement (₹ sales vs target)');
+    const t2 = screen.getByTestId('team-tile-team-achievement');
     expect(t2.querySelector('[data-testid="team-tile-value"]')).toHaveTextContent(/^—$/);
   });
 
-  it('SB7: Deoleo / flag OFF → 4th tile is today\'s "Avg Score" (KPI average)', async () => {
+  it('SB7: Deoleo / flag OFF → 4th tile is today\'s "Avg Score" (KPI average), no title/aria-label on any tile', async () => {
     stub(DEOLEO);
     render(<TeamViewScreen />);
     await screen.findByText('Manoj Sharma');
-    expect(screen.getByTestId('team-tile-Avg Score').querySelector('[data-testid="team-tile-value"]')).toHaveTextContent(/^30%$/);
-    expect(screen.queryByTestId('team-tile-Team achievement (₹ sales vs target)')).not.toBeInTheDocument();
+    const tile = screen.getByTestId('team-tile-Avg Score');
+    expect(tile.querySelector('[data-testid="team-tile-value"]')).toHaveTextContent(/^30%$/);
+    for (const id of ['Outlets', 'KYC Done', 'KYC Pending', 'Avg Score']) {
+      const t = screen.getByTestId(`team-tile-${id}`);
+      expect(t).not.toHaveAttribute('title');
+      expect(t).not.toHaveAttribute('aria-label');
+      expect(t).not.toHaveAttribute('role');
+    }
+    expect(screen.queryByTestId('team-tile-team-achievement')).not.toBeInTheDocument();
   });
 
-  it('SB5: sortTeamMembers HIGHEST_PCT + option helpers', () => {
+  it('SB8: flag ON but this filter has no ₹ line (KPI_AVERAGE) → KPI-average badge + a visible note', async () => {
+    stub({ ...DEOLEO, badgeFallback: 'KPI_AVERAGE' });
+    render(<TeamViewScreen />);
+    await screen.findByText('Manoj Sharma');
+    expect(screen.getByTestId('team-badge-fallback-note')).toHaveTextContent('Badge shows KPI average — no ₹ target for this filter');
+    expect(badgeOf('Manoj Sharma')).toHaveTextContent(/^21%$/);
+  });
+
+  it('SB9: flag ON, a different ₹ KPI for this filter (OTHER_RUPEE_KPI) → named in the tile title and the badge label', async () => {
+    stub({ ...SALES, badgeFallback: 'OTHER_RUPEE_KPI', moneyKpi: { code: 'SEC', label: 'Secondary', unit: 'INR', rollup: 'SUM' } });
+    render(<TeamViewScreen />);
+    await screen.findByText('Manoj Sharma');
+    expect(screen.getByTestId('team-tile-team-achievement')).toHaveAttribute('title', 'Team achievement (₹ sales vs target) — Secondary');
+    expect(badgeOf('Manoj Sharma')).toHaveAttribute('aria-label', '₹ Secondary sales vs target: 47%');
+    expect(screen.queryByTestId('team-badge-fallback-note')).not.toBeInTheDocument();
+  });
+
+  it('SB10: a sort the view does not offer is dropped from drill-down links; offered sorts are carried as before', async () => {
+    const SINGLE = {
+      mode: 'SINGLE' as const,
+      member: null,
+      summary: { outlets: 5, kycDone: 5, kycPending: 0, avgTargetPct: 33, avgTargetStatus: 'OK' as const, total: money(1000, 10000) },
+      members: [{
+        id: 'm', name: 'Manoj Sharma', employeeCode: 'M', mobile: '', role: 'ASM', roleLabel: 'ASM', teamSize: 2,
+        outlets: 5, kycDone: 5, kycPending: 0, outletsAchieved: 1, outletsWithTarget: 3, achievedPct: 33, achievedStatus: 'OK',
+        total: money(1000, 10000),
+      }],
+      filterOptions: { outletTypes: [], programs: [], kpis: KPIS },
+      kpiCode: 'TOTAL',
+      moneyKpi: { code: 'TOTAL', label: 'Total', unit: 'INR', rollup: 'SUM' as const },
+    };
+    currentSearch = 'kpi=TOTAL&sort=HIGHEST_PCT';
+    stub(SINGLE);
+    const { unmount } = render(<TeamViewScreen />);
+    await screen.findByText('Manoj Sharma');
+    expect(screen.getByText('Manoj Sharma').closest('a')).toHaveAttribute('href', '/sales/team/m?kpi=TOTAL');
+    unmount();
+    currentSearch = 'kpi=TOTAL&sort=MOST_TO_GO';
+    stub(SINGLE);
+    render(<TeamViewScreen />);
+    await screen.findByText('Manoj Sharma');
+    expect(screen.getByText('Manoj Sharma').closest('a')).toHaveAttribute('href', '/sales/team/m?kpi=TOTAL&sort=MOST_TO_GO');
+  });
+
+  it('SB5: sortTeamMembers HIGHEST_PCT + option helpers + salesBadgeLabel', () => {
+    expect(salesBadgeLabel(47, 'OK')).toBe('₹ sales vs target: 47%');
+    expect(salesBadgeLabel(null, 'NO_TARGET')).toBe('No ₹ target');
+    expect(salesBadgeLabel(null, 'NO_DATA')).toBe('₹ sales vs target: No sales yet');
     const rows: { id: string; p: number | null; total?: null }[] = [
       { id: 'a', p: 10 }, { id: 'b', p: null }, { id: 'c', p: 47 }, { id: 'd', p: 47 }, { id: 'e', p: 0 },
     ];

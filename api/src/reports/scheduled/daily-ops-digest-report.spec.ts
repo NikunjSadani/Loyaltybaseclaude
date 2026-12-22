@@ -848,6 +848,14 @@ describe('buildDailyOpsDigest', () => {
     expect(failed.html).not.toContain('All quiet — nothing needs attention.');
   });
 
+  it('live hierarchy (2026-12-22): KYCs with no active manager above the rep → an attention item + a red note in the KYC section', () => {
+    const t = quietTenant('x', 'X');
+    if (t.kyc.ok) t.kyc.data.fieldNoActiveApprover = 2;
+    expect(needsAttention(t)).toContain("2 KYCs waiting: No active manager above this rep. Fix it in Hierarchy: add a phone/name to their manager's position, or change who the rep reports to.");
+    const html = buildDailyOpsDigest(input([t])).html;
+    expect(html).toContain('2 KYCs waiting: No active manager above this rep. Fix it in Hierarchy: add a phone/name to their manager');
+  });
+
   it('KYC: fast-tracked count rides the Gifsy line; a field-stage fast-track gets a red note', () => {
     const html = buildDailyOpsDigest(input([busyTenant()])).html;
     expect(html).toContain('of which fast-tracked (skipped field)');

@@ -48,7 +48,7 @@ import { loadGovRegistrationDocs } from '../kyc/gov-registration-scope';
 import { resolveEffectiveKycStatus, type KycSubmissionCandidate } from '../kyc/kyc-eligibility';
 import { outletPayability } from '../points-engine/points-compute-kyc';
 import { govRegAcceptedSubmissionWhere } from '../kyc/gov-registration-uniqueness';
-import { displayablePhone, isVacantDisplayName, isVacantPlaceholderUser } from '../admin-core/hierarchy-persistence';
+import { displayablePhone, isVacantDisplayName, isVacantLogin, isVacantPlaceholderUser } from '../admin-core/hierarchy-persistence';
 
 /** The re-entry statuses existingKyc is built for (mirrors the RE_ENTRY list in buildOutlets). */
 const GOV_REG_RE_ENTRY_STATUSES: string[] = ['DRAFT', 'REJECTED', 'RE_UPLOAD_REQUIRED', 'RESUBMISSION_REQUIRED', 'RE_KYC_REQUIRED'];
@@ -842,6 +842,16 @@ export class SalesService {
     return result;
   }
 
+  /** `clients.features.teamBadgeSalesVsTarget === true` (Bajaj); any read failure → OFF (today's behaviour). */
+  private async teamBadgeSalesVsTargetOn(clientId: string): Promise<boolean> {
+    try {
+      const cfg = await this.tenant.resolveClient(clientId);
+      return (cfg?.features as unknown as Record<string, unknown> | undefined)?.[TEAM_BADGE_SALES_VS_TARGET_FEATURE] === true;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * GET /v1/sales/team-view — the redesigned Team screen (filters + KPI league table).
    *
@@ -858,16 +868,6 @@ export class SalesService {
    * One assignment batch over the root subtree + one target/achievement map pair; everything else
    * rolls up in memory (no per-member query, mirrors buildTeamRollups).
    */
-  /** `clients.features.teamBadgeSalesVsTarget === true` (Bajaj); any read failure → OFF (today's behaviour). */
-  private async teamBadgeSalesVsTargetOn(clientId: string): Promise<boolean> {
-    try {
-      const cfg = await this.tenant.resolveClient(clientId);
-      return (cfg?.features as unknown as Record<string, unknown> | undefined)?.[TEAM_BADGE_SALES_VS_TARGET_FEATURE] === true;
-    } catch {
-      return false;
-    }
-  }
-
   async getTeamView(
     user: JwtPayload,
     opts: { memberId?: string; outletType?: string; program?: string; kpi?: string } = {},
@@ -1081,7 +1081,15 @@ export class SalesService {
       const rootAgg = aggregate(rootSubtree, EMPTY, EMPTY);
       // ₹-line badge (tenant flag, owner 2026-12-22): only when the cards carry a ₹ line (amount KPI in rupees).
       // Flag OFF / no ₹ line → no new keys, today's KPI-average badge + order (Deoleo byte-identical).
-      const salesBadge = isRupeeMoneyKpi(moneyKpi) && await this.teamBadgeSalesVsTargetOn(user.clientId);
+      const badgeFlag = await this.teamBadgeSalesVsTargetOn(user.clientId);
+      const salesBadge = badgeFlag && isRupeeMoneyKpi(moneyKpi);
+      // Flag ON but this filter's money KPI differs (never a silent pass-through — the FE states it):
+      //   KPI_AVERAGE     → no ₹ line under this filter, the badge stays the KPI average;
+      //   OTHER_RUPEE_KPI → the ₹ line (and badge) is a different ₹ KPI than the tenant's unfiltered primary.
+      const tenantPrimaryCode = (allKpiDefs.find((k) => k.isPrimary) ?? allKpiDefs[0])?.code ?? null;
+      const badgeFallback: 'KPI_AVERAGE' | 'OTHER_RUPEE_KPI' | null = !badgeFlag ? null
+        : !salesBadge ? 'KPI_AVERAGE'
+          : moneyKpi && moneyKpi.code !== tenantPrimaryCode ? 'OTHER_RUPEE_KPI' : null;
 
       const ovMembers = directReports.map((m) => {
         const subtree = memberSubtrees.get(m.id) ?? new Set<string>();
@@ -1202,6 +1210,7 @@ export class SalesService {
         // Present only when the member badges are the ₹-line % (tenant flag ON + ₹ line) — the FE keys the badge,
         // the sort labels and the "Highest" order on it; absent → today's KPI-average behaviour.
         ...(salesBadge ? { badgeBasis: 'SALES_VS_TARGET' as const } : {}),
+        ...(badgeFallback ? { badgeFallback } : {}),
       };
     }
 
@@ -1785,6 +1794,24 @@ export class SalesService {
     // Target/TargetAchievement dropped — no achievement aggregate available.
     const targetPct = 0;
 
+    // Live hierarchy (2026-12-22): a field-stage KYC reads at its LIVE approver's level (same resolver as the KYC list /
+    // outlets list). Display only — a read failure falls back to the stored level (logged), never fails the page.
+    let liveStatusByKyc = new Map<string, string>();
+    try {
+      const pend = await loadPendingKycs(this.prisma, {
+        clientId: user.clientId,
+        partnerIds: outletAssignments.map((a) => a.outlet!.partner?.id ?? '').filter(Boolean),
+        nodes: edges,
+        multiLevel: async () => {
+          const cfg = await this.tenant.resolveClient(user.clientId);
+          return ((cfg.features ?? {}) as unknown as Record<string, unknown>).multiLevelApproval === true;
+        },
+      });
+      liveStatusByKyc = new Map([...pend.values()].map((p) => [p.kycId, p.status]));
+    } catch (err) {
+      this.logger.warn(`member outlets: live KYC level unavailable, showing the stored level: ${(err as Error)?.message ?? err}`);
+    }
+
     const outlets = outletAssignments.map((a) => {
       const outlet = a.outlet!;
       const partner = outlet.partner; // null until the outlet is KYC'd
@@ -1797,7 +1824,7 @@ export class SalesService {
         outletCode: outlet.outletCode,
         mobile: outlet.phone ?? '',
         kycId: latestKyc?.id ?? '',
-        kycStatus: latestKyc?.status ?? 'NOT_STARTED',
+        kycStatus: (latestKyc ? liveStatusByKyc.get(latestKyc.id) ?? latestKyc.status : null) ?? 'NOT_STARTED',
         targetPct: 0,
       };
     });
@@ -2735,8 +2762,9 @@ export class SalesService {
         const m = usersById.get(curId);
         if (!m) return '';
         if (m.deletedAt != null) { curId = m.reportingToId; continue; }
-        // A manager NAMED "Vacant" (Deoleo's hierarchy has real rows literally named so) is a vacancy too (2026-12-21).
-        if (!m.isActive || isVacantPlaceholderUser(m.user) || isVacantDisplayName(m.user.name)) return '';
+        // N5 (2026-12-22): the SAME vacant-login rule as the approver walks (not ACTIVE / no real phone / vacant name —
+        // covers the 2026-12-21 "named Vacant" rule and the placeholder login).
+        if (!m.isActive || isVacantLogin(m.user)) return '';
         return m.user.name?.trim() ?? '';
       }
       return '';
@@ -3182,7 +3210,8 @@ export class SalesService {
     clientId: string,
     // K2: the VIEWER (the caller) + the request's hierarchy — decides whether the owner's latest KYC can be
     // OPENED by this caller (R5). Absent → every row links as before.
-    // tokenRole: the caller's role FROM THE REQUEST TOKEN — what the approve guard checks (pendingKyc.awaitingYou).
+    // tokenRole: kept for callers; no longer used — "awaiting you" = the viewer IS the live approver (same person check
+    // as the approve guard / canAct), whatever their token role.
     viewer?: { salesUserId: string; edges: SalesHierarchyNode[]; tokenRole?: string },
   ) {
     const ids = Array.isArray(salesUserId) ? salesUserId : [salesUserId];
@@ -3706,7 +3735,11 @@ export class SalesService {
               ? 'RE_KYC_REQUIRED'
               : outlet.kycIntent === 'NOT_INTERESTED'
                 ? 'NOT_INTERESTED'
-                : (latestKyc?.status ?? 'NOT_STARTED'),
+                : // Live hierarchy (2026-12-22): a field-stage KYC reads at its LIVE approver's level (the pending
+                  // record already carries it), matching the KYC list / detail and who can actually act.
+                  ((latestKyc && partner && pendingByPartner.get(partner.id)?.kycId === latestKyc.id
+                    ? pendingByPartner.get(partner.id)!.status
+                    : latestKyc?.status) ?? 'NOT_STARTED'),
             // G1: why "Not interested" is NOT available for this outlet (null = it is). Mirrors the server
             // refusal in KycService.notInterested: an APPROVED KYC on the partner (ever) wins over a KYC in
             // flight (the latest submission — the in-flight dup guard means an in-flight one is the newest).

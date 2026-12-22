@@ -34,6 +34,7 @@ import { TenantService } from '../../../tenant/tenant.service';
 import { TenantSettingsService } from '../../../tenant/tenant-settings.service';
 import { pickTenantDomain, tenantPortalLink } from '../../../tickets/ticket-link';
 import { firstActiveApproverId } from '../../../sales/sales-hierarchy-access.helper';
+import { isVacantLogin } from '../../../admin-core/hierarchy-persistence';
 import {
   evaluateVisibleWhen,
   isFieldRequired,
@@ -252,13 +253,21 @@ async function loadSalesDirectory(ctx: ExportRunContext) {
       isActive: true,
       deletedAt: true,
       employeeCode: true,
-      user: { select: { name: true } },
+      user: { select: { name: true, phone: true, status: true } },
       hierarchyLevel: { select: { name: true } },
     },
   });
   const list = Array.isArray(rows) ? rows : [];
   const byId = new Map(list.map((r) => [r.id, r]));
-  const nodes = list.map((r) => ({ id: r.id, reportingToId: r.reportingToId, isActive: r.isActive, deletedAt: r.deletedAt }));
+  // Vacant logins (2026-12-22): a manager whose login can never act (no real phone / not ACTIVE / "Vacant") is skipped
+  // like any vacant level — the same rule as the approver walks.
+  const nodes = list.map((r) => ({
+    id: r.id,
+    reportingToId: r.reportingToId,
+    isActive: r.isActive,
+    deletedAt: r.deletedAt,
+    vacantLogin: isVacantLogin(r.user),
+  }));
   const managerCache = new Map<string, string>();
   return {
     person(id: string | null | undefined) {

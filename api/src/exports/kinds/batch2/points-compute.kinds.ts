@@ -158,6 +158,11 @@ function pointsKind(opts: {
         program: p.program,
         kpiCode: p.kpiCode,
       });
+      // One credit file per month (owner 2026-12-22): a run with deductions while the client's credit-upload deductions
+      // are OFF is REFUSED — never a file that silently drops the deductions (they would be lost).
+      if (opts.release === 'creditUpload' && preview.deductionsNotExportable) {
+        throw new ExportRefusedException(await deductionsSwitchOffMessage(ctx, preview));
+      }
       const importedEntity = ctx.requestId ?? `${ctx.clientId}:${p.period}`;
       let confirmationId: string | null = null;
       if (opts.expectedKeyOf) PointsComputeService.assertExpectedKey(opts.expectedKeyOf(preview), p.expectedKey, opts.label.toLowerCase());
@@ -244,6 +249,23 @@ async function releaseReady(ctx: ExportRunContext): Promise<void> {
 /** Kind `onFailed`: the worker recorded the build FAILED → the PENDING release of THIS request is voided (MED-2). */
 async function releaseFailed(ctx: ExportRunContext): Promise<void> {
   if (ctx.requestId) await voidFailedBuildRelease((fn) => ctx.prisma.$transaction((tx) => fn(tx as never)), ctx.prisma, ctx.user, ctx.requestId);
+}
+
+/** The refusal for a credit file whose deductions the client's credit-upload switch would refuse (2026-12-22). */
+async function deductionsSwitchOffMessage(ctx: ExportRunContext, preview: ComputePreview): Promise<string> {
+  const n = preview.deductions?.rows ?? preview.rows.filter((r) => r.status === 'OK' && r.awardType !== 'PAYOUT' && (r.points ?? 0) < 0).length;
+  let name = ctx.clientId; // the tenant slug (e.g. "bajaj")
+  try {
+    const c = await ctx.prisma.client.findUnique({ where: { id: ctx.clientId }, select: { internalName: true } });
+    if (c?.internalName) name = c.internalName;
+  } catch {
+    /* the name is only for the message */
+  }
+  return (
+    `Turn on credit-upload deductions for ${name} (Gifsy console → Clients → ${name} → Credits upload deductions), or ${
+      n === 1 ? 'this 1 deduction' : `these ${n.toLocaleString('en-IN')} deductions`
+    } would be lost.`
+  );
 }
 
 /** A 400 refusal (plain words) re-thrown as the Downloads page's refusal (409) with the SAME words. */

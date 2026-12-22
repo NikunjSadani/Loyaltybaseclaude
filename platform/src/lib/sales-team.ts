@@ -179,6 +179,18 @@ export interface OverviewResponse {
   moneyKpi?: MoneyKpi | null;
   /** Present → member badges + order are the ₹-line % (`salesPct`); absent → the KPI average (`score`). */
   badgeBasis?: TeamBadgeBasis;
+  /**
+   * Flag ON but this filter changes the money KPI (absent when the flag is OFF): KPI_AVERAGE → no ₹ line, the badge is
+   * the KPI average; OTHER_RUPEE_KPI → the ₹ line/badge use `moneyKpi`, not the tenant's usual primary KPI.
+   */
+  badgeFallback?: 'KPI_AVERAGE' | 'OTHER_RUPEE_KPI';
+}
+
+/** Accessible name of a ₹-line badge: "₹ sales vs target: 47%" / "No ₹ target" / "₹ sales vs target: No sales yet". */
+export function salesBadgeLabel(pct: number | null, status: TeamScoreStatus | undefined, kpiLabel?: string): string {
+  const what = kpiLabel ? `₹ ${kpiLabel} sales vs target` : '₹ sales vs target';
+  if (pct !== null) return `${what}: ${pct}%`;
+  return status === 'NO_DATA' ? `${what}: No sales yet` : 'No ₹ target';
 }
 
 /** The OVERVIEW member badge: the ₹-line % when the response says so, else today's KPI-average score. */

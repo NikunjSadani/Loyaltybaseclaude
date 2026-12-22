@@ -499,6 +499,40 @@ describe('buildRows — WS (BSC)', () => {
     expect(c['Consistency Bonus (Jan–Mar 2027)']).toBe('— (paid in March 2027)');
   });
 
+  describe('negative points (engine deduction, owner 2026-12-21)', () => {
+    const DED = 'Deduction — returns exceeded sales';
+    it('a negative part is summed SIGNED: Total / Final Points negative, Reason names the deduction, Gifsy Approval 0', () => {
+      const c = buildRows(
+        input([bscOutlet({ bsc: { base: { amount: -50, reason: DED }, fb1: { amount: 20, reason: null }, fb2: { amount: 0, reason: 'No FB2 cases' } } })]),
+      ).ws[0].cells;
+      expect(c).toMatchObject({ 'Base Points': -50, 'FB1 Points': 20, 'FB2 Points': 0, 'Total Points': -30, 'Final Points': -30, 'Gifsy Approval': 0 });
+      expect(c.Reason).toBe(`${DED}; No FB2 cases`);
+    });
+
+    it('a deduction smaller than the other parts still nets positive (Gifsy Approval 1) and still shows its reason', () => {
+      const c = buildRows(input([bscOutlet({ bsc: { base: { amount: 120, reason: null }, fb1: { amount: -30, reason: DED }, fb2: { amount: 0, reason: null } } })])).ws[0].cells;
+      expect(c).toMatchObject({ 'Total Points': 90, 'Final Points': 90, 'Gifsy Approval': 1, Reason: DED });
+    });
+
+    it('quarter-end: a NEGATIVE computed bonus is subtracted and its reason goes to the Reason column', () => {
+      const c = buildRows(input([bscOutlet({ consistencyBonus: -40, bonusStatus: 'computed', bonusReason: DED })], { isQuarterEnd: true })).ws[0].cells;
+      expect(c['Consistency Bonus (Oct–Dec 2026)']).toBe(-40);
+      expect(c['Final Points']).toBe(110);
+      expect(c.Reason).toBe(`No FB2 cases; Consistency bonus -40: ${DED}`);
+    });
+
+    it('held at 0 = an ordinary 0 with the engine reason', () => {
+      const held = 'Held at 0 — returns exceeded sales (would be −50)';
+      const c = buildRows(input([bscOutlet({ bsc: { base: { amount: 0, reason: held }, fb1: { amount: 0, reason: null }, fb2: { amount: 0, reason: null } } })])).ws[0].cells;
+      expect(c).toMatchObject({ 'Total Points': 0, 'Final Points': 0, Reason: held, 'Gifsy Approval': 0 });
+    });
+
+    it('a positive part never contributes a reason (unchanged behaviour)', () => {
+      const c = buildRows(input([bscOutlet({ bsc: { base: { amount: 10, reason: 'stray' }, fb1: { amount: 0, reason: null }, fb2: { amount: 0, reason: null } } })])).ws[0].cells;
+      expect(c.Reason).toBe('');
+    });
+  });
+
   it('vacant SM on WS', () => {
     const r = buildRows(input([bscOutlet({ chain: chain({ RSM: { active: false } }) })])).ws[0];
     expect(r.cells['SM Name']).toBe('Vacant');

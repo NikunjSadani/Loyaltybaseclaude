@@ -27,6 +27,8 @@ export interface KycSubRow {
   outletCode: string;
   status: KYCStatus;
   updatedAt: string;
+  /** Live hierarchy (2026-12-22): the server says THIS caller is the live approver ("Approval Required"). */
+  canAct: boolean;
 }
 
 /** Map + dedupe the /api/kyc payload into the rows used for Approval Required +
@@ -38,7 +40,7 @@ export function buildKycSubRows(kycResult: unknown): KycSubRow[] {
   if (!res?.success) return [];
   const subs: KycSubRow[] = (res.data?.submissions ?? []).map((raw) => {
     const s = raw as {
-      id: string; status?: string; updatedAt?: string; createdAt?: string;
+      id: string; status?: string; updatedAt?: string; createdAt?: string; canAct?: boolean;
       partner?: { businessName?: string; outlets?: { name?: string; outletCode?: string }[] };
       user?: { name?: string };
     };
@@ -48,6 +50,7 @@ export function buildKycSubRows(kycResult: unknown): KycSubRow[] {
       outletCode: s.partner?.outlets?.[0]?.outletCode ?? '',
       status:     (s.status ?? '') as KYCStatus,
       updatedAt:  s.updatedAt ?? s.createdAt ?? '',
+      canAct:     s.canAct === true,
     };
   });
   const latestByOutlet = new Map<string, KycSubRow>();

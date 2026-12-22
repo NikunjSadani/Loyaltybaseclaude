@@ -40,6 +40,7 @@ import { pickPrimaryOutletName } from './partner-display.helper';
 import { AppliesToOutletFacets } from '../common/applies-to/applies-to';
 import { kpiAppliesToOutlet, outletPrimaryFallback } from '../sales/outlet-kpi-scope.helper';
 import { resolveNextActiveManager, type DisplayManager } from '../sales/sales-hierarchy.loader';
+import { isVacantLogin } from '../admin-core/hierarchy-persistence';
 
 /**
  * Partner self-service — ported from platform/src/app/api/partner/* onto /v1.
@@ -649,7 +650,7 @@ export class PartnerService {
                 employeeCode: true,
                 isActive: true,
                 deletedAt: true,
-                user: { select: { name: true, phone: true } },
+                user: { select: { name: true, phone: true, status: true } },
                 hierarchyLevel: { select: { name: true, level: true } },
               },
             },
@@ -684,7 +685,9 @@ export class PartnerService {
       // Defense-in-depth: a reporting chain is same-tenant by construction, but
       // assert clientId explicitly before surfacing a manager so a bad
       // cross-tenant reportingToId could never leak a foreign contact.
-      if (mgr && mgr.isActive && !mgr.deletedAt && mgr.clientId === user.clientId) {
+      // Vacant logins (2026-12-22): a manager whose login can never act (no real phone / not ACTIVE / "Vacant") is a
+      // vacant level → the next active manager is shown, like the approver walks.
+      if (mgr && mgr.isActive && !mgr.deletedAt && mgr.clientId === user.clientId && !isVacantLogin(mgr.user)) {
         add(mgr, 1);
       } else if (mgr && a.salesUser) {
         // R3 (G3, PLATFORM-WIDE owner-approved 2026-11-17): the direct manager is soft-deleted / deactivated

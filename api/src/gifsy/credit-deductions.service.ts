@@ -18,6 +18,14 @@ export const CREDIT_DEDUCTIONS_WRITE_FORBIDDEN = 'Only a Gifsy Admin can switch 
 /** 409 when a deducting credits confirm (or another save) holds the switch's lock — nothing was changed. */
 export const CREDIT_DEDUCTIONS_BUSY =
   'Another change to this setting or a credits confirm is in progress — try again in a minute. Nothing was changed.';
+/**
+ * 409 when switching OFF while the client's points engine may produce negative points (`pointsEngine.allowNegativeRatePoints`,
+ * branch feat/engine-negative-rate-points): that month's one credit file carries the deductions, and it is refused while
+ * this switch is OFF — so the month could never be paid. Turn the points-engine setting off first. Nothing is changed.
+ */
+export const CREDIT_DEDUCTIONS_POINTS_ENGINE_NEEDS_IT =
+  "This client's points engine is set to \"Returns can make points negative (rate rules)\" (Points Engine → Settings). " +
+  'Its monthly credit files carry deductions and are refused while credits-upload deductions are off — turn that points-engine setting off first. Nothing was changed.';
 /** Pending batches scanned for negative rows (for the OFF confirmation) — bounded so the read stays cheap. */
 const PENDING_SCAN_LIMIT = 50;
 
@@ -151,6 +159,17 @@ export class CreditDeductionsService {
       const before = prior?.settingValue === true;
       // Unchanged (and already stored as a clean boolean, or absent while turning OFF) → no write, no audit row.
       if ((prior && prior.settingValue === next) || (!prior && next === false)) return false;
+      // A real switch-OFF is refused while the points engine may produce deductions (read inside the lock, uncached).
+      if (next === false && before) {
+        const pe = await tx.programSetting.findUnique({
+          where: { clientId_settingKey: { clientId: slug, settingKey: 'pointsEngine' } },
+          select: { settingValue: true },
+        });
+        const v = pe?.settingValue;
+        if (v && typeof v === 'object' && !Array.isArray(v) && (v as Record<string, unknown>).allowNegativeRatePoints === true) {
+          throw new ConflictException(CREDIT_DEDUCTIONS_POINTS_ENGINE_NEEDS_IT);
+        }
+      }
       await tx.programSetting.upsert({
         where,
         create: {

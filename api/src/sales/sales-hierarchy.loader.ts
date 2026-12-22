@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { HIERARCHY_MAX_HOPS } from './sales-hierarchy-access.helper';
+import { isVacantLogin } from '../admin-core/hierarchy-persistence';
 
 /**
  * G3 (PLATFORM-WIDE, owner-approved 2026-11-17) — the ONE tenant reporting-tree read every hierarchy
@@ -29,7 +30,15 @@ export interface SalesHierarchyNode {
   userId: string;
   isActive: boolean;
   deletedAt: Date | null;
+  /**
+   * Vacant logins (owner-approved PLATFORM-WIDE 2026-12-22): present (true) only when the node's login can never act —
+   * not ACTIVE, no real phone, or a vacant name (`isVacantLogin`). Only the approver walks read it.
+   */
+  vacantLogin?: true;
 }
+
+/** The login fields the approver walks need to tell a vacant login (no phone / not ACTIVE / "Vacant") from a person. */
+export const VACANT_LOGIN_USER_SELECT = { select: { name: true, phone: true, status: true } } as const;
 
 /** Anything with a Prisma `salesUser` delegate (PrismaService, a transaction client). */
 export type SalesHierarchyReader = { salesUser: Pick<Prisma.TransactionClient['salesUser'], 'findMany'> };
@@ -38,8 +47,16 @@ export async function loadSalesHierarchy(
   prisma: SalesHierarchyReader,
   clientId: string,
 ): Promise<SalesHierarchyNode[]> {
-  const rows = await prisma.salesUser.findMany({ where: { clientId }, select: SALES_HIERARCHY_SELECT });
-  return Array.isArray(rows) ? (rows as SalesHierarchyNode[]) : [];
+  const rows = await prisma.salesUser.findMany({
+    where: { clientId },
+    select: { ...SALES_HIERARCHY_SELECT, user: VACANT_LOGIN_USER_SELECT },
+  });
+  if (!Array.isArray(rows)) return [];
+  // The node shape stays exactly {id, reportingToId, userId, isActive, deletedAt} (+ `vacantLogin: true` only for a
+  // vacant login) — the joined user row is dropped so no consumer ever sees a phone it did not ask for.
+  return (rows as Array<SalesHierarchyNode & { user?: { name: string | null; phone: string | null; status: string } | null }>).map(
+    ({ user, ...node }) => (isVacantLogin(user) ? { ...node, vacantLogin: true as const } : node),
+  );
 }
 
 /** The "reporting manager" card fields (name + phone + designation) shown to a rep / partner. */
@@ -83,11 +100,27 @@ export async function resolveNextActiveManager(
       seen.add(cur);
       const node = (await prisma.salesUser.findFirst({
         where: { id: cur, clientId },
-        select: { ...DISPLAY_MANAGER_SELECT, isActive: true, deletedAt: true, reportingToId: true },
-      })) as (DisplayManager & { isActive: boolean; deletedAt: Date | null; reportingToId: string | null }) | null;
+        select: {
+          ...DISPLAY_MANAGER_SELECT,
+          user: { select: { name: true, phone: true, status: true } },
+          isActive: true,
+          deletedAt: true,
+          reportingToId: true,
+        },
+      })) as
+        | (Omit<DisplayManager, 'user'> & {
+            user: { name: string | null; phone: string; status?: string } | null;
+            isActive: boolean;
+            deletedAt: Date | null;
+            reportingToId: string | null;
+          })
+        | null;
       if (!node) return null; // dangling / foreign-tenant reference
-      if (node.isActive && node.deletedAt == null) {
-        const { isActive: _a, deletedAt: _d, reportingToId: _r, ...display } = node;
+      // Vacant logins (2026-12-22): a login that can never act (no real phone / not ACTIVE / "Vacant") is a vacant
+      // level too — the same rule the approver walks use, so the name shown is the person who actually approves.
+      if (node.isActive && node.deletedAt == null && !isVacantLogin(node.user)) {
+        const { isActive: _a, deletedAt: _d, reportingToId: _r, user, ...rest } = node;
+        const display = { ...rest, user: user ? { name: user.name, phone: user.phone } : user };
         return display as DisplayManager;
       }
       cur = node.reportingToId; // vacant level → keep walking (routing's rule)

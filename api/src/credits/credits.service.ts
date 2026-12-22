@@ -2723,7 +2723,11 @@ export class CreditsService {
       });
       if (!batch) throw new NotFoundException('Batch not found');
       if (batch.sourceKind) {
-        throw new BadRequestException('A points-engine batch can\'t be discarded here — it is managed from the points engine screens.');
+        throw new BadRequestException(
+          batch.sourceKind === 'VENDOR_IMPORT'
+            ? 'A vendor-imported batch can\'t be discarded — only manual uploads can.'
+            : 'A points-engine batch can\'t be discarded here — it is managed from the points engine screens.',
+        );
       }
       if (batch.status !== 'PENDING_CONFIRM') {
         throw new BadRequestException(

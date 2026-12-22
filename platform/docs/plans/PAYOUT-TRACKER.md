@@ -199,6 +199,32 @@ engine award or an engine ERROR row. Zero earners (e.g. the 39 SSS_TOT "TOT" out
 ops notes instead. First real use: Bajaj November 2026 payout file sent from prod (export
 `cmx76lfsm009501s6pa78cpj1`, ₹12,27,788, 0 per-outlet mismatches).
 
+## 10a. Negative points — returns exceeded sales (owner 2026-12-21; branch `feat/engine-negative-rate-points`, not deployed)
+
+When the tenant turns on `pointsEngine.allowNegativeRatePoints` (POINTS-COMPUTE-ENGINE-DESIGN.md §3h), a BSC rate rule
+can give NEGATIVE points. The tracker shows exactly the engine's figure per outlet:
+- **Ws sheet:** Base / FB1 / FB2 / Consistency Bonus parts are laid out signed (an engine row with
+  `returns === 'DEDUCTION'` — never matched on reason text); Total / Final Points are the signed sum and may be negative;
+  the Reason column carries "Deduction — returns exceeded sales" (a negative bonus: "Consistency bonus −40: <reason>").
+  Gifsy Approval stays 0 for an outlet whose Final Points ≤ 0. Summary sums are signed. ₹ payouts (retail sheet) never go
+  negative. A held-at-0 row is an ordinary 0 with the engine reason "Held at 0 — returns exceeded sales" (every tenant).
+- **Data note (client audience — About sheet + email "Data notes"), only when deduction rows reach the report**
+  (audit fix 2026-12-21, plain wording, no internal jargon): "Some outlets show negative points because sales returns
+  exceeded sales this month. These are shown as calculated; any deduction is applied separately by Gifsy. N outlet(s)
+  net negative (−Y pts)" + " (M outlet(s) have a negative part)" when M > N. N / Y = outlets on the report whose Final
+  Points < 0 and Σ of those; M = outlets with any deduction part. M > 0 but N = 0 → "No outlet is net negative (M
+  outlet(s) have a negative part)." (owner to confirm that variant).
+- **Payment file:** a NEGATIVE points award on an Exceptions-sheet outlet does NOT block the ₹ payment file (points are
+  not paid by it); such an outlet is listed in its own ops note "N outlet(s) on the Exceptions sheet have a points
+  deduction only (no ₹) … CODE (−20 pts; <reason>)", never as "earn nothing". Positive points, any ₹ payout or an engine
+  ERROR still block.
+  Pay-once paid pairs stay the retail ₹ payouts only; the file hash covers Ws Final Points, so it follows the signed value.
+- **Excel:** negative money / points cells use an Indian-grouped negative format (`MONEY_NEG`: -5 · -1,234 · -1,23,456 ·
+  -1,23,45,678) and a red font (applied only to cells < 0; others keep `MONEY`). ⚠️ Not yet opened in real Excel —
+  check one file. The ₹ sales / target cells' negative grouping (pre-existing) is unchanged.
+- The tracker's existing negative SALES display is unchanged. No deduction rows → nothing new (byte-identical).
+- Owner to confirm: Gifsy Approval 0 for net-negative outlets; the "No outlet is net negative" note variant.
+
 ## 10. Known traps
 
 - **Staging "already-done":** a run row from an earlier (old-code) run blocks today's send. 2026-11-27: the first test

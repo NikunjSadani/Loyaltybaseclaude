@@ -1,12 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { KYC_IN_FLIGHT_STATUSES } from '../common/kyc-rekyc.helper';
-import { canFirstApprove } from './kyc-approval.helper';
-import {
-  firstActiveApproverId,
-  firstActiveInChain,
-  isLiveActiveNode,
-  managerChainOf,
-} from '../sales/sales-hierarchy-access.helper';
+import { isFieldApprovalStatus, NO_ACTIVE_APPROVER_MESSAGE, resolveLiveApprovals } from './kyc-live-approver';
 import type { SalesHierarchyNode } from '../sales/sales-hierarchy.loader';
 
 /**
@@ -15,10 +9,10 @@ import type { SalesHierarchyNode } from '../sales/sales-hierarchy.loader';
  * KycService.create() refuses a new submission when the outlet's partner already has a submission in
  * KYC_IN_FLIGHT_STATUSES (createSubmissionRow). Previously the rep only found out at "Send OTP" — after filling all
  * four steps. The sales outlets list (and the KYC detail) now carry `pendingKyc` computed with the SAME predicate
- * (partnerId + KYC_IN_FLIGHT_STATUSES), so the wizard can refuse up-front. The current approver is resolved with the
- * SAME rules the approve guards use: canFirstApprove(role, status) AND the routed-approver walk of
- * KycService.assertRoutedApprover (single-stage → firstActiveApproverId; multi-level → any live+active manager up the
- * chain; removed submitter with a snapshot → the snapshot chain).
+ * (partnerId + KYC_IN_FLIGHT_STATUSES), so the wizard can refuse up-front. The current approver is the LIVE approver
+ * ("follow the live hierarchy", owner 2026-12-22 — kyc-live-approver.ts), exactly the person KycService's approve /
+ * reject guard (assertLiveApprover) lets act; the level shown is that person's level, not the stored one. When nobody
+ * live is left above the rep the record says so LOUDLY (NO_ACTIVE_APPROVER_MESSAGE).
  */
 export const KYC_DUPLICATE_PENDING_MESSAGE =
   "This outlet already has a KYC waiting for approval — it can't be submitted again until that's decided.";
@@ -33,6 +27,7 @@ export function kycDuplicatePendingMessage(filedViaOutletCode?: string | null): 
 export interface PendingKycInfo {
   /** The in-flight submission id — '' when the caller can't open it. */
   kycId: string;
+  /** The stage it waits at — for a field-stage KYC, the LIVE approver's level. */
   status: string;
   /** ISO timestamp — submittedAt, else createdAt. */
   submittedAt: string;
@@ -40,14 +35,17 @@ export interface PendingKycInfo {
   submittedByName: string | null;
   /** The person it is waiting on (null = a team / nobody resolvable / redacted). */
   awaitingName: string | null;
-  /** Their designation (hierarchy level name), or the generic team / level label. */
+  /** Their designation (hierarchy level name), the generic team / level label, or the no-approver message. */
   awaitingRole: string;
   /** N1: set when it was filed via ANOTHER outlet of the same owner (name null when redacted). */
   filedViaOutlet: { name: string | null; code: string | null } | null;
+  /** Live hierarchy: present (true) only for staff when nobody live is left above the rep — admin action needed. */
+  noActiveApprover?: true;
   /**
-   * 2026-12-21: the VIEWER is themselves an approver the approve guard would accept for this submission (same
-   * routed-approver walk + canFirstApprove) — the FE then says "waiting for YOUR approval" with a button to approve,
-   * never "waiting for approval by <your own name> … Nothing to do here". Only ever true when the caller can open it.
+   * 2026-12-21 (followup) rebuilt on the live hierarchy 2026-12-22: the VIEWER is the LIVE approver of this submission
+   * (exactly the server's `canAct` — what assertLiveApprover accepts) — the FE then says "waiting for YOUR approval" with
+   * a button to approve, never "waiting for approval by <your own name> … Nothing to do here". Only true when the caller
+   * can open it.
    */
   awaitingYou: boolean;
 }
@@ -55,6 +53,7 @@ export interface PendingKycInfo {
 /** The internal (unredacted) record loadPendingKycs returns. */
 export interface PendingKycRecord {
   kycId: string;
+  /** Field stage → the LIVE approver's level (stored status when nobody live is left). */
   status: string;
   submittedAt: string;
   submittedByName: string | null;
@@ -65,13 +64,10 @@ export interface PendingKycRecord {
   outletId: string | null;
   outletName: string | null;
   outletCode: string | null;
-  /**
-   * The ROUTED candidates (SalesUser ids) of KycService.assertRoutedApprover's walk — single-stage → at most the
-   * first active manager; multi-level → each live+active manager up the chain. NOT role-filtered here: the approve
-   * guard checks the CALLER's token role (canFirstApprove(user.role, status)), so presentPendingKyc applies that with
-   * the viewer's token role. Empty for Gifsy-team statuses. Internal — never sent to the client.
-   */
-  routedApproverIds: string[];
+  /** Live hierarchy: nobody live is left above the rep (field stage only). */
+  noActiveApprover: boolean;
+  /** The LIVE approver's SalesUser id (null = nobody live / not a field stage). Internal — never sent to the client. */
+  approverSalesUserId: string | null;
 }
 
 const GIFSY_TEAM = 'Gifsy KYC team';
@@ -94,16 +90,18 @@ export function presentPendingKyc(
     forOutletId: string | null;
     canOpen: boolean;
     canSeeNames: boolean;
-    /** The viewer: SalesUser id + the role FROM THE REQUEST TOKEN (what the approve guard checks), not the DB role. */
-    viewer?: { salesUserId: string | null; tokenRole: string } | null;
+    /**
+     * The viewer's SalesUser id. `tokenRole` is accepted for the callers' convenience but NOT used: since the live
+     * hierarchy (2026-12-22) the approve guard no longer ties the acting role to the stored status — only the person.
+     */
+    viewer?: { salesUserId: string | null; tokenRole?: string } | null;
   },
 ): PendingKycInfo {
   const full = opts.canOpen && opts.canSeeNames;
   const elsewhere = !!r.outletId && !!opts.forOutletId && r.outletId !== opts.forOutletId;
-  // The SAME two checks firstApprove makes: canFirstApprove(token role, status) + the routed-approver walk.
+  // Exactly the server's canAct: the viewer IS the live approver (and someone live exists).
   const v = opts.viewer;
-  const awaitingYou = full && !!v?.salesUserId && canFirstApprove(v.tokenRole, r.status)
-    && (r.routedApproverIds ?? []).includes(v.salesUserId);
+  const awaitingYou = full && !!v?.salesUserId && !r.noActiveApprover && r.approverSalesUserId === v.salesUserId;
   return {
     awaitingYou,
     kycId: opts.canOpen ? r.kycId : '',
@@ -113,39 +111,15 @@ export function presentPendingKyc(
     awaitingName: full ? r.awaitingName : null,
     awaitingRole: full ? r.awaitingRole : r.genericRole,
     filedViaOutlet: elsewhere ? { name: full ? r.outletName : null, code: r.outletCode } : null,
+    ...(full && r.noActiveApprover ? { noActiveApprover: true as const } : {}),
   };
 }
 
 type PendingReader = {
   kycSubmission: Pick<Prisma.TransactionClient['kycSubmission'], 'findMany'>;
+  kycStatusHistory: Pick<Prisma.TransactionClient['kycStatusHistory'], 'findMany'>;
   salesUser: Pick<Prisma.TransactionClient['salesUser'], 'findMany'>;
 };
-
-/**
- * Candidate approver SalesUser ids, in order, for a field-approval status — the routed-approver walk of
- * KycService.assertRoutedApprover. Pure.
- */
-export function routedApproverCandidates(
-  submitter: SalesHierarchyNode | undefined,
-  chainSnapshot: string[],
-  nodes: SalesHierarchyNode[],
-  multiLevel: boolean,
-): string[] {
-  if (!submitter) return [];
-  const byId = new Map(nodes.map((n) => [n.id, n]));
-  const live = (id: string) => {
-    const n = byId.get(id);
-    return !!n && isLiveActiveNode(n);
-  };
-  if (submitter.deletedAt != null && chainSnapshot.length > 0) {
-    if (multiLevel) return chainSnapshot.filter(live);
-    const first = firstActiveInChain(chainSnapshot, nodes);
-    return first ? [first] : [];
-  }
-  if (multiLevel) return managerChainOf(submitter.id, nodes).filter((id) => id !== submitter.id && live(id));
-  const first = firstActiveApproverId(submitter.id, nodes);
-  return first ? [first] : [];
-}
 
 /**
  * The in-flight (pending) KYC of each given partner, with who it is waiting on. EXACTLY the create() duplicate
@@ -199,56 +173,35 @@ export async function loadPendingKycs(
   }
   if (latest.size === 0) return out;
 
-  const fieldStage = [...latest.values()].filter((r) => r.status in LEVEL_LABEL);
-  const candidatesBySubmission = new Map<string, string[]>();
-  const people = new Map<string, { name: string | null; role: string | null; level: string | null }>();
-  if (fieldStage.length > 0) {
-    const nodes =
-      typeof args.nodes === 'function' ? await args.nodes() : (args.nodes ?? []);
-    let multiLevel = false;
-    try {
-      multiLevel = await args.multiLevel();
-    } catch {
-      multiLevel = false; // same degrade as KycService.isMultiLevelApproval
-    }
-    const byUserId = new Map(nodes.map((n) => [n.userId, n]));
-    const all = new Set<string>();
-    for (const r of fieldStage) {
-      const c = routedApproverCandidates(byUserId.get(r.userId), r.submitterManagerChain ?? [], nodes, multiLevel);
-      candidatesBySubmission.set(r.id, c);
-      c.forEach((id) => all.add(id));
-    }
-    if (all.size > 0) {
-      const su =
-        (await prisma.salesUser.findMany({
-          where: { id: { in: [...all] }, clientId: args.clientId },
-          select: { id: true, user: { select: { name: true, role: true } }, hierarchyLevel: { select: { name: true } } },
-        })) ?? [];
-      for (const s of su) {
-        people.set(s.id, { name: s.user?.name ?? null, role: s.user?.role ?? null, level: s.hierarchyLevel?.name ?? null });
-      }
-    }
-  }
+  const fieldStage = [...latest.values()].filter((r) => isFieldApprovalStatus(r.status));
+  const live =
+    fieldStage.length > 0
+      ? await resolveLiveApprovals(prisma, args.clientId, fieldStage, { nodes: args.nodes ?? [], multiLevel: args.multiLevel })
+      : new Map();
 
   for (const [partnerId, r] of latest) {
+    let status: string = r.status;
     let awaitingName: string | null = null;
-    const genericRole = r.status in LEVEL_LABEL ? LEVEL_LABEL[r.status] : GIFSY_TEAM;
+    let genericRole = r.status in LEVEL_LABEL ? LEVEL_LABEL[r.status] : GIFSY_TEAM;
     let awaitingRole = genericRole;
-    const routedApproverIds = r.status in LEVEL_LABEL ? [...(candidatesBySubmission.get(r.id) ?? [])] : [];
-    if (r.status in LEVEL_LABEL) {
-      // The FIRST candidate the approve guard would accept (role ↔ status, like firstApprove's canFirstApprove).
-      for (const id of routedApproverIds) {
-        const p = people.get(id);
-        if (p?.role && canFirstApprove(p.role, r.status)) {
-          awaitingName = p.name;
-          awaitingRole = p.level ?? awaitingRole;
-          break;
-        }
+    let noActiveApprover = false;
+    let approverSalesUserId: string | null = null;
+    const l = live.get(r.id);
+    if (l) {
+      if (l.noActiveApprover) {
+        noActiveApprover = true;
+        awaitingRole = NO_ACTIVE_APPROVER_MESSAGE;
+      } else {
+        status = l.effectiveStatus;
+        approverSalesUserId = l.approverSalesUserId;
+        genericRole = LEVEL_LABEL[status] ?? genericRole;
+        awaitingName = l.approverName;
+        awaitingRole = l.approverLevelName ?? genericRole;
       }
     }
     out.set(partnerId, {
       kycId: r.id,
-      status: r.status,
+      status,
       submittedAt: (r.submittedAt ?? r.createdAt).toISOString(),
       submittedByName: r.user?.name ?? null,
       awaitingName,
@@ -257,7 +210,8 @@ export async function loadPendingKycs(
       outletId: r.outletId ?? null,
       outletName: r.outlet?.name ?? null,
       outletCode: r.outlet?.outletCode ?? null,
-      routedApproverIds,
+      noActiveApprover,
+      approverSalesUserId,
     });
   }
   return out;

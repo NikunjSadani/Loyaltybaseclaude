@@ -35,6 +35,8 @@ import { UpiCaptureMethodBadge, effectiveUpiCaptureMethod } from '@/components/k
 import type { UpiCaptureMethod } from '@/components/bank-or-upi-section';
 import { REMOVED_RAIL_NOTICE, asPayoutRail, isRemovalConsistent, type PayoutRail } from '@/lib/payout-rail';
 import { FAST_TRACK_HEADLINE, fastTrackPreviousText, parseFastTrack, type KycFastTrack } from '@/lib/kyc-fast-track';
+import { HIERARCHY_FIX_HREF, NO_ACTIVE_APPROVER_TEXT } from '@/lib/kyc-live-approver';
+
 import { usePermissions } from '@/lib/use-permissions';
 
 // ─── 7-field verification types (shared with approvals page) ─────────────────
@@ -192,6 +194,8 @@ interface ApiKycDetail {
   // GIFSY-reject fast-track (Bajaj flag gifsyRejectFastTrack): set when this resubmission skipped
   // manager approval because GIFSY rejected the previous, manager-approved KYC. null/absent = normal.
   fastTrack?: { previousSubmissionId: string; previousRejectedAt: string } | null;
+  /** Live hierarchy (2026-12-22): nobody live is left above the submitting rep. */
+  noActiveApprover?: boolean;
   // Government Registration Document summary — present ONLY when the record's tenant has kycGovRegistrationDoc ON
   // (absent → every label / control below renders exactly as before).
   govRegistration?: unknown;
@@ -290,6 +294,7 @@ type KycDetailShape = {
   asmSignatureViewUrl: string | null;
   // GIFSY-reject fast-track (null for every normal submission → nothing rendered).
   fastTrack: KycFastTrack | null;
+  noActiveApprover: boolean;
   // Government Registration Document summary (flag-ON tenants only; null → today's rendering).
   govRegistration: GovRegistrationView | null;
   // A re-KYC staged a GST Registration Type change (applied at approval), e.g. UNREGISTERED on a GST→FSSAI switch.
@@ -666,6 +671,7 @@ function mapApiKycDetail(s: ApiKycDetail): KycDetailShape {
     soSignatureViewUrl:  s.soSignatureViewUrl ?? null,
     asmSignatureViewUrl: s.asmSignatureViewUrl ?? null,
     fastTrack:        parseFastTrack(s.fastTrack),
+    noActiveApprover: s.noActiveApprover === true,
     govRegistration:  parseGovRegistration(s.govRegistration),
     groupGstinExists: typeof s.govRegClassification?.groupGstinExists === 'boolean'
       ? s.govRegClassification.groupGstinExists
@@ -1357,6 +1363,13 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
       {/* GIFSY-reject fast-track: this resubmission skipped manager approval. Shown near the status
           so the reviewer knows the managers did NOT re-check it. Absent for every normal KYC. */}
       {kyc.fastTrack && <FastTrackBanner fastTrack={kyc.fastTrack} />}
+      {/* Live hierarchy (2026-12-22): nobody live above the rep — nobody in the field can approve; fix it in Hierarchy. */}
+      {kyc.noActiveApprover && (
+        <div role="status" data-testid="admin-kyc-no-active-approver" className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-sm text-red-800">
+          <p className="font-semibold">{NO_ACTIVE_APPROVER_TEXT}</p>
+          <Link href={HIERARCHY_FIX_HREF} className="mt-1 inline-block text-xs font-semibold underline">Open Employee Hierarchy</Link>
+        </div>
+      )}
 
       {/* Owner decision 2026-11-28: the parent's GST Registration Type is unset → children cannot be invoiced with GST.
           Shown loudly (never a silent pass-through) until Gifsy sets Regular / Composition on the parent. */}

@@ -11,9 +11,10 @@
  *   GET /v1/admin/points-engine/settings?clientId=                                     (GIFSY any / tenant own)
  */
 
-import { Body, Controller, ForbiddenException, Get, Put, Query } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, Put, Query } from '@nestjs/common';
 import { AdminCoreService } from '../admin-core/admin-core.service';
-import { TenantSettingsService } from '../tenant/tenant-settings.service';
+import { CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY, TenantSettingsService, creditDeductionsLockKey } from '../tenant/tenant-settings.service';
+import { PrismaService } from '../prisma/prisma.service';
 import { UpsertSettingDto } from '../admin-core/dto/settings.dto';
 import { CurrentUser, JwtPayload } from '../common/decorators/current-user.decorator';
 import { platformWide } from '../common/tenant-scope';
@@ -23,11 +24,20 @@ import {
   SetPointsEngineSettingsDto,
 } from './dto/points-engine-settings.dto';
 
+/** Refusal when negative rate points are turned ON while the client's credit-upload deductions are OFF (audit I3). */
+export const ALLOW_NEGATIVE_NEEDS_UPLOAD_DEDUCTIONS =
+  "Turn on this client's credit-upload deductions first — negative points can only ever be applied by uploading the credit file.";
+
+/** 409 when the credit-upload deduction switch is being changed (or a deducting confirm runs) at the same moment. */
+export const POINTS_ENGINE_SETTINGS_BUSY =
+  "The client's credit-upload deduction switch is being changed or a credits confirm is running — try again in a minute. Nothing was changed.";
+
 @Controller('admin/points-engine/settings')
 export class PointsEngineSettingsController {
   constructor(
     private readonly adminCore: AdminCoreService,
     private readonly tenantSettings: TenantSettingsService,
+    private readonly prisma: PrismaService,
   ) {}
 
   /**
@@ -44,6 +54,9 @@ export class PointsEngineSettingsController {
       enabled: s.pointsEngine.enabled,
       directCreditEnabled: s.pointsEngine.directCreditEnabled,
       firstLiveMonth: s.pointsEngine.firstLiveMonth ?? null,
+      allowNegativeRatePoints: s.pointsEngine.allowNegativeRatePoints === true,
+      // The client's credit-upload deduction switch — negative points can only ever be applied through it (audit I3).
+      creditUploadNegativeDeductions: s.creditUploadNegativeDeductions === true,
     };
   }
 
@@ -73,25 +86,49 @@ export class PointsEngineSettingsController {
       dto.firstLiveMonth === undefined
         ? await this.tenantSettings.getPointsEngineFirstLiveMonthUncached(dto.clientId)
         : dto.firstLiveMonth;
+    // allowNegativeRatePoints omitted → keep the stored value (same rule as firstLiveMonth). Stored only when true, so
+    // every tenant that never turns it on keeps a byte-identical `pointsEngine` row.
+    const allowNegativeRatePoints =
+      dto.allowNegativeRatePoints === undefined
+        ? await this.tenantSettings.getPointsEngineAllowNegativeRatePointsUncached(dto.clientId)
+        : dto.allowNegativeRatePoints === true;
     const settingDto: UpsertSettingDto = {
       key: 'pointsEngine',
       value: {
         enabled: dto.enabled,
         directCreditEnabled: dto.directCreditEnabled,
         ...(firstLiveMonth ? { firstLiveMonth } : {}),
+        ...(allowNegativeRatePoints ? { allowNegativeRatePoints: true } : {}),
       },
       category: 'pointsEngine',
       description:
         'Points Compute Engine per-tenant flags (preview enabled + Gifsy-gated in-portal direct crediting).',
     };
-    await this.adminCore.upsertSetting({ ...user, clientId: dto.clientId }, settingDto, {
-      allowPlatformOnlyKey: true,
-    });
+    const write = () => this.adminCore.upsertSetting({ ...user, clientId: dto.clientId }, settingDto, { allowPlatformOnlyKey: true });
+    if (dto.allowNegativeRatePoints === true) {
+      // Turning negative rate points ON needs the client's credit-upload deduction switch ON — the upload is the only place
+      // a deduction can ever be applied. Round-7 race fix: the switch is read AND this setting written while holding the
+      // switch's own advisory lock (the console toggle takes it exclusively), so the switch can't be turned OFF in between.
+      // Try, never wait: busy → 409, nothing changed.
+      await this.prisma.$transaction(async (tx) => {
+        const [lock] = await tx.$queryRaw<{ locked: boolean }[]>`SELECT pg_try_advisory_xact_lock(hashtextextended(${creditDeductionsLockKey(dto.clientId)}, 0)) AS locked`;
+        if (lock?.locked !== true) throw new ConflictException(POINTS_ENGINE_SETTINGS_BUSY);
+        const sw = await tx.programSetting.findUnique({
+          where: { clientId_settingKey: { clientId: dto.clientId, settingKey: CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY } },
+          select: { settingValue: true },
+        });
+        if (sw?.settingValue !== true) throw new BadRequestException(ALLOW_NEGATIVE_NEEDS_UPLOAD_DEDUCTIONS);
+        await write();
+      });
+    } else {
+      await write();
+    }
     return {
       clientId: dto.clientId,
       enabled: dto.enabled,
       directCreditEnabled: dto.directCreditEnabled,
       firstLiveMonth: firstLiveMonth ?? null,
+      allowNegativeRatePoints,
     };
   }
 }

@@ -7,7 +7,8 @@
  *
  * Cell rules: every string goes through `cellSafe` (formula-injection guard); null → empty cell; outlet /
  * distributor codes (Customer Code, SAP Code, CODE) are ALWAYS written as text (numFmt '@'), never as numbers;
- * a string in a numeric column (e.g. 'NA', '— (paid in …)') stays text.
+ * a string in a numeric column (e.g. 'NA', '— (paid in …)') stays text. A NEGATIVE money / points cell (engine
+ * deduction, owner 2026-12-21) gets FMT.MONEY_NEG (Indian grouping with the minus) and, on the outlet sheets, red text.
  */
 import ExcelJS from 'exceljs';
 import { cellSafe } from '../../common/xlsx';
@@ -78,6 +79,11 @@ export const FMT = {
   // Indian grouping (12,34,567) on ANY machine locale: conditional sections with QUOTED literal commas
   // (exceljs strips backslash escapes on write; quotes survive — verified in Excel 2026-11-27).
   MONEY: '[>=10000000]##","##","##","##0;[>=100000]##","##","##0;##,##0', // whole ₹ payouts / whole points
+  // The SAME grouping for a NEGATIVE money / points cell (engine deduction, owner 2026-12-21) — written only on cells
+  // whose value is < 0, so every other cell keeps MONEY byte-for-byte. Excel prints NO automatic minus in a section
+  // that has its own condition (hence the literal "-"), but does in the last, unconditional section (−1 … −99,999):
+  // −5 → "-5", −1,234 → "-1,234", −1,23,456 → "-1,23,456", −1,23,45,678 → "-1,23,45,678".
+  MONEY_NEG: '[<=-10000000]-##","##","##","##0;[<=-100000]-##","##","##0;##,##0',
   VALUE: '[>=10000000]##","##","##","##0.00;[>=100000]##","##","##0.00;##,##0.00', // ₹ targets / achievements
   CASES: '0.00', // fractional cases to 2 decimals
   COUNT: '0',
@@ -88,6 +94,8 @@ const solid = (hex: string): ExcelJS.Fill => ({ type: 'pattern', pattern: 'solid
 const TOTAL_ROW_FILL = solid(TOTAL_FILL);
 const THIN: ExcelJS.Border = { style: 'thin', color: { argb: 'FFB0B8C4' } };
 const BORDER: Partial<ExcelJS.Borders> = { top: THIN, left: THIN, bottom: THIN, right: THIN };
+/** Red text for a negative payout / points cell on the outlet sheets (≥ 4.5:1 on white). */
+export const NEGATIVE_TEXT = 'C00000';
 const MAX_WIDTH = 40;
 const MIN_WIDTH = 8;
 
@@ -146,7 +154,7 @@ function setCell(cell: ExcelJS.Cell, v: Cellish, fmt: string | null, pctUp = fal
     // 0.999 shows "99.9%", never "100.0%" while short; UP for lower-is-better columns (pctUp) — 0.10001 → 0.101
     // shows "10.1%" (owner 2026-11-29). Same value the email prints and the RAG band uses.
     cell.value = fmt === FMT.PCT1 ? (pctUp ? ceilPct : floorPct)(v) : v;
-    if (fmt) cell.numFmt = fmt;
+    if (fmt) cell.numFmt = fmt === FMT.MONEY && v < 0 ? FMT.MONEY_NEG : fmt;
     return;
   }
   cell.value = cellSafe(v);
@@ -195,7 +203,10 @@ function writeDataSheet(
     const row = ws.getRow(ri + 2);
     headers.forEach((h, ci) => {
       const v = r[h];
-      setCell(row.getCell(ci + 1), v, fmts[ci]);
+      const cell = row.getCell(ci + 1);
+      setCell(cell, v, fmts[ci]);
+      // A NEGATIVE payout / points figure (engine deduction) is printed in red — never colour alone: the minus stays.
+      if (fmts[ci] === FMT.MONEY && typeof v === 'number' && v < 0) cell.font = { color: { argb: `FF${NEGATIVE_TEXT}` } };
       widths[ci] = Math.max(widths[ci], displayLen(v));
     });
   });

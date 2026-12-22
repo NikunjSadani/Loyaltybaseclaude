@@ -4,6 +4,7 @@ import {
   BSC_NOTE,
   bscHeaders,
   FMT,
+  NEGATIVE_TEXT,
   NO_DATA_TEXT,
   formatIst,
   notBillingHeaders,
@@ -32,6 +33,7 @@ import {
   type Section,
 } from './payout-tracker.format';
 import {
+  deductionClientNote,
   RETAIL_COLUMNS,
   wsColumns,
   type BscLine,
@@ -379,6 +381,48 @@ describe('writeTrackerWorkbook', () => {
       expect(ws.getCell(2, col('Ach WOA')).numFmt).toBe('0');
       expect(ws.getCell(2, col('Consistency Bonus (Oct–Dec 2026)')).value).toBe('— (paid in December 2026)');
       expect(ws.getCell(2, col('FB1 Points')).value).toBeNull();
+    });
+
+    it('negative points (engine deduction): signed NUMBERS, Indian-grouped negative format, RED text; positive cells unchanged; note on About', async () => {
+      const note = deductionClientNote(1, 123456, 1);
+      const b = await load(
+        await writeTrackerWorkbook(
+          { ...INPUT, notes: [{ audience: 'client', text: note }] },
+          {
+            ...ROWS,
+            ws: [wsRow({ 'Base Points': -123456, 'FB1 Points': 0, 'FB2 Points': 25, 'Total Points': -123431, 'Final Points': -123431, 'Gifsy Approval': 0, Reason: 'Deduction — returns exceeded sales' })],
+          },
+          SUMMARY,
+          GENERATED,
+        ),
+      );
+      const s = b.getWorksheet('Ws')!;
+      for (const [h, v] of [['Base Points', -123456], ['Total Points', -123431], ['Final Points', -123431]] as const) {
+        const c = s.getCell(2, col(h));
+        expect(c.value).toBe(v);
+        expect(c.type).toBe(ExcelJS.ValueType.Number);
+        expect(c.numFmt).toBe(FMT.MONEY_NEG);
+        expect(c.font?.color?.argb).toBe(`FF${NEGATIVE_TEXT}`);
+      }
+      // Positive / zero points keep today's format and no font (byte-identical for non-deduction cells).
+      for (const h of ['FB1 Points', 'FB2 Points']) {
+        expect(s.getCell(2, col(h)).numFmt).toBe(FMT.MONEY);
+        expect(s.getCell(2, col(h)).font?.color?.argb).not.toBe(`FF${NEGATIVE_TEXT}`);
+      }
+      expect(s.getCell(2, col('Reason')).value).toBe('Deduction — returns exceeded sales');
+      const col1: unknown[] = [];
+      b.getWorksheet('About')!.eachRow((r) => col1.push(r.getCell(1).value));
+      expect(col1[col1.indexOf('Data notes') + 1]).toBe(note);
+      expect(note).toBe(
+        'Some outlets show negative points because sales returns exceeded sales this month. These are shown as calculated; any deduction is applied separately by Gifsy. 1 outlet(s) net negative (−1,23,456 pts).',
+      );
+    });
+
+    it('MONEY_NEG keeps Indian grouping for negatives: explicit "-" in the two conditional (lakh / crore) sections, Excel’s own minus in the last', () => {
+      const sections = FMT.MONEY_NEG.split(';');
+      expect(sections).toEqual(['[<=-10000000]-##","##","##","##0', '[<=-100000]-##","##","##0', '##,##0']);
+      // Same digit pattern as the positive MONEY format, mirrored.
+      expect(FMT.MONEY.split(';').map((x) => x.replace(/^\[[^\]]+\]/, ''))).toEqual(sections.map((x) => x.replace(/^\[[^\]]+\]-?/, '')));
     });
 
     it('writes a numeric code as text if the row builder passes a number', async () => {

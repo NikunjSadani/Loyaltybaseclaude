@@ -294,13 +294,40 @@ export interface TraceStep {
   pointsAfter: number;
 }
 
+/**
+ * Returns exceeded sales on a rate rule (owner 2026-12-21). Set on an OK outcome ONLY when a `rate` measure or a
+ * `formula` input read a NEGATIVE value (net returns) and that pushed the rule below 0:
+ *   applied: true  → the rule result IS negative (`points` < 0) — only when the tenant setting
+ *                    `pointsEngine.allowNegativeRatePoints` is ON, the rule is a POINTS rule and no hard gate failed;
+ *   applied: false → the result was HELD AT 0 (setting OFF, a ₹ PAYOUT rule, a floor, or a failed gate).
+ *                    `wouldBe` = what the maths gave (rounded toward zero, < 0); absent when a gate stopped the rule
+ *                    before the accrual steps ran (or a floor raised it).
+ */
+export interface NegativeFromReturns {
+  applied: boolean;
+  wouldBe?: number;
+}
+
+/** Evaluation options (all default OFF → byte-identical to the evaluator before 2026-12-21). */
+export interface EvaluateOptions {
+  /** Tenant setting `pointsEngine.allowNegativeRatePoints` — see NegativeFromReturns. */
+  allowNegativeRatePoints?: boolean;
+  /**
+   * KPI codes that are SALES / RETURNS measures (audit I2): the tenant's enabled Sales-Import AMOUNT / QUANTITY KPIs (net
+   * of returns). Only an achievement input of one of these can make a rule "returns-negative" (deduction or "Held at 0 —
+   * returns exceeded sales"). Absent / empty → no input counts (the returns logic is inert).
+   */
+  returnsMeasureKpis?: ReadonlySet<string>;
+}
+
 /** The pure evaluator's outcome for one entity × period. */
 export type EvalOutcome =
-  // points = whole, non-negative, rounded. `reason` (opt-in) = why the rule paid 0: a failed gate's `failReason`, or
-  // the missing input(s) under nullAs 'skipRule' (e.g. "No ADHO target").
-  | { status: 'OK'; points: number; trace: TraceStep[]; reason?: string }
+  // points = whole, rounded; NON-NEGATIVE unless `negativeFromReturns.applied` (tenant opt-in, POINTS rate rules only).
+  // `reason` (opt-in) = why the rule paid 0 (a failed gate's `failReason`, or the missing input(s) under nullAs
+  // 'skipRule' — e.g. "No ADHO target"), or the returns note ("Held at 0 — returns exceeded sales").
+  | { status: 'OK'; points: number; trace: TraceStep[]; reason?: string; negativeFromReturns?: NegativeFromReturns }
   | { status: 'SKIP'; reason: string; trace: TraceStep[] } // e.g. a `reject` input was null
   | { status: 'ERROR'; errors: string[]; trace: TraceStep[] }; // malformed rule reached runtime
 
 /** The pure entrypoint the evaluator must export. */
-export type EvaluateRule = (rule: PointsRuleConfig, ctx: EvalContext) => EvalOutcome;
+export type EvaluateRule = (rule: PointsRuleConfig, ctx: EvalContext, opts?: EvaluateOptions) => EvalOutcome;
