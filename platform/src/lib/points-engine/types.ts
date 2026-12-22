@@ -365,6 +365,8 @@ export interface ComputePreview {
       formatName?: string;
     }>;
     refused: Partial<Record<ReleaseRoute, string>>;
+    /** Loud warnings — e.g. an uploaded batch of the month lacks deduction rows a credit file carried (round-6 audit). */
+    warnings?: string[];
   };
   /** 'CLIENT_TRACKER' = the payout report is the client's own workbook (the tracker email's file); absent = standard. */
   payoutReportFormat?: PayoutReportFormat;

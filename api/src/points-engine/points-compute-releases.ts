@@ -275,6 +275,22 @@ function stillPaid(batch: { id: string; status: unknown; rows: unknown }, net: M
 }
 
 /**
+ * The DEDUCTION pairs of a batch still in effect (round-6 audit): a pending batch keeps all; a confirmed one keeps a pair
+ * only while its deducted points exceed the NET approved give-backs ("Undo deduction" = a CreditReversal on that
+ * batch / outlet / field — the batch never holds a credit and a deduction on one pair, so the pair's reversals are its undos).
+ */
+function stillDeducted(batch: { id: string; status: unknown; rows: unknown }, net: Map<string, number>): Set<string> {
+  const mags = new Map<string, number>();
+  for (const row of Array.isArray(batch.rows) ? (batch.rows as Array<{ outletId?: unknown; fieldId?: unknown; amount?: unknown }>) : []) {
+    if (typeof row?.amount !== 'number' || row.amount >= 0 || typeof row?.outletId !== 'string' || typeof row?.fieldId !== 'string') continue;
+    const pair = pairOf(row.outletId, row.fieldId);
+    mags.set(pair, (mags.get(pair) ?? 0) - row.amount);
+  }
+  if (batch.status === 'PENDING_CONFIRM') return new Set(mags.keys());
+  return new Set([...mags].filter(([pair, m]) => (net.get(`${batch.id}${SEP}${pair}`) ?? 0) < m).map(([pair]) => pair));
+}
+
+/**
  * Every release of the run's period (recorded + engine batches), each with its live state. Tenant-scoped. `viewer` =
  * the person who will read the names: a non-Gifsy viewer sees Gifsy staff as "Gifsy team" (audit L3).
  */
@@ -523,7 +539,7 @@ export function changedSinceMessage(conflicts: PriorRelease[], period: string, r
         ? prior.batchStatus === 'PENDING_CONFIRM'
           ? 'That batch is not confirmed yet — confirm it (or delete it) in Credits & Payouts; a new run cannot replace it.'
           : 'Reverse that batch in full in Credits & Payouts, then try again.'
-        : `If that ${ROUTE_WORDS[prior.route]} was not used, a Gifsy admin can void it on the Compute page (with a reason); then download again.`;
+        : `Void the unused ${ROUTE_WORDS[prior.route]} (a Gifsy admin, on the Compute page, with a reason) — or, if it was uploaded, reverse that batch in full in Credits & Payouts (and undo its deductions) — then download again.`;
     parts.push(`${label}'s points were already released by ${describeRelease(prior)}. Changed since: ${changed}. ${remedy}`);
   }
   if (conflicts.length > 3) parts.push(`(+${conflicts.length - 3} more earlier release${conflicts.length - 3 === 1 ? '' : 's'}.)`);
@@ -828,7 +844,8 @@ async function requestsOfOtherLiveReleases(
 export interface RunFacts {
   period: string;
   filtered: boolean;
-  points: { key: string; run: RunRelease };
+  /** `deductionRows` = the run's deduction ROWS (outlet, own points) — the in-portal refusal counts and quotes rows. */
+  points: { key: string; run: RunRelease; deductionRows?: Array<[string, number]> };
   payout: { key: string; run: RunRelease };
 }
 
@@ -836,9 +853,50 @@ export function runFactsOf(preview: ComputePreview): RunFacts {
   return {
     period: preview.period,
     filtered: !!((preview.filter?.program ?? '').trim() || (preview.filter?.kpiCode ?? '').trim()),
-    points: { key: preview.sourceKey, run: runReleaseOf(preview, 'creditUpload') },
+    points: { key: preview.sourceKey, run: runReleaseOf(preview, 'creditUpload'), ...deductionRowsOf(preview) },
     payout: { key: preview.payoutKey, run: runReleaseOf(preview, 'payoutReport') },
   };
+}
+
+/** The run's deduction ROWS (outlet, own points) — present only when there are any. */
+function deductionRowsOf(preview: ComputePreview): { deductionRows?: Array<[string, number]> } {
+  const rows = preview.rows
+    .filter((r) => r.status === 'OK' && r.awardType !== 'PAYOUT' && typeof r.points === 'number' && r.points < 0)
+    .map((r) => [r.outletCode, r.points as number] as [string, number]);
+  return rows.length ? { deductionRows: rows } : {};
+}
+
+/**
+ * Round-6 audit: a CONFIRMED uploaded batch of the month that looks like a deductions-carrying credit file's upload (it
+ * holds one of the file's credits or deductions) but LACKS some of its deduction pairs → loud warning ("N deductions from
+ * <file> were not in the uploaded batch <code>"). Only queried when a live file carried deductions (no extra query else).
+ */
+async function missingDeductionWarnings(db: ReleaseDb, clientId: string, period: string, priors: PriorRelease[]): Promise<string[]> {
+  const files = priors.filter((p) => (p.state === 'LIVE' || p.state === 'PENDING') && p.route === 'creditUpload' && (p.deducted?.size ?? 0) > 0);
+  if (files.length === 0) return [];
+  const { creditPeriod } = batchScope(period);
+  const batches = ((await db.creditBatch.findMany({
+    where: { clientId, period: creditPeriod, status: { in: ['CONFIRMED', 'PARTIALLY_REVERSED'] } },
+    select: { id: true, batchCode: true, rows: true, sourceKind: true },
+  })) ?? []) as Array<{ batchCode: string; rows: unknown; sourceKind: string | null }>;
+  const out: string[] = [];
+  for (const f of files) {
+    const credits = [...f.paid].filter((x) => !f.deducted!.has(x));
+    for (const b of batches) {
+      if (b.sourceKind) continue; // engine in-portal batches never carry deductions
+      const pos = batchAmounts(b.rows);
+      const neg = batchDeductionPairs(b.rows);
+      if (!credits.some((x) => pos.has(x)) && ![...f.deducted!].some((x) => neg.has(x))) continue;
+      const missing = [...f.deducted!].filter((x) => !neg.has(x)).sort();
+      if (missing.length === 0) continue;
+      const codes = [...new Set(missing.map(outletOfPair))];
+      out.push(
+        `${missing.length.toLocaleString('en-IN')} deduction${missing.length === 1 ? '' : 's'} from ${describeRelease(f)} ${missing.length === 1 ? 'was' : 'were'} not in the uploaded batch ${b.batchCode} ` +
+          `(${codes.slice(0, 5).join(', ')}${codes.length > 5 ? ', …' : ''}) — they were NOT applied. Check whether the upload left out the negative rows (e.g. the client's credit-upload deductions were off).`,
+      );
+    }
+  }
+  return out;
 }
 
 /** The preview's "already paid" panel: every release of the period + the exact refusal each money path would get. */
@@ -848,14 +906,15 @@ export async function describeReleases(db: ReleaseDb, user: Pick<JwtPayload, 'cl
   const refused: ComputeReleasesView['refused'] = {};
   for (const route of ['creditUpload', 'directCredit', 'payoutReport'] as const) {
     const { key, run } = route === 'payoutReport' ? facts.payout : facts.points;
-    if (route === 'directCredit' && run.deducted?.size) {
-      const ded = [...run.deducted].sort().map((p) => [outletOfPair(p), run.amounts?.get(p) ?? 0] as [string, number]);
-      refused.directCredit = inPortalDeductionsMessage(facts.period, ded);
+    const dedRows = facts.points.deductionRows;
+    if (route === 'directCredit' && dedRows?.length) {
+      refused.directCredit = inPortalDeductionsMessage(facts.period, dedRows);
       continue;
     }
     const conflicts = findConflicts(priors, route, key, run.paid.size > 0);
     if (conflicts.length) refused[route] = refusalMessage(conflicts, facts.period, route, run);
   }
+  const warnings = await missingDeductionWarnings(db, user.clientId, facts.period, priors);
   return {
     items: priors.map((p) => ({
       id: p.id,
@@ -870,6 +929,7 @@ export async function describeReleases(db: ReleaseDb, user: Pick<JwtPayload, 'cl
       ...(p.formatName ? { formatName: p.formatName } : {}),
     })),
     refused,
+    ...(warnings.length ? { warnings } : {}),
   };
 }
 
@@ -922,7 +982,8 @@ export async function voidRelease(
       for (const b of batches ?? []) {
         // A file that carried DEDUCTION rows also looks used when a batch holds a negative row of one of its outlets (any
     // field). Every other file keeps the original rule exactly (2026-12-22, audit: never widen it for other tenants).
-    const used = m.deducted ? new Set([...stillPaid(b, net), ...batchDeductionPairs(b.rows)]) : stillPaid(b, net);
+    // Undone deductions (approved give-backs) no longer count (round-6 audit) — like reversed credits.
+    const used = m.deducted ? new Set([...stillPaid(b, net), ...stillDeducted(b, net)]) : stillPaid(b, net);
     const codes = [...new Set([...used].filter(counts).map(outletOfPair))].sort();
         if (codes.length) {
           const what = m.route === 'payoutReport' ? 'report' : 'file';

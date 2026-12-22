@@ -125,6 +125,14 @@ function paidPairs(rows: ComputePreviewRow[], payout: boolean, withDeductions = 
 }
 
 /** Signed NET points per (outlet, field) pair over OK POINTS rows, "<outlet>\t<fieldId>" → Σ points (setting ON only). */
+/** The run's deduction ROWS as [outletCode, own points] — the panel's in-portal refusal counts / quotes rows. */
+function deductionRowsPayload(rows: ComputePreviewRow[]): { pointsDeductionRows?: Array<[string, number]> } {
+  const out = rows
+    .filter((r) => r.status === 'OK' && r.awardType !== 'PAYOUT' && (r.points ?? 0) < 0)
+    .map((r) => [r.outletCode, r.points as number] as [string, number]);
+  return out.length ? { pointsDeductionRows: out } : {};
+}
+
 function pointsAmounts(rows: ComputePreviewRow[]): Record<string, number> {
   const out: Record<string, number> = {};
   for (const r of rows) {
@@ -643,7 +651,7 @@ export default function PointsComputePage() {
       payoutPaid: paidPairs(cur.preview.rows, true),
       filtered: !!(cur.applied.program || cur.applied.kpiCode),
       // Negative rate points ON only: the signed NET points per pair (credits and deductions share one monthly file).
-      ...(cur.preview.allowNegativeRatePoints ? { pointsAmounts: pointsAmounts(cur.preview.rows) } : {}),
+      ...(cur.preview.allowNegativeRatePoints ? { pointsAmounts: pointsAmounts(cur.preview.rows), ...deductionRowsPayload(cur.preview.rows) } : {}),
     });
     if (res?.success) setReleases(res.data.items.length > 0 ? res.data : null);
     if (recheck && cur.preview.payoutReportFormat === 'CLIENT_TRACKER') await runCheck(cur.applied.period, cur.preview.payoutKey, true);
@@ -828,7 +836,7 @@ export default function PointsComputePage() {
       : null;
   // Setting ON + upload deduction switch OFF: the server refuses the credit file (the deductions would be lost).
   const notExportableReason = preview?.deductionsNotExportable
-    ? `The credit file can't be downloaded: this client's credit-upload deductions are OFF, so ${deductionCount === 1 ? 'this 1 deduction' : `these ${deductionCount.toLocaleString('en-IN')} deductions`} would be lost. Ask Gifsy to turn on credit-upload deductions for this client, then run the preview again.`
+    ? `The credit file can't be downloaded: this client's credit-upload deductions are OFF, so ${deductionCount === 1 ? 'this 1 deduction' : `these ${deductionCount.toLocaleString('en-IN')} deductions`} would be lost. Turn on credit-upload deductions for this client (Gifsy console → Clients → this client → Credits upload deductions), then run the preview again.`
     : null;
   const canDirectCredit = !!preview && !preview.engineDisabled && preview.directCreditEnabled && hasPointsOkRows && !hasDeductions;
   // Engine on + POINTS OK rows but Gifsy hasn't turned on in-portal crediting → explain, point to Export.
@@ -1139,6 +1147,13 @@ export default function PointsComputePage() {
                     <p key={m} className="mt-1" data-testid="period-release-refusal">{m}</p>
                   ))}
                 </div>
+                {(rel.warnings ?? []).length > 0 && (
+                  <div className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-red-800" role="alert" data-testid="period-release-warnings">
+                    {(rel.warnings ?? []).map((w) => (
+                      <p key={w} className="font-semibold">{w}</p>
+                    ))}
+                  </div>
+                )}
                 <ul className="space-y-1.5" data-testid="period-release-items">
                   {rel.items.map((it) => (
                     <li key={it.id} className="rounded-lg border border-current/10 bg-white/60 px-3 py-2 text-gray-700">

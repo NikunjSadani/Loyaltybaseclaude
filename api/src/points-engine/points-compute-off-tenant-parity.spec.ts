@@ -141,6 +141,23 @@ describe('tenants WITHOUT the opt-in are byte-identical to develop (diff against
     expect(await book(NOW_X.writePayoutReportXlsx as never)).toEqual(await book(DEV_X.writePayoutReportXlsx as never));
   });
 
+  it('with a row HELD AT 0 by returns (Sales-Import tenants): credit file + payout report identical; the preview report differs ONLY by the documented Summary column', async () => {
+    const held = offRun('pe_run', [pts('H', 0, 'cf1', { returns: 'HELD_AT_ZERO', reason: 'Held at 0 — returns exceeded sales', explanation: 'rate "n1": -10 × 5 → -50 → 0 pts' })]);
+    const book = async (write: (p: ComputePreview, w: never) => Promise<number>) => {
+      const buf = await collectXlsx(async (w) => void (await write(held, w as never)));
+      const wb = XLSX.read(buf, { type: 'buffer' });
+      return Object.fromEntries(wb.SheetNames.map((n) => [n, XLSX.utils.sheet_to_json(wb.Sheets[n], { defval: '' }) as Array<Record<string, unknown>>]));
+    };
+    expect(await book(NOW_X.writeCreditUploadXlsx as never)).toEqual(await book(DEV_X.writeCreditUploadXlsx as never));
+    expect(await book(NOW_X.writePayoutReportXlsx as never)).toEqual(await book(DEV_X.writePayoutReportXlsx as never));
+    const now = await book(NOW_X.writePreviewReportXlsx as never);
+    const dev = await book(DEV_X.writePreviewReportXlsx as never);
+    expect(now['Preview Rows']).toEqual(dev['Preview Rows']); // the held row's reason is on the row itself (same text both)
+    const { ['Rows Held at 0 (returns exceeded sales)']: heldCol, ...rest } = now.Summary[0];
+    expect(heldCol).toBe(1); // the ONE documented difference
+    expect(rest).toEqual(dev.Summary[0]);
+  });
+
   it('the in-portal deduction refusal and the switch-OFF refusal never apply to them (no deduction rows exist)', () => {
     expect(offRun('pe_run').rows.some((r) => r.status === 'OK' && (r.points ?? 0) < 0)).toBe(false);
     expect(NOW.runReleaseOf(offRun('pe_run'), 'creditUpload').deducted).toBeUndefined();

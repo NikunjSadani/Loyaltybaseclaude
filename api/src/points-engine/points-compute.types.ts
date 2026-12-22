@@ -263,6 +263,11 @@ export interface ComputeReleasesView {
     voidReason?: string;
   }>;
   refused: Partial<Record<ReleaseRoute, string>>;
+  /**
+   * Round-6 audit: loud warnings — a confirmed uploaded batch of the month lacks deduction rows a live credit file
+   * carried ("N deductions from <file> were not in the uploaded batch <code>"). Present only when there are any.
+   */
+  warnings?: string[];
 }
 
 /** The run's outlets whose awards were withheld by the KYC gate (counts complete; `codes` capped). */

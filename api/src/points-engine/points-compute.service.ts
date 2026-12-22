@@ -763,8 +763,8 @@ export class PointsComputeService {
         ? { heldAtZero: { rows: held.rows, outlets: held.outlets.size, pointsNotDeducted: held.points, payoutRupeesNotDeducted: held.rupees } }
         : {}),
       ...(allowNegativeRatePoints ? { allowNegativeRatePoints: true } : {}),
-      // Audit I3: the setting is ON but the client's credit-upload deduction switch is OFF — the deductions can't be
-      // exported or applied (left out of the credit file, its key and its release); the page warns loudly.
+      // The setting is ON but the client's credit-upload deduction switch is OFF: the month's credit file download is
+      // REFUSED (one file per month — never a file that drops the deductions; owner 2026-12-22); the page warns loudly.
       ...(allowNegativeRatePoints && !uploadDeductionsOn && deduction.rows > 0 ? { deductionsNotExportable: true } : {}),
       rows,
       engineDisabled,
@@ -1165,6 +1165,8 @@ export class PointsComputeService {
       filtered: boolean;
       /** Opted-in tenants only (2026-12-22): signed net points per "<outlet>\t<fieldId>" — names what changed. */
       pointsAmounts?: Record<string, number>;
+      /** The run's deduction ROWS (outlet, own points) — the in-portal refusal counts and quotes rows (round-6 audit). */
+      pointsDeductionRows?: Array<[string, number]>;
     },
   ): Promise<ComputeReleasesView | undefined> {
     // The exact paid pairs (not a placeholder) so the "held back for KYC … not paid, ever" lines stay in the refusal.
@@ -1180,7 +1182,13 @@ export class PointsComputeService {
     const facts: RunFacts = {
       period: q.period,
       filtered: q.filtered,
-      points: { key: q.sourceKey, run: points },
+      points: {
+        key: q.sourceKey,
+        run: points,
+        ...(q.pointsDeductionRows?.length
+          ? { deductionRows: q.pointsDeductionRows.filter((x) => Array.isArray(x) && typeof x[0] === 'string' && typeof x[1] === 'number').slice(0, 200_000) }
+          : {}),
+      },
       payout: { key: q.payoutKey, run: run(q.payoutPaid) },
     };
     return describeReleases(this.prisma, user, facts);

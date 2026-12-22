@@ -690,7 +690,7 @@ describe('one credit file per month — returns exceeded sales (owner 2026-12-22
     const run = runReleaseOf(on([pts('A', 120), pts('C', -30), pts('E', 50)]), 'creditUpload');
     expect(refusalMessage([fileP], '2026-11', 'creditUpload', run)).toBe(
       "Nov 2026's points were already released by the credit-upload file prepared on 2 Dec 2026 by Priya. Changed since: A (100 → 120), C (−20 → −30), E (new 50). " +
-        'If that credit-upload file was not used, a Gifsy admin can void it on the Compute page (with a reason); then download again.',
+        'Void the unused credit-upload file (a Gifsy admin, on the Compute page, with a reason) — or, if it was uploaded, reverse that batch in full in Credits & Payouts (and undo its deductions) — then download again.',
     );
     const gone = runReleaseOf(on([pts('C', -20)]), 'creditUpload');
     expect(refusalMessage([fileP], '2026-11', 'creditUpload', gone)).toContain('Changed since: A (100 → removed).');
@@ -726,5 +726,60 @@ describe('one credit file per month — returns exceeded sales (owner 2026-12-22
     const d = db({ records: [{ id: 'r1', metadata: { clientId: 'bajaj', period: '2026-11', route: 'payoutReport', key: 'pp_x', paid: { cf_p: ['Q'] } } }] });
     const v = await describeReleases(d as never, admin, runFactsOf(on([pts('A', 100), pts('C', -20)])));
     expect(v!.refused.directCredit).toBe("Nov 2026 has 1 deduction (e.g. C −20). In-portal credit can't deduct — download the credit file instead.");
+  });
+});
+
+describe('round-6 audit', () => {
+  const recD = { id: 'r1', metadata: { clientId: 'bajaj', period: '2026-11', route: 'creditUpload', key: 'pe_on', paid: { cf1: ['A', 'B'] }, deducted: { cf1: ['B'] } } };
+  const uploaded = { id: 'bu', batchCode: 'CB-UP', status: 'CONFIRMED', rows: [{ outletId: 'A', fieldId: 'cf1', amount: 100 }, { outletId: 'B', fieldId: 'cf1', amount: -20 }] };
+
+  it('void of a deductions-carrying file: refused while its upload still deducts; allowed after FULL reversal AND the deduction undone', async () => {
+    const d = db({ batches: [uploaded] });
+    d.auditLog.findFirst.mockResolvedValueOnce(recD).mockResolvedValueOnce(null);
+    await expect(voidRelease(inTx(d), gifsy, 'r1', 'not used for payment at all')).rejects.toThrow(/looks uploaded — batch CB-UP/);
+    // credits reversed in full, the deduction NOT undone → still refused
+    const half = db({ batches: [uploaded], reversals: [{ batchId: 'bu', outletId: 'A', fieldId: 'cf1', approvedPaise: 100n, shortfallPaise: 0n }] });
+    half.auditLog.findFirst.mockResolvedValueOnce(recD).mockResolvedValueOnce(null);
+    await expect(voidRelease(inTx(half), gifsy, 'r1', 'not used for payment at all')).rejects.toThrow(/looks uploaded — batch CB-UP/);
+    // credits reversed in full AND the deduction undone (approved give-back of 20) → the file may be voided
+    const done = db({
+      batches: [uploaded],
+      reversals: [
+        { batchId: 'bu', outletId: 'A', fieldId: 'cf1', approvedPaise: 100n, shortfallPaise: 0n },
+        { batchId: 'bu', outletId: 'B', fieldId: 'cf1', approvedPaise: 20n, shortfallPaise: 0n },
+      ],
+    });
+    done.auditLog.findFirst.mockResolvedValueOnce(recD).mockResolvedValueOnce(null);
+    await expect(voidRelease(inTx(done), gifsy, 'r1', 'not used for payment at all')).resolves.toEqual({ voided: true });
+  });
+
+  it('"Changed since" offers: void the unused file, or reverse the batch in full (and undo its deductions)', () => {
+    const run = runReleaseOf(preview([pts('A', 120)], { allowNegativeRatePoints: true }), 'creditUpload');
+    expect(refusalMessage([prior({ amounts: new Map([[P('A'), 100]]) })], '2026-11', 'creditUpload', run)).toMatch(
+      /Changed since: A \(100 → 120\)\. Void the unused credit-upload file \(a Gifsy admin, on the Compute page, with a reason\) — or, if it was uploaded, reverse that batch in full in Credits & Payouts \(and undo its deductions\) — then download again\.$/,
+    );
+  });
+
+  it('the in-portal refusal counts deduction ROWS and quotes the row\'s own points (not the pair\'s net)', async () => {
+    const d = db({ records: [{ id: 'r1', metadata: { clientId: 'bajaj', period: '2026-11', route: 'payoutReport', key: 'pp_x', paid: { cf_p: ['Q'] } } }] });
+    const run = preview([pts('C', 40), pts('C', -30), pts('D', -10)], { allowNegativeRatePoints: true });
+    const v = await describeReleases(d as never, admin, runFactsOf(run));
+    expect(v!.refused.directCredit).toBe("Nov 2026 has 2 deductions (e.g. C −30). In-portal credit can't deduct — download the credit file instead.");
+  });
+
+  it('warning: a confirmed uploaded batch lacking deduction rows of the live credit file is named; none when complete; no query for files without deductions', async () => {
+    const lacking = { ...uploaded, rows: [{ outletId: 'A', fieldId: 'cf1', amount: 100 }], sourceKind: null };
+    const d = db({ records: [recD], batches: [] });
+    d.creditBatch.findMany.mockImplementation(async (a: { where: { status?: unknown } }) => (a.where.status ? [lacking] : []));
+    const v = await describeReleases(d as never, admin, runFactsOf(preview([pts('A', 100)])));
+    expect(v!.warnings).toEqual([
+      expect.stringMatching(/^1 deduction from the credit-upload file prepared on .* was not in the uploaded batch CB-UP \(B\) — they were NOT applied\./),
+    ]);
+    const ok = db({ records: [recD], batches: [] });
+    ok.creditBatch.findMany.mockImplementation(async (a: { where: { status?: unknown } }) => (a.where.status ? [{ ...uploaded, sourceKind: null }] : []));
+    expect((await describeReleases(ok as never, admin, runFactsOf(preview([pts('A', 100)]))))!.warnings).toBeUndefined();
+    const plainFile = db({ records: [{ id: 'r2', metadata: { clientId: 'bajaj', period: '2026-11', route: 'creditUpload', key: 'pe_x', paid: { cf1: ['A'] } } }] });
+    await describeReleases(plainFile as never, admin, runFactsOf(preview([pts('A', 100)])));
+    expect(plainFile.creditBatch.findMany.mock.calls.every((c) => !(c[0] as { where: { status?: unknown } }).where.status)).toBe(true);
   });
 });

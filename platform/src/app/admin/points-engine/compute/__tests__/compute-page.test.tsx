@@ -824,6 +824,16 @@ describe('PE-K: KYC gate + pay a period once (owner 2026-12-02)', () => {
     expect(screen.getByRole('button', { name: /Credit in portal/ })).toBeDisabled();
   });
 
+  it('PE-K2b (round-6 audit): a server warning about deductions missing from the uploaded batch is shown loudly in the releases panel', async () => {
+    const warn = '2 deductions from the credit-upload file prepared on 3 Oct 2026 by Asha were not in the uploaded batch CB-UP (B, C) — they were NOT applied.';
+    previewMock.mockResolvedValue({ success: true, data: makePreview({ releases: releases({ warnings: [warn] }) }) });
+    render(<ComputePage />);
+    await runPreview();
+    const box = await screen.findByTestId('period-release-warnings');
+    expect(box).toHaveAttribute('role', 'alert');
+    expect(box).toHaveTextContent(warn);
+  });
+
   it('PE-K3: a Gifsy admin voids an earlier file (warning shown; reason min 10 chars) → the releases panel refreshes (no recompute)', async () => {
     previewMock.mockResolvedValue({ success: true, data: makePreview({ releases: releases() }) });
     voidMock.mockResolvedValue({ success: true, data: { voided: true } });
@@ -1218,7 +1228,7 @@ describe('PE-N: returns exceeded sales — negative rate points (owner 2026-12-2
     render(<ComputePage />);
     await runPreview();
     const REASON =
-      "The credit file can't be downloaded: this client's credit-upload deductions are OFF, so this 1 deduction would be lost. Ask Gifsy to turn on credit-upload deductions for this client, then run the preview again.";
+      "The credit file can't be downloaded: this client's credit-upload deductions are OFF, so this 1 deduction would be lost. Turn on credit-upload deductions for this client (Gifsy console → Clients → this client → Credits upload deductions), then run the preview again.";
     const warn = await screen.findByTestId('deductions-not-exportable');
     expect(warn).toHaveAttribute('role', 'alert');
     expect(warn).toHaveTextContent(REASON);

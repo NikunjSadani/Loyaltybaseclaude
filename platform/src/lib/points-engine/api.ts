@@ -120,6 +120,8 @@ export function releasesStatus(body: {
    * the run's OK POINTS rows). `pointsPaid` then also includes deduction pairs (points ≠ 0). Absent for every other tenant.
    */
   pointsAmounts?: Record<string, number>;
+  /** The run's deduction rows as [outletCode, points] (opted-in tenants) — the in-portal refusal counts rows. */
+  pointsDeductionRows?: Array<[string, number]>;
 }): Promise<ApiResponse<NonNullable<ComputePreview['releases']>>> {
   return api.post<NonNullable<ComputePreview['releases']>>(`${COMPUTE}/releases/status`, body);
 }

@@ -591,8 +591,16 @@ at 0" (only when present); the payout report adds held rows + "Payout Not Deduct
   admin can void it … / Reverse that batch in full …". Opted-in runs record `amounts` (signed net per pair) on the release;
   a file that carries deductions also records its `deducted` pairs. Every other tenant's release row and refusal text are
   unchanged.
-- **Void:** unchanged rule (only an unused file). A file that carried deductions also looks used when a batch of the month
-  (± 1) holds a NEGATIVE row of one of its outlets (any field). Files without deductions keep develop's rule exactly.
+- **Void:** unchanged rule (only an unused file). A file that carried deductions also looks used while a batch of the month
+  (± 1) still holds a NEGATIVE row of one of its outlets (any field) that is not undone ("Undo deduction" approvals net out
+  like reversals of credits — round 6). Files without deductions keep develop's rule exactly. Refusal remedy: "Void the
+  unused credit-upload file … — or, if it was uploaded, reverse that batch in full in Credits & Payouts (and undo its
+  deductions) — then download again."
+- **Uploaded without its deductions → loud warning (round 6):** when a CONFIRMED uploaded batch of the month holds one of a
+  live deductions-carrying file's credits / deductions but lacks some of its deduction rows, the releases panel shows "N
+  deductions from <file> were not in the uploaded batch <code> (…) — they were NOT applied." (`releases.warnings`).
+- **The upload-deduction switch can't be turned OFF while the opt-in is ON** (409 in the Gifsy console toggle, branch
+  `feat/deduction-switch-ui`); the opt-in can't be turned ON while the switch is OFF (this branch).
 - **Tenants without the opt-in are byte-identical to develop** for keys, files, blocking and void — proved by
   `points-compute-off-tenant-parity.spec.ts` (diff against frozen copies of develop's release / export code) and the
   monthly snapshot specs (keys + batch). Display-only differences for all tenants: the "Held at 0 — returns exceeded

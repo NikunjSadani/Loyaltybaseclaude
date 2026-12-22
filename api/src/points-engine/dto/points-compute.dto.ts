@@ -156,6 +156,12 @@ export class ReleasesStatusDto {
   @IsOptional()
   @IsObject()
   pointsAmounts?: Record<string, number>;
+
+  /** The run's deduction ROWS as [outletCode, points] — the in-portal refusal counts / quotes rows (round-6 audit). */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(200_000)
+  pointsDeductionRows?: Array<[string, number]>;
 }
 
 /** POST /v1/admin/points-compute/payout-tracker/check — the client-format payment file pre-check for a month. */
