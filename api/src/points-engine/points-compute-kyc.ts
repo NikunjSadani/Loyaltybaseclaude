@@ -159,6 +159,8 @@ export function applyKycGate(
   let withheldRows = 0;
   let withheldPoints = 0;
   let withheldPayoutRupees = 0;
+  let withheldDeductionPoints = 0;
+  let withheldDeductionRows = 0;
   for (const r of rows) {
     if (r.status !== 'OK') continue;
     const p = payability.get(r.outletCode) ?? { payable: false, reason: 'KYC not approved (no KYC submitted)' };
@@ -173,18 +175,30 @@ export function applyKycGate(
     }
     r.status = 'SKIP';
     r.skipKind = 'KYC_NOT_APPROVED';
-    r.reason = `${reason} — not paid for ${periodLabel}; the rule would have paid ${isPayout ? fmtRupees(amount) : fmtPoints(amount)}`;
+    // A DEDUCTION row (negative points — returns exceeded sales, tenant opt-in 2026-12-21) of an outlet that is not paid
+    // for the period is not charged either: withheld like a credit, named as a deduction, summed apart.
+    r.reason =
+      amount < 0
+        ? `${reason} — deduction not applied for ${periodLabel}; the rule computed ${fmtPoints(amount)} (returns exceeded sales)`
+        : `${reason} — not paid for ${periodLabel}; the rule would have paid ${isPayout ? fmtRupees(amount) : fmtPoints(amount)}`;
     r.withheldAmount = amount;
     r.points = undefined;
     r.payoutRupees = undefined;
     r.explanation = undefined;
+    if (amount < 0) {
+      // Audit N3: a withheld DEDUCTION is not a "not paid" outlet — counted apart (rows + points), never in the banner's
+      // outlet / row counts or codes.
+      withheldDeductionRows++;
+      withheldDeductionPoints += -amount;
+      continue;
+    }
     withheldRows++;
     if (isPayout) withheldPayoutRupees += amount;
     else withheldPoints += amount;
     codes.add(r.outletCode);
     reasonByCode.set(r.outletCode, reason);
   }
-  if (withheldRows === 0) return undefined;
+  if (withheldRows === 0 && withheldDeductionRows === 0) return undefined;
   const reasonCounts = new Map<string, number>();
   for (const reason of reasonByCode.values()) reasonCounts.set(reason, (reasonCounts.get(reason) ?? 0) + 1);
   return {
@@ -196,5 +210,6 @@ export function applyKycGate(
       .map(([reason, outlets]) => ({ reason, outlets })),
     withheldPoints,
     withheldPayoutRupees,
+    ...(withheldDeductionRows > 0 ? { withheldDeductionPoints, withheldDeductionRows } : {}),
   };
 }

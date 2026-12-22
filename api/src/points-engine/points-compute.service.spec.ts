@@ -40,10 +40,19 @@ const mockPrisma = {
   creditReversal: { findMany: jest.fn().mockResolvedValue([]) },
   user: { findMany: jest.fn().mockResolvedValue([]) },
   $transaction: jest.fn(),
+  // Returns measures (audit I2): read ONLY when a stored achievement of the run is negative.
+  salesKpiDefinition: { findMany: jest.fn().mockResolvedValue([]) },
 };
 
 const mockEngine = { getActiveForAttachment: jest.fn() };
-const mockSettings = { getEffectiveSettings: jest.fn(), getPointsEngineFlagsUncached: jest.fn(), getPointsEngineFirstLiveMonthUncached: jest.fn().mockResolvedValue(null) };
+const mockSettings = {
+  getEffectiveSettings: jest.fn(),
+  getPointsEngineFlagsUncached: jest.fn(),
+  getPointsEngineFirstLiveMonthUncached: jest.fn().mockResolvedValue(null),
+  // Read UNCACHED only when the cached settings say allowNegativeRatePoints is ON (audit N1).
+  getPointsEngineAllowNegativeRatePointsUncached: jest.fn().mockResolvedValue(false),
+  getCreditUploadNegativeDeductionsUncached: jest.fn().mockResolvedValue(false),
+};
 // CreditsService.createBatch is the existing credits rail the commit path reuses (NOT re-implemented).
 const mockCredits = { createBatch: jest.fn() };
 // TenantService — read ONLY when a rule declares a visibility:* input (visibility master switch + capture mode).
@@ -1333,5 +1342,152 @@ describe('PointsComputeService — KYC gate × visibility pending (audit L1)', (
     const gated = summarizeVisibility(data, undefined, new Set(['B']));
     expect(gated).toMatchObject({ outletsPending: 1, outletsWaitingReview: 1, outletsOpenWindow: 0, outletsWithData: 2, openOutletCodes: [] });
     expect(gated.pendingKey).not.toBe(all.pendingKey);
+  });
+});
+
+describe('PointsComputeService — returns exceeded sales (negative rate points, owner 2026-12-21)', () => {
+  let service: PointsComputeService;
+  const payable = (code: string) => outletRow(code);
+  const notPayable = (code: string) => ({ ...outletRow(code), partnerId: null, partner: null });
+  /** O1 +100 cases, O2 −10 cases, O3 −4 cases (not payable) → rate 2: +200 / −20 / −8. */
+  function wire(allowNegativeRatePoints: boolean | undefined, uploadDeductions = true) {
+    mockSettings.getPointsEngineAllowNegativeRatePointsUncached.mockResolvedValue(allowNegativeRatePoints === true);
+    mockSettings.getCreditUploadNegativeDeductionsUncached.mockResolvedValue(uploadDeductions);
+    mockPrisma.salesKpiDefinition.findMany.mockResolvedValue([{ kpiCode: 'CASES_SOLD' }]);
+    mockSettings.getEffectiveSettings.mockResolvedValue({
+      pointsEngine: { enabled: true, directCreditEnabled: true, ...(allowNegativeRatePoints !== undefined ? { allowNegativeRatePoints } : {}) },
+    });
+    mockPrisma.outlet.findMany.mockResolvedValue([payable('O1'), payable('O2'), notPayable('O3')]);
+    mockPrisma.outletSalesRecord.findMany.mockResolvedValue([
+      { outletCode: 'O1', kpiValues: { CASES_SOLD: 100 } },
+      { outletCode: 'O2', kpiValues: { CASES_SOLD: -10 } },
+      { outletCode: 'O3', kpiValues: { CASES_SOLD: -4 } },
+    ]);
+  }
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockSettings.getPointsEngineFlagsUncached.mockResolvedValue({ enabled: true, directCreditEnabled: true });
+    mockPrisma.pointsRule.findMany.mockResolvedValue([{ kpiCode: 'CASES_SOLD' }]);
+    mockPrisma.outletTarget.findMany.mockResolvedValue([]);
+    mockPrisma.kpiDef.findMany.mockResolvedValue([]);
+    mockPrisma.kycSubmission.findMany.mockImplementation(approvedKycFindMany);
+    mockPrisma.creditField.findMany.mockResolvedValue([{ id: 'cf1', name: 'Q1 Reward', isActive: true, outletTypeAwards: { SSS: 'POINTS' } }]);
+    mockEngine.getActiveForAttachment.mockResolvedValue(ruleRow());
+    mockPrisma.creditBatch.findFirst.mockResolvedValue(null);
+    mockPrisma.creditBatch.count.mockResolvedValue(0);
+    mockPrisma.creditBatch.findMany.mockResolvedValue([]);
+    mockPrisma.auditLog.findMany.mockResolvedValue([]);
+    mockCredits.createBatch.mockImplementation(async (_u: unknown, dto: { totalPoints: number; totalOutlets: number }) => ({
+      id: 'cb1', batchCode: 'CB-2026-02-001', status: 'PENDING_CONFIRM', period: '2026-02', totalPoints: dto.totalPoints, totalOutlets: dto.totalOutlets,
+    }));
+    service = new PointsComputeService(
+      mockPrisma as unknown as PrismaService,
+      mockEngine as unknown as PointsEngineService,
+      mockSettings as unknown as TenantSettingsService,
+      mockCredits as unknown as CreditsService,
+      mockTenant as unknown as TenantService,
+    );
+  });
+
+  it('setting OFF (absent): negative measures are held at 0 with the reason; no deductions; key identical to a run without them', async () => {
+    wire(undefined);
+    const p = await service.previewCompute(clientAdmin, { period: '2026-02' });
+    const by = new Map(p.rows.map((r) => [r.outletCode, r]));
+    expect(by.get('O1')).toMatchObject({ status: 'OK', points: 200 });
+    expect(by.get('O1')!.returns).toBeUndefined();
+    expect(by.get('O2')).toMatchObject({ status: 'OK', points: 0, returns: 'HELD_AT_ZERO', reason: 'Held at 0 — returns exceeded sales' });
+    expect(by.get('O2')!.returnsWouldBe).toBeUndefined(); // OFF tenants see only the reason (surfaces #10)
+    expect(p.totalPoints).toBe(200);
+    expect(p.deductions).toBeUndefined();
+    expect(p.allowNegativeRatePoints).toBeUndefined();
+    expect(p.heldAtZero).toEqual({ rows: 2, outlets: 2, pointsNotDeducted: 0, payoutRupeesNotDeducted: 0 });
+    // cached OFF → no uncached switch read (byte-identical query set for OFF tenants)
+    expect(mockSettings.getPointsEngineAllowNegativeRatePointsUncached).not.toHaveBeenCalled();
+    // the returns-measure KPIs are only the Sales-Import AMOUNT / QUANTITY definitions
+    expect(mockPrisma.salesKpiDefinition.findMany).toHaveBeenCalledWith({
+      where: { clientId: 'deoleo', enabled: true, measure: { in: ['AMOUNT', 'QUANTITY'] } },
+      select: { kpiCode: true },
+    });
+    // The credit key is the same as for a run whose negative outlets bought nothing (held rows credit nothing).
+    mockPrisma.outletSalesRecord.findMany.mockResolvedValue([{ outletCode: 'O1', kpiValues: { CASES_SOLD: 100 } }]);
+    mockPrisma.outlet.findMany.mockResolvedValue([payable('O1'), payable('O2'), notPayable('O3')]);
+    mockEngine.getActiveForAttachment.mockResolvedValue(ruleRow({ inputs: [{ ref: 'value', kpiCode: 'CASES_SOLD', type: 'number', nullAs: 'zero' }] as never }));
+    const p0 = await service.previewCompute(clientAdmin, { period: '2026-02' });
+    expect(p0.sourceKey).toBe(p.sourceKey);
+  });
+
+  it('setting ON: a deduction row (−20), positive / deducted / net totals apart, KYC-held deduction not applied', async () => {
+    wire(true);
+    const p = await service.previewCompute(clientAdmin, { period: '2026-02' });
+    const by = new Map(p.rows.map((r) => [r.outletCode, r]));
+    expect(by.get('O2')).toMatchObject({ status: 'OK', points: -20, returns: 'DEDUCTION', returnsWouldBe: -20, reason: 'Deduction — returns exceeded sales' });
+    expect(by.get('O3')).toMatchObject({ status: 'SKIP', skipKind: 'KYC_NOT_APPROVED', withheldAmount: -8 });
+    expect(by.get('O3')!.reason).toContain('deduction not applied for Feb 2026; the rule computed -8 pts (returns exceeded sales)');
+    expect(p.totalPoints).toBe(200);
+    expect(p.deductions).toEqual({ rows: 1, outlets: 1, points: 20, netPoints: 180 });
+    expect(p.allowNegativeRatePoints).toBe(true);
+    // audit N3: a withheld deduction is not a "not paid" outlet — counted apart
+    expect(p.kycExcluded).toMatchObject({ outlets: 0, rows: 0, codes: [], withheldPoints: 0, withheldDeductionPoints: 8, withheldDeductionRows: 1 });
+    // the credit-upload rows carry the deduction; the key covers it
+    const up = PointsComputeService.mapPreviewToUploadRows(p);
+    expect(up.map((r) => [r.outletId, r.amount])).toEqual([['O1', 200], ['O2', -20]]);
+  });
+
+  it('one credit file per month (2026-12-22): a run with ANY deduction is refused in portal — nothing created', async () => {
+    wire(true);
+    await expect(service.commitCompute(clientAdmin, { period: '2026-02' })).rejects.toThrow(
+      "Feb 2026 has 1 deduction (e.g. O2 −20). In-portal credit can't deduct — download the credit file instead.",
+    );
+    expect(mockCredits.createBatch).not.toHaveBeenCalled();
+    // the same run without the opt-in (deductions held at 0) credits as before
+    wire(undefined);
+    await service.commitCompute(clientAdmin, { period: '2026-02' });
+    expect(mockCredits.createBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('a ₹ PAYOUT rule stays 0 with the setting ON — the reason names the ₹ not deducted', async () => {
+    wire(true);
+    mockPrisma.outlet.findMany.mockResolvedValue([payable('O2')]);
+    mockPrisma.creditField.findMany.mockResolvedValue([{ id: 'cf_p', name: 'Payout', isActive: true, outletTypeAwards: { SSS: 'PAYOUT' } }]);
+    mockEngine.getActiveForAttachment.mockResolvedValue(ruleRow({ output: { awardType: 'PAYOUT', fieldId: 'cf_p' } as never, pipeline: [{ type: 'rate', id: 'n1', measure: { var: 'value' }, rate: 120 }] as never }));
+    const p = await service.previewCompute(clientAdmin, { period: '2026-02' });
+    expect(p.rows[0]).toMatchObject({
+      status: 'OK', payoutRupees: 0, returns: 'HELD_AT_ZERO', returnsWouldBe: -1200,
+      reason: "Held at 0 — returns exceeded sales (−₹1,200 not deducted — ₹ payouts can't be negative)",
+    });
+    expect(p.heldAtZero).toMatchObject({ payoutRupeesNotDeducted: 1200 });
+    expect(p.deductions).toBeUndefined();
+    // setting OFF: the plain held reason, no ₹ amount (the ₹ note is for opted-in tenants only)
+    mockSettings.getEffectiveSettings.mockResolvedValue({ pointsEngine: { enabled: true, directCreditEnabled: true } });
+    mockSettings.getPointsEngineAllowNegativeRatePointsUncached.mockResolvedValue(false);
+    const off = await service.previewCompute(clientAdmin, { period: '2026-02' });
+    expect(off.rows[0]).toMatchObject({ payoutRupees: 0, returns: 'HELD_AT_ZERO', reason: 'Held at 0 — returns exceeded sales' });
+    expect(off.rows[0].returnsWouldBe).toBeUndefined();
+    expect(off.heldAtZero).toMatchObject({ payoutRupeesNotDeducted: 0 });
+  });
+
+  it('audit N1: cached ON but the uncached read says OFF (just switched off) → no deductions on any path', async () => {
+    wire(true);
+    mockSettings.getPointsEngineAllowNegativeRatePointsUncached.mockResolvedValue(false);
+    const p = await service.previewCompute(clientAdmin, { period: '2026-02' });
+    expect(p.deductions).toBeUndefined();
+    expect(p.rows.find((r) => r.outletCode === 'O2')).toMatchObject({ points: 0, returns: 'HELD_AT_ZERO' });
+  });
+
+  it('setting ON but the upload deduction switch OFF → flagged (the credit file download is refused); the key still covers the whole month', async () => {
+    wire(true, false);
+    const p = await service.previewCompute(clientAdmin, { period: '2026-02' });
+    expect(p.deductionsNotExportable).toBe(true);
+    expect(p.deductions).toEqual({ rows: 1, outlets: 1, points: 20, netPoints: 180 });
+    expect(PointsComputeService.mapPreviewToUploadRows(p).map((r) => [r.outletId, r.amount])).toEqual([['O1', 200], ['O2', -20]]);
+  });
+
+  it('releasesStatus caps the opted-in amount map (200,000 entries)', async () => {
+    const big: Record<string, number> = {};
+    for (let i = 0; i < 200_001; i++) big[`O${i}\tcf1`] = 1;
+    await expect(
+      service.releasesStatus(clientAdmin, { period: '2026-02', sourceKey: 'k', payoutKey: 'p', pointsPaid: [], payoutPaid: [], filtered: false, pointsAmounts: big }),
+    ).rejects.toThrow('pointsAmounts must contain at most 200000 entries');
   });
 });

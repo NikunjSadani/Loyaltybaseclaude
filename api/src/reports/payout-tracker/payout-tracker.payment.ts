@@ -162,11 +162,21 @@ export async function prepareTrackerPayment(
   // (amount unknown). An outlet the engine pays nothing (every row skipped / no rule / OK 0) loses nothing by not being
   // on a sheet → not a blocker; it is listed in the ops notes instead (never silent). Held-back outlets always block
   // (they are held because of an engine error / mismatch, so their amount is unknown). Owner D1 2026-12-02 / 12-03.
+  // A NEGATIVE points award (engine deduction, tenant opt-in 2026-12-21) does NOT block: this file pays ₹ only, points
+  // (and their deductions) go through the engine's points path — such an outlet is listed with the non-earners below.
   const atRisk = new Set<string>();
   for (const r of monthly.rows) {
-    if (r.status === 'ERROR' || (r.status === 'OK' && (num(r.points) > 0 || num(r.payoutRupees) > 0))) atRisk.add(r.outletCode);
+    if (r.status === 'ERROR' || (r.status === 'OK' && (num(r.points) > 0 || num(r.payoutRupees) !== 0))) atRisk.add(r.outletCode);
   }
-  const zeroExceptions = pack.rows.exceptions.filter((x) => !atRisk.has(x.code));
+  // Re-audit #3: an outlet whose only award is a NEGATIVE points deduction is "points deduction only (no ₹)", not
+  // "earns nothing" — its deduction (Σ negative OK points rows) is named in its own ops note.
+  const deductionPts = new Map<string, number>();
+  for (const r of monthly.rows) {
+    if (r.status === 'OK' && r.awardType !== 'PAYOUT' && num(r.points) < 0) deductionPts.set(r.outletCode, (deductionPts.get(r.outletCode) ?? 0) + num(r.points));
+  }
+  const notAtRisk = pack.rows.exceptions.filter((x) => !atRisk.has(x.code));
+  const deductionOnlyExceptions = notAtRisk.filter((x) => deductionPts.has(x.code));
+  const zeroExceptions = notAtRisk.filter((x) => !deductionPts.has(x.code));
   const blockers: TrackerBlocker[] = [
     ...heldBack.map((h: TrackerHeldOutlet) => ({ code: h.code, name: h.name, programme: h.programme, reasons: h.reasons, kind: 'HELD_BACK' as const })),
     ...pack.rows.exceptions
@@ -221,6 +231,15 @@ export async function prepareTrackerPayment(
           ? [
               `${zeroExceptions.length.toLocaleString('en-IN')} outlet(s) on the Exceptions sheet earn nothing this month, so they do not block the payment file: ` +
                 `${zeroExceptions.slice(0, 20).map((x) => `${x.code} (${x.reason})`).join(', ')}${zeroExceptions.length > 20 ? ` … (+${zeroExceptions.length - 20} more)` : ''}`,
+            ]
+          : []),
+        ...(deductionOnlyExceptions.length
+          ? [
+              `${deductionOnlyExceptions.length.toLocaleString('en-IN')} outlet(s) on the Exceptions sheet have a points deduction only (no ₹), so they do not block the payment file — the deduction is not on this file (it goes through the engine's points credit file): ` +
+                `${deductionOnlyExceptions
+                  .slice(0, 20)
+                  .map((x) => `${x.code} (${(deductionPts.get(x.code) ?? 0).toLocaleString('en-IN')} pts; ${x.reason})`)
+                  .join(', ')}${deductionOnlyExceptions.length > 20 ? ` … (+${deductionOnlyExceptions.length - 20} more)` : ''}`,
             ]
           : []),
       ],

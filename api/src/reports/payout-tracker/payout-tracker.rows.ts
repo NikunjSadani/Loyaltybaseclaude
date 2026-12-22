@@ -4,6 +4,10 @@
  * Lays out engine-computed payouts / points onto the RETAIL (Unnati / SAMT) and WS (BSC) sheets, derives display
  * ratios + flags and sums parts. It NEVER re-derives a payout. Outlets that fit neither sheet go to `exceptions`
  * (never dropped silently).
+ *
+ * Negative points (owner 2026-12-21, tenant opt-in `pointsEngine.allowNegativeRatePoints`): a BSC part may be NEGATIVE
+ * (engine DEDUCTION row — returns exceeded sales). Parts are summed SIGNED, so Total / Final Points can be negative;
+ * the Reason column carries the deduction reason; Gifsy Approval stays 0 for a non-earning (≤ 0) outlet.
  */
 import {
   CASE_KPI,
@@ -95,10 +99,12 @@ function withKyc(reason: string, earns: boolean, approved: boolean): string {
   return reason ? `KYC not approved by Gifsy; ${reason}` : 'KYC not approved by Gifsy';
 }
 
+/** Reasons of the parts that earn nothing: 0 (the rule's reason) or NEGATIVE (engine deduction — returns exceeded
+ *  sales, tenant opt-in; only BSC points can be negative, ₹ payouts never are). */
 function zeroReasons(parts: Array<PartResult | undefined>): string {
   const out: string[] = [];
   for (const p of parts) {
-    if (!p || amt(p) !== 0) continue;
+    if (!p || amt(p) > 0) continue;
     const r = (p.reason ?? '').trim();
     if (r && !out.includes(r)) out.push(r);
   }
@@ -271,6 +277,8 @@ function buildWsRow(o: OutletInput, input: TrackerInput, columns: string[]): WsR
       bonus = Number.isFinite(o.consistencyBonus) ? (o.consistencyBonus as number) : 0;
       bonusCell = bonus;
       if (bonus === 0 && (o.bonusReason ?? '').trim()) bonusZeroReason = `Consistency bonus 0: ${(o.bonusReason as string).trim()}`;
+      // Negative bonus = engine deduction rows (returns exceeded sales, tenant opt-in) — say why it is below 0.
+      else if (bonus < 0 && (o.bonusReason ?? '').trim()) bonusZeroReason = `Consistency bonus ${bonus}: ${(o.bonusReason as string).trim()}`;
     } else if (status === 'not-applicable') {
       bonusCell = '— (not applicable)';
     } else {

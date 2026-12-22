@@ -56,6 +56,7 @@ import { currentMonthKey } from '../targets/targets.helpers';
 import type {
   AwardType,
   EvalContext,
+  EvaluateOptions,
   EvaluationBasis,
   QuarterMonthValues,
   PipelineNode,
@@ -83,6 +84,7 @@ import {
   assertNotPaidAgain,
   assertUnfilteredRun,
   describeReleases,
+  inPortalDeductionsMessage,
   recordRelease,
   runFactsOf,
   voidRelease,
@@ -179,6 +181,19 @@ export class PointsComputeService {
     const settings = await this.tenantSettings.getEffectiveSettings(clientId);
     const engineDisabled = !settings.pointsEngine.enabled;
     const directCreditEnabled = settings.pointsEngine.directCreditEnabled;
+    // Returns exceeded sales (owner 2026-12-21, TENANT opt-in, default OFF): rate / formula POINTS rules may go negative.
+    // Audit N1: when the cached settings say ON, BOTH switches are re-read UNCACHED (so preview, commit and the export
+    // build — which all come through here — agree, and a switch turned OFF takes effect at once on every money path). A
+    // tenant whose cached setting is OFF issues no extra query (Deoleo byte-identical); turning it ON takes effect after
+    // the settings cache (≤ 5 min).
+    let allowNegativeRatePoints = false;
+    let uploadDeductionsOn = false;
+    if (settings.pointsEngine.allowNegativeRatePoints === true) {
+      [allowNegativeRatePoints, uploadDeductionsOn] = await Promise.all([
+        this.tenantSettings.getPointsEngineAllowNegativeRatePointsUncached(clientId),
+        this.tenantSettings.getCreditUploadNegativeDeductionsUncached(clientId),
+      ]);
+    }
     // Imported-months guard (audit fix 2026-11-26): months before the tenant's "points engine first live month" were
     // imported from the old system — shown as a red banner; money actions need an explicit, audited Gifsy confirmation.
     const importedMonths = importedMonthsOf(quarter ? [...quarter.months] : [period], settings.pointsEngine.firstLiveMonth ?? null);
@@ -278,6 +293,16 @@ export class PointsComputeService {
             select: { outletCode: true, targetValues: true },
           }),
     ]);
+    // Returns (audit I2): the KPI codes that are SALES / RETURNS measures — enabled Sales-Import AMOUNT / QUANTITY KPIs
+    // (net of returns). Read ONLY when some stored achievement of the run is negative (nothing can be returns-negative
+    // otherwise), so a run without negative values issues no extra query.
+    const anyNegativeAchievement = salesRows.some((r) => Object.values(normalizeValues(r.kpiValues)).some((v) => typeof v === 'number' && v < 0));
+    const returnsMeasureKpis: ReadonlySet<string> = anyNegativeAchievement ? await this.returnsMeasureKpis(clientId) : new Set<string>();
+    const evalOpts: EvaluateOptions = {
+      ...(allowNegativeRatePoints ? { allowNegativeRatePoints: true } : {}),
+      ...(returnsMeasureKpis.size > 0 ? { returnsMeasureKpis } : {}),
+    };
+
     // APPLIES-TO scope (D5) of EVERY KPI a rule could reference: the active (attached) KPIs plus every
     // KPI code present in this period's stored achievement / target values (a rule's bonus inputs —
     // kpiCode / achievement: / target: / pct: — can only ever read one of those keys). One query.
@@ -500,7 +525,7 @@ export class PointsComputeService {
             : {}),
           meta: { outletCode: outlet.outletCode, period },
         };
-        const outcome = evaluateRule(config, ctx);
+        const outcome = evaluateRule(config, ctx, evalOpts);
         // Quarter rows: the credit narration names the quarter ("Consistency bonus Oct–Dec 2026") and the explanation
         // opens with the quarter + the attached KPI per month (a formula trace does not echo its inputs).
         const quarterRow =
@@ -546,7 +571,8 @@ export class PointsComputeService {
             status: 'OK',
             points: outcome.points,
             // Why the rule paid 0 (opt-in gate failReason, or the missing skipRule input) — never a bare 0.
-            ...(outcome.reason ? { reason: outcome.reason } : {}),
+            ...(outcome.reason ? { reason: returnsReason(outcome, awardType, allowNegativeRatePoints) } : {}),
+            ...returnsFields(outcome, allowNegativeRatePoints),
             explanation: `${quarterPrefix}${visPrefix}${explainTrace(outcome.trace, outcome.points)}${
               visUnavailable ? ` (visibility: ${visUnavailable})` : ''
             }`,
@@ -687,13 +713,28 @@ export class PointsComputeService {
     const counts = { total: rows.length, ok: 0, skip: 0, error: 0, noRule: 0 };
     let totalPoints = 0;
     let totalPayoutRupees = 0;
+    // Returns (owner 2026-12-21): deduction rows (negative POINTS, tenant opt-in) are summed APART from the credited
+    // total; rows held at 0 by returns are counted (every tenant, display only). Both absent when there are none.
+    const deduction = { rows: 0, outlets: new Set<string>(), points: 0 };
+    const held = { rows: 0, outlets: new Set<string>(), points: 0, rupees: 0 };
     for (const r of rows) {
       switch (r.status) {
         case 'OK':
           counts.ok++;
+          if (r.returns === 'HELD_AT_ZERO') {
+            held.rows++;
+            held.outlets.add(r.outletCode);
+            const wb = Math.abs(r.returnsWouldBe ?? 0);
+            if (r.awardType === 'PAYOUT') held.rupees += Math.round(wb);
+            else held.points += wb;
+          }
           // POINTS rows carry `points`; PAYOUT rows carry `payoutRupees` (report-only, never credited).
           if (r.awardType === 'PAYOUT') totalPayoutRupees += r.payoutRupees ?? 0;
-          else totalPoints += r.points ?? 0;
+          else if (isDeductionRow(r)) {
+            deduction.rows++;
+            deduction.outlets.add(r.outletCode);
+            deduction.points += -(r.points as number);
+          } else totalPoints += r.points ?? 0;
           break;
         case 'SKIP':
           counts.skip++;
@@ -715,6 +756,16 @@ export class PointsComputeService {
       counts,
       totalPoints,
       totalPayoutRupees,
+      ...(deduction.rows > 0
+        ? { deductions: { rows: deduction.rows, outlets: deduction.outlets.size, points: deduction.points, netPoints: totalPoints - deduction.points } }
+        : {}),
+      ...(held.rows > 0
+        ? { heldAtZero: { rows: held.rows, outlets: held.outlets.size, pointsNotDeducted: held.points, payoutRupeesNotDeducted: held.rupees } }
+        : {}),
+      ...(allowNegativeRatePoints ? { allowNegativeRatePoints: true } : {}),
+      // The setting is ON but the client's credit-upload deduction switch is OFF: the month's credit file download is
+      // REFUSED (one file per month — never a file that drops the deductions; owner 2026-12-22); the page warns loudly.
+      ...(allowNegativeRatePoints && !uploadDeductionsOn && deduction.rows > 0 ? { deductionsNotExportable: true } : {}),
       rows,
       engineDisabled,
       directCreditEnabled,
@@ -733,7 +784,9 @@ export class PointsComputeService {
     // Deterministic key over the creditable (OK, amount>0) rows — the UI stores it and passes it back as
     // `expectedKey` on commit; commitCompute reuses this exact value so a run that changed since preview is
     // rejected. Computed from the same creditable rows commit will use (mapPreviewToUploadRows → amount>0).
-    const creditable = PointsComputeService.mapPreviewToUploadRows(preview).filter((r) => r.amount > 0);
+    // Deduction rows (amount < 0, tenant opt-in) are part of the credit-upload FILE, so they are in its key too; with no
+    // deductions this is exactly the old `amount > 0` set (byte-identical key for every tenant without the opt-in).
+    const creditable = PointsComputeService.mapPreviewToUploadRows(preview).filter((r) => r.amount !== 0);
     // Fold in ONLY the rule versions of the CREDITABLE rows — not every resolved version (ruleVersionsUsed
     // also lists PAYOUT rules and SKIP/ERROR-only rules, which credit nothing). Keying off all of them would
     // let an unrelated republish (e.g. iterating a payout rule between preview and commit) change a POINTS
@@ -745,7 +798,7 @@ export class PointsComputeService {
       if (
         r.status === 'OK' &&
         r.awardType === 'POINTS' &&
-        (r.points ?? 0) > 0 &&
+        (r.points ?? 0) !== 0 &&
         r.ruleId &&
         typeof r.ruleVersion === 'number'
       ) {
@@ -939,6 +992,12 @@ export class PointsComputeService {
     assertUnfilteredRun(opts);
 
     const preview = await this.previewCompute(user, opts);
+    // One credit file per month (owner 2026-12-22): a run with ANY deduction can't be credited in portal (it can't
+    // deduct) — the whole month goes out as the credit file. Refused before anything is recorded.
+    const deductionRows = preview.rows.filter(isDeductionRow);
+    if (deductionRows.length > 0) {
+      throw new BadRequestException(inPortalDeductionsMessage(preview.period, deductionRows.map((r) => [r.outletCode, r.points as number])));
+    }
     // The imported-months gate reads the first-live month UNCACHED (a money gate).
     preview.importedMonths = await this.freshImportedMonths(user.clientId, preview);
     // Quarter not finished / imported months not confirmed → refused (server-enforced).
@@ -1078,6 +1137,15 @@ export class PointsComputeService {
     };
   }
 
+  /** The tenant's SALES / RETURNS measure KPI codes (enabled Sales-Import AMOUNT / QUANTITY definitions — audit I2). */
+  async returnsMeasureKpis(clientId: string): Promise<ReadonlySet<string>> {
+    const rows = await this.prisma.salesKpiDefinition.findMany({
+      where: { clientId, enabled: true, measure: { in: ['AMOUNT', 'QUANTITY'] } },
+      select: { kpiCode: true },
+    });
+    return new Set((rows ?? []).map((r) => r.kpiCode));
+  }
+
   /** Pay-a-period-once panel for the preview route: the period's earlier releases + what each path would be refused. */
   describeReleases(user: JwtPayload, preview: ComputePreview): Promise<ComputeReleasesView | undefined> {
     return describeReleases(this.prisma, user, runFactsOf(preview));
@@ -1087,16 +1155,41 @@ export class PointsComputeService {
    * The releases panel REFRESHED after a download / commit (audit L2) without re-running the whole compute: the page
    * sends the previewed run's keys + whether each path pays anything (strict pay-once needs nothing more).
    */
-  releasesStatus(
+  async releasesStatus(
     user: JwtPayload,
-    q: { period: string; sourceKey: string; payoutKey: string; pointsPaid: string[]; payoutPaid: string[]; filtered: boolean },
+    q: {
+      period: string;
+      sourceKey: string;
+      payoutKey: string;
+      pointsPaid: string[];
+      payoutPaid: string[];
+      filtered: boolean;
+      /** Opted-in tenants only (2026-12-22): signed net points per "<outlet>\t<fieldId>" — names what changed. */
+      pointsAmounts?: Record<string, number>;
+      /** The run's deduction ROWS (outlet, own points) — the in-portal refusal counts and quotes rows (round-6 audit). */
+      pointsDeductionRows?: Array<[string, number]>;
+    },
   ): Promise<ComputeReleasesView | undefined> {
     // The exact paid pairs (not a placeholder) so the "held back for KYC … not paid, ever" lines stay in the refusal.
     const run = (pairs: string[]) => ({ paid: new Set(pairs), withheld: new Set<string>(), fieldNames: {} });
+    let points: RunFacts['points']['run'] = run(q.pointsPaid);
+    if (q.pointsAmounts) {
+      const entries = Object.entries(q.pointsAmounts);
+      if (entries.length > 200_000) throw new BadRequestException('pointsAmounts must contain at most 200000 entries');
+      const amounts = new Map(entries.filter(([, v]) => typeof v === 'number' && Number.isFinite(v)));
+      const deducted = new Set([...amounts].filter(([, v]) => v < 0).map(([k]) => k));
+      points = { ...points, amounts, ...(deducted.size ? { deducted } : {}) };
+    }
     const facts: RunFacts = {
       period: q.period,
       filtered: q.filtered,
-      points: { key: q.sourceKey, run: run(q.pointsPaid) },
+      points: {
+        key: q.sourceKey,
+        run: points,
+        ...(q.pointsDeductionRows?.length
+          ? { deductionRows: q.pointsDeductionRows.filter((x) => Array.isArray(x) && typeof x[0] === 'string' && typeof x[1] === 'number').slice(0, 200_000) }
+          : {}),
+      },
       payout: { key: q.payoutKey, run: run(q.payoutPaid) },
     };
     return describeReleases(this.prisma, user, facts);
@@ -1189,6 +1282,8 @@ export class PointsComputeService {
         months?: Array<{ label?: string; achievements?: Record<string, number | null>; targets?: Record<string, number | null> }>;
       };
     },
+    /** The tenant's evaluation options (allowNegativeRatePoints) — default OFF. */
+    evalOpts: EvaluateOptions = {},
   ): {
     valid: boolean;
     errors: string[];
@@ -1262,7 +1357,7 @@ export class PointsComputeService {
       const verrs = simulateVisibilityErrors(visibility);
       if (verrs.length > 0) return { valid: false, errors: verrs };
     }
-    const outcome = evaluateRule(config, ctx);
+    const outcome = evaluateRule(config, ctx, evalOpts);
     const warnings = ruleWarnings(config);
     const warn = warnings.length > 0 ? { warnings } : {};
     if (visInputs.length === 0) return { valid: true, errors: [], outcome, ...warn };
@@ -1392,6 +1487,47 @@ export class PointsComputeService {
 }
 
 // ─── pure helpers ───────────────────────────────────────────────────────────────────────────
+
+/** Indian-grouped whole number ("1,23,456"). */
+const inGroup = (n: number) => Math.round(n).toLocaleString('en-IN');
+
+/**
+ * The row reason for an OK outcome (owner 2026-12-21). Unchanged unless the outcome carries `negativeFromReturns`; for a
+ * ₹ PAYOUT rule held at 0 while the tenant allows negative rate points, the would-be amount is named (informational):
+ * "Held at 0 — returns exceeded sales (−₹1,200 not deducted — ₹ payouts can't be negative)".
+ */
+function returnsReason(outcome: { reason?: string; negativeFromReturns?: { applied: boolean; wouldBe?: number } }, awardType: string | undefined, allowNegative: boolean): string {
+  const reason = outcome.reason ?? '';
+  const n = outcome.negativeFromReturns;
+  if (!n || n.applied || awardType !== 'PAYOUT' || !allowNegative || typeof n.wouldBe !== 'number' || !(n.wouldBe < 0)) return reason;
+  // Payout amounts are whole ₹ (rounded off, like payoutRupees): a magnitude under ₹0.5 has nothing to name.
+  const rupees = Math.round(Math.abs(n.wouldBe));
+  return rupees > 0 ? `${reason} (−₹${inGroup(rupees)} not deducted — ₹ payouts can't be negative)` : reason;
+}
+
+/**
+ * `returns` / `returnsWouldBe` for an OK row (absent when the outcome is not returns-driven — rows unchanged). The
+ * would-be amount is informational for tenants that allow negative rate points only (owner item 2, audit surfaces #10).
+ */
+function returnsFields(
+  outcome: { negativeFromReturns?: { applied: boolean; wouldBe?: number } },
+  allowNegative: boolean,
+): Pick<ComputePreviewRow, 'returns' | 'returnsWouldBe'> {
+  const n = outcome.negativeFromReturns;
+  if (!n) return {};
+  // The would-be amount is shown only to tenants that allow negative rate points (surfaces #10) — OFF tenants see only
+  // the "Held at 0" reason.
+  const showWouldBe = typeof n.wouldBe === 'number' && n.wouldBe < 0 && allowNegative;
+  return {
+    returns: n.applied ? 'DEDUCTION' : 'HELD_AT_ZERO',
+    ...(showWouldBe ? { returnsWouldBe: n.wouldBe } : {}),
+  };
+}
+
+/** The deduction rows of a run: OK POINTS rows whose points are below 0 (tenant opt-in). */
+export function isDeductionRow(r: ComputePreviewRow): boolean {
+  return r.status === 'OK' && r.awardType !== 'PAYOUT' && typeof r.points === 'number' && r.points < 0;
+}
 
 /**
  * The rule's DISPLAY name for a preview row — added only when the rule has one, so an unnamed rule's row is

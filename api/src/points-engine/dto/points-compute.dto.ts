@@ -7,7 +7,7 @@
  * only — the rules themselves are deep-validated by validateRule() on load (see the service).
  */
 
-import { Allow, ArrayMaxSize, IsArray, IsBoolean, IsIn, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
+import { Allow, ArrayMaxSize, IsArray, IsBoolean, IsIn, IsObject, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
 import type { AwardType, RoundingSpec, RuleAttachment } from '../points-engine.types';
 
 /**
@@ -151,6 +151,17 @@ export class ReleasesStatusDto {
 
   @IsBoolean()
   filtered!: boolean;
+
+  /** Opted-in tenants only (2026-12-22): signed net points per "<outlet>\t<fieldId>" — the refusal names what changed. */
+  @IsOptional()
+  @IsObject()
+  pointsAmounts?: Record<string, number>;
+
+  /** The run's deduction ROWS as [outletCode, points] — the in-portal refusal counts / quotes rows (round-6 audit). */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(200_000)
+  pointsDeductionRows?: Array<[string, number]>;
 }
 
 /** POST /v1/admin/points-compute/payout-tracker/check — the client-format payment file pre-check for a month. */

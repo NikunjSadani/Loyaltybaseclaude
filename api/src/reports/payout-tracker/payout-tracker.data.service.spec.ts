@@ -604,6 +604,118 @@ describe('PayoutTrackerDataService.buildInput', () => {
     });
   });
 
+  describe('negative points (owner 2026-12-21, tenant opt-in allowNegativeRatePoints)', () => {
+    const bscWorld = () => {
+      const w = baseWorld();
+      w.outlets.push(
+        outletRow('W1', { programName: 'BSC', programCategory: 'BSC' }),
+        outletRow('W2', { programName: 'BSC', programCategory: 'BSC' }),
+        outletRow('W3', { programName: 'BSC', programCategory: 'BSC' }),
+      );
+      w.targets.push(...['W1', 'W2', 'W3'].map((c) => ({ outletCode: c, targetValues: {} })));
+      return w;
+    };
+    const pts = (points: number, over: Partial<ComputePreviewRow> = {}) => ({ awardType: 'POINTS' as const, points, payoutRupees: undefined, ...over });
+
+    it('a DEDUCTION row lays out its NEGATIVE points as-is with its reason; a client note counts outlets + Σ points', async () => {
+      const w = bscWorld();
+      w.monthly = preview(
+        [
+          row('W1', 'TOTAL', pts(-50, { returns: 'DEDUCTION', reason: 'Deduction — returns exceeded sales' })),
+          row('W1', 'FOCUS BRAND', pts(20)),
+          row('W2', 'TOTAL', pts(-123456, { returns: 'DEDUCTION', reason: 'Deduction — returns exceeded sales' })),
+          row('W3', 'TOTAL', pts(-10, { returns: 'DEDUCTION' })),
+          row('W3', 'FOCUS BRAND', pts(40)), // a negative part, but the outlet nets positive (+30)
+        ],
+        { deductions: { rows: 3, outlets: 3, points: 123516, netPoints: -123456 }, allowNegativeRatePoints: true, totalPoints: 60 },
+      );
+      const out = await only(w);
+      const by = new Map(out.outlets.map((o) => [o.code, o]));
+      expect(by.get('W1')!.bsc).toEqual({
+        base: { amount: -50, reason: 'Deduction — returns exceeded sales' },
+        fb1: { amount: 20, reason: null },
+        fb2: { amount: 0, reason: null },
+      });
+      expect(by.get('W2')!.bsc!.base).toEqual({ amount: -123456, reason: 'Deduction — returns exceeded sales' });
+      expect(by.get('W3')!.bsc).toEqual({
+        base: { amount: -10, reason: 'Deduction — returns exceeded sales' },
+        fb1: { amount: 40, reason: null },
+        fb2: { amount: 0, reason: null },
+      });
+      // Net negative = Final Points < 0 (W1 −30, W2 −1,23,456 → Σ 1,23,486); W3 has a negative part but nets +30.
+      expect(out.notes.filter((n) => n.audience === 'client').map((n) => n.text)).toEqual([
+        'Some outlets show negative points because sales returns exceeded sales this month. These are shown as calculated; any deduction is applied separately by Gifsy. 2 outlet(s) net negative (−1,23,486 pts) (3 outlet(s) have a negative part).',
+      ]);
+    });
+
+    it('every deduction outlet nets negative → no "negative part" suffix; none nets negative → "No outlet is net negative"', async () => {
+      const a = bscWorld();
+      a.monthly = preview([row('W1', 'TOTAL', pts(-50, { returns: 'DEDUCTION' }))]);
+      expect(notesOf(await only(a), 'client', '\n')).toBe(
+        'Some outlets show negative points because sales returns exceeded sales this month. These are shown as calculated; any deduction is applied separately by Gifsy. 1 outlet(s) net negative (−50 pts).',
+      );
+      const b = bscWorld();
+      b.monthly = preview([row('W1', 'TOTAL', pts(-5, { returns: 'DEDUCTION' })), row('W1', 'FOCUS BRAND', pts(10))]);
+      expect(notesOf(await only(b), 'client', '\n')).toMatch(/Gifsy\. No outlet is net negative \(1 outlet\(s\) have a negative part\)\.$/);
+    });
+
+    it('a deduction row with no reason text falls back to the plain deduction reason', async () => {
+      const w = bscWorld();
+      w.monthly = preview([row('W1', 'TOTAL', pts(-7, { returns: 'DEDUCTION' }))]);
+      const out = await only(w);
+      expect(out.outlets.find((o) => o.code === 'W1')!.bsc!.base).toEqual({ amount: -7, reason: 'Deduction — returns exceeded sales' });
+    });
+
+    it('HELD_AT_ZERO = an ordinary 0 with the engine reason; no deduction note', async () => {
+      const w = bscWorld();
+      w.monthly = preview(
+        [row('W1', 'TOTAL', pts(0, { returns: 'HELD_AT_ZERO', returnsWouldBe: -50, reason: 'Held at 0 — returns exceeded sales (would be −50)' }))],
+        { heldAtZero: { rows: 1, outlets: 1, pointsNotDeducted: 50, payoutRupeesNotDeducted: 0 } },
+      );
+      const out = await only(w);
+      expect(out.outlets.find((o) => o.code === 'W1')!.bsc!.base).toEqual({ amount: 0, reason: 'Held at 0 — returns exceeded sales (would be −50)' });
+      expect(out.notes.map((n) => n.text).join(' ')).not.toMatch(/negative points/i);
+    });
+
+    it('no deduction rows → no new note (byte-identical notes)', async () => {
+      const w = bscWorld();
+      w.monthly = preview([row('W1', 'TOTAL', pts(30)), row('W2', 'TOTAL', pts(0, { reason: 'below target' }))]);
+      const out = await only(w);
+      expect(out.notes.filter((n) => n.audience === 'client')).toEqual([]);
+    });
+
+    it('a held-back outlet’s deduction is not counted in the note (it is off the report)', async () => {
+      const w = bscWorld();
+      w.monthly = preview([
+        row('W1', 'TOTAL', pts(-50, { returns: 'DEDUCTION' })),
+        row('W1', 'FOCUS BRAND', { status: 'ERROR', reason: 'boom', payoutRupees: undefined }),
+        row('W2', 'TOTAL', pts(-10, { returns: 'DEDUCTION' })),
+      ]);
+      const out = await only(w);
+      expect(notesOf(out, 'client', '\n')).toMatch(/Gifsy\. 1 outlet\(s\) net negative \(−10 pts\)\.$/);
+    });
+
+    it('quarter-end: a DEDUCTION row in the quarter preview gives a NEGATIVE bonus with its reason and counts in the note', async () => {
+      const w = bscWorld();
+      w.firstLiveMonth = '2026-10';
+      w.monthly = preview([row('W1', 'TOTAL', pts(-5, { returns: 'DEDUCTION' }))], { period: '2026-12' });
+      w.quarterly = preview(
+        [
+          row('W1', 'BSC CASES', pts(-40, { returns: 'DEDUCTION', reason: 'Deduction — returns exceeded sales' })),
+          row('W2', 'BSC CASES', pts(15)),
+        ],
+        { period: '2026-Q3' },
+      );
+      const out = await only(w, '2026-12', new Date('2026-12-15T00:00:00Z'));
+      const by = new Map(out.outlets.map((o) => [o.code, o]));
+      expect(by.get('W1')).toMatchObject({ consistencyBonus: -40, bonusStatus: 'computed', bonusReason: 'Deduction — returns exceeded sales' });
+      expect(by.get('W2')).toMatchObject({ consistencyBonus: 15, bonusStatus: 'computed' });
+      expect(by.get('W2')!.bonusReason).toBeUndefined();
+      // Final Points W1 = −5 + bonus −40 = −45 (the bonus counts toward net negative).
+      expect(notesOf(out, 'client', '\n')).toContain('1 outlet(s) net negative (−45 pts).');
+    });
+  });
+
   it('an ERROR engine row holds ONLY that outlet back (exact error text + KPI + rule for ops); the rest of the report goes out', async () => {
     const w = baseWorld();
     w.outlets.push(outletRow('W1', { programName: 'BSC', programCategory: 'BSC' }), outletRow('U2'));

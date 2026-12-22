@@ -1128,3 +1128,214 @@ describe('gate failReason / failAs + missing-input reason', () => {
     expect(errs).toMatch(/failReason must be text of at most 200 characters/);
   });
 });
+
+// ════════════════════════════════════════════════════════════════════════════
+// Returns exceeded sales — negative RATE points (owner 2026-12-21, tenant opt-in allowNegativeRatePoints)
+// ════════════════════════════════════════════════════════════════════════════
+
+describe('returns exceeded sales — negative rate points (tenant opt-in) + "held at 0" reason (every tenant)', () => {
+  // Audit I2: only achievement inputs of Sales-Import AMOUNT / QUANTITY KPIs count as returns measures.
+  const R = { returnsMeasureKpis: new Set(['CASES_SOLD']) };
+  const ON = { ...R, allowNegativeRatePoints: true };
+  const casesIn: RuleInput = { ref: 'cases', kpiCode: 'CASES_SOLD', type: 'number', nullAs: 'reject' };
+  const rateRule = rule({ inputs: [casesIn], pipeline: [{ type: 'rate', id: 'r1', measure: { var: 'cases' }, rate: 5 }] });
+  const neg = ctx({ achievements: { CASES_SOLD: -10 } });
+
+  it('setting OFF (default): −10 cases × 5 → held at 0 with the reason + would-be −50', () => {
+    const o = expectOk(evaluateRule(rateRule, neg, R));
+    expect(o.points).toBe(0);
+    expect(o.reason).toBe('Held at 0 — returns exceeded sales');
+    expect(o.negativeFromReturns).toEqual({ applied: false, wouldBe: -50 });
+    // the trace shows the real maths, never "+-50"
+    expect(o.trace[0].detail).toBe('rate "r1": -10 × 5 → -50');
+  });
+
+  it('setting ON: −10 cases × 5 = −50 (a deduction)', () => {
+    const o = expectOk(evaluateRule(rateRule, neg, ON));
+    expect(o.points).toBe(-50);
+    expect(o.reason).toBe('Deduction — returns exceeded sales');
+    expect(o.negativeFromReturns).toEqual({ applied: true, wouldBe: -50 });
+  });
+
+  it('positive measures are untouched by the setting (byte-identical outcome, no returns field)', () => {
+    const pos = ctx({ achievements: { CASES_SOLD: 10 } });
+    expect(evaluateRule(rateRule, pos, ON)).toEqual(evaluateRule(rateRule, pos, R));
+    expect(expectOk(evaluateRule(rateRule, pos, ON)).negativeFromReturns).toBeUndefined();
+  });
+
+  it('a failed GATE stays 0 even with the setting ON — and says returns exceeded sales after its own reason', () => {
+    const gated = rule({
+      inputs: [casesIn, { ref: 'tgt', source: 'target:CASES_SOLD', type: 'number', nullAs: 'skipRule' }],
+      pipeline: [
+        { type: 'gate', id: 'g1', when: { op: 'gte', left: { var: 'cases' }, right: { var: 'tgt' } }, onFail: 'zero', failReason: 'Below target' } as PipelineNode,
+        { type: 'rate', id: 'r1', measure: { var: 'cases' }, rate: 5 },
+      ],
+    });
+    const c = ctx({ achievements: { CASES_SOLD: -10 }, targets: { CASES_SOLD: 100 } });
+    for (const opts of [R, ON]) {
+      const o = expectOk(evaluateRule(gated, c, opts));
+      expect(o.points).toBe(0);
+      expect(o.reason).toBe('Below target · Held at 0 — returns exceeded sales');
+      expect(o.negativeFromReturns).toEqual({ applied: false });
+    }
+    // a gate failing on a POSITIVE measure keeps its plain reason (unchanged)
+    const o2 = expectOk(evaluateRule(gated, ctx({ achievements: { CASES_SOLD: 10 }, targets: { CASES_SOLD: 100 } }), ON));
+    expect(o2.reason).toBe('Below target');
+    expect(o2.negativeFromReturns).toBeUndefined();
+  });
+
+  it('mixed rule: a positive milestone + a negative rate part → the sum (may be negative)', () => {
+    const mixed = rule({
+      inputs: [casesIn, { ref: 'lines', kpiCode: 'LINES', type: 'number', nullAs: 'zero' }],
+      pipeline: [
+        { type: 'milestone', id: 'm1', when: { op: 'gte', left: { var: 'lines' }, right: { lit: 3 } }, flat: 20 },
+        { type: 'rate', id: 'r1', measure: { var: 'cases' }, rate: 5 },
+      ],
+    });
+    expect(expectOk(evaluateRule(mixed, ctx({ achievements: { CASES_SOLD: -10, LINES: 3 } }), ON)).points).toBe(-30);
+    // the milestone outweighs the returns → positive, no returns marker
+    const o = expectOk(evaluateRule(mixed, ctx({ achievements: { CASES_SOLD: -2, LINES: 3 } }), ON));
+    expect(o.points).toBe(10);
+    expect(o.negativeFromReturns).toBeUndefined();
+  });
+
+  it('rounding: negatives round TOWARD ZERO (never a deduction larger than the maths), whatever the rule mode', () => {
+    for (const mode of ['half_up', 'half_even', 'floor', 'ceil'] as const) {
+      const r = rule({ inputs: [casesIn], pipeline: [{ type: 'rate', id: 'r1', measure: { var: 'cases' }, rate: 2.5 }], rounding: { mode, scale: 0 } });
+      // −3 × 2.5 = −7.5 → −7 ; −5 × 2.5 = −12.5 → −12
+      expect(expectOk(evaluateRule(r, ctx({ achievements: { CASES_SOLD: -3 } }), ON)).points).toBe(-7);
+      expect(expectOk(evaluateRule(r, ctx({ achievements: { CASES_SOLD: -5 } }), ON)).points).toBe(-12);
+    }
+    // float noise does not shave a whole point: −0.1 × 30 = −3.0000000000000004 → −3
+    const r = rule({ inputs: [casesIn], pipeline: [{ type: 'rate', id: 'r1', measure: { var: 'cases' }, rate: 30 }] });
+    expect(expectOk(evaluateRule(r, ctx({ achievements: { CASES_SOLD: -0.1 } }), ON)).points).toBe(-3);
+    // a magnitude that rounds to 0 (−0.4) is 0 — and still says why (audit N5), with no would-be amount
+    const tiny = rule({ inputs: [casesIn], pipeline: [{ type: 'rate', id: 'r1', measure: { var: 'cases' }, rate: 0.1 }] });
+    const o = expectOk(evaluateRule(tiny, ctx({ achievements: { CASES_SOLD: -4 } }), ON));
+    expect(o.points).toBe(0);
+    expect(o.reason).toBe('Held at 0 — returns exceeded sales');
+    expect(o.negativeFromReturns).toEqual({ applied: false });
+  });
+
+  it('₹ PAYOUT rule: stays 0 even with the setting ON, with the would-be amount for the note', () => {
+    const payout: PointsRuleConfig = { ...rateRule, output: { awardType: 'PAYOUT', fieldId: 'cf_pay' } };
+    const o = expectOk(evaluateRule(payout, neg, ON));
+    expect(o.points).toBe(0);
+    expect(o.reason).toBe('Held at 0 — returns exceeded sales');
+    expect(o.negativeFromReturns).toEqual({ applied: false, wouldBe: -50 });
+  });
+
+  it('formula multiplying a negative measure → negative (ON) / held (OFF); a formula going negative WITHOUT a negative input stays clamped silently', () => {
+    const f = rule({
+      inputs: [casesIn, { ref: 'tgt', source: 'target:CASES_SOLD', type: 'number', nullAs: 'zero' }],
+      pipeline: [{ type: 'formula', id: 'f1', expr: '5 * cases * min(1, 1.2 * tgt / 100)', output: 'add' }],
+    });
+    const c = ctx({ achievements: { CASES_SOLD: -10 }, targets: { CASES_SOLD: 100 } });
+    expect(expectOk(evaluateRule(f, c, ON)).points).toBe(-50);
+    expect(expectOk(evaluateRule(f, c, R)).reason).toBe('Held at 0 — returns exceeded sales');
+    const cfg = rule({ inputs: [casesIn], pipeline: [{ type: 'formula', id: 'f1', expr: 'cases - 100', output: 'add' }] });
+    const o = expectOk(evaluateRule(cfg, ctx({ achievements: { CASES_SOLD: 40 } }), ON));
+    expect(o.points).toBe(0); // config maths, not returns → the old clamp, no reason
+    expect(o.reason).toBeUndefined();
+    expect(o.negativeFromReturns).toBeUndefined();
+  });
+
+  it('slabs add 0 below the first band (unchanged); a floor of 0 holds a returns-negative result with the reason; a cap never lifts it', () => {
+    const slab = rule({
+      inputs: [casesIn],
+      pipeline: [{ type: 'slab', id: 's1', basis: 'absolute', apply: 'marginal', measure: { var: 'cases' }, bands: [{ from: 0, to: null, rate: 5 }] } as PipelineNode],
+    });
+    const os = expectOk(evaluateRule(slab, neg, ON));
+    expect(os.points).toBe(0);
+    expect(os.negativeFromReturns).toBeUndefined();
+    const floored = rule({ inputs: [casesIn], pipeline: [{ type: 'rate', id: 'r1', measure: { var: 'cases' }, rate: 5 }, { type: 'floor', id: 'f', min: 0 }] });
+    const of = expectOk(evaluateRule(floored, neg, ON));
+    expect(of.points).toBe(0);
+    expect(of.reason).toBe('Held at 0 — returns exceeded sales');
+    expect(of.negativeFromReturns).toEqual({ applied: false });
+    const capped = rule({ inputs: [casesIn], pipeline: [{ type: 'rate', id: 'r1', measure: { var: 'cases' }, rate: 5 }, { type: 'cap', id: 'c', max: 1000 }] });
+    expect(expectOk(evaluateRule(capped, neg, ON)).points).toBe(-50);
+  });
+
+  it('audit I1: only the returns-driven part is deducted — an unrelated negative formula part clamps as before', () => {
+    const mixed = rule({
+      inputs: [casesIn, { ref: 'gap', source: 'target:CASES_SOLD', type: 'number', nullAs: 'zero' }],
+      pipeline: [
+        { type: 'rate', id: 'r1', measure: { var: 'cases' }, rate: 5 }, // −10 × 5 = −50 (returns)
+        { type: 'formula', id: 'f1', expr: '0 - gap', output: 'add' }, // −30 (a target number — NOT returns)
+      ],
+    });
+    const c = ctx({ achievements: { CASES_SOLD: -10 }, targets: { CASES_SOLD: 30 } });
+    const o = expectOk(evaluateRule(mixed, c, ON));
+    expect(o.points).toBe(-50); // −80 in total, but returns caused only −50
+    expect(o.negativeFromReturns).toEqual({ applied: true, wouldBe: -50 });
+    // a positive part offsets the returns: −50 + 20 = −30 → −30 (less than returns caused)
+    const offset = rule({
+      inputs: [casesIn, { ref: 'bonus', source: 'target:CASES_SOLD', type: 'number', nullAs: 'zero' }],
+      pipeline: [{ type: 'rate', id: 'r1', measure: { var: 'cases' }, rate: 5 }, { type: 'formula', id: 'f1', expr: 'bonus', output: 'add' }],
+    });
+    expect(expectOk(evaluateRule(offset, ctx({ achievements: { CASES_SOLD: -10 }, targets: { CASES_SOLD: 20 } }), ON)).points).toBe(-30);
+  });
+
+  it('re-audit #1: inside ONE formula only the part the returns input caused is deducted (NETSALES * 0.01 - 50 → −10, not −60)', () => {
+    const ns: RuleInput = { ref: 'NETSALES', kpiCode: 'CASES_SOLD', type: 'number', nullAs: 'reject' };
+    const f = rule({ inputs: [ns], pipeline: [{ type: 'formula', id: 'f1', expr: 'NETSALES * 0.01 - 50', output: 'add' }] });
+    const o = expectOk(evaluateRule(f, ctx({ achievements: { CASES_SOLD: -1000 } }), ON));
+    expect(o.points).toBe(-10);
+    expect(o.negativeFromReturns).toEqual({ applied: true, wouldBe: -10 });
+    // OFF: held at 0, the would-be amount is the returns part
+    expect(expectOk(evaluateRule(f, ctx({ achievements: { CASES_SOLD: -1000 } }), R)).negativeFromReturns).toEqual({ applied: false, wouldBe: -10 });
+    // a max(…, 0) guard: returns cannot push it down → only the config part (−50), which clamps silently as before
+    const g = rule({ inputs: [ns], pipeline: [{ type: 'formula', id: 'f1', expr: 'max(NETSALES, 0) * 0.01 - 50', output: 'add' }] });
+    const og = expectOk(evaluateRule(g, ctx({ achievements: { CASES_SOLD: -1000 } }), ON));
+    expect(og.points).toBe(0);
+    expect(og.reason).toBeUndefined();
+    expect(og.negativeFromReturns).toBeUndefined();
+  });
+
+  it('audit nit #4: a returns share that cannot be worked out (÷0 with returns at 0) is held at 0 with a visible reason', () => {
+    const f = rule({ inputs: [casesIn], pipeline: [{ type: 'formula', id: 'f1', expr: '100 / cases', output: 'add' }] });
+    const o = expectOk(evaluateRule(f, ctx({ achievements: { CASES_SOLD: -50 } }), ON));
+    expect(o.points).toBe(0);
+    expect(o.reason).toBe("Held at 0 — returns share couldn't be worked out");
+    expect(o.negativeFromReturns).toEqual({ applied: false });
+    // round 4 nit: a tenant WITHOUT the setting keeps the plain clamp (no new reason)
+    const off = expectOk(evaluateRule(f, ctx({ achievements: { CASES_SOLD: -50 } }), R));
+    expect(off.points).toBe(0);
+    expect(off.reason).toBeUndefined();
+    expect(off.negativeFromReturns).toBeUndefined();
+  });
+
+  it('audit I2: a negative value that is NOT a Sales-Import sales / returns measure never counts (target gap, %, other KPI)', () => {
+    const gapRule = rule({
+      inputs: [{ ref: 'gap', source: 'target:CASES_SOLD', type: 'number', nullAs: 'zero' }],
+      pipeline: [{ type: 'rate', id: 'r1', measure: { var: 'gap' }, rate: 5 }],
+    });
+    const og = expectOk(evaluateRule(gapRule, ctx({ targets: { CASES_SOLD: -10 } }), ON));
+    expect(og.points).toBe(0);
+    expect(og.reason).toBeUndefined();
+    expect(og.negativeFromReturns).toBeUndefined();
+    // an achievement KPI that is not a returns measure (e.g. an uploaded growth %) → old silent clamp
+    const growth = rule({ inputs: [{ ref: 'g', kpiCode: 'GROWTH_PCT', type: 'number', nullAs: 'reject' }], pipeline: [{ type: 'rate', id: 'r1', measure: { var: 'g' }, rate: 5 }] });
+    expect(expectOk(evaluateRule(growth, ctx({ achievements: { GROWTH_PCT: -10 } }), ON))).toMatchObject({ points: 0 });
+    expect(expectOk(evaluateRule(growth, ctx({ achievements: { GROWTH_PCT: -10 } }), ON)).negativeFromReturns).toBeUndefined();
+    // no returns KPI set at all → inert (every tenant without Sales Import)
+    expect(expectOk(evaluateRule(rateRule, neg, { allowNegativeRatePoints: true })).negativeFromReturns).toBeUndefined();
+    // achievement:<kpi> sources count like kpiCode
+    const viaSource = rule({ inputs: [{ ref: 'cases', source: 'achievement:CASES_SOLD', type: 'number', nullAs: 'reject' }], pipeline: [{ type: 'rate', id: 'r1', measure: { var: 'cases' }, rate: 5 }] });
+    expect(expectOk(evaluateRule(viaSource, neg, ON)).points).toBe(-50);
+  });
+
+  it('audit I2: a gated rule whose formula guards with max(x, 0) does NOT say "Held at 0 — returns exceeded sales"', () => {
+    const guarded = rule({
+      inputs: [casesIn, { ref: 'tgt', source: 'target:CASES_SOLD', type: 'number', nullAs: 'zero' }],
+      pipeline: [
+        { type: 'gate', id: 'g1', when: { op: 'gte', left: { var: 'cases' }, right: { var: 'tgt' } }, onFail: 'zero', failReason: 'Below target' } as PipelineNode,
+        { type: 'formula', id: 'f1', expr: '5 * max(cases, 0)', output: 'add' },
+      ],
+    });
+    const o = expectOk(evaluateRule(guarded, ctx({ achievements: { CASES_SOLD: -10 }, targets: { CASES_SOLD: 100 } }), ON));
+    expect(o.reason).toBe('Below target');
+    expect(o.negativeFromReturns).toBeUndefined();
+  });
+});

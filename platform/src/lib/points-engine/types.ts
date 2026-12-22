@@ -190,8 +190,14 @@ export interface TraceStep {
   delta: number;
   pointsAfter: number;
 }
+/**
+ * Returns made the measure negative (owner 2026-12-21): `applied` = the negative points were kept (a POINTS rate rule
+ * with the tenant's allowNegativeRatePoints ON — `points` is then negative); else the result was held at 0 and
+ * `wouldBe` is what it would have been (absent when a gate stopped the rule).
+ */
+export interface NegativeFromReturns { applied: boolean; wouldBe?: number }
 export type EvalOutcome =
-  | { status: 'OK'; points: number; trace: TraceStep[]; reason?: string }
+  | { status: 'OK'; points: number; trace: TraceStep[]; reason?: string; negativeFromReturns?: NegativeFromReturns }
   | { status: 'SKIP'; reason: string; trace: TraceStep[] }
   | { status: 'ERROR'; errors: string[]; trace: TraceStep[] };
 
@@ -221,7 +227,16 @@ export interface ComputePreviewRow {
   fieldId?: string;
   fieldName?: string;
   status: PreviewRowStatus;
+  /** May be NEGATIVE on a `returns: 'DEDUCTION'` row (allowNegativeRatePoints ON, POINTS rate rule). */
   points?: number;
+  /**
+   * Returns exceeded sales (owner 2026-12-21) — consumers use THIS, never the reason text.
+   * 'DEDUCTION' = an OK POINTS row with NEGATIVE points (reason "Deduction — returns exceeded sales");
+   * 'HELD_AT_ZERO' = held at 0 (points 0 / payoutRupees 0; reason contains "Held at 0 — returns exceeded sales").
+   */
+  returns?: 'DEDUCTION' | 'HELD_AT_ZERO';
+  /** Negative: what the row would have been (points, or whole ₹ on PAYOUT rows). Absent when a gate stopped the rule. */
+  returnsWouldBe?: number;
   /** Whole INR — present ONLY on OK PAYOUT rows (awardType === 'PAYOUT'); `points` is undefined on these. */
   payoutRupees?: number;
   achievement?: number | null;
@@ -266,9 +281,21 @@ export interface ComputePreview {
   emptyReason?: string;
   filter?: { program?: string | null; kpiCode?: string | null };
   counts: { total: number; ok: number; skip: number; error: number; noRule: number };
+  /** The POSITIVE credited total (deductions are NOT netted in — see `deductions`). */
   totalPoints: number;
   /** Σ whole-INR over OK PAYOUT rows. */
   totalPayoutRupees: number;
+  /** Only when the run has DEDUCTION rows. `points` = magnitude (positive); `netPoints` = totalPoints − points. */
+  deductions?: { rows: number; outlets: number; points: number; netPoints: number };
+  /** Only when rows were held at 0 because returns exceeded sales. */
+  heldAtZero?: { rows: number; outlets: number; pointsNotDeducted: number; payoutRupeesNotDeducted: number };
+  /** True only when the tenant's allowNegativeRatePoints setting is ON. */
+  allowNegativeRatePoints?: boolean;
+  /**
+   * The setting is ON but the client's credit-upload deduction switch is OFF — the server REFUSES the credit-file download
+   * (the deductions would be lost). In-portal credit is refused for any run with deductions (one credit file per month).
+   */
+  deductionsNotExportable?: true;
   rows: ComputePreviewRow[];
   engineDisabled: boolean;
   /** Gifsy-enabled in-portal direct crediting — lets the UI offer/hide "Credit in portal" pre-click. */
@@ -314,6 +341,10 @@ export interface ComputePreview {
     byReason: Array<{ reason: string; outlets: number }>;
     withheldPoints: number;
     withheldPayoutRupees: number;
+    /** Non-KYC outlets' deduction rows NOT applied (excluded from rows/outlets/codes/byReason above). */
+    withheldDeductionRows?: number;
+    /** Magnitude of the non-KYC outlets' deductions that are NOT applied. */
+    withheldDeductionPoints?: number;
   };
   /**
    * Pay a period once (owner 2026-12-02): the period's earlier releases (credit-upload file / payout report / in-portal
@@ -334,6 +365,8 @@ export interface ComputePreview {
       formatName?: string;
     }>;
     refused: Partial<Record<ReleaseRoute, string>>;
+    /** Loud warnings — e.g. an uploaded batch of the month lacks deduction rows a credit file carried (round-6 audit). */
+    warnings?: string[];
   };
   /** 'CLIENT_TRACKER' = the payout report is the client's own workbook (the tracker email's file); absent = standard. */
   payoutReportFormat?: PayoutReportFormat;
@@ -389,6 +422,16 @@ export interface PointsEngineSettings {
   directCreditEnabled: boolean;
   /** Gifsy-set "points engine first live month" (YYYY-MM) — earlier months were imported; null = no guard. */
   firstLiveMonth?: string | null;
+  /**
+   * Gifsy-set: POINTS rate rules may give NEGATIVE points when returns exceed sales (default OFF). On PUT, OMITTED = the
+   * server keeps the stored value — the settings page sends it only when changed there.
+   */
+  allowNegativeRatePoints?: boolean;
+  /**
+   * READ-ONLY here: the client's credit-upload deduction switch (set elsewhere). PUT allowNegativeRatePoints:true is refused
+   * (400) while it is OFF. Never sent on PUT by this page.
+   */
+  creditUploadNegativeDeductions?: boolean;
 }
 
 /** Node-type UI metadata (label + the disclosure level, for the "Add step" menu). */

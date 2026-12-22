@@ -24,6 +24,12 @@
  * Anything left off the report, paid 0 for want of a rule, or not computed (unknown outlet codes, NO_RULE / SKIP rows,
  * outlets the engine said nothing about, chain cycles, quarter bonus not computed, visibility still pending) is
  * returned in `notes` so the caller prints it — never dropped silently.
+ * NEGATIVE POINTS (owner 2026-12-21, tenant opt-in `pointsEngine.allowNegativeRatePoints`): a BSC engine row with
+ * `returns === 'DEDUCTION'` (read from that field, never the reason text) carries NEGATIVE points — laid out as-is
+ * (signed, with its reason), so the outlet's Total / Final Points match the engine. When such rows reach the report a
+ * client note says so (deductionClientNote: outlets net negative on Final Points + Σ, and outlets with a negative part;
+ * plain words — any deduction is applied separately, via the engine's credit-upload file). A `HELD_AT_ZERO` row is
+ * an ordinary 0 with the engine's "Held at 0 — returns exceeded sales" reason. No deduction rows → nothing new.
  *
  * Performance: one query per entity type (no per-outlet query); ~7,000 outlets.
  */
@@ -37,7 +43,7 @@ import { resolveEffectiveKycStatus, type KycSubmissionCandidate } from '../../ky
 import { OWNER_STATE_WORDS, kycStatusWords } from '../../points-engine/points-compute-kyc';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
 import type { ComputePreview, ComputePreviewRow } from '../../points-engine/points-compute.types';
-import { KPI, type ChainLink, type OutletInput, type PartResult, type TrackerInput, type TrackerNote, type VisStatus } from './payout-tracker.types';
+import { KPI, deductionClientNote, type ChainLink, type OutletInput, type PartResult, type TrackerInput, type TrackerNote, type VisStatus } from './payout-tracker.types';
 
 /** An outlet the tracker held back for a data problem (rule error, award mismatch, unexpected KPI, no visibility data). */
 export interface TrackerHeldOutlet {
@@ -135,9 +141,19 @@ function amountOf(r: ComputePreviewRow, expected: 'PAYOUT' | 'POINTS'): number {
   return typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : 0;
 }
 
+/** The engine's deduction reason, for an OK POINTS row whose points are NEGATIVE (returns exceeded sales). */
+export const DEDUCTION_REASON = 'Deduction — returns exceeded sales';
+
+/** True for an engine deduction row (tenant opt-in — read from `returns`, never from the reason text). */
+function isDeduction(r: ComputePreviewRow): boolean {
+  return r.returns === 'DEDUCTION' && r.status === 'OK' && r.awardType === 'POINTS' && amountOf(r, 'POINTS') < 0;
+}
+
 function part(r: ComputePreviewRow, expected: 'PAYOUT' | 'POINTS'): PartResult {
   const amount = amountOf(r, expected);
-  const reason = amount === 0 ? (r.reason ?? '').trim() || null : null;
+  // A 0 keeps the rule's reason (incl. "Held at 0 — returns exceeded sales"); a NEGATIVE (deduction) keeps it too, so
+  // the Reason column says why the points are below 0. A positive amount needs no reason.
+  const reason = amount <= 0 ? (r.reason ?? '').trim() || (amount < 0 ? DEDUCTION_REASON : null) : null;
   return { amount, reason };
 }
 
@@ -486,6 +502,10 @@ export class PayoutTrackerDataService {
     const payoutBy = new Map<string, NonNullable<OutletInput['payout']>>();
     const bscBy = new Map<string, Partial<Record<'base' | 'fb1' | 'fb2', PartResult>>>();
     const okOutlets = new Set<string>();
+    // Engine DEDUCTION rows (negative points) per outlet — Σ of the negative amounts, monthly + quarterly bonus. Only the
+    // outlets that end up ON the report count toward the client note (held-back outlets are off it).
+    const deductionBy = new Map<string, number>();
+    const addDeduction = (code: string, amount: number) => deductionBy.set(code, (deductionBy.get(code) ?? 0) + amount);
     const notPaid = new Map<string, Set<string>>(); // "NO_RULE ADHO" / "SKIP LINES" → outlet codes
     for (const r of monthly.rows) {
       if (!known.has(r.outletCode) || held.has(r.outletCode)) continue;
@@ -533,6 +553,7 @@ export class PayoutTrackerDataService {
         let m = bscBy.get(r.outletCode);
         if (!m) bscBy.set(r.outletCode, (m = {}));
         m[key] = part(r, 'POINTS');
+        if (isDeduction(r)) addDeduction(r.outletCode, amountOf(r, 'POINTS'));
         continue;
       }
       let key: RlpPart | undefined;
@@ -592,11 +613,14 @@ export class PayoutTrackerDataService {
             const mismatch = awardMismatch(r, 'POINTS');
             if (mismatch) hold(r.outletCode, `${qPrefix}${r.kpiCode} (rule ${ruleLabel(r)}): ${mismatch}`);
           }
-          const acc = new Map<string, { ok: number; points: number; okReasons: string[]; noRule: boolean; skipReasons: string[]; scopeOnly: boolean }>();
+          const acc = new Map<
+            string,
+            { ok: number; points: number; okReasons: string[]; dedReasons: string[]; noRule: boolean; skipReasons: string[]; scopeOnly: boolean }
+          >();
           for (const r of q.rows) {
             if (!known.has(r.outletCode) || held.has(r.outletCode) || routeBy.get(r.outletCode) !== 'BSC') continue;
             let a = acc.get(r.outletCode);
-            if (!a) acc.set(r.outletCode, (a = { ok: 0, points: 0, okReasons: [], noRule: false, skipReasons: [], scopeOnly: true }));
+            if (!a) acc.set(r.outletCode, (a = { ok: 0, points: 0, okReasons: [], dedReasons: [], noRule: false, skipReasons: [], scopeOnly: true }));
             if (r.status === 'SKIP' && r.skipKind === 'KPI_SCOPE') continue;
             a.scopeOnly = false;
             const why = (r.reason ?? '').trim();
@@ -604,6 +628,11 @@ export class PayoutTrackerDataService {
               a.ok++;
               a.points += amountOf(r, 'POINTS');
               if (why && !a.okReasons.includes(why)) a.okReasons.push(why);
+              if (isDeduction(r)) {
+                addDeduction(r.outletCode, amountOf(r, 'POINTS'));
+                const d = why || DEDUCTION_REASON;
+                if (!a.dedReasons.includes(d)) a.dedReasons.push(d);
+              }
             } else if (r.status === 'NO_RULE') a.noRule = true;
             else if (r.status === 'SKIP' && why && !a.skipReasons.includes(why)) a.skipReasons.push(why);
           }
@@ -613,7 +642,11 @@ export class PayoutTrackerDataService {
             if (routeBy.get(o.outletCode) !== 'BSC' || held.has(o.outletCode)) continue;
             const a = acc.get(o.outletCode);
             let st: BonusState;
-            if (a && a.ok > 0) st = { status: 'computed', points: a.points, reason: a.points === 0 ? a.okReasons.join('; ') || null : null };
+            if (a && a.ok > 0) {
+              // A computed 0 keeps the rule's reason; a NEGATIVE bonus (deduction rows) says why it is below 0.
+              const reason = a.points === 0 ? a.okReasons.join('; ') || null : a.points < 0 ? a.dedReasons.join('; ') || DEDUCTION_REASON : null;
+              st = { status: 'computed', points: a.points, reason };
+            }
             else if (a && a.scopeOnly) st = { status: 'not-applicable' };
             else {
               const reason = !a
@@ -728,6 +761,25 @@ export class PayoutTrackerDataService {
         opsNote(`Held back: ${code} (${prog}) — ${held.get(code)!.join(' | ')}`);
       }
     }
+
+    // Negative points (owner 2026-12-21, tenant opt-in): only when deduction rows actually reached the report. Counts =
+    // outlets whose Final Points (the Ws sheet's figure: base + FB1 + FB2 + a COMPUTED quarter-end bonus) are < 0, plus
+    // how many outlets have any negative part.
+    let withNegativePart = 0;
+    let netNegative = 0;
+    let netNegativePoints = 0;
+    for (const o of out) {
+      if (!(deductionBy.get(o.code)! < 0)) continue;
+      withNegativePart++;
+      const b = o.bsc;
+      const bonus = isQuarterEnd && o.bonusStatus === 'computed' && Number.isFinite(o.consistencyBonus) ? (o.consistencyBonus as number) : 0;
+      const finalPoints = (b?.base.amount ?? 0) + (b?.fb1.amount ?? 0) + (b?.fb2.amount ?? 0) + bonus;
+      if (finalPoints < 0) {
+        netNegative++;
+        netNegativePoints += -finalPoints;
+      }
+    }
+    if (withNegativePart > 0) clientNote(deductionClientNote(netNegative, netNegativePoints, withNegativePart));
 
     // salesAsOf = the LAST INVOICE DAY in the applied DMS file (SalesDaySet.lastDay) — not the apply time. Without a
     // day set, fall back to the apply time, labelled as such.
