@@ -27,9 +27,10 @@ export interface OutletTypeLabels {
   /** The tenant's enabled outlet types, as returned by the endpoint (empty until resolved). */
   types: OutletTypeOption[];
   /**
-   * Resolve one code's label: the tenant override if present, else the caller's CURRENT hardcoded
-   * label. Pass each surface's EXISTING literal as `fallback` so nothing changes for a tenant with
-   * no override.
+   * Resolve one code's label: the tenant override if present; else — for a tenant that renamed SOME types and a
+   * surface whose fallback is the raw code — the global type name; else the caller's CURRENT hardcoded label.
+   * Pass each surface's EXISTING literal as `fallback` so nothing changes for a tenant with no override.
+   * See {@link resolveOutletTypeLabel}.
    */
   label: (code: string, fallback: string) => string;
   /** True only while the first fetch is in flight (never blocks render — fallbacks are live). */
@@ -37,6 +38,27 @@ export interface OutletTypeLabels {
 }
 
 const EMPTY_OVERRIDES: ReadonlyMap<string, string> = new Map();
+
+/**
+ * The label chain (staging 2026-12-21): tenant displayName → global type NAME → the caller's fallback.
+ *
+ * The NAME step applies ONLY when (a) the tenant renamed at least one type (it has a custom vocabulary — Bajaj
+ * SSS→"RLP", WHOLESALER→"BSC"), so its un-renamed SSS_TOT reads "SSS TOT" beside "RLP"/"BSC" instead of the raw
+ * "SSS_TOT"; and (b) the caller's fallback IS the raw code (a surface that already shows its own wording — a name,
+ * "RT"/"WS" badge — keeps it). A tenant with NO overrides (Deoleo) gets exactly `fallback` — byte-identical to
+ * before the label sweep (its admin filters showed raw codes then and still do).
+ */
+export function resolveOutletTypeLabel(
+  code: string,
+  fallback: string,
+  overrides: ReadonlyMap<string, string>,
+  nameByCode: ReadonlyMap<string, string>,
+): string {
+  const dn = overrides.get(code);
+  if (dn) return dn;
+  if (overrides.size > 0 && fallback === code) return nameByCode.get(code) ?? fallback;
+  return fallback;
+}
 
 /**
  * Config-driven outlet-type DISPLAY labels for the signed-in tenant. Fetches
@@ -83,9 +105,19 @@ export function useOutletTypeLabels(): OutletTypeLabels {
     return m;
   }, [types]);
 
+  // Global OutletType.name by code — the middle step of the fallback chain below.
+  const nameByCode = useMemo<ReadonlyMap<string, string>>(() => {
+    const m = new Map<string, string>();
+    for (const t of types) {
+      const n = t.name?.trim();
+      if (n) m.set(t.code, n);
+    }
+    return m;
+  }, [types]);
+
   const label = useMemo(
-    () => (code: string, fallback: string) => overrides.get(code) ?? fallback,
-    [overrides],
+    () => (code: string, fallback: string) => resolveOutletTypeLabel(code, fallback, overrides, nameByCode),
+    [overrides, nameByCode],
   );
 
   return { overrides, types, label, loading };

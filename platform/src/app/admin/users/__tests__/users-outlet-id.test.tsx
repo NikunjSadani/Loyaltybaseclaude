@@ -105,7 +105,7 @@ describe('User Accounts — Outlet ID column', () => {
     const { calls } = installFetch();
     render(<AdminUsersPage />);
     await screen.findByTestId('outlet-id-u1');
-    await userEvent.type(screen.getByPlaceholderText('Name, phone, email or outlet ID'), 'bj100');
+    await userEvent.type(screen.getByPlaceholderText('Name, phone, employee ID, email or outlet ID'), 'bj100');
     await waitFor(() => {
       const last = calls.filter((u) => u.startsWith('/api/admin/users')).at(-1)!;
       expect(new URL(last, 'http://x').searchParams.get('search')).toBe('bj100');
@@ -123,7 +123,7 @@ describe('User Accounts — Outlet ID column', () => {
     render(<AdminUsersPage />);
     await screen.findByTestId('outlet-id-u1');
     empty = true;
-    await userEvent.type(screen.getByPlaceholderText('Name, phone, email or outlet ID'), 'ZZ9');
+    await userEvent.type(screen.getByPlaceholderText('Name, phone, employee ID, email or outlet ID'), 'ZZ9');
     expect(await screen.findByText("No user matches 'ZZ9'. An outlet without a login won't appear here."))
       .toBeInTheDocument();
     expect(screen.queryByText('No users yet.')).not.toBeInTheDocument();

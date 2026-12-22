@@ -4591,7 +4591,25 @@ export class KycService {
             }
           }
         }
-        outletPendingKyc = presentPendingKyc(p, { forOutletId: submission.outletId ?? null, canOpen, canSeeNames });
+        // 2026-12-21: would the approve guard accept THIS viewer? (→ "waiting for your approval"). Same inputs as
+        // firstApprove: the TOKEN role (canFirstApprove, applied in presentPendingKyc) + the caller's SalesUser looked
+        // up exactly like assertRoutedApprover does.
+        let viewerSalesUserId: string | null = null;
+        if (canOpen && p.routedApproverIds.length > 0 && canFirstApprove(user.role, p.status)) {
+          try {
+            const me = await this.prisma.salesUser.findFirst({
+              where: { userId: user.sub, user: { clientId: user.clientId }, deletedAt: null },
+              select: { id: true },
+            });
+            viewerSalesUserId = me?.id ?? null;
+          } catch {
+            viewerSalesUserId = null; // degrade to the neutral sentence, never fail the detail
+          }
+        }
+        outletPendingKyc = presentPendingKyc(p, {
+          forOutletId: submission.outletId ?? null, canOpen, canSeeNames,
+          viewer: viewerSalesUserId ? { salesUserId: viewerSalesUserId, tokenRole: user.role } : null,
+        });
       }
     }
 

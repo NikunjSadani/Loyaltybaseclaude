@@ -20,7 +20,7 @@ describe('loadOutletTypeDisplayNamesByCode + labelForCode', () => {
     const map = await loadOutletTypeDisplayNamesByCode(prisma, 'bajaj');
     expect(findMany).toHaveBeenCalledWith({
       where: { clientId: 'bajaj', isEnabled: true },
-      select: { displayName: true, outletType: { select: { code: true } } },
+      select: { displayName: true, outletType: { select: { code: true, name: true } } },
     });
     expect([...map.entries()]).toEqual([['SSS', 'RLP'], ['WHOLESALER', 'BSC']]);
     expect(labelForCode(map, 'SSS', 'SSS')).toBe('RLP');
@@ -37,6 +37,29 @@ describe('loadOutletTypeDisplayNamesByCode + labelForCode', () => {
     expect(map.size).toBe(0);
     expect(labelForCode(map, 'SSS', 'SSS')).toBe('SSS');
     expect(labelForCode(map, 'WHOLESALER', 'Wholesaler')).toBe('Wholesaler');
+  });
+
+  it('2026-12-21: a tenant with overrides → its un-renamed types read the global NAME (SSS_TOT → "SSS TOT"), never the raw code', async () => {
+    const { prisma } = prismaWith([
+      { displayName: 'RLP', outletType: { code: 'SSS', name: 'SSS' } },
+      { displayName: 'BSC', outletType: { code: 'WHOLESALER', name: 'Wholesaler' } },
+      { displayName: null, outletType: { code: 'SSS_TOT', name: 'SSS TOT' } },
+    ] as never);
+    const map = await loadOutletTypeDisplayNamesByCode(prisma, 'bajaj');
+    expect(labelForCode(map, 'SSS', 'SSS')).toBe('RLP');
+    expect(labelForCode(map, 'SSS_TOT', 'SSS_TOT')).toBe('SSS TOT');
+    expect(labelForCode(map, 'SSS_TOT', 'SSS TOT')).toBe('SSS TOT');
+    expect(labelForCode(map, 'UNKNOWN', 'UNKNOWN')).toBe('UNKNOWN'); // not enabled → fallback
+  });
+
+  it('2026-12-21: Deoleo (no overrides, names present) → still EMPTY ⇒ raw codes unchanged (byte-identical)', async () => {
+    const { prisma } = prismaWith([
+      { displayName: null, outletType: { code: 'SSS', name: 'SSS' } },
+      { displayName: null, outletType: { code: 'SSS_TOT', name: 'SSS TOT' } },
+    ] as never);
+    const map = await loadOutletTypeDisplayNamesByCode(prisma, 'deoleo');
+    expect(map.size).toBe(0);
+    expect(labelForCode(map, 'SSS_TOT', 'SSS_TOT')).toBe('SSS_TOT');
   });
 
   it('labelForCode: null / undefined / empty code → the fallback', () => {

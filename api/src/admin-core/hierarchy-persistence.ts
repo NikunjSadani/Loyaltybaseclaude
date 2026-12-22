@@ -178,6 +178,22 @@ export function isVacantPlaceholderUser(
   return !!user && isSyntheticPlaceholderPhone(user.phone) && user.status !== 'ACTIVE';
 }
 
+/**
+ * DISPLAY-ONLY: does this person's name say the position is vacant? Covers our own placeholder name
+ * ("(vacant) CODE") AND hierarchies uploaded with a literal "Vacant" person (Deoleo staging carries real login rows
+ * named "Vacant" / "VACANT" / "Vacant - North"). Used to suppress such a "manager" from name surfaces (Ranks
+ * "Reports to", tab labels) — deliberately NOT folded into isVacantPlaceholderUser, which drives upload/phone-reuse
+ * state transitions and must keep meaning "the synthetic placeholder login".
+ */
+export function isVacantDisplayName(name: string | null | undefined): boolean {
+  const n = (name ?? '').trim();
+  if (!n) return false;
+  // "vacant" / "vacancy" as the leading WORD — followed by end, punctuation, "_", or a digit ("VACANT_ASM",
+  // "Vacant1", "Vacant - North", "(vacant) SO002"), never by another letter ("Vacanti Rao" is a real name) —
+  // or a "Position/Post Vacant" phrase.
+  return /^\(?\s*vacan(?:t|cy)(?![a-z])/i.test(n) || /^(?:position|post)[\s_-]+vacan(?:t|cy)(?![a-z])/i.test(n);
+}
+
 /** True for the synthetic '__vacant__:<code>' login phone (never a real, dialable number). */
 export function isSyntheticPlaceholderPhone(phone: string | null | undefined): boolean {
   return typeof phone === 'string' && phone.startsWith(VACANT_PHONE_PREFIX);

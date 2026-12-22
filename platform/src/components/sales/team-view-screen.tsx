@@ -20,7 +20,10 @@
  * "to go" / "✓ Achieved" + a thin progress bar; a full-width TEAM total strip under the tiles (server-
  * aggregated over the UNIQUE outlets in scope, never a sum of the rows); a collapsible per-KPI team
  * breakdown (open on a drill-down); and a client-side Sort control on its own row, persisted in the URL
- * (Lowest score / % = server order, default · Most to go · Closest to target). Population everywhere:
+ * (Lowest score / % = server order, default · Most to go · Closest to target). TENANT FLAG `teamBadgeSalesVsTarget`
+ * (owner 2026-12-22, Bajaj): when the OVERVIEW response carries `badgeBasis: SALES_VS_TARGET`, each member badge is
+ * the server's ₹ sales ÷ ₹ target of the card's ₹ line (`salesPct`) and the sort offers Lowest / Highest achievement
+ * by it; without it (Deoleo, single-KPI views) everything is as before. Population everywhere:
  * KYC-approved, active outlets (owner 2026-12-15). Figures use the shared lib/target-display rules (achievement rounded
  * down, target up, exact once met; full Indian grouping — never the chart-only compact K/L/Cr).
  *
@@ -46,6 +49,9 @@ import {
   noScoreText,
   sortTeamMembers,
   teamSortOptions,
+  isTeamSortOffered,
+  overviewBadge,
+  type TeamBadgeBasis,
   parseTeamSort,
   anyMemberHasTarget,
   excludedNote,
@@ -286,15 +292,17 @@ function MemberRow({ m, href, moneyKpi }: { m: TeamViewMember; href: string; mon
 /* ─── OVERVIEW mode: expanded card with an all-KPI grid ─────────────────────────── */
 
 function MemberCard({
-  m, href, kpis, moneyKpi,
-}: { m: OverviewMember; href: string; kpis: OverviewResponse['kpis']; moneyKpi: MoneyKpi | null }) {
+  m, href, kpis, moneyKpi, badgeBasis,
+}: { m: OverviewMember; href: string; kpis: OverviewResponse['kpis']; moneyKpi: MoneyKpi | null; badgeBasis?: TeamBadgeBasis }) {
   const meta = [m.roleLabel, m.employeeCode, m.mobile].filter(Boolean).join(' · ');
+  // Badge: the server's ₹-line % (badgeBasis SALES_VS_TARGET, tenant flag) or today's KPI-average score.
+  const badge = overviewBadge(m, badgeBasis);
   return (
     <Link href={href} className="relative block rounded-xl border border-gray-100 bg-white p-3 hover:bg-gray-50 transition-colors active:scale-[0.99]">
       <LinkPendingHint />
       <div className="flex items-center gap-3">
         <div className="flex-1 min-w-0">
-          <MemberHeader name={m.name} pct={m.score} meta={meta} status={m.scoreStatus} />
+          <MemberHeader name={m.name} pct={badge.pct} meta={meta} status={badge.status} />
         </div>
         <ChevronRight className="h-4 w-4 text-gray-300 shrink-0" />
       </div>
@@ -369,8 +377,14 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
     // phrase at text-base wrapped onto three lines in a quarter-width tile at 375 px (owner 2026-12-16).
     const pctTile = (pct: number | null, status: TeamScoreStatus | undefined) =>
       pct !== null ? { value: `${pct}%` } : { value: '—', caption: status === 'NO_DATA' ? noScoreText(status) : undefined };
+    // Flag ON (badgeBasis SALES_VS_TARGET): the tile is the TEAM's ₹ sales ÷ ₹ target (server, = the team strip's pair),
+    // consistent with the member badges; otherwise today's "Avg Score" (average of the members' KPI averages).
+    const salesTile = data?.mode === 'OVERVIEW' && data.badgeBasis === 'SALES_VS_TARGET';
     const fourth = !kpiActive
-      ? { label: 'Avg Score', ...(data && data.mode === 'OVERVIEW'
+      ? salesTile && data?.mode === 'OVERVIEW'
+        ? { label: 'Team achievement (₹ sales vs target)',
+            ...pctTile(data.summary.salesPct ?? null, data.summary.salesPctStatus ?? 'NO_TARGET') }
+        : { label: 'Avg Score', ...(data && data.mode === 'OVERVIEW'
           ? pctTile(data.summary.avgScore, data.summary.avgScoreStatus) : { value: '—' }) }
       : { label: 'Avg Target', ...(data && data.mode === 'SINGLE'
           ? pctTile(data.summary.avgTargetPct, data.summary.avgTargetStatus) : { value: '—' }) };
@@ -394,8 +408,12 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
   // The money sorts only mean something when a member has a target for the money KPI → otherwise the control
   // is hidden and the server order is used (a stale `sort=` in the URL is ignored, not applied).
   const sortable = !!moneyKpi && !!data && anyMemberHasTarget(data.members);
-  const effectiveSort: TeamSort = sortable ? sort : 'LOWEST_PCT';
-  const overviewMembers = data?.mode === 'OVERVIEW' ? sortTeamMembers(data.members, effectiveSort) : [];
+  // ₹-line badge basis (OVERVIEW, tenant flag) — absent for every other tenant / mode → today's behaviour.
+  const badgeBasis: TeamBadgeBasis | undefined = data?.mode === 'OVERVIEW' ? data.badgeBasis : undefined;
+  // A sort not offered in this view (e.g. a carried-over HIGHEST_PCT in a single-KPI view) → the default.
+  const effectiveSort: TeamSort = sortable && data && isTeamSortOffered(sort, data.mode, badgeBasis) ? sort : 'LOWEST_PCT';
+  const overviewMembers = data?.mode === 'OVERVIEW'
+    ? sortTeamMembers(data.members, effectiveSort, (m) => overviewBadge(m, badgeBasis).pct) : [];
   const singleMembers = data?.mode === 'SINGLE' ? sortTeamMembers(data.members, effectiveSort) : [];
   const teamTotal = data?.summary.total ?? null;
   // Per-KPI team breakdown (OVERVIEW): every real KPI with a target or sales; VISIBILITY has no amounts.
@@ -450,11 +468,11 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
           <span className="text-[11px] text-gray-500 shrink-0">Sort</span>
           <Pill
             ariaLabel="Sort team members"
-            value={sort}
+            value={effectiveSort}
             onChange={(v) => { const next = parseTeamSort(v); setSort(next); syncUrl({ sort: next }); }}
-            active={sort !== 'LOWEST_PCT'}
+            active={effectiveSort !== 'LOWEST_PCT'}
           >
-            {teamSortOptions(data.mode).map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+            {teamSortOptions(data.mode, badgeBasis).map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
           </Pill>
         </div>
       )}
@@ -524,7 +542,7 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
         // OVERVIEW — expanded per-member cards with the all-KPI grid.
         <div className="space-y-2.5">
           {overviewMembers.map((m) => (
-            <MemberCard key={m.id} m={m} kpis={data.kpis} href={memberHref(m)} moneyKpi={moneyKpi} />
+            <MemberCard key={m.id} m={m} kpis={data.kpis} href={memberHref(m)} moneyKpi={moneyKpi} badgeBasis={badgeBasis} />
           ))}
         </div>
       ) : (

@@ -235,7 +235,13 @@ describe('TradeComparisonCard', () => {
     // Row label is now the selected KPI's name (default = primary). It may also appear as a
     // dropdown option, so allow multiple matches.
     expect((await screen.findAllByText('Primary Sales')).length).toBeGreaterThan(0);
-    expect(await screen.findByText('Width of achievement')).toBeInTheDocument();
+    // 2026-12-21: labelled by what it is (outlets meeting target ÷ outlets with a target) — distinct from the outlet
+    // page's "% achievement" (achieved ÷ target); its meaning is a VISIBLE helper line (no hover-only title).
+    const width = await screen.findByTestId('trade-width-label');
+    expect(width).toHaveTextContent('% of outlets achieving');
+    expect(screen.getByTestId('trade-width-help')).toHaveTextContent('share of outlets that met their target');
+    expect(width.getAttribute('title')).toBeNull();
+    expect(screen.queryByText('% achievement')).not.toBeInTheDocument();
   });
 
   it('owner 2026-12-16 (BSC): columns name their months; the 3-mo avg footnote says it is a per-month average incl. this month and names the month left out', async () => {

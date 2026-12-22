@@ -23,6 +23,11 @@ export interface PendingKyc {
   awaitingRole: string;
   /** N1: the pending KYC was filed via ANOTHER outlet of the same owner (name null when hidden from this caller). */
   filedViaOutlet: { name: string | null; code: string | null } | null;
+  /**
+   * 2026-12-21: the SERVER says the viewer is themselves an approver its approve guard would accept (same routed-approver
+   * rule). Only ever true with a kycId the viewer can open.
+   */
+  awaitingYou: boolean;
 }
 
 /** Narrow an untrusted API value to PendingKyc (null when absent / malformed). */
@@ -37,6 +42,8 @@ export function asPendingKyc(v: unknown): PendingKyc | null {
     submittedByName: typeof o.submittedByName === 'string' && o.submittedByName.trim() ? o.submittedByName : null,
     awaitingName: typeof o.awaitingName === 'string' && o.awaitingName.trim() ? o.awaitingName : null,
     awaitingRole: o.awaitingRole,
+    // Needs a link to act on — without an openable kycId it degrades to the neutral sentence.
+    awaitingYou: o.awaitingYou === true && typeof o.kycId === 'string' && o.kycId !== '',
     filedViaOutlet: (() => {
       const f = o.filedViaOutlet as Record<string, unknown> | null | undefined;
       if (!f || typeof f !== 'object') return null;
@@ -68,11 +75,55 @@ export function pendingKycSentence(p: PendingKyc): string {
   // N1: KYC is owner-level — when it was filed via ANOTHER outlet of the same owner, say so (never "this outlet's").
   const via = p.filedViaOutlet ? [p.filedViaOutlet.name, p.filedViaOutlet.code].filter(Boolean).join(' · ') : '';
   const subject = p.filedViaOutlet ? `This owner's KYC${via ? ` (filed via ${via})` : ''}` : "This outlet's KYC";
+  // 2026-12-21: never "waiting for approval by <your own name>" — the viewer IS the approver.
+  if (p.awaitingYou) return `${subject} is waiting for your approval${submitted}.`;
   return `${subject} is already submitted and waiting for approval by ${awaitingLabel(p)}${submitted}.`;
+}
+
+/**
+ * The line under the "Waiting for your approval" heading — the heading already says what; this says only WHEN/WHO
+ * (+ the owner-level "filed via" note), so the panel never repeats the heading. "Submitted 10 Dec 2026 by Ishaan."
+ */
+export function awaitingYouDetail(p: PendingKyc): string {
+  const date = formatDate(p.submittedAt);
+  const via = p.filedViaOutlet ? [p.filedViaOutlet.name, p.filedViaOutlet.code].filter(Boolean).join(' · ') : '';
+  const viaText = p.filedViaOutlet ? `This owner's KYC${via ? ` (filed via ${via})` : ''}. ` : '';
+  const when = date || p.submittedByName
+    ? `Submitted${date ? ` ${date}` : ''}${p.submittedByName ? ` by ${p.submittedByName}` : ''}.`
+    : 'Open it to review and approve.';
+  return `${viaText}${when}`;
 }
 
 /** Full-page panel used by /sales/kyc/new in place of the wizard. */
 export function PendingKycPanel({ outletName, outletCode, pending }: { outletName: string; outletCode?: string; pending: PendingKyc }) {
+  if (pending.awaitingYou) {
+    return (
+      <Card data-testid="kyc-pending-panel" className="border-amber-200">
+        <CardContent className="pt-5 space-y-3">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-full bg-amber-100 flex items-center justify-center shrink-0">
+              <Clock className="h-5 w-5 text-amber-600" aria-hidden />
+            </div>
+            <div className="flex-1 min-w-0">
+              <h2 className="text-base font-semibold text-gray-900">Waiting for your approval</h2>
+              <p className="text-xs text-gray-500">{outletName}{outletCode ? ` · ${outletCode}` : ''}</p>
+            </div>
+          </div>
+          <p className="text-sm text-gray-700" data-testid="kyc-pending-sentence">
+            {awaitingYouDetail(pending)}
+          </p>
+          <div className="flex flex-col gap-2">
+            <Link href={`/sales/kyc/${pending.kycId}`} className="block" data-testid="kyc-pending-review">
+              <Button variant="primary" className="w-full">Review &amp; approve</Button>
+            </Link>
+            <Link href="/sales/kyc" className="block" data-testid="kyc-pending-back">
+              <Button variant="outline" className="w-full">Back to KYC list</Button>
+            </Link>
+          </div>
+        </CardContent>
+      </Card>
+    );
+  }
   return (
     <Card data-testid="kyc-pending-panel" className="border-amber-200">
       <CardContent className="pt-5 space-y-3">

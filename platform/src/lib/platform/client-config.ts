@@ -136,6 +136,11 @@ export interface FeatureFlags {
   // character/URL/digit-run rules; line breaks + control/invisible chars are still removed; max 100 chars. Gifsy-only
   // scratch sub-switch. Default OFF (absent = OFF). Enforced server-side (api/src/scratch/redeem/redeem.rules.ts).
   scratchFreeOutletName?: boolean;
+  // "My Team badge = ₹ sales vs target" (owner 2026-12-22, TENANT-SCOPED — Bajaj): on the sales My Team Overview, a
+  // member card's % badge (and the "Lowest/Highest achievement" sort) is ₹ sales ÷ ₹ target of the card's ₹ line
+  // instead of the average of the KPI %s. Runtime behaviour flag (excluded from FeatureKey). Default OFF (absent = OFF);
+  // Deoleo stays OFF. Computed server-side (api/src/sales/sales.service.ts salesBadgeOf).
+  teamBadgeSalesVsTarget?: boolean;
 
   // Partner app tab visibility (CLIENT_ADMIN cannot change these)
   partnerApp: {
@@ -150,7 +155,7 @@ export interface FeatureFlags {
 // The gifsy-console module toggles. Excludes `partnerApp` (nested) and
 // `kycAddressProofWaiver` (a runtime KYC behaviour flag set via clients.features, not a
 // console module) so the console's exhaustive feature Records stay to the module set.
-export type FeatureKey = keyof Omit<FeatureFlags, 'partnerApp' | 'kycAddressProofWaiver' | 'soDeclarationKyc' | 'outletMasterGeo' | 'allowPayoutWithoutPan' | 'gifsyRejectFastTrack' | 'requireLocation' | 'kycGovRegistrationDoc'>;
+export type FeatureKey = keyof Omit<FeatureFlags, 'partnerApp' | 'kycAddressProofWaiver' | 'soDeclarationKyc' | 'outletMasterGeo' | 'allowPayoutWithoutPan' | 'gifsyRejectFastTrack' | 'requireLocation' | 'kycGovRegistrationDoc' | 'teamBadgeSalesVsTarget'>;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Branding

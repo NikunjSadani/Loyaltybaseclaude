@@ -68,8 +68,15 @@ describe('kyc-pending.helper', () => {
       expect(m.get('cp1')).toEqual({
         kycId: 'k-PENDING_SO_APPROVAL', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-01T00:00:00.000Z',
         submittedByName: 'Ishaan', awaitingName: 'Sunil', awaitingRole: 'Sales Officer', genericRole: 'SO',
-        outletId: 'o1', outletName: 'Store One', outletCode: 'OC1',
+        outletId: 'o1', outletName: 'Store One', outletCode: 'OC1', routedApproverIds: ['so'],
       });
+    });
+
+    it('2026-12-21: routedApproverIds = the assertRoutedApprover walk, NOT role-filtered (multi-level → SO, ASM, RSM); Gifsy → []', async () => {
+      const m = await loadPendingKycs(fakePrisma([sub('PENDING_ASM_APPROVAL')]), { ...base, multiLevel: async () => true });
+      expect(m.get('cp1')?.routedApproverIds).toEqual(['so', 'asm', 'rsm']);
+      const g = await loadPendingKycs(fakePrisma([sub('PENDING_GIFSY')]), { ...base, multiLevel: async () => true });
+      expect(g.get('cp1')?.routedApproverIds).toEqual([]);
     });
 
     it('PENDING_ASM_APPROVAL after the SO approved (multi-level) → the ASM, not the SO', async () => {
@@ -143,11 +150,27 @@ describe('kyc-pending.helper', () => {
     const rec: PendingKycRecord = {
       kycId: 'k1', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-01T00:00:00.000Z', submittedByName: 'Ishaan',
       awaitingName: 'Sunil', awaitingRole: 'Sales Officer', genericRole: 'SO', outletId: 'o1', outletName: 'Store One', outletCode: 'OC1',
+      routedApproverIds: ['so', 'asm'],
     };
+    it('2026-12-21: awaitingYou = canFirstApprove(TOKEN role, status) AND routed AND openable with names', () => {
+      const at = (viewer: { salesUserId: string | null; tokenRole: string } | null, canOpen = true, canSeeNames = true) =>
+        presentPendingKyc(rec, { forOutletId: 'o1', canOpen, canSeeNames, viewer }).awaitingYou;
+      expect(at({ salesUserId: 'so', tokenRole: 'SALES_SO' })).toBe(true);
+      // Routed, but the TOKEN role can't act on PENDING_SO_APPROVAL → the guard would 403 → no button.
+      expect(at({ salesUserId: 'asm', tokenRole: 'SALES_ASM' })).toBe(false);
+      // Token role says SO but the node isn't routed (another branch) → false.
+      expect(at({ salesUserId: 'other-so', tokenRole: 'SALES_SO' })).toBe(false);
+      expect(at(null)).toBe(false);
+      expect(at({ salesUserId: null, tokenRole: 'SALES_SO' })).toBe(false);
+      expect(at({ salesUserId: 'so', tokenRole: 'SALES_SO' }, false)).toBe(false);
+      expect(at({ salesUserId: 'so', tokenRole: 'SALES_SO' }, true, false)).toBe(false);
+      // The internal id list is never part of the public shape.
+      expect('routedApproverIds' in presentPendingKyc(rec, { forOutletId: 'o1', canOpen: true, canSeeNames: true })).toBe(false);
+    });
     it('openable staff view → full names + link; same outlet → no filedVia', () => {
       expect(presentPendingKyc(rec, { forOutletId: 'o1', canOpen: true, canSeeNames: true })).toEqual({
         kycId: 'k1', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-01T00:00:00.000Z', submittedByName: 'Ishaan',
-        awaitingName: 'Sunil', awaitingRole: 'Sales Officer', filedViaOutlet: null,
+        awaitingName: 'Sunil', awaitingRole: 'Sales Officer', filedViaOutlet: null, awaitingYou: false,
       });
     });
     it('caller cannot open → no link, no names, generic role ("the SO")', () => {

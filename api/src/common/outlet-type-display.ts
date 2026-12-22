@@ -60,8 +60,8 @@ export interface OutletTypeConfigByCodeReader {
   outletTypeClientConfig: {
     findMany(args: {
       where: { clientId: string; isEnabled: boolean };
-      select: { displayName: true; outletType: { select: { code: true } } };
-    }): Prisma.PrismaPromise<Array<{ displayName: string | null; outletType: { code: string } }>>;
+      select: { displayName: true; outletType: { select: { code: true; name: true } } };
+    }): Prisma.PrismaPromise<Array<{ displayName: string | null; outletType: { code: string; name?: string | null } }>>;
   };
 }
 
@@ -69,6 +69,11 @@ export interface OutletTypeConfigByCodeReader {
  * Same as {@link loadOutletTypeDisplayNames} but keyed by the STABLE `OutletType.code` (SSS / WHOLESALER / …) —
  * for surfaces that only carry the code (dashboards, exports). EMPTY for a tenant with no displayName (Deoleo) ⇒
  * `labelForCode(map, code, fallback)` returns the fallback unchanged ⇒ byte-identical.
+ *
+ * Chain (staging 2026-12-21): when the tenant renamed AT LEAST ONE type (a custom vocabulary — Bajaj SSS→"RLP"), its
+ * other ENABLED types map to their global NAME (SSS_TOT → "SSS TOT"), never the raw code beside "RLP"/"BSC". Mirrors
+ * the FE `resolveOutletTypeLabel`. Every caller's fallback is the code or the global name, so this changes nothing
+ * but raw-code cells, and only for a tenant with overrides.
  */
 export async function loadOutletTypeDisplayNamesByCode(
   prisma: OutletTypeConfigByCodeReader,
@@ -76,12 +81,19 @@ export async function loadOutletTypeDisplayNamesByCode(
 ): Promise<Map<string, string>> {
   const configs = await prisma.outletTypeClientConfig.findMany({
     where: { clientId, isEnabled: true },
-    select: { displayName: true, outletType: { select: { code: true } } },
+    select: { displayName: true, outletType: { select: { code: true, name: true } } },
   });
   const map = new Map<string, string>();
   for (const c of configs ?? []) {
     const dn = c.displayName?.trim();
     if (dn && c.outletType?.code) map.set(c.outletType.code, dn);
+  }
+  if (map.size > 0) {
+    for (const c of configs ?? []) {
+      const code = c.outletType?.code;
+      const name = c.outletType?.name?.trim();
+      if (code && name && !map.has(code)) map.set(code, name);
+    }
   }
   return map;
 }

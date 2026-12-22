@@ -314,6 +314,24 @@ describe('AdminCoreService', () => {
       expect(res.users).toEqual([{ ...emp, outletCode: null, additionalOutletCount: 0 }]);
     });
 
+    it('employee-ID search (owner 2026-12-22): a lower-case PREFIX matches case-insensitively, tenant-pinned, and the count uses the same filter (pagination-safe)', async () => {
+      mockPrisma.user.findMany.mockResolvedValue([]);
+      mockPrisma.user.count.mockResolvedValue(0);
+
+      await service.listUsers(clientAdmin, { search: 'pune1', page: 2, limit: 20 });
+
+      const args = mockPrisma.user.findMany.mock.calls[0][0];
+      // Server-side `contains` + insensitive ⇒ exact AND prefix ("pune1" finds "Pune101").
+      expect(args.where.OR).toContainEqual({
+        salesUser: { employeeCode: { contains: 'pune1', mode: 'insensitive' } },
+      });
+      // Tenant scope is the outer AND — the employee branch can never reach another tenant.
+      expect(args.where.clientId).toBe(clientAdmin.clientId);
+      // Server-side pagination over the SAME filter (total counts employee matches too).
+      expect(args.skip).toBe(20);
+      expect(mockPrisma.user.count.mock.calls[0][0].where).toBe(args.where);
+    });
+
     it('P5-F2: a GIFSY_STAFF caller cannot enumerate operator accounts (excludes GIFSY_ADMIN/GIFSY_STAFF)', async () => {
       mockPrisma.user.findMany.mockResolvedValue([]);
       mockPrisma.user.count.mockResolvedValue(0);
