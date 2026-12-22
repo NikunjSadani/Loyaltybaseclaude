@@ -149,7 +149,16 @@ export interface OverviewMember {
   scoreStatus?: TeamScoreStatus;
   /** The money-line pair for `moneyKpi` (null = no primary KPI). */
   total?: TeamMoney | null;
+  /**
+   * Only when the response's `badgeBasis` is SALES_VS_TARGET (tenant flag, owner 2026-12-22): ₹ sales ÷ ₹ target of
+   * `total` (floored server-side — the badge never recomputes it); null → `salesPctStatus` says why.
+   */
+  salesPct?: number | null;
+  salesPctStatus?: TeamScoreStatus;
 }
+
+/** The member badge in OVERVIEW is the ₹-line % (salesPct) instead of the KPI average (score). */
+export type TeamBadgeBasis = 'SALES_VS_TARGET';
 
 export interface OverviewResponse {
   mode: 'OVERVIEW';
@@ -161,10 +170,34 @@ export interface OverviewResponse {
     /** TEAM totals over the root's UNIQUE outlets (not a sum of member rows — no double counting). */
     kpiValues?: Record<string, TeamMoney>;
     total?: TeamMoney | null;
+    /** badgeBasis SALES_VS_TARGET only: the team's ₹ sales ÷ ₹ target of `total` (server-floored); null → status says why. */
+    salesPct?: number | null;
+    salesPctStatus?: TeamScoreStatus;
   };
   members: OverviewMember[];
   filterOptions: TeamFilterOptions;
   moneyKpi?: MoneyKpi | null;
+  /** Present → member badges + order are the ₹-line % (`salesPct`); absent → the KPI average (`score`). */
+  badgeBasis?: TeamBadgeBasis;
+  /**
+   * Flag ON but this filter changes the money KPI (absent when the flag is OFF): KPI_AVERAGE → no ₹ line, the badge is
+   * the KPI average; OTHER_RUPEE_KPI → the ₹ line/badge use `moneyKpi`, not the tenant's usual primary KPI.
+   */
+  badgeFallback?: 'KPI_AVERAGE' | 'OTHER_RUPEE_KPI';
+}
+
+/** Accessible name of a ₹-line badge: "₹ sales vs target: 47%" / "No ₹ target" / "₹ sales vs target: No sales yet". */
+export function salesBadgeLabel(pct: number | null, status: TeamScoreStatus | undefined, kpiLabel?: string): string {
+  const what = kpiLabel ? `₹ ${kpiLabel} sales vs target` : '₹ sales vs target';
+  if (pct !== null) return `${what}: ${pct}%`;
+  return status === 'NO_DATA' ? `${what}: No sales yet` : 'No ₹ target';
+}
+
+/** The OVERVIEW member badge: the ₹-line % when the response says so, else today's KPI-average score. */
+export function overviewBadge(m: OverviewMember, basis: TeamBadgeBasis | undefined): { pct: number | null; status?: TeamScoreStatus } {
+  return basis === 'SALES_VS_TARGET'
+    ? { pct: m.salesPct ?? null, status: m.salesPctStatus ?? 'NO_TARGET' }
+    : { pct: m.score, status: m.scoreStatus };
 }
 
 /* ─── SINGLE mode (today's shape) ───────────────────────────────────────────────── */
@@ -226,7 +259,7 @@ export function fetchTeamView(params: TeamViewParams): Promise<ApiResponse<TeamV
 
 /** Read a `sort` query value; anything unknown → the default (server order). */
 export function parseTeamSort(v: string | null | undefined): TeamSort {
-  return v === 'MOST_TO_GO' || v === 'CLOSEST' ? v : 'LOWEST_PCT';
+  return v === 'MOST_TO_GO' || v === 'CLOSEST' || v === 'HIGHEST_PCT' ? v : 'LOWEST_PCT';
 }
 
 /**
@@ -249,20 +282,39 @@ export function teamFilterQuery(f: { outletType?: string; program?: string; kpi?
  * My-Team sort orders (owner-approved 2026-12-15). Persisted in the URL (`sort=`) so it survives a
  * drill-down + Back, like the other filters.
  *   LOWEST_PCT — the server's order (ascending; no-score last) — the DEFAULT, unchanged. In OVERVIEW that
- *                is the overall score = the average of all KPIs; in SINGLE it is the KPI's outlets-at-target %.
+ *                is the overall score = the average of all KPIs (or, on a `badgeBasis` SALES_VS_TARGET tenant, the
+ *                ₹-line badge = ₹ sales ÷ ₹ target); in SINGLE it is the KPI's outlets-at-target %.
+ *   HIGHEST_PCT — SALES_VS_TARGET OVERVIEW only: the ₹-line badge descending, no-% members last (server order).
  *   MOST_TO_GO — biggest remaining gap first.
  *   CLOSEST    — smallest remaining gap first (nearest to converting).
  * Money orders group: short (by gap) → ₹ total met but some targeted outlets still short (server order) →
  * fully met (server order) → no target for the KPI (server order). A "met but outlets short" member is never
  * shown as done — it sits right after the short members, before the fully-met ones.
  */
-export type TeamSort = 'LOWEST_PCT' | 'MOST_TO_GO' | 'CLOSEST';
-export function teamSortOptions(mode: 'OVERVIEW' | 'SINGLE'): { value: TeamSort; label: string }[] {
+export type TeamSort = 'LOWEST_PCT' | 'HIGHEST_PCT' | 'MOST_TO_GO' | 'CLOSEST';
+/**
+ * `badgeBasis` SALES_VS_TARGET (tenant flag, owner 2026-12-22 — OVERVIEW only): the % orders follow the ₹-line badge —
+ * "Lowest achievement" (= the server order) + "Highest achievement". Without it the options are exactly today's.
+ */
+export function teamSortOptions(mode: 'OVERVIEW' | 'SINGLE', badgeBasis?: TeamBadgeBasis): { value: TeamSort; label: string }[] {
+  if (mode === 'OVERVIEW' && badgeBasis === 'SALES_VS_TARGET') {
+    return [
+      { value: 'LOWEST_PCT', label: 'Lowest achievement (₹ sales vs target)' },
+      { value: 'HIGHEST_PCT', label: 'Highest achievement (₹ sales vs target)' },
+      { value: 'MOST_TO_GO', label: 'Most to go' },
+      { value: 'CLOSEST', label: 'Closest to target' },
+    ];
+  }
   return [
     { value: 'LOWEST_PCT', label: mode === 'OVERVIEW' ? 'Lowest score (avg of all KPIs)' : 'Lowest % (outlets at target)' },
     { value: 'MOST_TO_GO', label: 'Most to go' },
     { value: 'CLOSEST', label: 'Closest to target' },
   ];
+}
+
+/** Whether a sort is offered for this view (a stale `sort=HIGHEST_PCT` elsewhere falls back to the default). */
+export function isTeamSortOffered(sort: TeamSort, mode: 'OVERVIEW' | 'SINGLE', badgeBasis?: TeamBadgeBasis): boolean {
+  return teamSortOptions(mode, badgeBasis).some((o) => o.value === sort);
 }
 
 export type ToGo =
@@ -288,8 +340,27 @@ export function anyMemberHasTarget(members: { total?: TeamMoney | null }[]): boo
   return members.some((m) => toGoOf(m.total).kind !== 'none');
 }
 
-export function sortTeamMembers<T extends { total?: TeamMoney | null }>(members: T[], sort: TeamSort): T[] {
+export function sortTeamMembers<T extends { total?: TeamMoney | null }>(
+  members: T[], sort: TeamSort,
+  /** HIGHEST_PCT: the badge number (server-computed). Required for that order; absent → server order. */
+  pctOf?: (m: T) => number | null | undefined,
+): T[] {
   if (sort === 'LOWEST_PCT') return members;
+  if (sort === 'HIGHEST_PCT') {
+    if (!pctOf) return members;
+    // Highest badge first; members without a % ("No sales yet", then no ₹ target) keep the server order at the END;
+    // ties stable (server order).
+    return members
+      .map((m, i) => ({ m, i, p: pctOf(m) }))
+      .sort((a, b) => {
+        const an = typeof a.p === 'number' && Number.isFinite(a.p);
+        const bn = typeof b.p === 'number' && Number.isFinite(b.p);
+        if (an !== bn) return an ? -1 : 1;
+        if (an && bn && a.p !== b.p) return (b.p as number) - (a.p as number);
+        return a.i - b.i;
+      })
+      .map((x) => x.m);
+  }
   const rank = { short: 0, metShort: 1, met: 2, none: 3 } as const;
   return members
     .map((m, i) => ({ m, i, g: toGoOf(m.total) }))

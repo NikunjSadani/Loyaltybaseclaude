@@ -462,3 +462,33 @@ detail lists (`getOutletTargets` / member outlet-targets list every assigned out
 - Sort (own row, `?sort=` in the URL — survives drill-down + Back; hidden when no member has a target): "Lowest score (avg
   of all KPIs)" (Overview) / "Lowest % (outlets at target)" (single KPI) = server order, default · Most to go · Closest
   to target. Money orders: short (by gap) → ₹ met but outlets short → fully met → no target.
+
+## 18. My Team badge = ₹ sales vs target — flag `teamBadgeSalesVsTarget` (2026-12-22; TENANT-SCOPED, default OFF; branch `fix/followup-staging-findings`, not pushed; needs the console switch ON for Bajaj staging + prod)
+
+Owner (Bajaj prod screenshot, 2026-12-22): the % badge next to a member's name on My Team (Overview) was the AVERAGE of
+the KPI %s (e.g. "Manoj Sharma 21%") while the ₹ line under it read "₹30,77,012 of ₹65,30,958 sales". With the flag ON
+the badge is ₹ sales ÷ ₹ target of that SAME ₹ line → 47%.
+- **Why a flag:** the ₹ line (§17) is platform-wide — any tenant whose primary KPI has ₹ targets (incl. Deoleo) shows
+  it — so the badge change is gated by `clients.features.teamBadgeSalesVsTarget` (Gifsy console → client → Behaviour
+  flags, "My Team badge = ₹ sales vs target"). OFF/absent → the API sends no new keys; Deoleo byte-identical.
+- **Server-side, one source of truth** (`getTeamView` OVERVIEW, `salesBadgeOf`): reads the member's `total` pair (the ₹
+  line itself — same KYC-approved, active outlets, same month, same outlet-type / program filters), floored with
+  `flooredTargetPct` like every target %. Only when the money KPI is an amount KPI in ₹ (`isRupeeMoneyKpi`; an
+  OUTLET_COUNT or non-₹ primary keeps the KPI average). Response: `badgeBasis: 'SALES_VS_TARGET'` + per member
+  `salesPct` / `salesPctStatus`. `score` is still sent (the KPI average) but no longer drives the badge.
+- **Badge markup** (flag ON): a small visible "₹" before the % / "—" (not before "No sales yet") so it reads apart from
+  the KPI chips; `aria-label`/`title` "₹ sales vs target: 47%" / "No ₹ target" / "₹ sales vs target: No sales yet".
+- **Fallbacks are stated** (`badgeFallback`, flag ON only): a filter with no ₹ line → `KPI_AVERAGE` → note "Badge
+  shows KPI average — no ₹ target for this filter"; a filter whose primary is a different ₹ KPI → `OTHER_RUPEE_KPI` →
+  that KPI is named in the tile title and the badge label.
+- **Sort in links:** a sort the view doesn't offer (Highest carried into a single-KPI view) is dropped from the URL and
+  drill-down links; offered sorts are carried as before.
+- **4th summary tile** (flag ON, Overview): visible label "₹ achieved" (full "Team achievement (₹ sales vs target)" in
+  its aria-label + title; test id `team-tile-team-achievement`) = `summary.salesPct` — ₹ sales ÷ ₹
+  target of the TEAM strip's pair (`summary.total`, the root's unique counted outlets, same filters — never an average
+  or sum of the member rows); no ₹ target → "—". Flag OFF → today's "Avg Score" (average of member KPI averages).
+- **No ₹ target** → "—", sorts last; **target, no sales yet** → "No sales yet", just before them. Never Infinity/NaN.
+- **Order:** server order = badge ascending (tie → name). Sort labels become "Lowest achievement (₹ sales vs target)"
+  (= server order) and a new "Highest achievement (₹ sales vs target)" (badge descending, no-% members last, ties
+  stable). Colour thresholds unchanged (≥100 green, ≥80 amber, ≥60 orange, else red).
+- **Single-KPI views are unchanged:** their badge is that KPI's outlets-at-target % (not an average), kept as is.

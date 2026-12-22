@@ -8,7 +8,8 @@
  * It mirrors the dashboard's TradeComparisonCard visual style (BarChart3 header, 3-bucket grid,
  * the shared formatByUnit / pctColor helpers) but is scoped to THIS ONE outlet, so it drops the
  * team-only pieces: NO team-member filter, NO program filter, and the dashboard card's team
- * "Width of achievement" row becomes a single-outlet "% achievement" row.
+ * "% of outlets achieving" (Width of achievement) row becomes a single-outlet "% achievement" (achieved ÷ target)
+ * row — a DIFFERENT number, hence the different label.
  *
  * Buckets — derived from the outlet's own per-month trend series (chronological) returned by
  * GET /api/sales/target-trend?outlet=:
@@ -265,7 +266,7 @@ export function OutletTrendComparisonCard({ outletCode }: { outletCode: string }
             </div>
 
             {/* Row: % achievement — the outlet's own achieved/target percent, colour-coded. Replaces
-                the dashboard card's team "Width of achievement" row (meaningless for one outlet). */}
+                the dashboard card's team "% of outlets achieving" row (meaningless for one outlet). */}
             <div className="grid grid-cols-4 gap-1 items-center py-1.5 border-t border-gray-50">
               <div className="text-[11px] font-medium text-gray-600">% achievement</div>
               {columns.map((c) => {

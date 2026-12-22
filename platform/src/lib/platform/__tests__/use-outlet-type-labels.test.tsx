@@ -60,6 +60,31 @@ describe('useOutletTypeLabels', () => {
     expect(result.current.label('WHOLESALER', 'Wholesaler')).toBe('Wholesaler');
   });
 
+  it('UAT6 (2026-12-21): tenant WITH overrides → an un-renamed type whose fallback is the raw code reads the global NAME', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(envelope([
+      { code: 'SSS', label: 'RLP', name: 'SSS', displayName: 'RLP' },
+      { code: 'WHOLESALER', label: 'BSC', name: 'Wholesaler', displayName: 'BSC' },
+      { code: 'SSS_TOT', label: 'SSS TOT', name: 'SSS TOT', displayName: null },
+    ])));
+    const { result } = renderHook(() => useOutletTypeLabels());
+    await waitFor(() => expect(result.current.overrides.size).toBe(2));
+    expect(result.current.label('SSS_TOT', 'SSS_TOT')).toBe('SSS TOT');
+    // A surface with its own wording (not the raw code) keeps it.
+    expect(result.current.label('SSS_TOT', 'RT')).toBe('RT');
+    // Unknown (not enabled) code → the fallback.
+    expect(result.current.label('OTHER', 'OTHER')).toBe('OTHER');
+  });
+
+  it('UAT7 (2026-12-21): DEOLEO (no overrides) → raw-code fallbacks stay raw (byte-identical to before the sweep)', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(envelope([
+      { code: 'SSS_TOT', label: 'SSS TOT', name: 'SSS TOT', displayName: null },
+    ])));
+    const { result } = renderHook(() => useOutletTypeLabels());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.types.length).toBe(1);
+    expect(result.current.label('SSS_TOT', 'SSS_TOT')).toBe('SSS_TOT');
+  });
+
   it('UAT5: a blank/whitespace displayName is ignored (trimmed → fallback)', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(envelope([
       { code: 'SSS', label: 'SSS', name: 'SSS', displayName: '   ' },

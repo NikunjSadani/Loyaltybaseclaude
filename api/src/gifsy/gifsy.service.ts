@@ -173,6 +173,8 @@ function consoleFeatures(features: Record<string, unknown>) {
     // "No location, no use" for sales-rep KYC + visibility capture (LOCATION-GATE.md). DEFAULT ON (owner
     // 2026-11-21): absent key → ON; only an explicit false (console emergency off) is OFF.
     requireLocation: isLocationRequired(features),
+    // "My Team badge = ₹ sales vs target" (owner 2026-12-22, tenant-scoped — sales/sales.service.ts salesBadgeOf). ON iff true.
+    teamBadgeSalesVsTarget: features.teamBadgeSalesVsTarget === true,
     partnerApp,
   };
 }
@@ -189,7 +191,7 @@ const BOOLEAN_FEATURE_KEYS = [
   'offerTiles', 'salesImport', 'outletMasterGeo', 'soDeclarationKyc', 'kycAddressProofWaiver',
   'allowPayoutWithoutPan', 'gifsyRejectFastTrack', 'requireLocation', 'wholesalerPayoutInclActivation', 'helpVideos',
   'kycGovRegistrationDoc', 'scratchCards', 'scratchOnly', 'scratchHideTier',
-  'scratchOutletMapping', 'scratchOneRedemptionPerOutlet', 'scratchFreeOutletName',
+  'scratchOutletMapping', 'scratchOneRedemptionPerOutlet', 'scratchFreeOutletName', 'teamBadgeSalesVsTarget',
 ] as const;
 
 /** Refusal when a PATCH/create would leave `scratchOnly` ON without the `scratchCards` module. */

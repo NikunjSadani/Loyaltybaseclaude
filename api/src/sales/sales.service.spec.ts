@@ -654,6 +654,7 @@ describe('SalesService', () => {
       expect(pk.pending).toEqual({
         kycId: 'k-pending', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-10T05:00:00.000Z',
         submittedByName: 'Ishaan ISR', awaitingName: 'Sunil SO', awaitingRole: 'Sales Officer', filedViaOutlet: null,
+        awaitingYou: false, // the caller is the ASM, not the routed SO
       });
       expect(pk.gifsy).toMatchObject({ kycId: 'k-gifsy', status: 'PENDING_GIFSY', awaitingName: null, awaitingRole: 'Gifsy KYC team' });
       // Re-entry / approved / un-enrolled outlets are unaffected.
@@ -709,8 +710,66 @@ describe('SalesService', () => {
       expect(res.outlets[0].pendingKyc).toEqual({
         kycId: '', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-10T05:00:00.000Z',
         submittedByName: null, awaitingName: null, awaitingRole: 'SO',
-        filedViaOutlet: { name: null, code: 'OC-OTHER' },
+        filedViaOutlet: { name: null, code: 'OC-OTHER' }, awaitingYou: false,
       });
+    });
+
+    it('2026-12-21: the VIEWER is the routed approver (the SO) → pendingKyc.awaitingYou true', async () => {
+      const EDGES = [
+        { id: 'asm', reportingToId: null, userId: 'u-asm', isActive: true, deletedAt: null },
+        { id: 'so', reportingToId: 'asm', userId: 'user-mgr', isActive: true, deletedAt: null },
+        { id: 'isr', reportingToId: 'so', userId: 'u-isr', isActive: true, deletedAt: null },
+      ];
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'so' });
+      mockPrisma.salesUser.findMany.mockImplementation((args: { where: { id?: { in: string[] } } }) =>
+        Promise.resolve(
+          args.where.id
+            ? [{ id: 'so', user: { name: 'Me SO', role: 'SALES_SO' }, hierarchyLevel: { name: 'Sales Officer' } }]
+            : EDGES,
+        ),
+      );
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        { outlet: { id: 'pending', outletCode: 'pending', name: 'pending', city: 'C', district: 'D', state: 'S', outletType: { code: 'RETAIL' },
+          partner: { id: 'cp-pending', wallets: [], _count: { kycSubmissions: 0 },
+            kycSubmissions: [{ id: 'k-pending', status: 'PENDING_SO_APPROVAL', createdAt: new Date('2026-12-10T05:00:00Z'), outletId: null, userId: 'u-isr', submitterManagerChain: [] }] } } },
+      ]);
+      mockPrisma.kycSubmission.findMany.mockResolvedValue([
+        { id: 'k-pending', partnerId: 'cp-pending', status: 'PENDING_SO_APPROVAL', submittedAt: new Date('2026-12-10T05:00:00Z'),
+          createdAt: new Date('2026-12-10T05:00:00Z'), userId: 'u-isr', submitterManagerChain: [], user: { name: 'Ishaan ISR' } },
+      ]);
+      // Live hierarchy (2026-12-22): awaitingYou = the server's canAct — the viewer IS the live approver. The approve
+      // guard checks the PERSON, not the token role, so the same person is awaited whatever their token role says.
+      const res = await service.getMyOutlets({ ...caller, role: 'SALES_SO' });
+      expect(res.outlets[0].pendingKyc).toMatchObject({ kycId: 'k-pending', awaitingName: 'Me SO', awaitingYou: true });
+      const otherToken = await service.getMyOutlets({ ...caller, role: 'SALES_ASM' });
+      expect(otherToken.outlets[0].pendingKyc).toMatchObject({ kycId: 'k-pending', awaitingYou: true });
+    });
+
+    it('live hierarchy: a viewer who is NOT the live approver (the ASM above a live SO) → pendingKyc.awaitingYou false', async () => {
+      const EDGES = [
+        { id: 'asm', reportingToId: null, userId: 'user-mgr', isActive: true, deletedAt: null },
+        { id: 'so', reportingToId: 'asm', userId: 'u-so', isActive: true, deletedAt: null },
+        { id: 'isr', reportingToId: 'so', userId: 'u-isr', isActive: true, deletedAt: null },
+      ];
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'asm' });
+      mockPrisma.salesUser.findMany.mockImplementation((args: { where: { id?: { in: string[] } } }) =>
+        Promise.resolve(
+          args.where.id
+            ? [{ id: 'so', userId: 'u-so', user: { name: 'Sunil SO', role: 'SALES_SO' }, hierarchyLevel: { code: 'SO', name: 'Sales Officer' } }]
+            : EDGES,
+        ),
+      );
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        { outlet: { id: 'pending', outletCode: 'pending', name: 'pending', city: 'C', district: 'D', state: 'S', outletType: { code: 'RETAIL' },
+          partner: { id: 'cp-pending', wallets: [], _count: { kycSubmissions: 0 },
+            kycSubmissions: [{ id: 'k-pending', status: 'PENDING_SO_APPROVAL', createdAt: new Date('2026-12-10T05:00:00Z'), outletId: null, userId: 'u-isr', submitterManagerChain: [] }] } } },
+      ]);
+      mockPrisma.kycSubmission.findMany.mockResolvedValue([
+        { id: 'k-pending', partnerId: 'cp-pending', status: 'PENDING_SO_APPROVAL', submittedAt: new Date('2026-12-10T05:00:00Z'),
+          createdAt: new Date('2026-12-10T05:00:00Z'), userId: 'u-isr', submitterManagerChain: [], user: { name: 'Ishaan ISR' } },
+      ]);
+      const res = await service.getMyOutlets({ ...caller, role: 'SALES_ASM' });
+      expect(res.outlets[0].pendingKyc).toMatchObject({ kycId: 'k-pending', awaitingName: 'Sunil SO', awaitingYou: false });
     });
 
     it('pendingKyc read failure never fails the list — enrolled rows are marked pendingKycUnavailable (loud)', async () => {
@@ -2099,6 +2158,135 @@ describe('SalesService', () => {
         expect(res.summary.total).toBeNull();
       });
 
+      // ── ₹-line badge (tenant flag teamBadgeSalesVsTarget, owner 2026-12-22 — Bajaj) ──────────────────────────
+      describe('₹-line badge (teamBadgeSalesVsTarget)', () => {
+        const flagOn = () => mockTenant.resolveClient.mockResolvedValue({ features: { teamBadgeSalesVsTarget: true } });
+        /** isr1 (so1) holds O1, isr2 (so2) holds O3 — no shared outlet. */
+        function primeTwo(o1: { t?: number; s?: number }, o3: { t?: number; s?: number }) {
+          primeMoney();
+          const o = (salesUserId: string, id: string, code: string) =>
+            ({ salesUserId, outlet: { id, outletCode: code, programName: 'RLP', outletType: { code: 'SSS', name: 'Retailer' }, ...approved } });
+          mockPrisma.salesUserAssignment.findMany.mockResolvedValue([o('isr1', 'o1', 'O1'), o('isr2', 'o3', 'O3')]);
+          const tv = (t?: number) => (t === undefined ? {} : { TOTAL: t });
+          mockPrisma.outletTarget.findMany.mockResolvedValue([
+            { outletCode: 'O1', targetValues: { ...tv(o1.t), LINES: 10 } },
+            { outletCode: 'O3', targetValues: { ...tv(o3.t), LINES: 10 } },
+          ]);
+          const sv = (s?: number) => (s === undefined ? {} : { TOTAL: s });
+          mockPrisma.outletSalesRecord.findMany.mockResolvedValue([
+            { outletCode: 'O1', kpiValues: { ...sv(o1.s), LINES: 10 } },
+            { outletCode: 'O3', kpiValues: { ...sv(o3.s), LINES: 10 } },
+          ]);
+        }
+
+        it('Manoj example: ₹30,77,012 of ₹65,30,958 → 47% (floored), off the SAME pair as the ₹ line; avgScore unchanged', async () => {
+          flagOn();
+          primeTwo({ t: 6530958, s: 3077012 }, { t: 100, s: 10 });
+          const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+          expect(res.badgeBasis).toBe('SALES_VS_TARGET');
+          const so1 = byId(res, 'so1');
+          expect(so1.total).toMatchObject({ achieved: 3077012, target: 6530958 });
+          expect(so1.salesPct).toBe(47);
+          expect(so1.salesPctStatus).toBe('OK');
+          // The KPI-average `score` is still sent unchanged (TOTAL 0 of 1 at target, LINES 100 → avg 50) and still
+          // drives the Avg Score tile.
+          expect(so1.score).toBe(50);
+          expect(res.summary.avgScore).toBe(50);
+        });
+
+        it('members are ordered by the ₹-line badge ascending (not the KPI average, not the name)', async () => {
+          flagOn();
+          primeTwo({ t: 6530958, s: 3077012 }, { t: 100, s: 10 }); // so1 47%, so2 10%
+          const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+          expect(res.members.map((m: any) => [m.id, m.salesPct])).toEqual([['so2', 10], ['so1', 47]]);
+        });
+
+        it('no ₹ target → salesPct null / NO_TARGET ("—") and sorts LAST; target but no sales → NO_DATA before it', async () => {
+          flagOn();
+          primeTwo({ s: 5000 }, { t: 100, s: 10 }); // so1 has sales but NO ₹ target
+          let res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+          expect(res.members.map((m: any) => [m.id, m.salesPct, m.salesPctStatus])).toEqual([['so2', 10, 'OK'], ['so1', null, 'NO_TARGET']]);
+          expect(res.members.every((m: any) => m.salesPct === null || Number.isFinite(m.salesPct))).toBe(true);
+          primeTwo({ t: 100 }, {}); // so1: target, no sales imported ; so2: no target
+          res = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+          expect(res.members.map((m: any) => [m.id, m.salesPctStatus])).toEqual([['so1', 'NO_DATA'], ['so2', 'NO_TARGET']]);
+        });
+
+        it('flag OFF (Deoleo): no badgeBasis / salesPct keys and today\'s KPI-average order', async () => {
+          primeTwo({ t: 6530958, s: 3077012 }, { t: 100, s: 10 });
+          const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+          expect(res).not.toHaveProperty('badgeBasis');
+          expect(res).not.toHaveProperty('badgeFallback');
+          for (const m of res.members) { expect(m).not.toHaveProperty('salesPct'); expect(m).not.toHaveProperty('salesPctStatus'); }
+          // Both average 50 (TOTAL 0 + LINES 100) → name order, exactly as before.
+          expect(res.members.map((m: any) => m.id)).toEqual(['so1', 'so2']);
+        });
+
+        it('flag ON but no ₹ line (non-₹ primary KPI) or a single-KPI view → unchanged (no keys)', async () => {
+          flagOn();
+          primeTwo({ t: 6530958, s: 3077012 }, { t: 100, s: 10 });
+          mockPrisma.kpiDef.findMany.mockResolvedValue([
+            { code: 'LINES', label: 'Lines', unit: 'Lines', isPrimary: true, order: 1 },
+            { code: 'TOTAL', label: 'Total', unit: 'INR', isPrimary: false, order: 2 },
+          ]);
+          const nonRupee: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+          expect(nonRupee).not.toHaveProperty('badgeBasis');
+          expect(nonRupee.badgeFallback).toBe('KPI_AVERAGE'); // stated by the FE ("Badge shows KPI average …")
+          expect(byId(nonRupee, 'so1')).not.toHaveProperty('salesPct');
+          const single: any = await service.getTeamView(caller, { kpi: 'TOTAL' });
+          expect(single.mode).toBe('SINGLE');
+          expect(single).not.toHaveProperty('badgeBasis');
+          expect(byId(single, 'so1')).not.toHaveProperty('salesPct');
+          expect(byId(single, 'so1').achievedPct).toBe(0); // the KPI's outlets-at-target % — as before
+        });
+
+        it('team tile: summary.salesPct = the TEAM pair (summary.total) ₹ sales ÷ ₹ target — not an average of member badges', async () => {
+          flagOn();
+          // so1: 30,77,012 / 65,30,958 (47%) ; so2: 29,22,988 / 34,69,042 (84%) → team 60,00,000 / 1,00,00,000 = 60%.
+          primeTwo({ t: 6530958, s: 3077012 }, { t: 3469042, s: 2922988 });
+          const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+          expect(res.members.map((m: any) => m.salesPct)).toEqual([47, 84]);
+          expect(res.summary.total).toMatchObject({ achieved: 6000000, target: 10000000 });
+          expect(res.summary.salesPct).toBe(60); // never (47 + 84) / 2 = 65
+          expect(res.summary.salesPctStatus).toBe('OK');
+          expect(res.summary.avgScore).toBe(50); // still sent, unchanged
+          // the programme filter narrows the team pair exactly like the strip (nothing BSC → no ₹ target → "—").
+          const bsc: any = await service.getTeamView(caller, { kpi: 'OVERVIEW', program: 'BSC' });
+          expect(bsc.summary.salesPct).toBeNull();
+          expect(bsc.summary.salesPctStatus).toBe('NO_TARGET');
+        });
+
+        it('flag ON + a filter whose primary is a DIFFERENT ₹ KPI → badgeFallback OTHER_RUPEE_KPI; the usual primary → none', async () => {
+          flagOn();
+          primeTwo({ t: 6530958, s: 3077012 }, { t: 100, s: 10 });
+          mockPrisma.kpiDef.findMany.mockResolvedValue([
+            { code: 'TOTAL', label: 'Total', unit: 'INR', isPrimary: true, order: 1, outletTypes: ['WHOLESALER'] },
+            { code: 'SEC', label: 'Secondary', unit: 'INR', isPrimary: false, order: 2 },
+          ]);
+          const other: any = await service.getTeamView(caller, { kpi: 'OVERVIEW', outletType: 'SSS' });
+          expect(other.moneyKpi).toMatchObject({ code: 'SEC' });
+          expect(other.badgeBasis).toBe('SALES_VS_TARGET');
+          expect(other.badgeFallback).toBe('OTHER_RUPEE_KPI');
+          const usual: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+          expect(usual.moneyKpi).toMatchObject({ code: 'TOTAL' });
+          expect(usual).not.toHaveProperty('badgeFallback');
+        });
+
+        it('team tile: flag OFF → no summary.salesPct keys (Deoleo unchanged)', async () => {
+          primeTwo({ t: 6530958, s: 3077012 }, { t: 3469042, s: 2922988 });
+          const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+          expect(res.summary).not.toHaveProperty('salesPct');
+          expect(res.summary).not.toHaveProperty('salesPctStatus');
+        });
+
+        it('a tenant-config read failure → OFF (today\'s behaviour)', async () => {
+          mockTenant.resolveClient.mockRejectedValue(new Error('db blip'));
+          primeTwo({ t: 6530958, s: 3077012 }, { t: 100, s: 10 });
+          const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+          expect(res).not.toHaveProperty('badgeBasis');
+        });
+      });
+
       it('aggregate is one batch: no per-member target/achievement reads (set-based)', async () => {
         primeMoney();
         await service.getTeamView(caller, { kpi: 'OVERVIEW' });
@@ -2937,6 +3125,30 @@ describe('SalesService', () => {
       expect(r('Me')).toBe('Ravi Kumar');
       expect(r('UnderNamedVacant')).toBe('');
       expect(r('UnderNoPhone')).toBe('');
+    });
+
+    it('a manager literally NAMED "Vacant" (Deoleo hierarchy rows) → reportsTo \'\' and the tab reads the level name (2026-12-21)', async () => {
+      const users = [
+        su('znm', 'user-znm', null, 'VACANT', 'LZ'),
+        su('so-a', 'user-soa', 'znm', '  Vacant  ', 'L2'),
+        su('so-b', 'user-sob', 'znm', 'Vacant - North', 'L2'),
+        su('so-c', 'user-soc', 'znm', 'Vacanti Rao', 'L2'), // a real name that merely starts with "Vacant"
+        su('su-me', 'user-mgr', 'so-a', 'Me', 'L1'),
+        su('isr-b', 'user-b', 'so-b', 'UnderNorth', 'L1'),
+        su('isr-c', 'user-c', 'so-c', 'UnderVacanti', 'L1'),
+      ];
+      wire({
+        caller: { id: 'su-me', userId: 'user-mgr', reportingToId: 'so-a', hierarchyLevelId: 'L1', region: 'North' },
+        users,
+        levels: [{ id: 'L2', name: 'SO' }, { id: 'LZ', name: 'ZNM' }],
+        kpis: PRIMARY,
+      });
+      const res = await service.getLeaderboard(caller, 'znm', '2026-06');
+      const r = (n: string) => res.entries.find((e) => e.name === n)!.reportsTo;
+      expect(r('Me')).toBe('');
+      expect(r('UnderNorth')).toBe('');
+      expect(r('UnderVacanti')).toBe('Vacanti Rao');
+      expect(res.tabs).toEqual([{ id: 'so-a', name: 'SO' }, { id: 'znm', name: 'ZNM' }]);
     });
 
     it('reportsTo is \'\' for a national head (no manager)', async () => {

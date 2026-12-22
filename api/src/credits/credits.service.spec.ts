@@ -2245,6 +2245,78 @@ describe('CreditsService', () => {
       expect(updateArg.where.id.in).toEqual(['e-ok']);
       expect(updateArg.where.id.in).not.toContain('e-held');
     });
+
+    // ── "Download again" (owner 2026-12-22) ───────────────────────────────────
+    it('DL-AGAIN: the download stores its exact rows, and a later copy is the SAME file with NO state change', async () => {
+      mockPrisma.creditField.findMany.mockResolvedValue([]);
+      mockPrisma.creditPayoutEntry.findMany.mockResolvedValue([
+        { id: 'e1', outletId: 'O1', outletName: 'Alpha', amountPaise: BigInt(10000), batch: { batchCode: 'CB-1' } },
+        { id: 'e2', outletId: 'O1', outletName: 'Alpha', amountPaise: BigInt(5050), batch: { batchCode: 'CB-1' } },
+        { id: 'e3', outletId: 'O2', outletName: 'Beta', amountPaise: BigInt(7000), batch: { batchCode: 'CB-1' } },
+      ]);
+      const approved = [{ id: 'ks', status: 'APPROVED', createdAt: new Date('2026-01-01'), updatedAt: new Date('2026-01-01') }];
+      mockPrisma.outlet.findMany.mockResolvedValue([
+        { outletCode: 'O1', name: 'Alpha', phone: '', isActive: true,
+          partner: { phone: '9900000001', bankName: 'HDFC', bankAccountNumber: '111', ifscCode: 'HDFC0001', upiId: '', isActive: true, deletedAt: null, kycSubmissions: approved } },
+        { outletCode: 'O2', name: 'Beta', phone: '', isActive: false,
+          partner: { phone: '9900000002', bankName: 'SBI', bankAccountNumber: '222', ifscCode: 'SBIN0002', upiId: 'b@upi', isActive: true, deletedAt: null, kycSubmissions: approved } },
+      ]);
+      mockTx.creditPayoutDownload.create.mockResolvedValue({ id: 'd-orig', downloadCode: 'PD-2026-05-007' });
+
+      const original = await service.createPayoutDownload(gifsy, { period: '2026-05', groupType: PayoutGroupType.STANDARD });
+
+      // The exact rows were stored atomically with the download (inside the tx).
+      const snapCall = mockTx.auditLog.create.mock.calls.find((c: any[]) => c[0].data.entityType === 'PAYOUT_DOWNLOAD_FILE_SNAPSHOT');
+      expect(snapCall).toBeDefined();
+      expect(snapCall![0].data.entityId).toBe('d-orig');
+      const snapMeta = snapCall![0].data.metadata as any;
+      expect(snapMeta.clientId).toBe('deoleo');
+      expect(snapMeta.rows.map((r: any) => [r.outletId, r.amount, r.entryIds])).toEqual([['O1', 150.5, ['e1', 'e2']], ['O2', 70, ['e3']]]);
+
+      // Later: the partner's phone + bank details change, one payout is PAID and one FAILED.
+      jest.clearAllMocks();
+      mockPrisma.outlet.findMany.mockResolvedValue([{ outletCode: 'O1', phone: '', isActive: true, partner: { phone: '9111111111' } }]);
+      mockPrisma.creditPayoutDownload.findFirst.mockResolvedValue({
+        id: 'd-orig', clientId: 'deoleo', downloadCode: 'PD-2026-05-007', period: '2026-05', groupType: 'STANDARD',
+        fieldId: null, fieldName: null, downloadedAt: new Date('2026-06-02T05:00:00Z'), totalAmountPaise: BigInt(22050), bankSnapshots: [],
+      });
+      mockPrisma.creditPayoutEntry.findMany.mockResolvedValue([
+        { id: 'e1', status: 'PAID', downloadId: 'd-orig' },
+        { id: 'e2', status: 'PAID', downloadId: 'd-orig' },
+        { id: 'e3', status: 'FAILED', downloadId: 'd-orig' },
+      ]);
+      const auditCreate = jest.fn().mockResolvedValue({});
+      (mockPrisma as any).auditLog = { findFirst: jest.fn().mockResolvedValue({ metadata: snapMeta }), create: auditCreate };
+
+      const copy = await service.payoutDownloadCopyFile(gifsy, 'd-orig');
+
+      // Same file: identical sheet content (title, headers, rows, amounts, Batch ID) — and identical bytes.
+      const aoa = (buf: Buffer) => {
+        const wb = XLSX.read(buf, { type: 'buffer' });
+        return XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
+      };
+      expect(aoa(copy.buffer)).toEqual(aoa(original.buffer!));
+      expect(Buffer.compare(copy.buffer, original.buffer!)).toBe(0);
+      expect(copy.fileName).toBe('payout-PD-2026-05-007 (copy).xlsx');
+      expect(copy.preview.source).toBe('EXACT');
+      // Both rows have since changed: O1 PAID, O2 FAILED.
+      expect(copy.preview.changed).toEqual({ total: 2, byState: { PAID: 1, FAILED: 1 } });
+
+      // NO state change: no transaction, no claim, no new download, no status write.
+      expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+      expect(mockTx.creditPayoutEntry.updateMany).not.toHaveBeenCalled();
+      expect(mockTx.creditPayoutDownload.create).not.toHaveBeenCalled();
+      expect(mockTx.creditPayoutDownload.update).not.toHaveBeenCalled();
+      // Tenant-scoped lookup.
+      expect(mockPrisma.creditPayoutDownload.findFirst.mock.calls[0][0].where).toEqual({ id: 'd-orig', clientId: 'deoleo' });
+      // The only write: the audit row naming who took the copy.
+      expect(auditCreate).toHaveBeenCalledTimes(1);
+      expect(auditCreate.mock.calls[0][0].data).toMatchObject({
+        action: 'EXPORT', entityType: 'PAYOUT_DOWNLOAD_COPY', entityId: 'd-orig', actorId: 'g1',
+        metadata: { clientId: 'deoleo', downloadId: 'd-orig', downloadCode: 'PD-2026-05-007', source: 'EXACT' },
+      });
+      delete (mockPrisma as any).auditLog;
+    });
   });
 
   describe('uploadUtr', () => {

@@ -44,6 +44,7 @@ import {
 } from '@/lib/payout-reversal-copy';
 import { useAdminSession } from '@/lib/admin-session';
 import DownloadErrorReportButton from '@/components/admin/DownloadErrorReportButton';
+import DownloadAgain from './_components/DownloadAgain';
 import { downloadBlob } from '@/lib/download';
 import type { UtrParseResult, UtrUploadRow } from '@/types';
 import { UploadTruncationNote } from '@/components/admin/UploadTruncationNote';
@@ -1112,7 +1113,7 @@ function PayoutPageInner() {
             </div>
             <div className="divide-y divide-gray-50">
               {downloads.map((d) => (
-                <div key={d.id} className="flex items-center justify-between px-4 py-3 text-xs">
+                <div key={d.id} className="flex flex-wrap items-center justify-between gap-y-1 px-4 py-3 text-xs" data-testid={`download-row-${d.id}`}>
                   <div>
                     <p className="font-mono font-medium text-gray-800">{d.downloadCode}</p>
                     <p className="text-gray-500">{d.groupType}{d.fieldName ? ` · ${d.fieldName}` : ''}</p>
@@ -1123,6 +1124,10 @@ function PayoutPageInner() {
                     <span className={`px-2 py-0.5 rounded-full font-medium ${STATUS_COLOR[d.status] ?? 'bg-gray-100 text-gray-600'}`}>
                       {d.status}
                     </span>
+                  </div>
+                  {/* Owner 2026-12-22: a copy of this exact file — no claim, no status change. */}
+                  <div className="basis-full flex justify-end">
+                    <DownloadAgain downloadId={d.id} downloadCode={d.downloadCode} />
                   </div>
                 </div>
               ))}

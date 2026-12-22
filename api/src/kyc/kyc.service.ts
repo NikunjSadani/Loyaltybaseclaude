@@ -4695,7 +4695,25 @@ export class KycService {
             }
           }
         }
-        outletPendingKyc = presentPendingKyc(p, { forOutletId: submission.outletId ?? null, canOpen, canSeeNames });
+        // 2026-12-21, rebuilt on the live hierarchy (2026-12-22): is THIS viewer the live approver (the server's canAct,
+        // exactly what assertLiveApprover accepts)? → "waiting for your approval". The caller's SalesUser is looked up
+        // like assertLiveApprover does.
+        let viewerSalesUserId: string | null = null;
+        if (canOpen && p.approverSalesUserId) {
+          try {
+            const me = await this.prisma.salesUser.findFirst({
+              where: { userId: user.sub, user: { clientId: user.clientId }, deletedAt: null },
+              select: { id: true },
+            });
+            viewerSalesUserId = me?.id ?? null;
+          } catch {
+            viewerSalesUserId = null; // degrade to the neutral sentence, never fail the detail
+          }
+        }
+        outletPendingKyc = presentPendingKyc(p, {
+          forOutletId: submission.outletId ?? null, canOpen, canSeeNames,
+          viewer: viewerSalesUserId ? { salesUserId: viewerSalesUserId, tokenRole: user.role } : null,
+        });
       }
     }
 

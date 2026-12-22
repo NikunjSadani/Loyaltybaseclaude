@@ -2409,8 +2409,10 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
               {pendingKycSentence(kyc.outletPendingKyc)} It can&apos;t be resubmitted until that&apos;s decided.
             </p>
             {kyc.outletPendingKyc.kycId && (
-              <Link href={`/sales/kyc/${kyc.outletPendingKyc.kycId}`} className="block">
-                <Button variant="outline" className="w-full">View the pending submission</Button>
+              <Link href={`/sales/kyc/${kyc.outletPendingKyc.kycId}`} className="block" data-testid="kyc-detail-pending-open">
+                {kyc.outletPendingKyc.awaitingYou
+                  ? <Button variant="primary" className="w-full">Review &amp; approve</Button>
+                  : <Button variant="outline" className="w-full">View the pending submission</Button>}
               </Link>
             )}
           </CardContent>

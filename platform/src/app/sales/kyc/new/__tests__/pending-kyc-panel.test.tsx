@@ -27,6 +27,7 @@ const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
 
 import NewKYCPage from '../page';
+import { pendingKycSentence } from '@/components/kyc/pending-kyc-panel';
 
 const PENDING = {
   kycId: 'k-pending', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-10T05:00:00.000Z',
@@ -134,6 +135,39 @@ describe('KYC already waiting for approval → panel, never the wizard', () => {
     OUTLETS = [{ ...OUTLETS[0], pendingKycUnavailable: false }];
     await user.click(screen.getByRole('button', { name: /check again/i }));
     await waitFor(() => expect(screen.queryByTestId('kyc-pending-unavailable')).toBeNull());
+  });
+
+  it('2026-12-21: the VIEWER is the awaited approver (server awaitingYou) → "Waiting for your approval" + Review & approve; never their own name / "Nothing to do here"', async () => {
+    OUTLETS = [{ id: 'o-mine', partnerId: 'cp7', outletCode: 'OC-M', name: 'Mine Store', district: 'B', type: 'SSS',
+      kycStatus: 'PENDING_SO_APPROVAL', pendingKyc: { ...PENDING, awaitingYou: true } }];
+    deepLink('o-mine');
+    render(<NewKYCPage />);
+    const panel = await screen.findByTestId('kyc-pending-panel');
+    expect(screen.getByRole('heading', { name: 'Waiting for your approval' })).toBeInTheDocument();
+    // The line under the heading says only when/who — never repeats the heading, never all-caps.
+    expect(screen.getByTestId('kyc-pending-sentence').textContent).toBe('Submitted 10 Dec 2026 by Ishaan ISR.');
+    expect(panel).not.toHaveTextContent('YOUR');
+    expect((panel.textContent!.match(/waiting for your approval/gi) ?? []).length).toBe(1);
+    expect(panel).not.toHaveTextContent('Sunil Kumar');
+    expect(panel).not.toHaveTextContent('Nothing to do here');
+    expect(screen.getByTestId('kyc-pending-review')).toHaveAttribute('href', '/sales/kyc/k-pending');
+    expect(screen.getByTestId('kyc-pending-review')).toHaveTextContent('Review & approve');
+    expect(screen.queryByTestId('kyc-pending-view')).toBeNull();
+  });
+
+  it('2026-12-21: the one-sentence form (KYC detail banner, no heading) says "waiting for your approval" in lower case', () => {
+    expect(pendingKycSentence({ ...PENDING, awaitingYou: true })).toBe(
+      "This outlet's KYC is waiting for your approval (submitted 10 Dec 2026 by Ishaan ISR).",
+    );
+  });
+
+  it('2026-12-21: awaitingYou without an openable kycId degrades to the neutral sentence (no dead button)', async () => {
+    OUTLETS = [{ id: 'o-mine', partnerId: 'cp7', outletCode: 'OC-M', name: 'Mine Store', district: 'B', type: 'SSS',
+      kycStatus: 'PENDING_SO_APPROVAL', pendingKyc: { ...PENDING, kycId: '', awaitingYou: true } }];
+    deepLink('o-mine');
+    render(<NewKYCPage />);
+    expect(await screen.findByTestId('kyc-pending-sentence')).toHaveTextContent('waiting for approval by Sunil Kumar');
+    expect(screen.queryByTestId('kyc-pending-review')).toBeNull();
   });
 
   it('N2: Check again when the outlet is no longer in the rep\'s list → "isn\'t assigned to you any more"', async () => {

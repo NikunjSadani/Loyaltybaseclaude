@@ -4838,7 +4838,7 @@ describe('KycService', () => {
       const res = await service.getOne(gifsy, 's-old');
       expect((res.submission as Record<string, unknown>).outletPendingKyc).toEqual({
         kycId: 's-new', status: 'PENDING_GIFSY', submittedAt: '2026-12-02T00:00:00.000Z',
-        submittedByName: 'Ishaan', awaitingName: null, awaitingRole: 'Gifsy KYC team', filedViaOutlet: null,
+        submittedByName: 'Ishaan', awaitingName: null, awaitingRole: 'Gifsy KYC team', filedViaOutlet: null, awaitingYou: false,
       });
       const where = mockPrisma.kycSubmission.findMany.mock.calls[0][0].where;
       expect(where).toMatchObject({ partnerId: { in: ['cp1'] }, id: { not: 's-old' } });
@@ -4859,7 +4859,7 @@ describe('KycService', () => {
       const res = await service.getOne(partner, 's-old');
       expect((res.submission as Record<string, unknown>).outletPendingKyc).toEqual({
         kycId: '', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-02T00:00:00.000Z',
-        submittedByName: null, awaitingName: null, awaitingRole: 'SO', filedViaOutlet: null,
+        submittedByName: null, awaitingName: null, awaitingRole: 'SO', filedViaOutlet: null, awaitingYou: false,
       });
       expect(mockPrisma.salesUser.findMany.mock.calls.length).toBe(salesUserReads); // approver never resolved
     });

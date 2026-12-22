@@ -41,6 +41,13 @@ export interface PendingKycInfo {
   filedViaOutlet: { name: string | null; code: string | null } | null;
   /** Live hierarchy: present (true) only for staff when nobody live is left above the rep — admin action needed. */
   noActiveApprover?: true;
+  /**
+   * 2026-12-21 (followup) rebuilt on the live hierarchy 2026-12-22: the VIEWER is the LIVE approver of this submission
+   * (exactly the server's `canAct` — what assertLiveApprover accepts) — the FE then says "waiting for YOUR approval" with
+   * a button to approve, never "waiting for approval by <your own name> … Nothing to do here". Only true when the caller
+   * can open it.
+   */
+  awaitingYou: boolean;
 }
 
 /** The internal (unredacted) record loadPendingKycs returns. */
@@ -59,6 +66,8 @@ export interface PendingKycRecord {
   outletCode: string | null;
   /** Live hierarchy: nobody live is left above the rep (field stage only). */
   noActiveApprover: boolean;
+  /** The LIVE approver's SalesUser id (null = nobody live / not a field stage). Internal — never sent to the client. */
+  approverSalesUserId: string | null;
 }
 
 const GIFSY_TEAM = 'Gifsy KYC team';
@@ -77,11 +86,24 @@ const LEVEL_LABEL: Record<string, string> = {
  */
 export function presentPendingKyc(
   r: PendingKycRecord,
-  opts: { forOutletId: string | null; canOpen: boolean; canSeeNames: boolean },
+  opts: {
+    forOutletId: string | null;
+    canOpen: boolean;
+    canSeeNames: boolean;
+    /**
+     * The viewer's SalesUser id. `tokenRole` is accepted for the callers' convenience but NOT used: since the live
+     * hierarchy (2026-12-22) the approve guard no longer ties the acting role to the stored status — only the person.
+     */
+    viewer?: { salesUserId: string | null; tokenRole?: string } | null;
+  },
 ): PendingKycInfo {
   const full = opts.canOpen && opts.canSeeNames;
   const elsewhere = !!r.outletId && !!opts.forOutletId && r.outletId !== opts.forOutletId;
+  // Exactly the server's canAct: the viewer IS the live approver (and someone live exists).
+  const v = opts.viewer;
+  const awaitingYou = full && !!v?.salesUserId && !r.noActiveApprover && r.approverSalesUserId === v.salesUserId;
   return {
+    awaitingYou,
     kycId: opts.canOpen ? r.kycId : '',
     status: r.status,
     submittedAt: r.submittedAt,
@@ -163,6 +185,7 @@ export async function loadPendingKycs(
     let genericRole = r.status in LEVEL_LABEL ? LEVEL_LABEL[r.status] : GIFSY_TEAM;
     let awaitingRole = genericRole;
     let noActiveApprover = false;
+    let approverSalesUserId: string | null = null;
     const l = live.get(r.id);
     if (l) {
       if (l.noActiveApprover) {
@@ -170,6 +193,7 @@ export async function loadPendingKycs(
         awaitingRole = NO_ACTIVE_APPROVER_MESSAGE;
       } else {
         status = l.effectiveStatus;
+        approverSalesUserId = l.approverSalesUserId;
         genericRole = LEVEL_LABEL[status] ?? genericRole;
         awaitingName = l.approverName;
         awaitingRole = l.approverLevelName ?? genericRole;
@@ -187,6 +211,7 @@ export async function loadPendingKycs(
       outletName: r.outlet?.name ?? null,
       outletCode: r.outlet?.outletCode ?? null,
       noActiveApprover,
+      approverSalesUserId,
     });
   }
   return out;

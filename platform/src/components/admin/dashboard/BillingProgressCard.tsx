@@ -268,10 +268,12 @@ export function TargetVsSalesDownload({
 }) {
   const action = useDownloadAction();
   const run = action.run;
+  // The "For:" line + button tooltip name the TENANT label (Bajaj SSS → "RLP"), not the code (staging 2026-12-21).
+  const { label: outletTypeLabel } = useOutletTypeLabels();
   const forText = describeTvsFilters({
     period: monthWords(filters.month),
     program: filters.program,
-    outletType: filters.outletType,
+    outletType: filters.outletType ? outletTypeLabel(filters.outletType, filters.outletType) : filters.outletType,
     managerId: filters.managerId,
     managerName,
     bucketLabel: bucket?.label ?? null,

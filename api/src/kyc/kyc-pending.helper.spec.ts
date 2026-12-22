@@ -107,7 +107,7 @@ describe('kyc-pending.helper', () => {
       expect(m.get('cp1')).toEqual({
         kycId: 'k-PENDING_SO_APPROVAL', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-01T00:00:00.000Z',
         submittedByName: 'Ishaan', awaitingName: 'Sunil', awaitingRole: 'Sales Officer', genericRole: 'SO',
-        outletId: 'o1', outletName: 'Store One', outletCode: 'OC1', noActiveApprover: false,
+        outletId: 'o1', outletName: 'Store One', outletCode: 'OC1', noActiveApprover: false, approverSalesUserId: 'so',
       });
     });
 
@@ -214,11 +214,30 @@ describe('kyc-pending.helper', () => {
       kycId: 'k1', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-01T00:00:00.000Z', submittedByName: 'Ishaan',
       awaitingName: 'Sunil', awaitingRole: 'Sales Officer', genericRole: 'SO', outletId: 'o1', outletName: 'Store One', outletCode: 'OC1',
       noActiveApprover: false,
+      approverSalesUserId: 'so',
     };
+    it('awaitingYou (2026-12-21, rebuilt on the live hierarchy 2026-12-22) = the viewer IS the live approver (canAct) AND openable with names', () => {
+      const at = (viewer: { salesUserId: string | null; tokenRole?: string } | null, canOpen = true, canSeeNames = true, r = rec) =>
+        presentPendingKyc(r, { forOutletId: 'o1', canOpen, canSeeNames, viewer }).awaitingYou;
+      expect(at({ salesUserId: 'so', tokenRole: 'SALES_SO' })).toBe(true);
+      // The token role no longer matters (the approve guard checks the PERSON): an NSM who is the live approver → true.
+      expect(at({ salesUserId: 'nsm' }, true, true, { ...rec, approverSalesUserId: 'nsm', status: 'PENDING_RSM_APPROVAL' })).toBe(true);
+      // Another manager up the chain (not the live approver) → false, whatever their role.
+      expect(at({ salesUserId: 'asm', tokenRole: 'SALES_ASM' })).toBe(false);
+      expect(at({ salesUserId: 'other-so', tokenRole: 'SALES_SO' })).toBe(false);
+      expect(at(null)).toBe(false);
+      expect(at({ salesUserId: null, tokenRole: 'SALES_SO' })).toBe(false);
+      expect(at({ salesUserId: 'so', tokenRole: 'SALES_SO' }, false)).toBe(false);
+      expect(at({ salesUserId: 'so', tokenRole: 'SALES_SO' }, true, false)).toBe(false);
+      // Nobody live above the rep → never "your approval".
+      expect(at({ salesUserId: 'so' }, true, true, { ...rec, noActiveApprover: true, approverSalesUserId: null })).toBe(false);
+      // The internal approver id is never part of the public shape.
+      expect('approverSalesUserId' in presentPendingKyc(rec, { forOutletId: 'o1', canOpen: true, canSeeNames: true })).toBe(false);
+    });
     it('openable staff view → full names + link; same outlet → no filedVia', () => {
       expect(presentPendingKyc(rec, { forOutletId: 'o1', canOpen: true, canSeeNames: true })).toEqual({
         kycId: 'k1', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-01T00:00:00.000Z', submittedByName: 'Ishaan',
-        awaitingName: 'Sunil', awaitingRole: 'Sales Officer', filedViaOutlet: null,
+        awaitingName: 'Sunil', awaitingRole: 'Sales Officer', filedViaOutlet: null, awaitingYou: false,
       });
     });
     it('caller cannot open → no link, no names, generic role ("the SO")', () => {
