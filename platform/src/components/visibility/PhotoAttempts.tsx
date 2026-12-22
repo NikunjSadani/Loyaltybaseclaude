@@ -367,3 +367,51 @@ export function RejectionPhotoList({
     </>
   );
 }
+
+/**
+ * Whole-capture re-take (owner 2026-12-22): inline above ONE photo field of the full re-capture form — the rejected
+ * photo ("Your last photo", tap → full screen, its own reason when it differs from the capture's) and that field's
+ * earlier attempts (open by default) — the same layout the partial re-take uses.
+ */
+export function RejectedFieldHistory({
+  captureId, photo, captureReason = null, testId,
+}: { captureId: string; photo: VisibilityRejectionPhoto; captureReason?: string | null; testId: string }) {
+  const [open, setOpen] = useState(false);
+  const reason = photo.reason || captureReason;
+  const alt = reason ? `Your last photo: ${photo.label} — rejected: ${reason}` : `Your last photo: ${photo.label} — rejected`;
+  return (
+    <div className="space-y-1.5" data-testid={testId}>
+      <div className="flex items-center gap-3 min-w-0">
+        <PhotoThumb key={photo.viewPath} viewPath={photo.viewPath} alt={alt} box="h-16 w-16" onOpen={() => setOpen(true)} testId={`${testId}-last`} />
+        <div className="min-w-0 flex-1 space-y-0.5">
+          <p className="text-xs font-medium text-gray-700">
+            Your last photo <span className="font-normal text-gray-500">· {photo.label}</span>
+          </p>
+          {photo.reason && <p className="text-[11px] text-red-700 break-words">{photo.reason}</p>}
+        </div>
+      </div>
+      {photo.previousAttempts > 0 && (
+        <PreviousAttempts
+          captureId={captureId}
+          fieldId={photo.fieldId}
+          label={photo.label}
+          count={photo.previousAttempts}
+          defaultOpen
+          testId={`${testId}-prev`}
+        />
+      )}
+      {open && (
+        <SalesPhotoLightbox
+          photos={[{
+            fieldId: photo.fieldId, label: photo.label, mediaKey: '', viewPath: photo.viewPath,
+            status: 'needs_retake', reason: photo.reason, capturedAt: null, takenBy: null,
+          }]}
+          index={0}
+          onIndexChange={() => {}}
+          onClose={() => setOpen(false)}
+          captureReason={captureReason}
+        />
+      )}
+    </div>
+  );
+}

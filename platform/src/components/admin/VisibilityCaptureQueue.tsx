@@ -419,7 +419,8 @@ function PreviousAttemptsPanel({ history, label }: { history: VisibilityPhotoAtt
   if (!history || earlier.length === 0) return null;
   const tid = `photo-attempts-${history.fieldId}`;
   return (
-    <div className="px-3 py-2 border-t border-gray-100 bg-gray-50/60" data-testid={tid}>
+    // data-attempts-panel: measured by the photo-height rule (the panel's height comes off the photo, never extra scroll).
+    <div className="px-3 py-2 border-t border-gray-100 bg-gray-50/60" data-testid={tid} data-attempts-panel>
       <p className="text-[11px] font-semibold text-gray-600 mb-1.5">Previous attempts ({earlier.length})</p>
       <ul className="flex gap-3 overflow-x-auto pb-1" aria-label={`Previous attempts: ${label}`}>
         {earlier.map((a) => {
@@ -448,6 +449,29 @@ function PreviousAttemptsPanel({ history, label }: { history: VisibilityPhotoAtt
   );
 }
 
+/** Estimated height (px) of one "Previous attempts" panel before layout is measured (title + 64 px row + paddings). */
+export const ATTEMPTS_PANEL_EST_PX = 112;
+
+/**
+ * Fields that held photos earlier this window but hold NONE now (e.g. cleared on a re-take): no photo card exists for
+ * them, so their earlier attempts are listed here, under the photos, labelled "no current photo".
+ */
+function OrphanAttempts({ histories }: { histories: VisibilityPhotoAttemptHistory[] }) {
+  if (histories.length === 0) return null;
+  return (
+    <div className="mt-3 space-y-2" data-testid="photo-attempts-orphans" data-attempts-orphans>
+      {histories.map((h) => (
+        <div key={h.fieldId} className="rounded-lg border border-gray-200 overflow-hidden" data-testid={`photo-attempts-orphan-${h.fieldId}`}>
+          <p className="px-3 pt-2 text-xs font-semibold text-gray-700">
+            {h.label} <span className="font-normal text-gray-500">— no current photo</span>
+          </p>
+          <PreviousAttemptsPanel history={h} label={h.label} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function PhotoCard({
   media: m, outletName, single, tight, showReview, reviewable, busy, disabled, onReview, captureRejected = false,
   guide = null, guideExtraPx = 0, history = null,
@@ -457,7 +481,7 @@ function PhotoCard({
   history?: VisibilityPhotoAttemptHistory | null;
   /** Visibility Guide (guide clients only): this photo's own "Expected" line, matched by fieldId. */
   guide?: GuideResolution | null;
-  /** Guide space (px, measured) for the tight height rule (0 = no guide → heights unchanged). */
+  /** Space (px, measured) under the photo — guide lines + previous-attempts panels — taken off the photo height (0 = none → heights unchanged). */
   guideExtraPx?: number;
   /** The WHOLE capture was rejected (reject-all) → a rejected photo's chip reads "Rejected", not "Needs re-take". */
   captureRejected?: boolean;
@@ -936,6 +960,43 @@ function CaptureReview({
   const guideExtraPx = guide
     ? (guideMeasuredPx ?? guideExtraRem(guide, (detail?.media ?? []).map((m) => m.fieldId)) * 16)
     : 0;
+  // Previous attempts (owner 2026-12-22): the tallest per-photo attempts panel + the "no current photo" block come off
+  // the photo height too (MEASURED once laid out; an estimate before) — 0 when no field has an earlier photo, so the
+  // heights stay byte-identical for single-attempt captures.
+  const mediaIds = new Set((detail?.media ?? []).map((m) => m.fieldId));
+  const histories = detail?.photoHistory ?? [];
+  const cardsWithAttempts = histories.filter((h) => mediaIds.has(h.fieldId) && h.attempts.some((a) => !a.current)).length;
+  const orphanHistories = histories.filter((h) => !mediaIds.has(h.fieldId) && h.attempts.some((a) => !a.current));
+  const [attemptsMeasuredPx, setAttemptsMeasuredPx] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    setAttemptsMeasuredPx(null);
+    if (typeof ResizeObserver === 'undefined') return;
+    const root = photosRef.current?.parentElement ?? null;
+    if (!root) return;
+    const panels = Array.from(photosRef.current?.querySelectorAll<HTMLElement>('[data-attempts-panel]') ?? []);
+    const orphans = root.querySelector<HTMLElement>('[data-attempts-orphans]');
+    if (panels.length === 0 && !orphans) return;
+    const measure = () => {
+      const panelH = panels.reduce((mx, el) => Math.max(mx, el.getBoundingClientRect().height), 0);
+      // + the block's top margin (mt-3 = 12 px).
+      const orphanH = orphans ? orphans.getBoundingClientRect().height + 12 : 0;
+      if (!(panelH > 0) && !(orphanH > 12)) return; // not laid out (hidden / no layout engine) → keep the estimate
+      const total = Math.ceil(panelH + orphanH);
+      setAttemptsMeasuredPx((prev) => (prev === total ? prev : total));
+    };
+    const ro = new ResizeObserver(measure);
+    panels.forEach((el) => ro.observe(el));
+    if (orphans) ro.observe(orphans);
+    return () => ro.disconnect();
+  }, [detail]);
+  const attemptsExtraPx =
+    cardsWithAttempts === 0 && orphanHistories.length === 0
+      ? 0
+      : attemptsMeasuredPx ??
+        (cardsWithAttempts > 0 ? ATTEMPTS_PANEL_EST_PX : 0) +
+          (orphanHistories.length > 0 ? orphanHistories.length * (ATTEMPTS_PANEL_EST_PX + 32) + 12 : 0);
+  // Everything measured below the photo that must come off its height (guide lines + attempts panels).
+  const photoExtraPx = guideExtraPx + attemptsExtraPx;
   const tight = (detail?.duplicateMatches.length ?? 0) > 0 ||
     (detail?.status === 'REJECTED' && !!(detail.rejectionReason || detail.rejectionReasonCode)) ||
     retakePhotos.length > 0;
@@ -1090,11 +1151,18 @@ function CaptureReview({
                   onReview={reviewPhoto}
                   captureRejected={detail.status === 'REJECTED'}
                   guide={guide}
-                  guideExtraPx={guideExtraPx}
+                  guideExtraPx={photoExtraPx}
                   history={detail.photoHistory?.find((h) => h.fieldId === m.fieldId) ?? null}
                 />
               ))}
             </div>
+            <OrphanAttempts histories={orphanHistories} />
+          </Section>
+        )}
+        {/* No current photo at all, but earlier photos this window → still show them for comparison. */}
+        {detail.media.length === 0 && orphanHistories.length > 0 && (
+          <Section title="Earlier photos">
+            <OrphanAttempts histories={orphanHistories} />
           </Section>
         )}
 

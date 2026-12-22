@@ -1042,6 +1042,16 @@ function VisibilityPeriodCard({ outletId, enabled }: { outletId: string; enabled
     isChangesRequested({ status: w.status, windowState: w.state }) ? 'changes_requested' : w.state;
   const needsCapture = canCapture && windows.some((w) => !w.closed && visNeedsCapture(effState(w)));
 
+  // The photo strip's photos for a window: its capture photos minus the ones already shown beside their reason
+  // (rejectionPhotos). null when nothing is left (the strip is then not shown at all — never "No photos").
+  const stripPhotos = (w: OutletStatusWindow) => {
+    if (!w.photos) return null;
+    const beside = new Set((w.rejectionPhotos ?? []).map((p) => p.fieldId));
+    if (beside.size === 0) return w.photos;
+    const rest = w.photos.photos.filter((p) => !beside.has(p.fieldId));
+    return rest.length > 0 ? { ...w.photos, photos: rest } : null;
+  };
+
   return (
     <Card data-testid="visibility-period-card">
       <CardHeader className="pb-2">
@@ -1077,7 +1087,9 @@ function VisibilityPeriodCard({ outletId, enabled }: { outletId: string; enabled
           // Sales photo view — only when the backend sent this window's photos (tenant + level allow it);
           // otherwise exactly the row of before.
           if (!w.photos) return row;
-          const photos = w.photos;
+          // Each photo appears ONCE: the rejected ones sit beside their reason in the note, the strip shows the rest.
+          const photos = stripPhotos(w);
+          if (!photos) return row;
           return (
             <div key={w.windowKey} className="space-y-1.5">
               {row}
@@ -1092,7 +1104,8 @@ function VisibilityPeriodCard({ outletId, enabled }: { outletId: string; enabled
           );
         })}
         {viewer && (() => {
-          const data = windows.find((x) => x.windowKey === viewer.windowKey)?.photos;
+          const win = windows.find((x) => x.windowKey === viewer.windowKey);
+          const data = win ? stripPhotos(win) : null;
           if (!data || data.photos.length === 0) return null;
           return (
             <SalesPhotoLightbox

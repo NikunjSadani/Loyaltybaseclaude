@@ -1003,8 +1003,18 @@ month-wide scan first (per image); approvals-only carry-forward; legacy-version 
 Tasks subtitle no longer repeats the per-photo reasons shown beside the photos; history-cache race; thumbnail state
 reset on a new photo (`key={viewPath}`).
 
-**Known limits.** Current window only (by design). On the admin dialog the photo-height rule does not count the new
-panel, so a card with earlier attempts can make the dialog scroll slightly more. A field that held photos earlier but
-holds none now has no photo card in the admin dialog, so its earlier attempts are not shown there (sales history
-shows them). On the outlet card (photo-view managers) a rejected photo appears both beside its reason and in the
-full photo strip (the strip no longer repeats the reason).
+**Follow-up (2026-12-22, same branch, after merging develop `aff160d2`) — the known gaps closed:**
+1. Whole-capture re-take sheet: each photo field of the full form shows its rejected photo ("Your last photo", tap →
+   full screen) + earlier attempts (open) inline above the camera (`RejectedFieldHistory`, form prop
+   `rejectedRetake`) — the same layout as the partial re-take; the banner keeps only the reason.
+2. Admin dialog photo-height rule counts the attempts panels: the tallest `[data-attempts-panel]` + the "no current
+   photo" block are MEASURED (ResizeObserver; `ATTEMPTS_PANEL_EST_PX` estimate before layout) and come off the photo
+   height with the guide space (`photoExtraPx`). No earlier photo anywhere → classes byte-identical.
+3. Admin dialog: a field with earlier photos but NO current photo is listed under the photos ("<label> — no current
+   photo") with its attempts (own "Earlier photos" section when the capture has no current photo at all).
+4. Outlet card (photo-view managers): each photo appears ONCE — the rejected ones beside their reason, the strip shows
+   only the rest (no strip at all when nothing is left — never "No photos in this capture").
+5. Sales list + outlet-card `photoReviews` carry `status / reasonCode / reason / reviewedAt` only — the reviewer's user
+   id is admin-only (`salesPhotoReviews`). Tenants without visibility never reach these endpoints (unchanged).
+
+**Known limits.** Current window only (by design).

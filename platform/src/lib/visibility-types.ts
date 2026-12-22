@@ -433,7 +433,8 @@ export interface VisibilityPhotoReview {
   reasonCode?: VisibilityRejectReasonCode | string;
   reason?: string;
   reviewedAt: string;
-  reviewedByUserId: string;
+  /** Admin responses only — the sales list / outlet card never carry the reviewer's id (owner 2026-12-22). */
+  reviewedByUserId?: string;
 }
 
 /** Per-CAMERA-field review state, keyed by field id. */

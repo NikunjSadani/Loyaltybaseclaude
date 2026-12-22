@@ -51,6 +51,7 @@ import {
   type VisibilityPhotoReviews,
   type VisibilityRecaptureMissing,
   type VisibilityRecaptureReason,
+  type VisibilityRejectionPhoto,
 } from '@/lib/visibility-types';
 import { acquirePreciseFix, GEO_ACQUIRE_PHOTO_MAX_MS, type PreciseWatchHandle } from '@/lib/geo-acquire';
 import { distanceFromOutletLabel } from '@/lib/geo-distance';
@@ -60,7 +61,7 @@ import {
   LastPhotoRow, LastPhotosNotice, lastPhotoAlt, lastPhotoFor, type LastPhotosState,
 } from '@/components/visibility/RecapturePhotos';
 import { SalesPhotoLightbox } from '@/components/visibility/SalesPhotoViewer';
-import { PreviousAttempts } from '@/components/visibility/PhotoAttempts';
+import { PreviousAttempts, RejectedFieldHistory } from '@/components/visibility/PhotoAttempts';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Props contract (implemented EXACTLY so the sales stream can code against it)
@@ -154,6 +155,12 @@ export interface VisibilityCaptureFormProps {
    * (open by default) under "Your last photo". Absent → nothing new. Display only.
    */
   previousAttempts?: { captureId: string; counts: Record<string, number> } | null;
+  /**
+   * WHOLE-capture re-take only (owner 2026-12-22): the rejected capture's photos (list row `rejectionPhotos`). Each
+   * photo field of the full form shows its rejected photo + earlier attempts inline above the camera — the same layout
+   * as the partial re-take. Absent → nothing new. Display only.
+   */
+  rejectedRetake?: { captureId: string; photos: VisibilityRejectionPhoto[]; captureReason: string | null } | null;
   /**
    * PARTIAL re-capture only (owner 2026-12-12, every client): the current-form fields the sent-back capture has NO
    * answer for (server-computed — e.g. a required field an admin added after the capture). They are shown editable next
@@ -404,6 +411,7 @@ export function VisibilityCaptureForm({
   guide = null,
   lastPhotos = null,
   previousAttempts = null,
+  rejectedRetake = null,
   recaptureMissing = null,
 }: VisibilityCaptureFormProps) {
   // Full-screen viewer over the last capture's photos (partial re-capture thumbnails); index into its photo list.
@@ -879,6 +887,36 @@ export function VisibilityCaptureForm({
               lastPhotos={lastPhotos}
               onOpen={openLastPhoto}
             />
+          );
+        }
+
+        const retakePhoto =
+          field.type === 'CAMERA' && rejectedRetake ? rejectedRetake.photos.find((p) => p.fieldId === field.id) : undefined;
+        if (retakePhoto && rejectedRetake) {
+          return (
+            <div key={field.id} className="space-y-1.5">
+              <RejectedFieldHistory
+                captureId={rejectedRetake.captureId}
+                photo={retakePhoto}
+                captureReason={rejectedRetake.captureReason}
+                testId={`retake-history-${field.id}`}
+              />
+              <FieldRenderer
+                field={field}
+                values={evalValues}
+                setValue={setValue}
+                uploading={Boolean(uploading[field.id])}
+                uploadFile={uploadFile}
+                captureGps={captureGps}
+                preciseGps={preciseGps}
+                requireLocation={requireLocation}
+                cameraPaused={cameraPaused}
+                captureHold={captureHold}
+                markCapturePending={markCapturePending}
+                measureDistance={measuredIds.has(field.id) ? measureFenceDistance : undefined}
+                guide={guide}
+              />
+            </div>
           );
         }
 

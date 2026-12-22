@@ -242,3 +242,36 @@ describe('Tasks — buildPhotoCaptureTaskItems carries the photos beside the rea
     expect(items[1]).not.toHaveProperty('rejection');
   });
 });
+
+describe('whole-capture re-take form — inline earlier attempts per photo', () => {
+  const SCHEMA: VisibilityFormSchema = {
+    captureGpsOnSubmit: false,
+    fields: [
+      { id: 'w1', type: 'CAMERA', label: 'Window', required: true, order: 0 },
+      { id: 'w2', type: 'CAMERA', label: 'Counter', required: true, order: 1 },
+    ],
+  };
+  it('each photo field shows its rejected photo + earlier attempts (open) above the camera; absent → nothing new', async () => {
+    const { unmount } = render(
+      <VisibilityCaptureForm
+        schema={SCHEMA}
+        onSubmit={vi.fn()}
+        rejectedRetake={{
+          captureId: 'cap1',
+          captureReason: 'Wrong outlet',
+          photos: [
+            { fieldId: 'w1', label: 'Window', reason: null, viewPath: vp('a2'), previousAttempts: 0 },
+            { ...RP, reason: null },
+          ],
+        }}
+      />,
+    );
+    expect(screen.getByRole('img', { name: 'Your last photo: Window — rejected: Wrong outlet' })).toBeTruthy();
+    expect(screen.queryByTestId('retake-history-w1-prev')).toBeNull();
+    expect(screen.getByTestId('retake-history-w2-prev-toggle').getAttribute('aria-expanded')).toBe('true');
+    await screen.findByTestId('retake-history-w2-prev-strip');
+    unmount();
+    render(<VisibilityCaptureForm schema={SCHEMA} onSubmit={vi.fn()} />);
+    expect(screen.queryByText(/Your last photo/)).toBeNull();
+  });
+});

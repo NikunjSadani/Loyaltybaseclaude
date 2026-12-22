@@ -25,7 +25,7 @@ vi.mock('@/lib/visibility', () => ({
   rewriteMediaViewPath: (p: string) => p.replace(/^\/v1\//, '/api/'),
 }));
 
-import { VisibilityCaptureQueue } from '../VisibilityCaptureQueue';
+import { VisibilityCaptureQueue, ATTEMPTS_PANEL_EST_PX } from '../VisibilityCaptureQueue';
 
 const ROW = {
   id: 'cap-1', outletId: 'o1', outletCode: 'OUT-1', outletName: 'Sharma Store', windowKey: '2026-07-P2',
@@ -124,5 +124,42 @@ describe('VISQ-ATT — previous attempts in the review dialog', () => {
     const retry = await screen.findByRole('button', { name: /Attempt 1 — rejected.*couldn't load\. Retry/ });
     fireEvent.click(retry);
     expect(screen.getByTestId('photo-attempts-ph2-thumb-1-img').getAttribute('src')).toContain('&r=1');
+  });
+  it('photo-height rule: the attempts panel comes off the photo height (no extra scroll); none → classes unchanged', async () => {
+    await openReview();
+    const img = screen.getByTestId('photo-img-ph2');
+    expect(img.className).toContain('sm:h-[var(--guide-photo-h)]');
+    // Before layout is measured (jsdom) the estimate is used.
+    expect(img.getAttribute('style') ?? '').toContain(`- ${ATTEMPTS_PANEL_EST_PX}px`);
+  });
+
+  it('no earlier photo anywhere → the photo height classes are exactly the old ones (no CSS variable)', async () => {
+    const { photoHistory: _omit, ...rest } = DETAIL;
+    void _omit;
+    getCapture.mockResolvedValue({ success: true, data: { capture: rest } });
+    await openReview();
+    const img = screen.getByTestId('photo-img-ph2');
+    expect(img.className).not.toContain('--guide-photo-h');
+    expect(img.getAttribute('style')).toBeNull();
+  });
+
+  it('a field with earlier photos but NO current photo still shows them ("no current photo")', async () => {
+    getCapture.mockResolvedValue({
+      success: true,
+      data: {
+        capture: {
+          ...DETAIL,
+          photoHistory: [
+            ...DETAIL.photoHistory,
+            { fieldId: 'ph9', label: 'Counter photo', attempts: [attempt({ mediaKey: 'z1', viewPath: vp('z1'), reasonText: 'Wrong outlet' })] },
+          ],
+        },
+      },
+    });
+    await openReview();
+    const block = screen.getByTestId('photo-attempts-orphan-ph9');
+    expect(block).toHaveTextContent('Counter photo');
+    expect(block).toHaveTextContent('no current photo');
+    expect(within(block).getByRole('img', { name: 'Attempt 1 — rejected: Wrong outlet' })).toBeInTheDocument();
   });
 });

@@ -10,6 +10,7 @@ import {
   buildRejectionPhotos,
   cameraFieldsOf,
   previousAttemptCounts,
+  salesPhotoReviews,
   SALES_REVIEWER_ROLE_LABEL,
   HistoryEventRow,
   HistorySubmissionRow,
@@ -250,5 +251,22 @@ describe('buildRejectionPhotos + previousAttemptCounts', () => {
     const m = previousAttemptCounts({ w1: 'a' }, ['w1', 'w2'], [{ formValues: { w1: 'x' } }, { formValues: { w1: 'x' } }, { formValues: { w1: 'a' } }]);
     expect(m.get('w1')).toBe(1);
     expect(m.get('w2')).toBe(0);
+  });
+});
+
+describe('salesPhotoReviews (sales responses never carry the reviewer id)', () => {
+  it('keeps status / reasonCode / reason / reviewedAt only; null stays null; {} stays {}', () => {
+    expect(
+      salesPhotoReviews({
+        w1: { status: 'APPROVED', reviewedAt: 't1', reviewedByUserId: 'g1' },
+        w2: { status: 'REJECTED', reasonCode: 'BLURRY', reason: 'dark', reviewedAt: 't2', reviewedByUserId: 'g2' },
+        bad: { status: 'NOPE' },
+      } as never),
+    ).toEqual({
+      w1: { status: 'APPROVED', reviewedAt: 't1' },
+      w2: { status: 'REJECTED', reasonCode: 'BLURRY', reason: 'dark', reviewedAt: 't2' },
+    });
+    expect(salesPhotoReviews(null)).toBeNull();
+    expect(salesPhotoReviews({} as never)).toEqual({});
   });
 });

@@ -940,6 +940,16 @@ describe('Sales photo view (salesPhotoViewLevels)', () => {
         expect(mockPrisma.visibilityCaptureSubmission.findMany).toHaveBeenCalledTimes(1);
       });
 
+      it('outlet card + list photoReviews never carry the reviewer user id', async () => {
+        const res = await service.getOutletStatus(user, 'o1');
+        const w = res.windows.find((x: { windowKey: string }) => x.windowKey === CUR) as Record<string, unknown>;
+        expect(w.photoReviews).toEqual({
+          w1: { status: 'APPROVED', reviewedAt: 'x' },
+          w2: { status: 'REJECTED', reasonCode: 'BLURRY', reviewedAt: 'x' },
+        });
+        expect(JSON.stringify(res)).not.toContain('reviewedByUserId');
+      });
+
       it('getOutletStatus: feature OFF and the caller cannot re-capture → no rejectionPhotos key', async () => {
         mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: { ...baseConfig } }); // ASM not a capture level
         const res = await service.getOutletStatus(user, 'o1');

@@ -406,3 +406,31 @@ export function previousAttemptCounts(
   }
   return out;
 }
+
+/** A photo review as a SALES caller receives it: status / reason / date only — never the reviewer's user id. */
+export interface SalesPhotoReview {
+  status: 'APPROVED' | 'REJECTED';
+  reasonCode?: string;
+  reason?: string;
+  reviewedAt: string;
+}
+
+/**
+ * The capture's photoReviews map for a sales response (list row / outlet card): each entry reduced to status, reason
+ * code, reason words and review date (owner 2026-12-22 — the reviewer id is admin-only). null / empty / garbage → null
+ * (the same value the response carried before for "no reviews").
+ */
+export function salesPhotoReviews(v: Prisma.JsonValue | null | undefined): Record<string, SalesPhotoReview> | null {
+  if (v === null || v === undefined) return null;
+  const reviews = readPhotoReviews(v);
+  const out: Record<string, SalesPhotoReview> = {};
+  for (const [fieldId, r] of Object.entries(reviews)) {
+    out[fieldId] = {
+      status: r.status,
+      ...(r.reasonCode !== undefined ? { reasonCode: r.reasonCode } : {}),
+      ...(r.reason !== undefined ? { reason: r.reason } : {}),
+      reviewedAt: r.reviewedAt,
+    };
+  }
+  return out;
+}

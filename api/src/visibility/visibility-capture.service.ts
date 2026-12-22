@@ -83,6 +83,7 @@ import {
   buildRejectionPhotos,
   cameraFieldsOf,
   RejectionPhoto,
+  salesPhotoReviews,
   SalesCaptureHistory,
 } from './visibility-photo-history';
 import { SubmitCaptureDto, ResubmitCaptureDto } from './dto/visibility-capture.dto';
@@ -524,7 +525,8 @@ export class VisibilityCaptureService {
           status: cap?.status ?? null,
           currentVersion: cap?.currentVersion ?? null,
           rejectionReason: cap?.rejectionReason ?? null,
-          photoReviews: cap?.photoReviews ?? null,
+          // Sales-safe: status / reason / date only (the reviewer's user id is admin-only).
+          photoReviews: salesPhotoReviews(cap?.photoReviews ?? null),
           // Why it was sent back, resolved once (words, else the code's label; flagged photos + their reasons).
           ...captureRejectionDisplay(cap, cap ? schemas.get(cap.id) : null),
           // The rejected photo(s) to show beside the reason — only for a sent-back capture the caller may view.
@@ -684,7 +686,8 @@ export class VisibilityCaptureService {
           status: cap?.status ?? null,
           currentVersion: cap?.currentVersion ?? null,
           rejectionReason: cap?.rejectionReason ?? null,
-          photoReviews: cap?.photoReviews ?? null,
+          // Sales-safe: status / reason / date only (the reviewer's user id is admin-only).
+          photoReviews: salesPhotoReviews(cap?.photoReviews ?? null),
           // Why it was sent back, resolved once (words, else the code's label; flagged photos + their reasons).
           ...captureRejectionDisplay(cap, cap ? rejectionSchemas.get(cap.id) : null),
           ...(cap && rejectionPhotos.has(cap.id) ? { rejectionPhotos: rejectionPhotos.get(cap.id)! } : {}),

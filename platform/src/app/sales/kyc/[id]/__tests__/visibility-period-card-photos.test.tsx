@@ -138,6 +138,41 @@ describe('VPP — Visibility card photos', () => {
     expect(card.textContent?.match(/Old poster/g)).toHaveLength(1);
   });
 
+  it('VPP5: rejectionPhotos → the rejected photo ONCE (beside its reason), the strip keeps only the others', async () => {
+    const s = status(true);
+    s.windows[0] = {
+      ...s.windows[0],
+      flaggedPhotos: [{ fieldId: 'w2', label: 'Counter', reason: 'Wrong outlet' }],
+      rejectionPhotos: [{ fieldId: 'w2', label: 'Counter', reason: 'Wrong outlet', viewPath: '/v1/visibility/captures/media?key=k2&c=c1', previousAttempts: 0 }],
+    };
+    getOutletStatus.mockResolvedValue({ success: true, data: s });
+    await renderPage();
+    const card = await screen.findByTestId('visibility-period-card');
+    const counterImgs = Array.from(card.querySelectorAll('img')).filter((i) => (i.getAttribute('src') ?? '').includes('key=k2'));
+    expect(counterImgs).toHaveLength(1);
+    expect(screen.getByTestId('visibility-reason-2026-11-P1-photos-w2')).toHaveTextContent('Counter: Wrong outlet');
+    const strip = screen.getByTestId('visibility-photos-2026-11-P1');
+    expect(strip).toHaveTextContent('Window 1');
+    expect(strip).not.toHaveTextContent('Counter');
+    expect(card.textContent?.match(/Wrong outlet/g)).toHaveLength(1);
+  });
+
+  it('VPP6: every photo is beside its reason → no strip at all (never "No photos in this capture")', async () => {
+    const s = status(true);
+    const w = s.windows[0];
+    s.windows[0] = {
+      ...w,
+      photos: { ...w.photos!, photos: [w.photos!.photos[1]] },
+      rejectionPhotos: [{ fieldId: 'w2', label: 'Counter', reason: 'Wrong outlet', viewPath: '/v1/visibility/captures/media?key=k2&c=c1', previousAttempts: 0 }],
+    };
+    getOutletStatus.mockResolvedValue({ success: true, data: s });
+    await renderPage();
+    await screen.findByTestId('visibility-period-card');
+    expect(screen.queryByTestId('visibility-photos-2026-11-P1')).toBeNull();
+    expect(screen.queryByText('No photos in this capture')).toBeNull();
+    expect(screen.getByTestId('visibility-reason-2026-11-P1-photos-w2')).toBeInTheDocument();
+  });
+
   it('VPP2: no photo data → no strip, no images (the card of before)', async () => {
     getOutletStatus.mockResolvedValue({ success: true, data: status(false) });
     await renderPage();
