@@ -8,7 +8,7 @@ import 'reflect-metadata';
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { CREDIT_DEDUCTIONS_AUDIT, CreditDeductionsService } from './credit-deductions.service';
+import { CREDIT_DEDUCTIONS_AUDIT, CREDIT_DEDUCTIONS_POINTS_ENGINE_NEEDS_IT, CreditDeductionsService } from './credit-deductions.service';
 import { CreditDeductionsController } from './credit-deductions.controller';
 import { GifsyModule } from './gifsy.module';
 import { SetCreditDeductionsDto } from './dto/gifsy.dto';
@@ -112,6 +112,21 @@ describe('CreditDeductionsService', () => {
     expect(store.get(`bajaj:${KEY}`)).toBe(false);
     expect(audits[0]).toMatchObject({ oldValues: { enabled: true }, newValues: { enabled: false } });
     expect(res.enabled).toBe(false);
+  });
+
+  it('OFF is refused (409, nothing written) while the client\'s points engine allows negative rate points; allowed once that is off', async () => {
+    const blocked = make({ [`bajaj:${KEY}`]: true, 'bajaj:pointsEngine': { enabled: true, directCreditEnabled: false, allowNegativeRatePoints: true } });
+    const err = await blocked.svc.set(owner, 'bajaj', { enabled: false }).catch((e) => e);
+    expect(err).toBeInstanceOf(ConflictException);
+    expect(err.message).toBe(CREDIT_DEDUCTIONS_POINTS_ENGINE_NEEDS_IT);
+    expect(blocked.tx.programSetting.upsert).not.toHaveBeenCalled();
+    expect(blocked.audits).toHaveLength(0);
+    expect(blocked.store.get(`bajaj:${KEY}`)).toBe(true);
+    const free = make({ [`bajaj:${KEY}`]: true, 'bajaj:pointsEngine': { enabled: true, directCreditEnabled: false } });
+    await expect(free.svc.set(owner, 'bajaj', { enabled: false })).resolves.toMatchObject({ enabled: false });
+    // turning it ON is never blocked by the points-engine setting
+    const on = make({ 'bajaj:pointsEngine': { allowNegativeRatePoints: true } });
+    await expect(on.svc.set(owner, 'bajaj', { enabled: true })).resolves.toMatchObject({ enabled: true });
   });
 
   it('unchanged → no write, no audit, no cache bust (ON→ON, OFF with no row)', async () => {
