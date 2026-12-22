@@ -74,7 +74,7 @@ export const GIFSY_TEAM = 'Gifsy team';
 /** Reason written when a file build failed after its release was recorded (no file reached anyone). */
 export const BUILD_FAILED_VOID_REASON = 'The file build failed — no file was produced, so nothing was paid.';
 
-type ReleaseDb = Pick<Prisma.TransactionClient, 'auditLog' | 'creditBatch' | 'creditReversal' | 'user' | 'exportRequest'>;
+type ReleaseDb = Pick<Prisma.TransactionClient, 'auditLog' | 'creditBatch' | 'creditReversal' | 'user' | 'exportRequest' | 'walletTransaction'>;
 
 const SEP = '\t';
 const pairOf = (outletCode: string, fieldId: string) => `${outletCode}${SEP}${fieldId}`;
@@ -274,20 +274,67 @@ function stillPaid(batch: { id: string; status: unknown; rows: unknown }, net: M
   return new Set([...amounts].filter(([pair, amt]) => (net.get(`${batch.id}${SEP}${pair}`) ?? 0) < amt).map(([pair]) => pair));
 }
 
+/** WalletTransaction.metadata.kind of an upload deduction (= WalletService UPLOAD_DEDUCTION_KIND). */
+const UPLOAD_DEDUCTION_TX_KIND = 'UPLOAD_DEDUCTION';
+
 /**
- * The DEDUCTION pairs of a batch still in effect (round-6 audit): a pending batch keeps all; a confirmed one keeps a pair
- * only while its deducted points exceed the NET approved give-backs ("Undo deduction" = a CreditReversal on that
- * batch / outlet / field — the batch never holds a credit and a deduction on one pair, so the pair's reversals are its undos).
+ * WALLET TRUTH for upload deductions (round-7 audit): per confirmed batch, the (outlet × field) pairs the wallet ACTUALLY
+ * deducted at confirm (a row skipped at confirm has no wallet row) — `applied` — and the ones still in effect after
+ * approved give-backs ("Undo deduction" = CREDIT_REVERSAL rows pointing at the deduction) — `inEffect`. The same source
+ * the undo limit uses (WalletService.findUploadDeductions). Two reads; only called when a file carried deductions.
  */
-function stillDeducted(batch: { id: string; status: unknown; rows: unknown }, net: Map<string, number>): Set<string> {
-  const mags = new Map<string, number>();
-  for (const row of Array.isArray(batch.rows) ? (batch.rows as Array<{ outletId?: unknown; fieldId?: unknown; amount?: unknown }>) : []) {
-    if (typeof row?.amount !== 'number' || row.amount >= 0 || typeof row?.outletId !== 'string' || typeof row?.fieldId !== 'string') continue;
-    const pair = pairOf(row.outletId, row.fieldId);
-    mags.set(pair, (mags.get(pair) ?? 0) - row.amount);
+async function walletDeductions(
+  db: Pick<ReleaseDb, 'walletTransaction'>,
+  batchIds: string[],
+): Promise<{ applied: Map<string, Set<string>>; inEffect: Map<string, Set<string>> }> {
+  const applied = new Map<string, Set<string>>();
+  const inEffect = new Map<string, Set<string>>();
+  if (batchIds.length === 0) return { applied, inEffect };
+  const rows = ((await db.walletTransaction.findMany({
+    where: {
+      transactionType: 'DEBIT_ADJUSTMENT',
+      referenceType: 'CREDIT_BATCH',
+      referenceId: { in: batchIds },
+      metadata: { path: ['kind'], equals: UPLOAD_DEDUCTION_TX_KIND },
+    },
+    select: { id: true, referenceId: true, points: true, metadata: true },
+  })) ?? []) as Array<{ id: string; referenceId: string | null; points: number; metadata: unknown }>;
+  if (rows.length === 0) return { applied, inEffect };
+  const back = new Map<string, number>();
+  const undo = ((await db.walletTransaction.findMany({
+    where: { reversedCreditTxId: { in: rows.map((r) => r.id) }, transactionType: 'CREDIT_REVERSAL' },
+    select: { reversedCreditTxId: true, points: true },
+  })) ?? []) as Array<{ reversedCreditTxId: string | null; points: number }>;
+  for (const u of undo) if (u.reversedCreditTxId) back.set(u.reversedCreditTxId, (back.get(u.reversedCreditTxId) ?? 0) + u.points);
+  const left = new Map<string, number>(); // batch \t pair → points still deducted
+  for (const r of rows) {
+    const m = (r.metadata ?? {}) as Record<string, unknown>;
+    if (!r.referenceId || m.kind !== UPLOAD_DEDUCTION_TX_KIND || typeof m.outletCode !== 'string' || typeof m.fieldId !== 'string') continue;
+    const pair = pairOf(m.outletCode, m.fieldId);
+    let a = applied.get(r.referenceId);
+    if (!a) applied.set(r.referenceId, (a = new Set()));
+    a.add(pair);
+    const k = `${r.referenceId}${SEP}${pair}`;
+    left.set(k, (left.get(k) ?? 0) + Math.abs(r.points) - (back.get(r.id) ?? 0));
   }
-  if (batch.status === 'PENDING_CONFIRM') return new Set(mags.keys());
-  return new Set([...mags].filter(([pair, m]) => (net.get(`${batch.id}${SEP}${pair}`) ?? 0) < m).map(([pair]) => pair));
+  for (const [k, pts] of left) {
+    if (pts <= 0) continue;
+    const batchId = k.slice(0, k.indexOf(SEP));
+    let e = inEffect.get(batchId);
+    if (!e) inEffect.set(batchId, (e = new Set()));
+    e.add(k.slice(k.indexOf(SEP) + 1));
+  }
+  return { applied, inEffect };
+}
+
+/**
+ * The DEDUCTION pairs of a batch still in effect: a PENDING batch → its negative rows (confirming it would deduct them);
+ * a confirmed one → what the wallet still deducts for it (round-7: never the batch rows — a row skipped at confirm deducted
+ * nothing, and give-backs net out).
+ */
+function stillDeducted(batch: { id: string; status: unknown; rows: unknown }, wallet: Map<string, Set<string>>): Set<string> {
+  if (batch.status === 'PENDING_CONFIRM') return batchDeductionPairs(batch.rows);
+  return wallet.get(batch.id) ?? new Set();
 }
 
 /**
@@ -539,7 +586,9 @@ export function changedSinceMessage(conflicts: PriorRelease[], period: string, r
         ? prior.batchStatus === 'PENDING_CONFIRM'
           ? 'That batch is not confirmed yet — confirm it (or delete it) in Credits & Payouts; a new run cannot replace it.'
           : 'Reverse that batch in full in Credits & Payouts, then try again.'
-        : `Void the unused ${ROUTE_WORDS[prior.route]} (a Gifsy admin, on the Compute page, with a reason) — or, if it was uploaded, reverse that batch in full in Credits & Payouts (and undo its deductions) — then download again.`;
+        : `Void the unused ${ROUTE_WORDS[prior.route]} (a Gifsy admin, on the Compute page, with a reason) — or, if it was uploaded, reverse that batch in full in Credits & Payouts${
+            prior.route === 'creditUpload' ? ' (and undo its deductions)' : ''
+          }, then void the file on the Compute page, then download again.`;
     parts.push(`${label}'s points were already released by ${describeRelease(prior)}. Changed since: ${changed}. ${remedy}`);
   }
   if (conflicts.length > 3) parts.push(`(+${conflicts.length - 3} more earlier release${conflicts.length - 3 === 1 ? '' : 's'}.)`);
@@ -867,34 +916,40 @@ function deductionRowsOf(preview: ComputePreview): { deductionRows?: Array<[stri
 }
 
 /**
- * Round-6 audit: a CONFIRMED uploaded batch of the month that looks like a deductions-carrying credit file's upload (it
- * holds one of the file's credits or deductions) but LACKS some of its deduction pairs → loud warning ("N deductions from
- * <file> were not in the uploaded batch <code>"). Only queried when a live file carried deductions (no extra query else).
+ * Round-6/7 audit: a live deductions-carrying credit file whose deductions were NOT all applied by its upload → loud
+ * warning. The upload = EVERY confirmed operator batch of the month holding one of the file's credits or deductions (a
+ * split upload — credits in one batch, deductions in another, manual top-ups — is judged as ONE upload); "applied" = what
+ * the wallet actually deducted for those batches (a row skipped at confirm counts as NOT applied). No linked batch yet →
+ * not uploaded → no warning. Only queried when a live file carried deductions.
  */
 async function missingDeductionWarnings(db: ReleaseDb, clientId: string, period: string, priors: PriorRelease[]): Promise<string[]> {
   const files = priors.filter((p) => (p.state === 'LIVE' || p.state === 'PENDING') && p.route === 'creditUpload' && (p.deducted?.size ?? 0) > 0);
   if (files.length === 0) return [];
   const { creditPeriod } = batchScope(period);
-  const batches = ((await db.creditBatch.findMany({
+  const batches = (((await db.creditBatch.findMany({
     where: { clientId, period: creditPeriod, status: { in: ['CONFIRMED', 'PARTIALLY_REVERSED'] } },
     select: { id: true, batchCode: true, rows: true, sourceKind: true },
-  })) ?? []) as Array<{ batchCode: string; rows: unknown; sourceKind: string | null }>;
+  })) ?? []) as Array<{ id: string; batchCode: string; rows: unknown; sourceKind: string | null }>).filter((b) => !b.sourceKind); // engine batches never deduct
+  if (batches.length === 0) return [];
+  const { applied } = await walletDeductions(db, batches.map((b) => b.id));
   const out: string[] = [];
   for (const f of files) {
     const credits = [...f.paid].filter((x) => !f.deducted!.has(x));
-    for (const b of batches) {
-      if (b.sourceKind) continue; // engine in-portal batches never carry deductions
+    const linked = batches.filter((b) => {
       const pos = batchAmounts(b.rows);
       const neg = batchDeductionPairs(b.rows);
-      if (!credits.some((x) => pos.has(x)) && ![...f.deducted!].some((x) => neg.has(x))) continue;
-      const missing = [...f.deducted!].filter((x) => !neg.has(x)).sort();
-      if (missing.length === 0) continue;
-      const codes = [...new Set(missing.map(outletOfPair))];
-      out.push(
-        `${missing.length.toLocaleString('en-IN')} deduction${missing.length === 1 ? '' : 's'} from ${describeRelease(f)} ${missing.length === 1 ? 'was' : 'were'} not in the uploaded batch ${b.batchCode} ` +
-          `(${codes.slice(0, 5).join(', ')}${codes.length > 5 ? ', …' : ''}) — they were NOT applied. Check whether the upload left out the negative rows (e.g. the client's credit-upload deductions were off).`,
-      );
-    }
+      return credits.some((x) => pos.has(x)) || [...f.deducted!].some((x) => neg.has(x));
+    });
+    if (linked.length === 0) continue;
+    const done = new Set(linked.flatMap((b) => [...(applied.get(b.id) ?? [])]));
+    const missing = [...f.deducted!].filter((x) => !done.has(x)).sort();
+    if (missing.length === 0) continue;
+    const codes = [...new Set(missing.map(outletOfPair))];
+    const names = linked.map((b) => b.batchCode).join(', ');
+    out.push(
+      `${missing.length.toLocaleString('en-IN')} deduction${missing.length === 1 ? '' : 's'} from ${describeRelease(f)} ${missing.length === 1 ? 'was' : 'were'} not applied by the uploaded batch${linked.length === 1 ? '' : 'es'} ${names} ` +
+        `(${codes.slice(0, 5).join(', ')}${codes.length > 5 ? ', …' : ''}). Check whether the upload left out the negative rows or they were skipped at confirm.`,
+    );
   }
   return out;
 }
@@ -906,7 +961,12 @@ export async function describeReleases(db: ReleaseDb, user: Pick<JwtPayload, 'cl
   const refused: ComputeReleasesView['refused'] = {};
   for (const route of ['creditUpload', 'directCredit', 'payoutReport'] as const) {
     const { key, run } = route === 'payoutReport' ? facts.payout : facts.points;
-    const dedRows = facts.points.deductionRows;
+    // A stale tab may not send the rows: derive them from the run's own figures (its deduction pairs' net points).
+    const dedRows =
+      facts.points.deductionRows ??
+      (facts.points.run.deducted?.size
+        ? [...facts.points.run.deducted].sort().map((p) => [outletOfPair(p), facts.points.run.amounts?.get(p) ?? 0] as [string, number])
+        : undefined);
     if (route === 'directCredit' && dedRows?.length) {
       refused.directCredit = inPortalDeductionsMessage(facts.period, dedRows);
       continue;
@@ -979,11 +1039,14 @@ export async function voidRelease(
         orderBy: { createdAt: 'asc' },
       });
       const net = await netReversed(tx, user.clientId, (batches ?? []).filter((b) => b.status !== 'PENDING_CONFIRM').map((b) => b.id));
+      const walletLeft = m.deducted
+        ? (await walletDeductions(tx, (batches ?? []).filter((b) => b.status !== 'PENDING_CONFIRM').map((b) => b.id))).inEffect
+        : new Map<string, Set<string>>();
       for (const b of batches ?? []) {
         // A file that carried DEDUCTION rows also looks used when a batch holds a negative row of one of its outlets (any
     // field). Every other file keeps the original rule exactly (2026-12-22, audit: never widen it for other tenants).
     // Undone deductions (approved give-backs) no longer count (round-6 audit) — like reversed credits.
-    const used = m.deducted ? new Set([...stillPaid(b, net), ...stillDeducted(b, net)]) : stillPaid(b, net);
+    const used = m.deducted ? new Set([...stillPaid(b, net), ...stillDeducted(b, walletLeft)]) : stillPaid(b, net);
     const codes = [...new Set([...used].filter(counts).map(outletOfPair))].sort();
         if (codes.length) {
           const what = m.route === 'payoutReport' ? 'report' : 'file';

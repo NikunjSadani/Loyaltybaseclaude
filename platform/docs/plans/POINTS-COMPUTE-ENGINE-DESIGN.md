@@ -592,13 +592,18 @@ at 0" (only when present); the payout report adds held rows + "Payout Not Deduct
   a file that carries deductions also records its `deducted` pairs. Every other tenant's release row and refusal text are
   unchanged.
 - **Void:** unchanged rule (only an unused file). A file that carried deductions also looks used while a batch of the month
-  (± 1) still holds a NEGATIVE row of one of its outlets (any field) that is not undone ("Undo deduction" approvals net out
-  like reversals of credits — round 6). Files without deductions keep develop's rule exactly. Refusal remedy: "Void the
-  unused credit-upload file … — or, if it was uploaded, reverse that batch in full in Credits & Payouts (and undo its
-  deductions) — then download again."
-- **Uploaded without its deductions → loud warning (round 6):** when a CONFIRMED uploaded batch of the month holds one of a
-  live deductions-carrying file's credits / deductions but lacks some of its deduction rows, the releases panel shows "N
-  deductions from <file> were not in the uploaded batch <code> (…) — they were NOT applied." (`releases.warnings`).
+  (± 1) still deducts one of its outlets (any field) — a PENDING batch by its negative rows; a confirmed one by WALLET
+  truth (what the wallet actually deducted for that batch, net of "Undo deduction" give-backs — the source the undo limit
+  uses; a row skipped at confirm deducted nothing — round 7). Files without deductions keep develop's rule exactly.
+  Refusal remedy: "Void the unused credit-upload file (…) — or, if it was uploaded, reverse that batch in full in Credits &
+  Payouts (and undo its deductions), then void the file on the Compute page, then download again."
+- **Uploaded without its deductions → loud warning (rounds 6–7):** the upload = EVERY confirmed operator batch of the month
+  holding one of a live deductions-carrying file's credits or deductions (a split upload is judged as one); "applied" =
+  what the wallet deducted for those batches. Any of the file's deductions not applied → "N deductions from <file> were not
+  applied by the uploaded batch(es) <codes> (…)" on the releases panel (`releases.warnings`). Not uploaded yet → none.
+- **Opt-in ON takes the switch's lock (round 7):** the settings PUT turning `allowNegativeRatePoints` ON try-locks
+  `creditDeductionsLockKey` in a transaction, reads the upload switch inside it and writes while holding it (409 "… try
+  again in a minute. Nothing was changed." when busy) — the console toggle takes the same lock, so they can't race.
 - **The upload-deduction switch can't be turned OFF while the opt-in is ON** (409 in the Gifsy console toggle, branch
   `feat/deduction-switch-ui`); the opt-in can't be turned ON while the switch is OFF (this branch).
 - **Tenants without the opt-in are byte-identical to develop** for keys, files, blocking and void — proved by

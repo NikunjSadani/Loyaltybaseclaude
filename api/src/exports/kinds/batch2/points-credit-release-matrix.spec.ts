@@ -65,12 +65,23 @@ function store() {
   const batches: Row[] = [];
   const requests: Row[] = [];
   const reversals: Row[] = [];
+  const wallet: Row[] = [];
   const t0 = Date.parse('2026-08-01T06:00:00Z');
   const prisma = {
     audit,
     batches,
     requests,
     reversals,
+    wallet,
+    // Upload deductions + their give-backs, as the wallet records them (round 7: void / warnings read wallet truth).
+    walletTransaction: {
+      findMany: async (a: { where: { referenceId?: { in: string[] }; reversedCreditTxId?: { in: string[] } } }) =>
+        wallet.filter((w) =>
+          a.where.reversedCreditTxId
+            ? w.transactionType === 'CREDIT_REVERSAL' && a.where.reversedCreditTxId.in.includes(w.reversedCreditTxId as string)
+            : w.transactionType === 'DEBIT_ADJUSTMENT' && (a.where.referenceId?.in ?? []).includes(w.referenceId as string),
+        ),
+    },
     auditLog: {
       findMany: async (a: { where?: Row }) => audit.filter((r) => matches(r, a.where)),
       findFirst: async (a: { where?: Row }) => audit.find((r) => matches(r, a.where)) ?? null,
@@ -384,6 +395,19 @@ describe('audit-5 attack sequences (X1–X8b) on the follow-up design — each i
     await w.download(run('S1', [pts('A', 100), pts('B', -20)]));
     w.db.batches.push({ id: 'up', batchCode: 'CB-UP', clientId: 'bajaj', period: PERIOD, sourceKind: null, sourceKey: null, status: 'PENDING_CONFIRM', rows: [{ outletId: 'B', fieldId: 'f0', amount: -20 }], uploadedBy: 'u1', createdAt: new Date() });
     await expect(w.voidRelease('S1')).rejects.toThrow(/looks uploaded/);
+    await w.assertInvariants();
+  }, TIMEOUT);
+
+  it('X5b (round 7): the file uploaded and CONFIRMED (credit A + deduction B applied by the wallet) → void refused; after A reversed in full + B undone → allowed', async () => {
+    const w = new World();
+    await w.download(run('S1', [pts('A', 100), pts('B', -20)]));
+    w.db.batches.push({ id: 'up', batchCode: 'CB-UP', clientId: 'bajaj', period: PERIOD, sourceKind: null, sourceKey: null, status: 'CONFIRMED', rows: [{ outletId: 'A', fieldId: 'f0', amount: 100 }, { outletId: 'B', fieldId: 'f0', amount: -20 }], uploadedBy: 'u1', createdAt: new Date() });
+    w.db.wallet.push({ id: 'wd1', transactionType: 'DEBIT_ADJUSTMENT', referenceType: 'CREDIT_BATCH', referenceId: 'up', points: -20, metadata: { kind: 'UPLOAD_DEDUCTION', outletCode: 'B', fieldId: 'f0' } });
+    await expect(w.voidRelease('S1')).rejects.toThrow(/looks uploaded — batch CB-UP/);
+    w.db.reversals.push({ clientId: 'bajaj', batchId: 'up', outletId: 'A', fieldId: 'f0', status: 'APPROVED', approvedPaise: 100n, shortfallPaise: 0n });
+    await expect(w.voidRelease('S1')).rejects.toThrow(/looks uploaded — batch CB-UP/); // B still deducted
+    w.db.wallet.push({ id: 'gb1', transactionType: 'CREDIT_REVERSAL', reversedCreditTxId: 'wd1', points: 20 });
+    await expect(w.voidRelease('S1')).resolves.toBeUndefined();
     await w.assertInvariants();
   }, TIMEOUT);
 
