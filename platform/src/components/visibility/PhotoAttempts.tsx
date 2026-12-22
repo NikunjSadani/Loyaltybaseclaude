@@ -178,9 +178,9 @@ export function PhotoThumb({
 
 const LIGHTBOX_STATUS: Record<VisibilityAttemptDecision, SalesCapturePhoto['status']> = {
   APPROVED: 'approved',
-  REJECTED: 'needs_retake',
+  REJECTED: 'rejected',
   PENDING: 'pending',
-  REPLACED: 'pending',
+  REPLACED: 'replaced',
 };
 
 /** Attempts as the shared full-screen viewer's photos (caption = "<label> · Attempt n — …"). */
@@ -219,7 +219,7 @@ export function PreviousAttemptsStrip({
                 {a.reasonText || VISIBILITY_NO_REASON}
               </p>
             )}
-            {a.submittedAt && <p className="text-[10px] text-gray-400 leading-tight">{formatISTDateTime(a.submittedAt)}</p>}
+            {a.submittedAt && <p className="text-[10px] text-gray-400 leading-tight">Sent {formatISTDateTime(a.submittedAt)}</p>}
           </li>
         );
       })}

@@ -24,6 +24,7 @@ vi.mock('@/lib/visibility', () => ({
 
 import {
   attemptAlt,
+  attemptsAsViewerPhotos,
   clearCaptureHistoryCache,
   PreviousAttempts,
   RejectionPhotoList,
@@ -273,5 +274,26 @@ describe('whole-capture re-take form — inline earlier attempts per photo', () 
     unmount();
     render(<VisibilityCaptureForm schema={SCHEMA} onSubmit={vi.fn()} />);
     expect(screen.queryByText(/Your last photo/)).toBeNull();
+  });
+});
+
+describe('earlier attempts in the full-screen viewer (staging UI check 2026-12-22)', () => {
+  it('a superseded REJECTED attempt reads "Rejected" (not "Needs re-take"); REPLACED reads "Replaced" (not "Waiting")', () => {
+    const photos = attemptsAsViewerPhotos('Counter', [
+      attempt(1),
+      attempt(2, { decision: 'REPLACED', reasonText: null }),
+      attempt(3, { decision: 'APPROVED', reasonText: null }),
+    ]);
+    expect(photos.map((p) => p.status)).toEqual(['rejected', 'replaced', 'approved']);
+    expect(photos[0].reason).toBe('Photo is blurry / unclear');
+    expect(photos[1].reason).toBeNull();
+  });
+
+  it('the strip labels the time as when the photo was sent', async () => {
+    clearCaptureHistoryCache();
+    render(<PreviousAttempts captureId="cap1" fieldId="w2" label="Counter" count={2} testId="pa-sent" />);
+    fireEvent.click(screen.getByRole('button', { name: /Previous attempts/ }));
+    const strip = await screen.findByTestId('pa-sent-strip');
+    expect(within(strip).getAllByText(/^Sent /).length).toBeGreaterThan(0);
   });
 });

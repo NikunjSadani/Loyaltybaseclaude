@@ -1,7 +1,7 @@
 /// <reference types="vitest/globals" />
 /**
  * VISQ-ATT — previous attempts in the admin review dialog (owner 2026-12-22): each photo card shows that field's
- * EARLIER photos (oldest → newest) with alt text, decision chip, reason and "by <reviewer> · <when>"; a field with no
+ * EARLIER photos (oldest → newest) with alt text, decision chip, reason and "Reviewed by <reviewer> · <when>"; a field with no
  * earlier photo (or no photoHistory at all) renders nothing new; a broken thumbnail shows a Retry placeholder.
  */
 import React from 'react';
@@ -94,7 +94,7 @@ describe('VISQ-ATT — previous attempts in the review dialog', () => {
     expect(imgs[0].getAttribute('src')).toBe('/api/visibility/captures/media?key=k1&c=cap-1');
     expect(within(panel).getAllByTestId('attempt-chip-rejected')).toHaveLength(2);
     expect(within(panel).getByTestId('photo-attempts-ph2-reason-2')).toHaveTextContent('Other — Shelf empty');
-    expect(within(panel).getByTestId('photo-attempts-ph2-by-1')).toHaveTextContent(/^by Asha Reviewer · /);
+    expect(within(panel).getByTestId('photo-attempts-ph2-by-1')).toHaveTextContent(/^Reviewed by Asha Reviewer · /);
     expect(within(panel).getByTestId('photo-attempts-ph2-by-2')).toHaveTextContent(/Bala Reviewer/);
     // Opens full size in a new tab, like the current photo.
     const link = within(panel).getByRole('link', { name: /Open Shelf photo: Attempt 1 — rejected/ });

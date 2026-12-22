@@ -798,7 +798,9 @@ export interface SalesEligibleResponse {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** One photo's review state in plain sales words: Approved / Needs re-take / Waiting. */
-export type SalesPhotoStatus = 'approved' | 'needs_retake' | 'pending';
+/** 'rejected' / 'replaced' are frontend-only — an EARLIER attempt shown in the full-screen viewer
+ *  (already superseded, so it must not read "Needs re-take" / "Waiting"). The API never sends them. */
+export type SalesPhotoStatus = 'approved' | 'needs_retake' | 'pending' | 'rejected' | 'replaced';
 
 /** One photo of a capture's CURRENT version, as a sales manager sees it (never GPS coordinates). */
 export interface SalesCapturePhoto {

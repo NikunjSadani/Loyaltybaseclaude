@@ -31,6 +31,8 @@ const BADGE: Record<BadgeKey, { label: string; cls: string }> = {
   approved: { label: 'Approved ✓', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
   needs_retake: { label: 'Needs re-take', cls: 'bg-orange-50 text-orange-700 border-orange-200' },
   pending: { label: 'Waiting', cls: 'bg-blue-50 text-blue-700 border-blue-200' },
+  rejected: { label: 'Rejected', cls: 'bg-red-50 text-red-700 border-red-200' },
+  replaced: { label: 'Replaced', cls: 'bg-gray-50 text-gray-600 border-gray-200' },
   not_reviewed: { label: 'Not reviewed', cls: 'bg-gray-50 text-gray-600 border-gray-200' },
 };
 

@@ -425,7 +425,9 @@ function PreviousAttemptsPanel({ history, label }: { history: VisibilityPhotoAtt
       <ul className="flex gap-3 overflow-x-auto pb-1" aria-label={`Previous attempts: ${label}`}>
         {earlier.map((a) => {
           const when = formatISTDateTime(a.reviewedAt);
-          const by = a.reviewer ? `by ${a.reviewer}${when ? ` · ${when}` : ''}` : when;
+          const by = a.reviewer
+            ? `Reviewed by ${a.reviewer}${when ? ` · ${when}` : ''}`
+            : when ? `Reviewed ${when}` : '';
           return (
             <li key={`${a.mediaKey}#${a.attempt}`} className="flex gap-2 min-w-[12rem] max-w-[16rem]" data-testid={`${tid}-item-${a.attempt}`}>
               <AttemptThumbLink attempt={a} label={label} testId={`${tid}-thumb-${a.attempt}`} />
