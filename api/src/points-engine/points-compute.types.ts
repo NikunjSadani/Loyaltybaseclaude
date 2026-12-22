@@ -145,11 +145,6 @@ export interface ComputeCommitResult {
   }>;
   /** Quarter commits: which quarter the batch credits (it is filed under the quarter's last month). */
   quarter?: { key: string; label: string };
-  /**
-   * Present ONLY when the run had deduction rows: direct credit NEVER deducts, so they were left out of the batch.
-   * `message` = "N deduction rows not applied — download the credit file and upload it to deduct".
-   */
-  deductionsNotApplied?: { rows: number; outlets: number; points: number; message: string };
 }
 
 /** A full compute run's preview for one (clientId × period), before any crediting. */
@@ -199,17 +194,11 @@ export interface ComputePreview {
   /** True when the tenant setting `pointsEngine.allowNegativeRatePoints` is ON (present only then). */
   allowNegativeRatePoints?: boolean;
   /**
-   * Audit I3: the setting is ON but the client's credit-upload deduction switch (`creditUploadNegativeDeductions`) is
-   * OFF, and the run has deduction rows. They stay visible but are NOT exportable: left out of the credit file (listed
-   * on its About sheet as "not exportable — upload switch is OFF"), its key and its release. Loud warning on the page.
+   * The setting is ON but the client's credit-upload deduction switch (`creditUploadNegativeDeductions`) is OFF, and the
+   * run has deduction rows: the credit file download is REFUSED (the month's one file carries credits and deductions
+   * together — never a file that drops the deductions; owner 2026-12-22). Loud warning on the page.
    */
   deductionsNotExportable?: boolean;
-  /**
-   * INTERNAL (never on a preview response): set only on the derived preview a DEDUCTIONS-ONLY credit file is built from —
-   * the period's credits were already released (`releasedBy`, plain words); the file carries only `rows` deduction pairs
-   * no earlier release deducted (re-audit #2).
-   */
-  deductionsOnlyAfter?: { releasedBy: string[]; rows: number };
   /** Σ payoutRupees over OK PAYOUT rows (whole INR). Report-only — never credited (see payoutRupees). */
   totalPayoutRupees: number;
   rows: ComputePreviewRow[];

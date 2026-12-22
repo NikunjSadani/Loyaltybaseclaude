@@ -1602,27 +1602,8 @@ describe('fix round — row guards (D1), undo once repaid (D2), expiry (F2 / L1)
       deductionsEnabled: true,
       ackCategories: ['SKIPPED', 'ROUNDED', 'NOT_APPLIED', 'BELOW_ZERO', 'REPEAT_DEDUCTION', 'REPEAT_CREDIT', 'OFF_PORTAL_DUPLICATE'],
       outlets: [{ outletCode: 'O1', found: true, linked: true, walletId: 'w-cp1', partnerId: 'cp1', balance: 900, heldOpeningBalance: null, dueExpiry: 0, ready: true }],
-      // B1 confirmed + B2 still awaiting confirmation (2026-12-21: a PENDING batch's deduction is a repeat risk too).
-      priorDeductions: [
-        { outletCode: 'O1', fieldId: 'F', batchId: 'B1', points: 100, givenBack: 0 },
-        { outletCode: 'O1', fieldId: 'F', batchId: 'B2', points: 100, givenBack: 0, pending: true, confirmedAt: null },
-      ],
+      priorDeductions: [{ outletCode: 'O1', fieldId: 'F', batchId: 'B1', points: 100, givenBack: 0 }],
     });
-  });
-
-  it('2026-12-21: a deduction still in ANOTHER batch awaiting confirmation must be ticked as a possible repeat (confirming both would deduct twice)', async () => {
-    const h = world();
-    ON(h);
-    await h.confirm('B0', [{ outlet: 'O1', amount: 1000 }]);
-    push(h, 'B1', [{ outletId: 'O1', amount: -100 }]); // saved, NOT confirmed
-    push(h, 'B2', [{ outletId: 'O1', amount: -100 }]);
-    for (const b of h.T.batches) b.batchCode ??= b.id;
-    expect(await errorOf(confirm(h, 'B2', []))).toMatch(/deductions that may be a repeat \(1\)/);
-    // the pending batch is named as such, never with a confirm date
-    const preview = await h.credits.uploadPreview(adminUser, { outletCodes: ['O1'], period: '2026-05', lines: [{ outletCode: 'O1', fieldId: 'F' }] });
-    expect((preview as { priorDeductions: unknown[] }).priorDeductions).toEqual(
-      expect.arrayContaining([expect.objectContaining({ batchId: 'B1', points: 100, pending: true, confirmedAt: null })]),
-    );
   });
 
   it('REPEAT_CREDIT (2026-12-16): the same outlet + field + month already credited in another batch must be ticked; other fields / months need nothing', async () => {

@@ -213,7 +213,7 @@ export default function PointsEngineSettingsPage() {
               {uploadDeductionsOff && !settings.allowNegativeRatePoints && (
                 <p className="mt-1.5 text-sm font-medium text-amber-700" data-testid="negative-points-needs-upload-switch">
                   Turn on this client&apos;s credit-upload deductions first — negative points can only ever be applied by
-                  uploading the credit file.
+                  uploading the credit file. Ask Gifsy to turn on credit-upload deductions for this client.
                 </p>
               )}
               {uploadDeductionsOff && !!settings.allowNegativeRatePoints && (
@@ -223,7 +223,8 @@ export default function PointsEngineSettingsPage() {
                   role="alert"
                 >
                   This is ON but the client&apos;s credit-upload deduction switch is OFF — deduction rows cannot be exported or
-                  applied; the credit file carries the credits only. Turn the credit-upload deductions back on, or turn this off.
+                  applied, and the month&apos;s credit file can&apos;t be downloaded while a run has deductions. Ask Gifsy to turn
+                  on credit-upload deductions for this client, or turn this off.
                 </p>
               )}
             </div>

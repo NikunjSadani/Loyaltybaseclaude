@@ -1101,10 +1101,11 @@ describe('PE-N: returns exceeded sales — negative rate points (owner 2026-12-2
     const box = screen.getByTestId('deductions-info');
     expect(box).toHaveTextContent('1 deduction row (−50 pts) — returns exceeded sales on rate rules.');
     expect(box).toHaveTextContent(
-      'They are NOT deducted by Credit in portal; download the credit file and upload it in Credits & Payouts → Upload to deduct (the client\'s deduction switch must be on).',
+      "They go out in this month's credit file together with the credits (one file per month); upload it in Credits & Payouts → Upload. In-portal credit is not available for a month with deductions.",
     );
-    expect(box).toHaveTextContent('the deductions-only credit file is offered once that batch is confirmed in Credits & Payouts.');
     expect(screen.queryByTestId('deductions-not-exportable')).not.toBeInTheDocument();
+    // One credit file per month (owner 2026-12-22): no follow-up / deductions-only file is ever mentioned.
+    expect(document.body.textContent).not.toMatch(/deductions-only|holds only the deductions|#excl/i);
     expect(screen.getByTestId('held-at-zero-info')).toHaveTextContent('2 rows (2 outlets) held at 0 — returns exceeded sales.');
     expect(screen.getByTestId('held-payout-not-deducted')).toHaveTextContent('−₹40 not deducted — ₹ payouts can\'t be negative');
   });
@@ -1130,53 +1131,41 @@ describe('PE-N: returns exceeded sales — negative rate points (owner 2026-12-2
     expect(within(payoutGroup).getByTestId('row-reason')).toHaveTextContent(/−₹40 not deducted/);
   });
 
-  it('PE-N3: the direct-credit copy names the deduction rows; the done card shows deductionsNotApplied prominently', async () => {
+  it('PE-N3: a month with ANY deduction (plus credits) offers no Credit in portal — names the month + an example; credit file stays', async () => {
     previewMock.mockResolvedValue({ success: true, data: NEG_PREVIEW() });
-    commitMock.mockResolvedValue({
-      success: true,
-      data: {
-        ...COMMIT_RESULT,
-        deductionsNotApplied: {
-          rows: 1, outlets: 1, points: 50,
-          message: '1 deduction rows not applied — download the credit file and upload it to deduct',
-        },
-      },
-    });
     render(<ComputePage />);
     await runPreview();
-    expect(await screen.findByTestId('direct-credit-with-deductions')).toHaveTextContent(
-      'The 1 deduction row is NOT applied here — after you confirm the batch in Credits & Payouts, download the credit file (it then holds only the deductions) and upload it to deduct.',
+    const msg = await screen.findByTestId('direct-credit-deductions');
+    // The month is the page's date-relative default (never a hardcoded date).
+    expect(msg.textContent).toMatch(
+      /^[A-Z][a-z]+ \d{4} has 1 deduction \(e\.g\. OUT-020 −50\)\. In-portal credit can't deduct — download the credit file instead\.$/,
     );
-    fireEvent.click(screen.getByRole('button', { name: /credit in portal/i }));
-    const note = await screen.findByTestId('commit-deductions-not-applied');
-    expect(note).toHaveAttribute('role', 'alert');
-    expect(note).toHaveTextContent('1 deduction rows not applied — download the credit file and upload it to deduct');
-    expect(note).toHaveTextContent('(−50 pts, 1 outlet)');
-    expect(note).toHaveTextContent('Once this batch is confirmed in Credits & Payouts, download the credit file here — it then holds only the deductions');
-    // The UI does not decide when the deductions-only file opens: the button follows the server's releases.refused
-    // (refused while the batch is pending, allowed once confirmed). With nothing refused it stays enabled.
+    expect(screen.queryByRole('button', { name: /credit in portal/i })).not.toBeInTheDocument();
+    expect(commitMock).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: /download credit-upload file/i })).not.toBeDisabled();
+    expect(document.body.textContent).not.toMatch(/deductions-only|holds only the deductions|after you confirm the batch|#excl/i);
   });
 
-  it('PE-N4: a run with ONLY deductions offers no Credit in portal — explains, and keeps the credit file', async () => {
+  it('PE-N4: a run with ONLY deductions — same: no Credit in portal, the message (plural), and the credit file', async () => {
+    const second: ComputePreviewRow = { ...DEDUCTION_ROW, outletCode: 'C', points: -20 };
     previewMock.mockResolvedValue({
       success: true,
       data: makePreview({
-        counts: { total: 1, ok: 1, skip: 0, error: 0, noRule: 0 },
+        counts: { total: 2, ok: 2, skip: 0, error: 0, noRule: 0 },
         totalPoints: 0,
-        rows: [DEDUCTION_ROW],
+        rows: [second, DEDUCTION_ROW],
         allowNegativeRatePoints: true,
-        deductions: { rows: 1, outlets: 1, points: 50, netPoints: -50 },
+        deductions: { rows: 2, outlets: 2, points: 70, netPoints: -70 },
       }),
     });
     render(<ComputePage />);
     await runPreview();
-    expect(await screen.findByTestId('direct-credit-only-deductions')).toHaveTextContent(
-      'Nothing to credit in portal — this run has only deduction rows',
+    expect((await screen.findByTestId('direct-credit-deductions')).textContent).toMatch(
+      /has 2 deductions \(e\.g\. C −20\)\. In-portal credit can't deduct — download the credit file instead\.$/,
     );
     expect(screen.queryByRole('button', { name: /credit in portal/i })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /download credit-upload file/i })).not.toBeDisabled();
-    expect(screen.getByTestId('total-net')).toHaveTextContent('−50Net points');
+    expect(screen.getByTestId('total-net')).toHaveTextContent('−70Net points');
   });
 
   it('PE-N5: the KYC banner names the deductions not applied', async () => {
@@ -1198,14 +1187,16 @@ describe('PE-N: returns exceeded sales — negative rate points (owner 2026-12-2
     expect(await screen.findByText('Total points')).toBeInTheDocument();
     for (const id of [
       'total-credited', 'total-deductions', 'total-net', 'deductions-info', 'held-at-zero-info', 'row-deduction-amount',
-      'row-held-amount', 'ok-group-deduction-count', 'direct-credit-with-deductions', 'direct-credit-only-deductions',
+      'row-held-amount', 'ok-group-deduction-count', 'direct-credit-deductions', 'deductions-not-exportable',
     ]) {
       expect(screen.queryByTestId(id)).not.toBeInTheDocument();
     }
     expect(screen.getByRole('button', { name: /credit in portal/i })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /credit in portal/i }));
     expect(await screen.findByTestId('commit-result')).toBeInTheDocument();
-    expect(screen.queryByTestId('commit-deductions-not-applied')).not.toBeInTheDocument();
+    // Setting OFF tenant: the releases payload is the old shape — no pointsAmounts, pointsPaid keeps the `> 0` filter.
+    await waitFor(() => expect(releasesMock).toHaveBeenCalledTimes(1));
+    expect(releasesMock.mock.calls[0][0]).not.toHaveProperty('pointsAmounts');
   });
 
   // ── Audit fix round (2026-12-21): upload deduction switch OFF, KYC deductions with no withheld outlets ──
@@ -1222,45 +1213,59 @@ describe('PE-N: returns exceeded sales — negative rate points (owner 2026-12-2
       ...over,
     });
 
-  it('PE-N7: deductionsNotExportable → loud red warning; the amber box (download-to-deduct copy) is NOT shown', async () => {
+  it('PE-N7: deductionsNotExportable → red box, credit-file download DISABLED with that reason; no in-portal credit', async () => {
     previewMock.mockResolvedValue({ success: true, data: withRows({ deductionsNotExportable: true }) });
     render(<ComputePage />);
     await runPreview();
+    const REASON =
+      "The credit file can't be downloaded: this client's credit-upload deductions are OFF, so this 1 deduction would be lost. Ask Gifsy to turn on credit-upload deductions for this client, then run the preview again.";
     const warn = await screen.findByTestId('deductions-not-exportable');
     expect(warn).toHaveAttribute('role', 'alert');
-    expect(warn).toHaveTextContent(
-      "The client's credit-upload deduction switch is OFF — the 1 deduction row (−50 pts) cannot be exported or applied.",
-    );
-    expect(warn).toHaveTextContent('The credit file carries the credits only. Ask Gifsy to turn deductions on, then re-run.');
+    expect(warn).toHaveTextContent(REASON);
     expect(screen.queryByTestId('deductions-info')).not.toBeInTheDocument();
-    expect(warn.textContent).not.toMatch(/upload it .* to deduct/i);
-    // Header + direct-credit copy never tell them to download the file to deduct either.
-    expect(screen.getByTestId('ok-group-deduction-count')).toHaveTextContent(
-      "cannot be applied (the client's credit-upload deduction switch is OFF)",
+    const btn = screen.getByRole('button', { name: /download credit-upload file/i });
+    expect(btn).toBeDisabled();
+    expect(btn).toHaveAttribute('title', REASON);
+    expect(screen.getByTestId('money-disabled-reasons')).toHaveTextContent(REASON);
+    fireEvent.click(btn);
+    expect(exportMock).not.toHaveBeenCalled();
+    // No in-portal credit either (a month with deductions), and it doesn't point at the blocked file.
+    expect(screen.queryByRole('button', { name: /credit in portal/i })).not.toBeInTheDocument();
+    expect(screen.getByTestId('direct-credit-deductions').textContent).toMatch(
+      /In-portal credit can't deduct — and the credit file is blocked until credit-upload deductions are turned on \(see above\)\.$/,
     );
-    const dc = screen.getByTestId('direct-credit-with-deductions');
-    expect(dc).toHaveTextContent("and cannot be applied at all while the client's credit-upload deduction switch is OFF.");
-    expect(dc.textContent).not.toMatch(/upload it to deduct/);
+    expect(screen.getByTestId('ok-group-deduction-count')).toHaveTextContent(
+      "the credit file is blocked (this client's credit-upload deductions are OFF)",
+    );
+    expect(document.body.textContent).not.toMatch(/deductions-only|holds only the deductions|#excl/i);
   });
 
-  it('PE-N8: releasesStatus gets pointsDeductions only when the deductions are exportable', async () => {
-    previewMock.mockResolvedValue({ success: true, data: withRows() });
-    const first = render(<ComputePage />);
+  it('PE-N8: setting ON → releasesStatus pointsPaid includes deduction pairs (≠ 0) + signed NET pointsAmounts per pair', async () => {
+    const plusSamePair: ComputePreviewRow = { ...POS_F, outletCode: 'OUT-020', points: 30 };
+    previewMock.mockResolvedValue({ success: true, data: withRows({ rows: [POS_F, DED_F, plusSamePair] }) });
+    render(<ComputePage />);
     await runPreview();
-    fireEvent.click(await screen.findByRole('button', { name: /credit in portal/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /download credit-upload file/i }));
     await waitFor(() => expect(releasesMock).toHaveBeenCalledTimes(1));
-    expect(releasesMock.mock.calls[0][0]).toEqual(expect.objectContaining({ pointsDeductions: ['OUT-020\tcf_pts'] }));
-    first.unmount();
+    const body = releasesMock.mock.calls[0][0];
+    expect(body.pointsPaid).toEqual(['OUT-001\tcf_pts', 'OUT-020\tcf_pts', 'OUT-020\tcf_pts']);
+    expect(body.pointsAmounts).toEqual({ 'OUT-001\tcf_pts': 1300, 'OUT-020\tcf_pts': -20 });
+    for (const gone of ['pointsDeductions', 'pointsCredits', 'pointsDeductionAmounts']) expect(body).not.toHaveProperty(gone);
+  });
 
-    vi.clearAllMocks();
-    previewMock.mockResolvedValue({ success: true, data: withRows({ deductionsNotExportable: true }) });
-    commitMock.mockResolvedValue({ success: true, data: COMMIT_RESULT });
-    releasesMock.mockResolvedValue({ success: true, data: { items: [], refused: {} } });
+  it('PE-N8b: setting OFF → pointsPaid keeps the old > 0 filter and no pointsAmounts (byte-identical payload)', async () => {
+    const zero: ComputePreviewRow = { ...POS_F, outletCode: 'OUT-030', points: 0 };
+    previewMock.mockResolvedValue({
+      success: true,
+      data: makePreview({ counts: { total: 2, ok: 2, skip: 0, error: 0, noRule: 0 }, rows: [POS_F, zero] }),
+    });
     render(<ComputePage />);
     await runPreview();
     fireEvent.click(await screen.findByRole('button', { name: /credit in portal/i }));
     await waitFor(() => expect(releasesMock).toHaveBeenCalledTimes(1));
-    expect(releasesMock.mock.calls[0][0]).not.toHaveProperty('pointsDeductions');
+    const body = releasesMock.mock.calls[0][0];
+    expect(body.pointsPaid).toEqual(['OUT-001\tcf_pts']);
+    expect(Object.keys(body).sort()).toEqual(['filtered', 'payoutKey', 'payoutPaid', 'period', 'pointsPaid', 'sourceKey']);
   });
 
   it('PE-N9: KYC-withheld deductions show even when no outlet credit was withheld (outlets 0)', async () => {

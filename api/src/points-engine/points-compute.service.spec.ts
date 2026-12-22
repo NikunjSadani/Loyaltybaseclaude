@@ -1434,25 +1434,16 @@ describe('PointsComputeService — returns exceeded sales (negative rate points,
     expect(up.map((r) => [r.outletId, r.amount])).toEqual([['O1', 200], ['O2', -20]]);
   });
 
-  it('direct credit NEVER deducts: the batch holds only the credits and the deduction rows are reported loudly', async () => {
+  it('one credit file per month (2026-12-22): a run with ANY deduction is refused in portal — nothing created', async () => {
     wire(true);
-    const res = await service.commitCompute(clientAdmin, { period: '2026-02' });
-    const [, dto] = mockCredits.createBatch.mock.calls[0];
-    expect(dto.rows.map((r: { outletId: string; amount: number }) => [r.outletId, r.amount])).toEqual([['O1', 200]]);
-    expect(dto.totalPoints).toBe(200);
-    expect(res.deductionsNotApplied).toEqual({
-      rows: 1, outlets: 1, points: 20,
-      message: '1 deduction row not applied — once this batch is confirmed, download the credit file (it then holds only the deductions) and upload it to deduct',
-    });
-  });
-
-  it('a run with ONLY deductions: commit refuses with the deduction wording (nothing to credit)', async () => {
-    wire(true);
-    mockPrisma.outlet.findMany.mockResolvedValue([payable('O2')]);
     await expect(service.commitCompute(clientAdmin, { period: '2026-02' })).rejects.toThrow(
-      /only 1 deduction row \(returns exceeded sales\)\. In-portal credit never deducts — download the credit file and upload it in Credits & Payouts → Upload to deduct them\./,
+      "Feb 2026 has 1 deduction (e.g. O2 −20). In-portal credit can't deduct — download the credit file instead.",
     );
     expect(mockCredits.createBatch).not.toHaveBeenCalled();
+    // the same run without the opt-in (deductions held at 0) credits as before
+    wire(undefined);
+    await service.commitCompute(clientAdmin, { period: '2026-02' });
+    expect(mockCredits.createBatch).toHaveBeenCalledTimes(1);
   });
 
   it('a ₹ PAYOUT rule stays 0 with the setting ON — the reason names the ₹ not deducted', async () => {
@@ -1484,28 +1475,19 @@ describe('PointsComputeService — returns exceeded sales (negative rate points,
     expect(p.rows.find((r) => r.outletCode === 'O2')).toMatchObject({ points: 0, returns: 'HELD_AT_ZERO' });
   });
 
-  it('audit I3: setting ON but the upload deduction switch OFF → deductions shown, NOT exportable (not in the file key / rows), commit says why', async () => {
+  it('setting ON but the upload deduction switch OFF → flagged (the credit file download is refused); the key still covers the whole month', async () => {
     wire(true, false);
     const p = await service.previewCompute(clientAdmin, { period: '2026-02' });
     expect(p.deductionsNotExportable).toBe(true);
     expect(p.deductions).toEqual({ rows: 1, outlets: 1, points: 20, netPoints: 180 });
-    expect(PointsComputeService.mapPreviewToUploadRows(p).map((r) => [r.outletId, r.amount])).toEqual([['O1', 200]]);
-    // the key equals a run without the deduction (the file carries the credits only)
-    wire(undefined);
-    const off = await service.previewCompute(clientAdmin, { period: '2026-02' });
-    expect(p.sourceKey).toBe(off.sourceKey);
-    wire(true, false);
-    const res = await service.commitCompute(clientAdmin, { period: '2026-02' });
-    expect(res.deductionsNotApplied?.message).toBe(
-      "1 deduction row not applied — the client's credit-upload deduction switch is OFF, so they cannot be exported or applied",
-    );
+    expect(PointsComputeService.mapPreviewToUploadRows(p).map((r) => [r.outletId, r.amount])).toEqual([['O1', 200], ['O2', -20]]);
   });
 
-  it('round 4 nit: releasesStatus caps the credit / deduction amount maps like the pair lists', async () => {
+  it('releasesStatus caps the opted-in amount map (200,000 entries)', async () => {
     const big: Record<string, number> = {};
     for (let i = 0; i < 200_001; i++) big[`O${i}\tcf1`] = 1;
     await expect(
-      service.releasesStatus(clientAdmin, { period: '2026-02', sourceKey: 'k', payoutKey: 'p', pointsPaid: [], payoutPaid: [], filtered: false, pointsCredits: big }),
-    ).rejects.toThrow('pointsCredits must contain at most 200000 entries');
+      service.releasesStatus(clientAdmin, { period: '2026-02', sourceKey: 'k', payoutKey: 'p', pointsPaid: [], payoutPaid: [], filtered: false, pointsAmounts: big }),
+    ).rejects.toThrow('pointsAmounts must contain at most 200000 entries');
   });
 });

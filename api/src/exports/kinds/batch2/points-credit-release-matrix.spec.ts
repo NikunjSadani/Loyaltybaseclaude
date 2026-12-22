@@ -1,25 +1,30 @@
 /**
- * Round-4 audit (2026-12-21) — the credit-upload / in-portal release STATE MACHINE walked end to end through the REAL
- * code: the `points-credit-upload` export kind (plan → file → pay-once check → record), `confirmReleaseReady`,
- * `voidRelease`, `assertNotPaidAgain` + `recordRelease` for in-portal credit, and `loadPriorReleases` — over one stateful
- * in-memory store (audit log, credit batches, export requests). Only the compute (the preview) is supplied by the test.
+ * "One credit file per month" (owner decision 2026-12-22) — the credit-upload / in-portal release STATE MACHINE walked end
+ * to end through the REAL code: the `points-credit-upload` export kind (refusals → pay-once check → record → file),
+ * `confirmReleaseReady`, `voidRelease`, `assertNotPaidAgain` + `recordRelease` (the in-portal commit's guard + record, with
+ * the commit's own deduction refusal and createBatch's sourceKey idempotency), and `loadPriorReleases` — over one stateful
+ * in-memory store (audit log, credit batches, reversals, export requests; `$transaction` rolls back on a throw). Only the
+ * compute (the preview) is supplied by the test.
  *
  * After EVERY step the invariants are asserted on what was actually delivered (the xlsx bytes / batch rows):
  *   I1 no (outlet × field) credited twice by live deliveries; I2 none deducted twice;
- *   I3 no credit locked-but-undelivered: every live release's credited pairs are in the file / batch it delivered;
- *   I4 every refusal is loud (a people-worded ExportRefusedException / ConflictException).
+ *   I3 nothing locked-but-undelivered: every live release's pairs are in the file / batch it delivered (all requests of
+ *      one release delivered the same content);
+ *   I4 every refusal is loud (a people-worded ExportRefusedException / ConflictException / BadRequestException).
+ * The audit-5 attack sequences (X1–X8b) that broke the follow-up-file design are replayed at the end.
  */
 import * as XLSX from 'xlsx';
-import { ConflictException } from '@nestjs/common';
+import { BadRequestException, ConflictException } from '@nestjs/common';
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
 import { ExportRefusedException } from '../../export-kinds';
-import { PointsComputeService } from '../../../points-engine/points-compute.service';
+import { PointsComputeService, isDeductionRow } from '../../../points-engine/points-compute.service';
 import type { ComputePreview, ComputePreviewRow } from '../../../points-engine/points-compute.types';
 import { TenantSettingsService } from '../../../tenant/tenant-settings.service';
 import { POINTS_CREDIT_UPLOAD_KIND } from './points-compute.kinds';
 import {
   RELEASE_ENTITY,
   assertNotPaidAgain,
+  inPortalDeductionsMessage,
   loadPriorReleases,
   recordRelease,
   voidRelease,
@@ -87,12 +92,27 @@ function store() {
         return { count: hit.length };
       },
     },
-    client: { findUnique: async () => ({ features: {}, status: 'ACTIVE' }) },
+    client: { findUnique: async () => ({ features: {}, status: 'ACTIVE', internalName: 'Bajaj' }) },
     programSetting: { findUnique: async () => null },
     salesImportApply: { findFirst: async () => null },
     salesMonthStatus: { findUnique: async () => null },
     $executeRaw: async () => 0,
-    $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(prisma),
+    // A transaction rolls back on a throw (audit-5 harness gap): every array is restored to its state before it.
+    $transaction: async (fn: (tx: unknown) => Promise<unknown>) => {
+      // (the SAME row objects are kept — callers hold references — and their fields are restored)
+      const snap = [audit, batches, requests, reversals].map((arr) => arr.map((r) => [r, { ...r }] as const));
+      try {
+        return await fn(prisma);
+      } catch (e) {
+        [audit, batches, requests, reversals].forEach((arr, i) => {
+          arr.splice(0, arr.length, ...snap[i].map(([ref, copy]) => {
+            for (const k of Object.keys(ref)) delete (ref as Row)[k];
+            return Object.assign(ref, copy);
+          }));
+        });
+        throw e;
+      }
+    },
   };
   return prisma;
 }
@@ -107,7 +127,7 @@ function run(key: string, rows: ComputePreviewRow[], over: Partial<ComputePrevie
   return {
     clientId: 'bajaj', period: PERIOD, counts: { total: rows.length, ok: rows.length, skip: 0, error: 0, noRule: 0 },
     totalPoints: 0, totalPayoutRupees: 0, rows, engineDisabled: false, directCreditEnabled: true, ruleVersionsUsed: [],
-    sourceKey: key, payoutKey: 'pp', filter: { program: null, kpiCode: null }, ...over,
+    sourceKey: key, payoutKey: 'pp', filter: { program: null, kpiCode: null }, allowNegativeRatePoints: true, ...over,
   };
 }
 
@@ -149,16 +169,35 @@ class World {
     return this.build(preview, this.newRequest(), opts);
   }
 
-  /** In-portal credit (the commit's guard + record), a batch holding the positive rows. */
+  /**
+   * In-portal credit, in the commit's own order: the deduction refusal (commitCompute) → the early pay-once check →
+   * createBatch's sourceKey idempotency (the identical run returns its batch, nothing new) → the lock-held guard + record.
+   */
   async commit(preview: ComputePreview, status: 'PENDING_CONFIRM' | 'CONFIRMED' = 'PENDING_CONFIRM'): Promise<Row> {
+    const ded = preview.rows.filter(isDeductionRow);
+    if (ded.length) throw new BadRequestException(inPortalDeductionsMessage(preview.period, ded.map((r) => [r.outletCode, r.points as number])));
     const refuse = (m: string) => new ConflictException(m);
-    await assertNotPaidAgain(this.db as never, ADMIN, preview, 'directCredit', refuse, { lockHeld: true });
-    const rows = PointsComputeService.mapPreviewToUploadRows(preview).filter((r) => r.amount > 0).map((r) => ({ outletId: r.outletId, fieldId: r.fieldId, amount: r.amount }));
-    const b = { id: `b${this.db.batches.length + 1}`, batchCode: `CB-${this.db.batches.length + 1}`, clientId: 'bajaj', period: PERIOD, sourceKind: 'POINTS_ENGINE', sourceKey: preview.sourceKey, status, rows, uploadedBy: 'u1', createdAt: new Date() };
-    this.db.batches.push(b);
-    await recordRelease(this.db as never, ADMIN, preview, 'directCredit', { batchId: b.id, batchCode: b.batchCode });
-    this.deliveries.set(b.id, { by: b.id, credits: new Map(rows.map((r) => [`${r.outletId}\t${r.fieldId}`, r.amount])), deductions: new Map() });
-    return b;
+    await assertNotPaidAgain(this.db as never, ADMIN, preview, 'directCredit', refuse);
+    const existing = this.db.batches.find((x) => x.sourceKey === preview.sourceKey);
+    if (existing) return existing;
+    return (await this.db.$transaction(async () => {
+      await assertNotPaidAgain(this.db as never, ADMIN, preview, 'directCredit', refuse, { lockHeld: true });
+      const rows = PointsComputeService.mapPreviewToUploadRows(preview).filter((r) => r.amount > 0).map((r) => ({ outletId: r.outletId, fieldId: r.fieldId, amount: r.amount }));
+      const b = { id: `b${this.db.batches.length + 1}`, batchCode: `CB-${this.db.batches.length + 1}`, clientId: 'bajaj', period: PERIOD, sourceKind: 'POINTS_ENGINE', sourceKey: preview.sourceKey, status, rows, uploadedBy: 'u1', createdAt: new Date() };
+      this.db.batches.push(b);
+      await recordRelease(this.db as never, ADMIN, preview, 'directCredit', { batchId: b.id, batchCode: b.batchCode });
+      this.deliveries.set(b.id, { by: b.id, credits: new Map(rows.map((r) => [`${r.outletId}\t${r.fieldId}`, r.amount])), deductions: new Map() });
+      return b;
+    })) as Row;
+  }
+
+  /** Reverse a batch IN FULL (approved reversals of every row) — its credits are taken back. */
+  reverseInFull(b: Row) {
+    for (const r of b.rows as Array<{ outletId: string; fieldId: string; amount: number }>) {
+      this.db.reversals.push({ clientId: 'bajaj', batchId: b.id, outletId: r.outletId, fieldId: r.fieldId, status: 'APPROVED', approvedPaise: BigInt(r.amount), shortfallPaise: 0n });
+    }
+    b.status = 'CONFIRMED';
+    this.deliveries.delete(b.id as string);
   }
 
   async voidRelease(key: string) {
@@ -195,9 +234,11 @@ class World {
       }
       const first = content[0];
       // I3: the credits the release recorded were delivered
-      const recCredits = [...p.paid].filter((x) => !p.deducted?.has(x) || p.amounts?.has(x));
-      for (const x of recCredits) expect(first?.credits.has(x) ?? false).toBe(true);
-      for (const x of p.deducted ?? []) expect(first?.deductions.has(x) ?? false).toBe(true);
+      for (const x of p.paid) {
+        const delivered = (first?.credits.has(x) ?? false) || (first?.deductions.has(x) ?? false);
+        expect([x, delivered]).toEqual([x, true]);
+      }
+      for (const x of p.deducted ?? []) expect([x, first?.deductions.has(x) ?? false]).toEqual([x, true]);
       if (!first) continue;
       for (const x of first.credits.keys()) credited.set(x, (credited.get(x) ?? 0) + 1);
       for (const x of first.deductions.keys()) deducted.set(x, (deducted.get(x) ?? 0) + 1);
@@ -225,7 +266,7 @@ function parse(buffer: Buffer, by: string): Delivery {
 async function refused(p: Promise<unknown>, re: RegExp) {
   const e = await p.then(() => null, (x: unknown) => x);
   expect(e).toBeTruthy();
-  expect(e instanceof ExportRefusedException || e instanceof ConflictException).toBe(true);
+  expect(e instanceof ExportRefusedException || e instanceof ConflictException || e instanceof BadRequestException).toBe(true);
   const msg = (e as Error).message;
   expect(msg.length).toBeGreaterThan(40);
   expect(msg).toMatch(re);
@@ -233,144 +274,142 @@ async function refused(p: Promise<unknown>, re: RegExp) {
 
 const TIMEOUT = 60_000;
 
-describe('credit release state machine — real helpers, invariants after every step (round-4 audit)', () => {
-  it('A. full file WITH deductions → re-download → worker retry → a changed run refused → void → re-run', async () => {
+describe('one credit file per month — the release state machine through the real helpers', () => {
+  it.each([
+    ['without deductions', [pts('A', 100), pts('D', 50)]],
+    ['with deductions (credits + deductions in ONE file)', [pts('A', 100), pts('B', -20)]],
+  ])('S1 full file %s → re-download → worker retry → changed run refused (names the changes) → void → new full file', async (_l, rows) => {
     const w = new World();
-    const R1 = run('S1', [pts('A', 100), pts('B', -20)]);
+    const R1 = run('S1', rows as ComputePreviewRow[]);
     const f1 = await w.download(R1);
-    expect([...f1.credits]).toEqual([[P('A'), 100]]);
-    expect([...f1.deductions]).toEqual([[P('B'), 20]]);
+    expect(f1.credits.size + f1.deductions.size).toBe(2);
     expect(w.releases().map((r) => (r.metadata as Row).key)).toEqual(['S1']);
     await w.assertInvariants();
-
-    // identical re-download (probe2 CRITICAL #1: was refused) — same content, no second release
+    // identical re-download: linked to the same release, same content
     expect(await w.download(R1)).toEqual({ ...f1, by: expect.any(String) });
-    expect(w.releases()).toHaveLength(1);
-    await w.assertInvariants();
-
-    // worker retry of a still-PENDING build on the SAME request
+    // worker retry of a still-PENDING build on the same request
     const q = w.newRequest();
     const first = await w.build(R1, q, { ready: false });
-    const retry = await w.build(R1, q);
-    expect(retry).toEqual(first);
+    expect(await w.build(R1, q)).toEqual(first);
     expect(w.releases()).toHaveLength(1);
     await w.assertInvariants();
-
-    // a changed run (C new) → refused loudly (credits changed since the file)
-    await refused(w.download(run('S2', [pts('A', 100), pts('B', -20), pts('C', 5)])), /credits changed since the credit-upload file/);
+    // a changed run → refused, every changed pair named (both directions)
+    const R2 = run('S2', [pts('A', 120), pts('C', -5)]);
+    const gone = (rows as ComputePreviewRow[]).find((r) => r.outletCode !== 'A')!;
+    const was = gone.points! < 0 ? `−${Math.abs(gone.points!)}` : String(gone.points);
+    const changes = ['A (100 → 120)', `${gone.outletCode} (${was} → removed)`, 'C (new −5)'].sort().join(', ');
+    await refused(w.download(R2), new RegExp(`Changed since: ${changes.replace(/[()]/g, '\\$&')}\\. If that credit-upload file was not used, a Gifsy admin can void it`));
     await w.assertInvariants();
-
-    // void the file (not used) → the changed run's full file goes out normally
+    // void (unused) → the changed run's full file goes out
     await w.voidRelease('S1');
-    const f2 = await w.download(run('S2', [pts('A', 100), pts('B', -20), pts('C', 5)]));
-    expect([...f2.credits].sort()).toEqual([[P('A'), 100], [P('C'), 5]]);
-    expect([...f2.deductions]).toEqual([[P('B'), 20]]);
+    const f2 = await w.download(R2);
+    expect([...f2.credits]).toEqual([[P('A'), 120]]);
+    expect([...f2.deductions]).toEqual([[P('C'), 5]]);
     await w.assertInvariants();
   }, TIMEOUT);
 
-  it('A2. full file WITHOUT deductions → re-download ok → a different run is refused by the standard pay-once message', async () => {
+  it('S2 in-portal batch (no deductions) → idempotent re-commit → credit file refused while the batch is live → reversed in full → new file allowed', async () => {
     const w = new World();
-    const R = run('S1', [pts('A', 100)]);
-    await w.download(R);
-    await w.download(R);
-    expect(w.releases()).toHaveLength(1);
-    await refused(w.download(run('S2', [pts('A', 120)])), /has already been paid by the credit-upload file/);
-    await w.assertInvariants();
-  }, TIMEOUT);
-
-  it('B. switch OFF file → ON: deductions-only → re-download / retry → nothing left / changed deduction refused → void OFF file → #excl full file → re-download / retry', async () => {
-    const w = new World();
-    const off = run('K_off', [pts('A', 100), pts('B', -20)], { deductionsNotExportable: true });
-    const f0 = await w.download(off);
-    expect([...f0.credits]).toEqual([[P('A'), 100]]);
-    expect(f0.deductions.size).toBe(0);
-    await w.assertInvariants();
-
-    const on = run('K_on', [pts('A', 100), pts('B', -20)]);
-    const d1 = await w.download(on);
-    expect(d1.credits.size).toBe(0);
-    expect([...d1.deductions]).toEqual([[P('B'), 20]]);
-    await w.assertInvariants();
-    // re-download + retry of the deductions-only file reproduce it
-    expect(await w.download(on)).toEqual({ ...d1, by: expect.any(String) });
-    const q = w.newRequest();
-    await w.build(on, q, { ready: false });
-    expect(await w.build(on, q)).toEqual({ ...d1, by: q });
-    expect(w.releases().map((r) => (r.metadata as Row).key)).toEqual(['K_off', 'K_on#deductions']);
-    await w.assertInvariants();
-
-    // another run with the same deduction: nothing left; with a CHANGED deduction amount: refused (round 4 #3)
-    await refused(w.download(run('K_on2', [pts('A', 100), pts('B', -20)])), /^Nothing left to deduct for Jul 2026/);
-    await refused(w.download(run('K_on3', [pts('A', 100), pts('B', -30)])), /deductions changed since an earlier credit-upload file \(B deducted 20/);
-    await w.assertInvariants();
-
-    // the OFF file was not used → void it; the ON run's full file credits A and leaves out B (already deducted)
-    await w.voidRelease('K_off');
-    const e1 = await w.download(on);
-    expect([...e1.credits]).toEqual([[P('A'), 100]]);
-    expect(e1.deductions.size).toBe(0);
-    const keys = w.releases().map((r) => (r.metadata as Row).key as string);
-    expect(keys[2]).toMatch(/^K_on#excl:[0-9a-f]{16}$/);
-    await w.assertInvariants();
-    // probe CRITICAL #2: re-download / retry of the #excl file reproduce the FULL #excl file (never the deductions file)
-    expect(await w.download(on)).toEqual({ ...e1, by: expect.any(String) });
-    const q2 = w.newRequest();
-    await w.build(on, q2, { ready: false });
-    expect(await w.build(on, q2)).toEqual({ ...e1, by: q2 });
-    expect(w.releases()).toHaveLength(3);
-    await w.assertInvariants();
-  }, TIMEOUT);
-
-  it('C. in-portal batch: pending → credit file refused; confirmed → deductions-only; changed credits refused; void of the deductions file then a full re-run', async () => {
-    const w = new World();
-    const R1 = run('S1', [pts('A', 100), pts('D', 50), pts('B', -20)]);
+    const R1 = run('S1', [pts('A', 100), pts('D', 50)]);
     const b = await w.commit(R1);
+    expect(await w.commit(R1)).toBe(b); // createBatch's sourceKey idempotency — no second batch / release
+    expect(w.db.batches).toHaveLength(1);
     await w.assertInvariants();
-    await refused(w.download(R1), /confirm it in Credits & Payouts/);
+    await refused(w.download(R1), /has already been paid by credit batch CB-1|points were already released by credit batch CB-1/);
     b.status = 'CONFIRMED';
-    const d = await w.download(R1);
-    expect(d.credits.size).toBe(0);
-    expect([...d.deductions]).toEqual([[P('B'), 20]]);
+    await refused(w.download(run('S2', [pts('A', 100), pts('D', 50), pts('B', -20)])), /points were already released by credit batch CB-1 .*Changed since: B \(new −20\)\. Reverse that batch in full/);
     await w.assertInvariants();
-    // re-download reproduces; an idempotent re-commit of the same run is not locked by its deductions file
-    expect(await w.download(R1)).toEqual({ ...d, by: expect.any(String) });
-    await expect(assertNotPaidAgain(w.db as never, ADMIN, R1, 'directCredit', (m) => new ConflictException(m))).resolves.toBeUndefined();
-    // the audit's scenario: credits changed (C new, D now only a deduction) → refused, never a file dropping C
-    await refused(w.download(run('S2', [pts('A', 100), pts('C', 20), pts('D', -5)])), /credits changed since credit batch CB-1/);
+    w.reverseInFull(b);
+    const f = await w.download(run('S2', [pts('A', 100), pts('D', 50), pts('B', -20)]));
+    expect([...f.credits].sort()).toEqual([[P('A'), 100], [P('D'), 50]]);
+    expect([...f.deductions]).toEqual([[P('B'), 20]]);
     await w.assertInvariants();
-
-    // the batch is reversed in FULL (credits taken back) → the credits are undelivered: the same run's credit file is now
-    // the full file WITHOUT the deduction its deductions-only file released (probe: never the deductions file again)
-    for (const r of b.rows as Array<{ outletId: string; fieldId: string; amount: number }>) {
-      w.db.reversals.push({ clientId: 'bajaj', batchId: b.id, outletId: r.outletId, fieldId: r.fieldId, status: 'APPROVED', approvedPaise: BigInt(r.amount), shortfallPaise: 0n });
-    }
-    w.deliveries.delete(b.id as string);
-    const e = await w.download(R1);
-    expect([...e.credits].sort()).toEqual([[P('A'), 100], [P('D'), 50]]);
-    expect(e.deductions.size).toBe(0);
-    await w.assertInvariants();
-    // re-download and a worker retry of that #excl file reproduce it (never the deductions-only file)
-    expect(await w.download(R1)).toEqual({ ...e, by: expect.any(String) });
-    const q = w.newRequest();
-    await w.build(R1, q, { ready: false });
-    expect(await w.build(R1, q)).toEqual({ ...e, by: q });
-    await w.assertInvariants();
-    // an in-portal re-credit of the same run is refused now (the period's credits are in the #excl file)
-    await refused(w.commit(R1), /has already been paid by the credit-upload file/);
   }, TIMEOUT);
 
-  it('D. void the deductions-only file → the same run gets a new deductions-only file; a void is refused once its deduction is uploaded', async () => {
+  it('S3 a run with deductions → in-portal credit refused (nothing created); the credit file carries the whole month', async () => {
     const w = new World();
-    const off = run('K_off', [pts('A', 100), pts('B', -20)], { deductionsNotExportable: true });
-    await w.download(off);
+    const R = run('S1', [pts('A', 100), pts('C', -20)]);
+    await refused(w.commit(R), /^Jul 2026 has 1 deduction \(e\.g\. C −20\)\. In-portal credit can't deduct — download the credit file instead\.$/);
+    expect(w.db.batches).toHaveLength(0);
+    expect(w.releases()).toHaveLength(0);
+    const f = await w.download(R);
+    expect([...f.credits]).toEqual([[P('A'), 100]]);
+    expect([...f.deductions]).toEqual([[P('C'), 20]]);
+    await w.assertInvariants();
+  }, TIMEOUT);
+
+  it('S4 deductions while the client\'s upload switch is OFF → the file is refused (never a file that drops them); nothing recorded', async () => {
+    const w = new World();
+    const R = run('S1', [pts('A', 100), pts('C', -20)], { deductionsNotExportable: true, deductions: { rows: 1, outlets: 1, points: 20, netPoints: 80 } });
+    await refused(w.download(R), /^Turn on credit-upload deductions for Bajaj \(a Gifsy setting — ask Gifsy\), or these 1 deduction would be lost\./);
+    expect(w.releases()).toHaveLength(0);
+    await w.assertInvariants();
+  }, TIMEOUT);
+});
+
+describe('audit-5 attack sequences (X1–X8b) on the follow-up design — each is now refused or correct', () => {
+  it('X1 / X2: switch OFF with deductions → refused; switch ON → one full file; a corrected run (B turned positive) is refused, naming B', async () => {
+    const w = new World();
+    await refused(w.download(run('K_off', [pts('A', 100), pts('B', -20)], { deductionsNotExportable: true, deductions: { rows: 1, outlets: 1, points: 20, netPoints: 80 } })), /would be lost/);
     const on = run('K_on', [pts('A', 100), pts('B', -20)]);
     await w.download(on);
-    await w.voidRelease('K_on#deductions');
-    const d2 = await w.download(on);
-    expect([...d2.deductions]).toEqual([[P('B'), 20]]);
+    await refused(w.download(run('S3', [pts('A', 100), pts('B', 10)])), /Changed since: B \(−20 → 10\)/);
     await w.assertInvariants();
-    // the deduction file gets uploaded (a batch with the negative row) → its release can no longer be voided
-    w.db.batches.push({ id: 'up1', batchCode: 'CB-UP', clientId: 'bajaj', period: PERIOD, sourceKind: null, sourceKey: null, status: 'CONFIRMED', rows: [{ outletId: 'B', fieldId: 'f9', amount: -20 }], uploadedBy: 'u1', createdAt: new Date() });
-    await expect(w.voidRelease('K_on#deductions')).rejects.toThrow(/This file looks uploaded — batch CB-UP/);
+    // void + corrected run → B is +10 exactly once, never also −20
+    await w.voidRelease('K_on');
+    const f = await w.download(run('S3', [pts('A', 100), pts('B', 10)]));
+    expect([...f.credits].sort()).toEqual([[P('A'), 100], [P('B'), 10]]);
+    expect(f.deductions.size).toBe(0);
+    await w.assertInvariants();
+  }, TIMEOUT);
+
+  it('X3: in-portal for a run with deductions is refused; its file goes out; a corrected run is refused', async () => {
+    const w = new World();
+    const R1 = run('S1', [pts('A', 100), pts('B', -20)]);
+    await refused(w.commit(R1), /In-portal credit can't deduct/);
+    await w.download(R1);
+    await refused(w.download(run('S3', [pts('A', 100), pts('B', 10)])), /Changed since: B \(−20 → 10\)/);
+    await w.assertInvariants();
+  }, TIMEOUT);
+
+  it('X4: a file of run 1, then in-portal credit of run 2 → refused', async () => {
+    const w = new World();
+    await w.download(run('S1', [pts('A', 100), pts('B', -20)]));
+    await refused(w.commit(run('S2', [pts('A', 100)])), /points were already released by the credit-upload file .*Changed since: B \(−20 → removed\)/);
+    await w.assertInvariants();
+  }, TIMEOUT);
+
+  it('X5: void of a full file after it was uploaded (credit or deduction row in a batch) → refused', async () => {
+    const w = new World();
+    await w.download(run('S1', [pts('A', 100), pts('B', -20)]));
+    w.db.batches.push({ id: 'up', batchCode: 'CB-UP', clientId: 'bajaj', period: PERIOD, sourceKind: null, sourceKey: null, status: 'PENDING_CONFIRM', rows: [{ outletId: 'B', fieldId: 'f0', amount: -20 }], uploadedBy: 'u1', createdAt: new Date() });
+    await expect(w.voidRelease('S1')).rejects.toThrow(/looks uploaded/);
+    await w.assertInvariants();
+  }, TIMEOUT);
+
+  it('X6: a PARTLY reversed batch still holds the month → the file is refused (no partial follow-up)', async () => {
+    const w = new World();
+    const R1 = run('S1', [pts('A', 100), pts('D', 50)]);
+    const b = await w.commit(R1);
+    b.status = 'PARTIALLY_REVERSED';
+    w.db.reversals.push({ clientId: 'bajaj', batchId: b.id, outletId: 'A', fieldId: 'f0', status: 'APPROVED', approvedPaise: 100n, shortfallPaise: 0n });
+    await refused(w.download(R1), /already/);
+    await w.assertInvariants();
+  }, TIMEOUT);
+
+  it('X7: batch credited A; a new run with only B −20 (A gone) → refused, naming A removed and B new', async () => {
+    const w = new World();
+    const b = await w.commit(run('S1', [pts('A', 100)]));
+    b.status = 'CONFIRMED';
+    await refused(w.download(run('S2', [pts('B', -20)])), /Changed since: A \(100 → removed\), B \(new −20\)/);
+    await w.assertInvariants();
+  }, TIMEOUT);
+
+  it('X8b: batch credited A + D; corrected run drops A and adds deduction C → refused (never a file dropping A silently)', async () => {
+    const w = new World();
+    const b = await w.commit(run('S1', [pts('A', 100), pts('D', 40)]));
+    b.status = 'CONFIRMED';
+    await refused(w.download(run('S2', [pts('D', 40), pts('C', -15)])), /Changed since: A \(100 → removed\), C \(new −15\)/);
+    await w.assertInvariants();
   }, TIMEOUT);
 });

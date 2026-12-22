@@ -115,12 +115,11 @@ export function releasesStatus(body: {
   pointsPaid: string[];
   payoutPaid: string[];
   filtered: boolean;
-  /** The run's deduction pairs (negative points) — after this run's in-portal credit the credit file holds only these. */
-  pointsDeductions?: string[];
-  /** The run's credit amount per pair ("<outlet>\t<fieldId>" → points) — the deductions-only check compares them. */
-  pointsCredits?: Record<string, number>;
-  /** The run's deduction magnitude per pair — deductions are released once per pair and amount. */
-  pointsDeductionAmounts?: Record<string, number>;
+  /**
+   * Only when the tenant's allowNegativeRatePoints is ON: signed NET points per pair ("<outlet>\t<fieldId>" → Σ points of
+   * the run's OK POINTS rows). `pointsPaid` then also includes deduction pairs (points ≠ 0). Absent for every other tenant.
+   */
+  pointsAmounts?: Record<string, number>;
 }): Promise<ApiResponse<NonNullable<ComputePreview['releases']>>> {
   return api.post<NonNullable<ComputePreview['releases']>>(`${COMPUTE}/releases/status`, body);
 }

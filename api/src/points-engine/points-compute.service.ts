@@ -84,6 +84,7 @@ import {
   assertNotPaidAgain,
   assertUnfilteredRun,
   describeReleases,
+  inPortalDeductionsMessage,
   recordRelease,
   runFactsOf,
   voidRelease,
@@ -991,6 +992,12 @@ export class PointsComputeService {
     assertUnfilteredRun(opts);
 
     const preview = await this.previewCompute(user, opts);
+    // One credit file per month (owner 2026-12-22): a run with ANY deduction can't be credited in portal (it can't
+    // deduct) — the whole month goes out as the credit file. Refused before anything is recorded.
+    const deductionRows = preview.rows.filter(isDeductionRow);
+    if (deductionRows.length > 0) {
+      throw new BadRequestException(inPortalDeductionsMessage(preview.period, deductionRows.map((r) => [r.outletCode, r.points as number])));
+    }
     // The imported-months gate reads the first-live month UNCACHED (a money gate).
     preview.importedMonths = await this.freshImportedMonths(user.clientId, preview);
     // Quarter not finished / imported months not confirmed → refused (server-enforced).
@@ -1008,29 +1015,7 @@ export class PointsComputeService {
     // it never reaches here) → the batch is pure points; no payout paise. Keep ONLY rows that will actually
     // credit (amount > 0 — confirmBatch skips 0-point rows), so the batch + header match what is credited.
     const creditableRows = uploadRows.filter((r) => r.amount > 0);
-    // Returns (owner 2026-12-21): direct credit NEVER deducts — deduction rows (amount < 0) are left out and named
-    // loudly; they are applied only by uploading the credit-upload file.
-    // Counted from the preview rows (not the upload rows): when the client's upload deduction switch is OFF the
-    // deductions are not in the file either — the message then says so (audit I3).
-    const deductionRows = preview.rows.filter(isDeductionRow);
-    const deductionsNotApplied =
-      deductionRows.length > 0
-        ? {
-            rows: deductionRows.length,
-            outlets: new Set(deductionRows.map((r) => r.outletCode)).size,
-            points: deductionRows.reduce((s, r) => s - (r.points as number), 0),
-            message: deductionsNotAppliedMessage(deductionRows.length, !!preview.deductionsNotExportable),
-          }
-        : undefined;
     if (creditableRows.length === 0) {
-      if (deductionsNotApplied) {
-        throw new BadRequestException(
-          `This run has no points to credit — it has only ${deductionsNotApplied.rows.toLocaleString('en-IN')} deduction row${deductionsNotApplied.rows === 1 ? '' : 's'} (returns exceeded sales). ` +
-            (preview.deductionsNotExportable
-              ? "They cannot be applied while the client's credit-upload deduction switch is OFF."
-              : 'In-portal credit never deducts — download the credit file and upload it in Credits & Payouts → Upload to deduct them.'),
-        );
-      }
       throw new BadRequestException('This run computed 0 points for every outlet — nothing to credit.');
     }
 
@@ -1148,7 +1133,6 @@ export class PointsComputeService {
       priorBatchesThisPeriod,
       ...(priorBatches.length > 0 ? { priorBatches } : {}),
       ...(preview.quarter ? { quarter: { key: preview.quarter.key, label: preview.quarter.label } } : {}),
-      ...(deductionsNotApplied ? { deductionsNotApplied } : {}),
     };
   }
 
@@ -1179,35 +1163,24 @@ export class PointsComputeService {
       pointsPaid: string[];
       payoutPaid: string[];
       filtered: boolean;
-      pointsDeductions?: string[];
-      pointsCredits?: Record<string, number>;
-      pointsDeductionAmounts?: Record<string, number>;
+      /** Opted-in tenants only (2026-12-22): signed net points per "<outlet>\t<fieldId>" — names what changed. */
+      pointsAmounts?: Record<string, number>;
     },
   ): Promise<ComputeReleasesView | undefined> {
     // The exact paid pairs (not a placeholder) so the "held back for KYC … not paid, ever" lines stay in the refusal.
     const run = (pairs: string[]) => ({ paid: new Set(pairs), withheld: new Set<string>(), fieldNames: {} });
-    const deductions = new Set(q.pointsDeductions ?? []);
-    // Round 4 nit: the amount maps are capped like the pair lists (200,000 entries).
-    const amountMap = (o: Record<string, number> | undefined, what: string) => {
-      const entries = Object.entries(o ?? {});
-      if (entries.length > 200_000) throw new BadRequestException(`${what} must contain at most 200000 entries`);
-      return new Map(entries.filter(([, v]) => typeof v === 'number' && Number.isFinite(v)));
-    };
-    const credits = amountMap(q.pointsCredits, 'pointsCredits');
-    const deductionAmounts = amountMap(q.pointsDeductionAmounts, 'pointsDeductionAmounts');
+    let points: RunFacts['points']['run'] = run(q.pointsPaid);
+    if (q.pointsAmounts) {
+      const entries = Object.entries(q.pointsAmounts);
+      if (entries.length > 200_000) throw new BadRequestException('pointsAmounts must contain at most 200000 entries');
+      const amounts = new Map(entries.filter(([, v]) => typeof v === 'number' && Number.isFinite(v)));
+      const deducted = new Set([...amounts].filter(([, v]) => v < 0).map(([k]) => k));
+      points = { ...points, amounts, ...(deducted.size ? { deducted } : {}) };
+    }
     const facts: RunFacts = {
       period: q.period,
       filtered: q.filtered,
-      // The credit file releases its deduction rows too (they are part of the file).
-      points: {
-        key: q.sourceKey,
-        run: {
-          ...run([...q.pointsPaid, ...deductions]),
-          // Credit amounts per pair (finite numbers only) — the deductions-only check compares them (audit 4ae46fa1 #1).
-          amounts: credits,
-        },
-        ...(deductions.size ? { deductions, ...(deductionAmounts.size ? { deductionAmounts } : {}) } : {}),
-      },
+      points: { key: q.sourceKey, run: points },
       payout: { key: q.payoutKey, run: run(q.payoutPaid) },
     };
     return describeReleases(this.prisma, user, facts);
@@ -1484,8 +1457,6 @@ export class PointsComputeService {
       // A PAYOUT row is report-only (its amount lives in payoutRupees, not points) and must NEVER enter
       // crediting — so exclude it explicitly here, not just via the (now undefined) points value.
       if (row.awardType === 'PAYOUT') continue;
-      // Audit I3: deductions the client's upload switch would refuse are never put in a credit file / its key.
-      if (preview.deductionsNotExportable && (row.points ?? 0) < 0) continue;
       const dto = new UploadRowDto();
       dto.rowNum = rowNum++;
       dto.outletId = row.outletCode;
@@ -1547,14 +1518,6 @@ function returnsFields(
 /** The deduction rows of a run: OK POINTS rows whose points are below 0 (tenant opt-in). */
 export function isDeductionRow(r: ComputePreviewRow): boolean {
   return r.status === 'OK' && r.awardType !== 'PAYOUT' && typeof r.points === 'number' && r.points < 0;
-}
-
-/** "N deduction rows not applied — once this batch is confirmed, download the credit file …" (commit wording). */
-export function deductionsNotAppliedMessage(rows: number, notExportable = false): string {
-  const n = `${rows.toLocaleString('en-IN')} deduction row${rows === 1 ? '' : 's'} not applied`;
-  return notExportable
-    ? `${n} — the client's credit-upload deduction switch is OFF, so they cannot be exported or applied`
-    : `${n} — once this batch is confirmed, download the credit file (it then holds only the deductions) and upload it to deduct`;
 }
 
 /**

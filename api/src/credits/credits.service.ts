@@ -2140,30 +2140,9 @@ export class CreditsService {
     period: string,
     lines: { outletCode: string; fieldId: string }[],
     excludeBatchId: string | null,
-  ): Promise<Array<{ outletCode: string; fieldId: string; batchId: string; batchCode: string; confirmedAt: Date | null; points: number; givenBack: number; pending?: true }>> {
+  ): Promise<Array<{ outletCode: string; fieldId: string; batchId: string; batchCode: string; confirmedAt: Date | null; points: number; givenBack: number }>> {
     const want = new Set(lines.map((l) => `${l.outletCode}|${l.fieldId}`));
     if (want.size === 0) return [];
-    // 2026-12-21 (audit I4): a deduction row still in ANOTHER batch AWAITING confirmation of the same period is a repeat
-    // risk too (confirming both would deduct twice) — read from the pending batches' rows (no wallet row exists yet).
-    // Only batches carrying a negative POINTS row can match, so tenants without deductions see nothing new.
-    const pendingBatches =
-      (await db.creditBatch.findMany({
-        where: { clientId, period, status: 'PENDING_CONFIRM', ...(excludeBatchId ? { id: { not: excludeBatchId } } : {}) },
-        select: { id: true, batchCode: true, rows: true },
-      })) ?? [];
-    const pendingHits: Array<{ outletCode: string; fieldId: string; batchId: string; batchCode: string; confirmedAt: null; points: number; givenBack: number; pending: true }> = [];
-    for (const b of pendingBatches) {
-      const sum = new Map<string, number>();
-      for (const r of Array.isArray(b.rows) ? (b.rows as Array<{ outletId?: unknown; fieldId?: unknown; amount?: unknown; awardType?: unknown; status?: unknown }>) : []) {
-        if (typeof r?.amount !== 'number' || r.amount >= 0 || r.awardType !== 'POINTS' || (r.status !== undefined && r.status !== 'OK')) continue;
-        const k = `${String(r.outletId)}|${String(r.fieldId)}`;
-        if (want.has(k)) sum.set(k, (sum.get(k) ?? 0) + -r.amount);
-      }
-      for (const [k, pts] of sum) {
-        const [outletCode, fieldId] = k.split('|');
-        pendingHits.push({ outletCode, fieldId, batchId: b.id, batchCode: b.batchCode, confirmedAt: null, points: pts, givenBack: 0, pending: true });
-      }
-    }
     const rows =
       (await db.walletTransaction.findMany({
         where: {
@@ -2178,7 +2157,7 @@ export class CreditsService {
       const m = r.metadata && typeof r.metadata === 'object' && !Array.isArray(r.metadata) ? (r.metadata as Record<string, unknown>) : null;
       return m?.kind === 'UPLOAD_DEDUCTION' && m.period === period && want.has(`${m.outletCode}|${m.fieldId}`) && !!r.referenceId;
     });
-    if (hits.length === 0) return pendingHits;
+    if (hits.length === 0) return [];
     const batches = await db.creditBatch.findMany({
       where: { clientId, id: { in: [...new Set(hits.map((h) => h.referenceId!))] } },
       select: { id: true, batchCode: true, confirmedAt: true },
@@ -2191,7 +2170,7 @@ export class CreditsService {
     })) ?? [];
     const back = new Map<string, number>();
     for (const u of undo) if (u.reversedCreditTxId) back.set(u.reversedCreditTxId, (back.get(u.reversedCreditTxId) ?? 0) + u.points);
-    const confirmed = hits
+    return hits
       .filter((h) => byId.has(h.referenceId!) && Math.abs(h.points) - (back.get(h.id) ?? 0) > 0)
       .map((h) => {
         const m = h.metadata as Record<string, unknown>;
@@ -2202,7 +2181,6 @@ export class CreditsService {
           confirmedAt: b.confirmedAt ?? null, points: Math.abs(h.points) - givenBack, givenBack,
         };
       });
-    return [...confirmed, ...pendingHits];
   }
 
   /**
@@ -2313,9 +2291,7 @@ export class CreditsService {
       if (repeats.length > 0) {
         req.REPEAT_DEDUCTION = repeats.map((x) => ({
           key: `${x.outletCode}|${x.fieldId}|${x.batchId}|${x.points}`,
-          text: x.pending
-            ? `${x.outletCode}: also deducted in batch ${x.batchCode}, still awaiting confirmation (${fmt(x.points)} pts) — confirming both would deduct twice`
-            : `${x.outletCode}: already deducted in batch ${x.batchCode} (${fmt(x.points)} pts still deducted) — check this isn't a repeat`,
+          text: `${x.outletCode}: already deducted in batch ${x.batchCode} (${fmt(x.points)} pts still deducted) — check this isn't a repeat`,
         }));
       }
     }

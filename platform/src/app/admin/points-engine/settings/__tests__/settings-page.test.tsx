@@ -183,8 +183,9 @@ describe('Points Engine settings — returns can make points negative (owner 202
     const toggle = await screen.findByRole('switch', { name: NEG });
     expect(toggle).toBeDisabled();
     expect(screen.getByTestId('negative-points-needs-upload-switch')).toHaveTextContent(
-      "Turn on this client's credit-upload deductions first — negative points can only ever be applied by uploading the credit file.",
+      "Turn on this client's credit-upload deductions first — negative points can only ever be applied by uploading the credit file. Ask Gifsy to turn on credit-upload deductions for this client.",
     );
+    expect(document.body.textContent).not.toMatch(/console/i);
     expect(screen.queryByTestId('negative-points-upload-switch-off')).not.toBeInTheDocument();
     // The other switches stay usable.
     expect(screen.getByRole('switch', { name: 'Enable the Points Engine' })).not.toBeDisabled();
@@ -200,6 +201,8 @@ describe('Points Engine settings — returns can make points negative (owner 202
     const warn = await screen.findByTestId('negative-points-upload-switch-off');
     expect(warn).toHaveAttribute('role', 'alert');
     expect(warn).toHaveTextContent("credit-upload deduction switch is OFF — deduction rows cannot be exported or applied");
+    expect(warn).toHaveTextContent('Ask Gifsy to turn on credit-upload deductions for this client, or turn this off.');
+    expect(warn.textContent).not.toMatch(/console|credits only/i);
     const toggle = screen.getByRole('switch', { name: NEG });
     expect(toggle).not.toBeDisabled();
     fireEvent.click(toggle);

@@ -40,7 +40,6 @@
  * PENDING_STALE_MINUTES → FAILED (crash / stuck); row gone without a READY row → LIVE (conservative — voidable).
  */
 
-import { createHash } from 'crypto';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
@@ -90,12 +89,14 @@ export interface RunRelease {
   paid: Set<string>;
   withheld: Set<string>;
   fieldNames: Record<string, string>;
-  /** Credit-upload file only: the DEDUCTION pairs it releases (also in `paid`) — pair-level pay-once for deductions. */
-  deducted?: Set<string>;
-  /** Points paths: Σ of the CREDIT (> 0) rows per pair — compared by the deductions-only follow-up (audit 4ae46fa1 #1). */
+  /**
+   * Returns exceeded sales (owner 2026-12-22, "one credit file per month"): set ONLY for a run of a tenant that allows
+   * negative rate points — the signed NET points per (outlet × field) on the points paths, recorded on the release so a
+   * later different run is refused with the exact outlets that changed. Absent for every other tenant (unchanged).
+   */
   amounts?: Map<string, number>;
-  /** Credit-upload file: Σ magnitude of the DEDUCTION rows per pair (round 4 #3 — deduction amounts are compared too). */
-  deductedAmounts?: Map<string, number>;
+  /** The DEDUCTION pairs a credit-upload file carries (also in `paid`) — only when it carries any. */
+  deducted?: Set<string>;
 }
 
 /** Points paths (credit-upload file + in-portal credit) carry POINTS rows; the payout report carries PAYOUT rows. */
@@ -103,35 +104,27 @@ export function runReleaseOf(preview: ComputePreview, route: ReleaseRoute): RunR
   const payout = route === 'payoutReport';
   const paid = new Set<string>();
   const withheld = new Set<string>();
-  const deducted = new Set<string>();
-  const amounts = new Map<string, number>();
-  const deductedAmounts = new Map<string, number>();
   const fieldNames: Record<string, string> = {};
+  // Returns (2026-12-22): only a run of a tenant that allows negative rate points can carry deductions / amounts.
+  const tracksAmounts = !payout && preview.allowNegativeRatePoints === true;
+  const amounts = new Map<string, number>();
+  const deducted = new Set<string>();
   for (const r of preview.rows) {
     if (!r.fieldId || (r.awardType === 'PAYOUT') !== payout) continue;
     const pair = pairOf(r.outletCode, r.fieldId);
     const amount = payout ? r.payoutRupees ?? 0 : r.points ?? 0;
-    // The credit-upload FILE also releases its DEDUCTION rows (negative points, tenant opt-in 2026-12-21) — a file that
-    // only deducts still locks the period (no second deduction file). In-portal credit never carries them.
-    // …unless the client's upload deduction switch is OFF (audit I3): then the file does not carry them.
-    const isDeduction = r.status === 'OK' && route === 'creditUpload' && amount < 0 && !preview.deductionsNotExportable;
-    if (isDeduction) {
-      deducted.add(pair);
-      deductedAmounts.set(pair, (deductedAmounts.get(pair) ?? 0) - amount);
-    }
-    if (!payout && r.status === 'OK' && amount > 0) amounts.set(pair, (amounts.get(pair) ?? 0) + amount);
-    if (r.status === 'OK' && (amount > 0 || isDeduction)) paid.add(pair);
-    else if (r.status === 'SKIP' && r.skipKind === 'KYC_NOT_APPROVED') withheld.add(pair);
+    // The credit-upload FILE carries the run's deduction rows (negative points) together with its credits — one file per
+    // month. In-portal credit never carries them (a run with deductions is refused there).
+    const isDeduction = r.status === 'OK' && route === 'creditUpload' && amount < 0;
+    if (tracksAmounts && r.status === 'OK' && amount !== 0) amounts.set(pair, (amounts.get(pair) ?? 0) + amount);
+    if (r.status === 'OK' && (amount > 0 || isDeduction)) {
+      paid.add(pair);
+      if (isDeduction) deducted.add(pair);
+    } else if (r.status === 'SKIP' && r.skipKind === 'KYC_NOT_APPROVED') withheld.add(pair);
     else continue;
     if (r.fieldName) fieldNames[r.fieldId] = r.fieldName;
   }
-  return {
-    paid,
-    withheld,
-    fieldNames,
-    ...(deducted.size ? { deducted, deductedAmounts } : {}),
-    ...(amounts.size ? { amounts } : {}),
-  };
+  return { paid, withheld, fieldNames, ...(tracksAmounts ? { amounts } : {}), ...(deducted.size ? { deducted } : {}) };
 }
 
 /** The run's key on a path: sourceKey for the points paths, payoutKey for the payout report. */
@@ -162,6 +155,10 @@ export function periodWords(period: string): string {
 
 export interface PriorRelease {
   id: string;
+  /** Signed net points per pair it released — batches: their rows; files: recorded for opted-in tenants. Absent = unknown. */
+  amounts?: Map<string, number>;
+  /** A credit-upload file that carried deduction rows (its deduction pairs). */
+  deducted?: Set<string>;
   route: ReleaseRoute;
   key: string;
   at: Date;
@@ -170,12 +167,6 @@ export interface PriorRelease {
   batchStatus?: string;
   paid: Set<string>;
   withheld: Set<string>;
-  /** The DEDUCTION pairs a credit-upload file released (empty for batches / payout reports). */
-  deducted?: Set<string>;
-  /** Credit amounts per pair (batches: their rows; files recorded since 2026-12-21). Absent = unknown. */
-  amounts?: Map<string, number>;
-  /** Deduction magnitudes per pair a credit-upload file released. Absent = unknown. */
-  deductedAmounts?: Map<string, number>;
   fieldNames: Record<string, string>;
   /** LIVE / PENDING lock the period; VOIDED / REVERSED / FAILED never do. */
   state: 'LIVE' | 'PENDING' | 'VOIDED' | 'REVERSED' | 'FAILED';
@@ -194,18 +185,16 @@ export interface PriorRelease {
 }
 
 interface ReleaseMeta {
+  /** Opted-in tenants only (2026-12-22): signed net points per field → outlet. */
+  amounts?: Record<string, Record<string, number>>;
+  /** Only when the file carried deduction rows: its deduction pairs by field. */
+  deducted?: Record<string, string[]>;
   clientId?: string;
   period?: string;
   route?: ReleaseRoute;
   key?: string;
   paid?: Record<string, string[]>;
   withheld?: Record<string, string[]>;
-  /** Credit-upload file: the deduction pairs it released (re-audit #2 — pair-level pay-once for deductions). */
-  deducted?: Record<string, string[]>;
-  /** Points file: credit amount per field → outlet (audit 4ae46fa1 #1). */
-  paidAmounts?: Record<string, Record<string, number>>;
-  /** Points file: deduction magnitude per field → outlet (round 4 #3). */
-  deductedAmounts?: Record<string, Record<string, number>>;
   fieldNames?: Record<string, string>;
   batchId?: string;
   batchCode?: string;
@@ -404,9 +393,8 @@ export async function loadPriorReleases(db: ReleaseDb, clientId: string, period:
       byName: r.actorId ? nameOf.get(r.actorId) ?? null : null,
       paid: toPairs(m.paid),
       withheld: toPairs(m.withheld),
-      deducted: toPairs(m.deducted),
-      ...(m.paidAmounts ? { amounts: amountsOf(m.paidAmounts) } : {}),
-      ...(m.deductedAmounts ? { deductedAmounts: amountsOf(m.deductedAmounts) } : {}),
+      ...(m.amounts ? { amounts: amountsOf(m.amounts) } : {}),
+      ...(m.deducted ? { deducted: toPairs(m.deducted) } : {}),
       fieldNames: m.fieldNames ?? {},
       state: voided ? 'VOIDED' : pendingState(r.id, m),
       ...(voided ? { voidReason: voidBy.get(r.id) } : {}),
@@ -440,8 +428,8 @@ export async function loadPriorReleases(db: ReleaseDb, clientId: string, period:
       batchCode: b.batchCode,
       batchStatus: String(b.status),
       paid,
-      amounts: batchAmt,
       withheld: toPairs(m.withheld),
+      amounts: batchAmt,
       fieldNames: m.fieldNames ?? {},
       state: fullyReversed ? 'REVERSED' : 'LIVE',
     });
@@ -453,219 +441,11 @@ export async function loadPriorReleases(db: ReleaseDb, clientId: string, period:
  * STRICT: the LIVE earlier releases of the same award class that lock the period for this release. Nothing locks a
  * release that pays nothing; the IDENTICAL release (same path + same key) is exempt.
  */
-export function findConflicts(
-  priors: PriorRelease[],
-  route: ReleaseRoute,
-  key: string,
-  paysSomething: boolean,
-  /** The run's pairs on this path — used by a DEDUCTIONS-ONLY credit file (pair-level pay-once, re-audit #2). */
-  pairs?: Set<string>,
-): PriorRelease[] {
+export function findConflicts(priors: PriorRelease[], route: ReleaseRoute, key: string, paysSomething: boolean): PriorRelease[] {
   if (!paysSomething) return [];
-  const live = (p: PriorRelease) => (p.state === 'LIVE' || p.state === 'PENDING') && classOf(p.route) === classOf(route);
-  // A DEDUCTIONS-ONLY credit file (key "<sourceKey>#deductions") never credits: it is refused only by an earlier release
-  // that already DEDUCTED one of its pairs (each deduction is released once) — never by the credits released before it.
-  if (route === 'creditUpload' && key.endsWith(DEDUCTIONS_ONLY_SUFFIX)) {
-    return priors.filter((p) => live(p) && !(p.route === route && p.key === key) && [...(pairs ?? [])].some((x) => p.deducted?.has(x)));
-  }
   return priors.filter(
-    (p) =>
-      live(p) &&
-      !(p.route === route && p.key === key) &&
-      // …and a deductions-only file never locks a credit release (it credits nothing — audit 4ae46fa1 #3); a full credit
-      // file built after it leaves out the deductions it already released (releasedDeductionsExcluded).
-      !isDeductionsOnly(p),
+    (p) => (p.state === 'LIVE' || p.state === 'PENDING') && classOf(p.route) === classOf(route) && !(p.route === route && p.key === key),
   );
-}
-
-// ─── Deductions after an in-portal credit (owner 2026-12-21: direct credit never deducts) ───────────────────────────
-
-/** Suffix of a deductions-only credit file's release key: "<run sourceKey>#deductions". */
-export const DEDUCTIONS_ONLY_SUFFIX = '#deductions';
-/** Infix of a full credit file's key that leaves out deductions an earlier deductions-only file released. */
-export const EXCLUDED_DEDUCTIONS_INFIX = '#excl:';
-
-/** A deductions-only credit-file release (never credits). */
-export function isDeductionsOnly(p: Pick<PriorRelease, 'route' | 'key'>): boolean {
-  return p.route === 'creditUpload' && p.key.endsWith(DEDUCTIONS_ONLY_SUFFIX);
-}
-
-/** The run's preview without the given deduction pairs (they were released before) — the file / key / release follow. */
-export function withoutDeductions(preview: ComputePreview, excluded: Set<string>, key: string): ComputePreview {
-  return {
-    ...preview,
-    rows: preview.rows.filter((r) => !(r.status === 'OK' && r.awardType !== 'PAYOUT' && (r.points ?? 0) < 0 && !!r.fieldId && excluded.has(pairOf(r.outletCode, r.fieldId)))),
-    sourceKey: key,
-  };
-}
-
-/** The run's DEDUCTION pairs (OK POINTS rows with points < 0). */
-export function deductionPairsOf(preview: ComputePreview): Set<string> {
-  return new Set(deductionAmountsOf(preview).keys());
-}
-
-/** The run's DEDUCTION magnitude per pair (Σ of OK POINTS rows with points < 0); empty when not exportable (audit I3). */
-export function deductionAmountsOf(preview: ComputePreview): Map<string, number> {
-  const out = new Map<string, number>();
-  if (preview.deductionsNotExportable) return out;
-  for (const r of preview.rows) {
-    if (r.status === 'OK' && r.awardType !== 'PAYOUT' && r.fieldId && typeof r.points === 'number' && r.points < 0) {
-      const pair = pairOf(r.outletCode, r.fieldId);
-      out.set(pair, (out.get(pair) ?? 0) - r.points);
-    }
-  }
-  return out;
-}
-
-/** What the credit-upload file of a run is (round 4 — the single planner for the file build AND the releases panel). */
-export type CreditFilePlan =
-  /** The run as it is (the standard pay-once checks then apply, incl. the normal refusal). */
-  | { kind: 'NORMAL' }
-  /** The full file, leaving out deduction pairs an earlier release already deducted — key "<S>#excl:<hash>". */
-  | { kind: 'FULL_EXCL'; key: string; excluded: Set<string> }
-  /** Credits already released, unchanged: only the deduction pairs no earlier release deducted — key "<S>#deductions". */
-  | { kind: 'DEDUCTIONS_ONLY'; key: string; remaining: Set<string>; after: PriorRelease[] }
-  /** A loud refusal (credits / deductions changed since an earlier release, or nothing left to deduct). */
-  | { kind: 'REFUSED'; message: string };
-
-const excludedKey = (sourceKey: string, excluded: Set<string>) =>
-  `${sourceKey}${EXCLUDED_DEDUCTIONS_INFIX}${createHash('sha256').update([...excluded].sort().join('\n')).digest('hex').slice(0, 16)}`;
-
-/**
- * Plan the credit-upload file of run `S` (round-4 audit — replaces deductionFollowUp / releasedDeductionsExcluded):
- *
- *  1. THIS run already has a LIVE / PENDING credit-upload release (key S, S#excl:…, or S#deductions) → REPRODUCE it
- *     exactly (identical re-download / worker retry): S → NORMAL; S#excl:h → FULL_EXCL with the same excluded pairs
- *     (the run's deductions minus the ones that release deducted); S#deductions → DEDUCTIONS_ONLY with its pairs.
- *  2. Otherwise, against the OTHER live releases of the period:
- *     - deductions are paid once per pair AND amount: a pair another release deducted with the same amount is left
- *       out; with a different / unknown amount → REFUSED ("deductions changed");
- *     - no credit lock (no other live points release except deductions-only files) → NORMAL, or FULL_EXCL when some
- *       deduction pairs were already deducted;
- *     - credit locks: a batch still awaiting confirmation, or a run with no deductions → NORMAL (the standard refusal);
- *       credits changed (a credit pair not in a lock with the same amount, or a deduction pair a lock credited unless
- *       netted with the same credit) → REFUSED; nothing left to deduct → REFUSED; else DEDUCTIONS_ONLY.
- */
-export function planCreditFile(
-  priors: PriorRelease[],
-  run: { sourceKey: string; period: string; credits: Map<string, number>; deductions: Map<string, number> },
-): CreditFilePlan {
-  const S = run.sourceKey;
-  const live = (p: PriorRelease) => p.state === 'LIVE' || p.state === 'PENDING';
-  const isOwn = (p: PriorRelease) =>
-    p.route === 'creditUpload' && (p.key === S || p.key.startsWith(`${S}${EXCLUDED_DEDUCTIONS_INFIX}`) || p.key === `${S}${DEDUCTIONS_ONLY_SUFFIX}`);
-  const others = priors.filter((p) => live(p) && !isOwn(p));
-  const locks = others.filter((p) => classOf(p.route) === 'POINTS' && !isDeductionsOnly(p));
-  const label = periodWords(run.period);
-
-  // 1. Reproduce this run's own file.
-  const own = priors.filter((p) => live(p) && isOwn(p));
-  const ownFull = own.find((p) => p.key === S || p.key.startsWith(`${S}${EXCLUDED_DEDUCTIONS_INFIX}`));
-  if (ownFull) {
-    if (ownFull.key === S) return { kind: 'NORMAL' };
-    return { kind: 'FULL_EXCL', key: ownFull.key, excluded: new Set([...run.deductions.keys()].filter((x) => !ownFull.deducted?.has(x))) };
-  }
-  const ownDed = own.find((p) => p.key === `${S}${DEDUCTIONS_ONLY_SUFFIX}`);
-  // This run's deductions-only file is reproduced while the credits it follows are still released; once they are not
-  // (the earlier file voided / the batch reversed in full) the full file goes out WITHOUT the deductions it released.
-  if (ownDed && locks.length > 0) return { kind: 'DEDUCTIONS_ONLY', key: ownDed.key, remaining: new Set(ownDed.deducted ?? []), after: locks };
-
-  // 2. Deductions — once per pair, same amount (this run's own deductions-only file counts as released).
-  const deductedBy = new Map<string, PriorRelease>();
-  for (const p of [...others, ...(ownDed ? [ownDed] : [])]) for (const x of p.deducted ?? []) if (!deductedBy.has(x)) deductedBy.set(x, p);
-  const already = new Set<string>();
-  const changedDed: string[] = [];
-  for (const [pair, amt] of run.deductions) {
-    const p = deductedBy.get(pair);
-    if (!p) continue;
-    const v = p.deductedAmounts?.get(pair);
-    if (v === amt) already.add(pair);
-    else changedDed.push(`${outletOfPair(pair)} deducted ${v === undefined ? '(amount not recorded)' : v.toLocaleString('en-IN')} by ${describeRelease(p)}, now ${Number.isFinite(amt) ? amt.toLocaleString('en-IN') : '?'}`);
-  }
-  const dedRefusal = (): CreditFilePlan => ({
-    kind: 'REFUSED',
-    message:
-      `${label}'s deductions changed since an earlier credit-upload file (${changedDed.slice(0, 5).join('; ')}${changedDed.length > 5 ? '; …' : ''}). ` +
-      'A deduction is released only once — a Gifsy admin must void that file first (if it was not uploaded) or correct the wallet with a manual adjustment; then run the period again.',
-  });
-
-  if (locks.length === 0) {
-    if (changedDed.length) return dedRefusal();
-    return already.size ? { kind: 'FULL_EXCL', key: excludedKey(S, already), excluded: already } : { kind: 'NORMAL' };
-  }
-  if (run.deductions.size === 0 || locks.some((p) => p.route === 'directCredit' && p.batchStatus === 'PENDING_CONFIRM')) return { kind: 'NORMAL' };
-
-  // Credits must be exactly what the locks already released (audit 4ae46fa1 #1).
-  const changed: string[] = [];
-  for (const [pair, amt] of run.credits) {
-    const holder = locks.find((p) => p.paid.has(pair) && !(p.deducted?.has(pair) && !p.amounts?.has(pair)));
-    const v = holder?.amounts?.get(pair);
-    if (!holder) changed.push(`${outletOfPair(pair)} not credited before`);
-    else if (v === undefined) changed.push(`${outletOfPair(pair)} credited by ${describeRelease(holder)} (amount not recorded)`);
-    else if (v !== amt) changed.push(`${outletOfPair(pair)} credited ${v.toLocaleString('en-IN')}, now ${amt.toLocaleString('en-IN')}`);
-  }
-  for (const pair of run.deductions.keys()) {
-    if (run.credits.has(pair)) continue; // a netted pair — its credit was compared above
-    const creditedBy = locks.find((p) => p.paid.has(pair) && !(p.deducted?.has(pair)));
-    if (creditedBy) changed.push(`${outletOfPair(pair)} was credited by ${describeRelease(creditedBy)} and now has only a deduction`);
-  }
-  if (changed.length > 0) {
-    return {
-      kind: 'REFUSED',
-      message:
-        `${label}'s credits changed since ${locks.map(describeRelease).join('; ')} (${changed.slice(0, 5).join('; ')}${changed.length > 5 ? '; …' : ''}). ` +
-        'A deductions-only file is not possible — it would leave those credits out. A Gifsy admin must void that file (or reverse that batch in full in Credits & Payouts) first; then run the period again.',
-    };
-  }
-  if (changedDed.length) return dedRefusal();
-  const remaining = new Set([...run.deductions.keys()].filter((x) => !already.has(x)));
-  if (remaining.size === 0) {
-    const files = [...new Set([...already].map((x) => deductedBy.get(x)!))];
-    return {
-      kind: 'REFUSED',
-      message:
-        `Nothing left to deduct for ${label} — every deduction row of this run was already released by ${files.map(describeRelease).join('; ')}. ` +
-        'A deduction is released only once; if that file was not used, a Gifsy admin can void it on the Compute page (with a reason).',
-    };
-  }
-  return { kind: 'DEDUCTIONS_ONLY', key: `${S}${DEDUCTIONS_ONLY_SUFFIX}`, remaining, after: locks };
-}
-
-/**
- * The deductions-only credit file (re-audit #2): every credit row is left out; only the deduction rows whose pair is in
- * `remaining` stay. Released under "<sourceKey>#deductions". `after` = the earlier releases holding the credits. Pure.
- */
-export function deductionsOnlyPreview(preview: ComputePreview, remaining: Set<string>, after: PriorRelease[]): ComputePreview {
-  const keep = (r: ComputePreview['rows'][number]) => {
-    if (r.status !== 'OK' || r.awardType === 'PAYOUT') return true; // non-crediting rows (never written to the file)
-    const pts = r.points ?? 0;
-    if (pts < 0) return !!r.fieldId && remaining.has(pairOf(r.outletCode, r.fieldId));
-    return false; // credits (and 0 rows) are never repeated
-  };
-  return {
-    ...preview,
-    rows: preview.rows.filter(keep),
-    totalPoints: 0,
-    sourceKey: `${preview.sourceKey}${DEDUCTIONS_ONLY_SUFFIX}`,
-    deductionsOnlyAfter: { releasedBy: after.map(describeRelease), rows: remaining.size },
-  };
-}
-
-/** Build the file's preview from a plan (NORMAL → the run itself). */
-export function previewForPlan(preview: ComputePreview, plan: Exclude<CreditFilePlan, { kind: 'REFUSED' }>): ComputePreview {
-  if (plan.kind === 'FULL_EXCL') return withoutDeductions(preview, plan.excluded, plan.key);
-  if (plan.kind === 'DEDUCTIONS_ONLY') return deductionsOnlyPreview(preview, plan.remaining, plan.after);
-  return preview;
-}
-
-/** The plan inputs of a preview (credits + exportable deduction magnitudes per pair). */
-export function planInputOf(preview: ComputePreview): { sourceKey: string; period: string; credits: Map<string, number>; deductions: Map<string, number> } {
-  return {
-    sourceKey: preview.sourceKey,
-    period: preview.period,
-    credits: runReleaseOf(preview, 'creditUpload').amounts ?? new Map(),
-    deductions: deductionAmountsOf(preview),
-  };
 }
 
 const IST: Intl.DateTimeFormatOptions = { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' };
@@ -693,7 +473,66 @@ export function describeRelease(p: PriorRelease): string {
 }
 
 /** The plain refusal for a release of a locked period (names the earlier release + what to do). */
+/**
+ * One credit file per month (owner 2026-12-22): in-portal credit can't deduct, so a run with ANY deduction is refused
+ * there — "Nov 2026 has 3 deductions (e.g. C −20). In-portal credit can't deduct — download the credit file instead."
+ */
+export function inPortalDeductionsMessage(period: string, deductions: Array<[string, number]>): string {
+  const n = deductions.length;
+  const [code, pts] = deductions[0] ?? ['?', 0];
+  return (
+    `${periodWords(period)} has ${n.toLocaleString('en-IN')} deduction${n === 1 ? '' : 's'} (e.g. ${code} −${Math.abs(pts).toLocaleString('en-IN')}). ` +
+    "In-portal credit can't deduct — download the credit file instead."
+  );
+}
+
+/**
+ * Returns exceeded sales (owner 2026-12-22, "one credit file per month"): the refusal for an OPTED-IN tenant's run that
+ * differs from the period's earlier live release — names every (outlet × field) that changed, both directions:
+ * "<Month>'s points were already released by <file/batch>. Changed since: C (−20 → −30), A (100 → removed), E (new 50).
+ * Void the unused file or reverse the batch in full, then download again."
+ */
+export function changedSinceMessage(conflicts: PriorRelease[], period: string, route: ReleaseRoute, run: RunRelease): string {
+  const label = periodWords(period);
+  const sign = (n: number) => (n < 0 ? `−${Math.abs(n).toLocaleString('en-IN')}` : n.toLocaleString('en-IN'));
+  const fields = new Set<string>();
+  const now = run.amounts ?? new Map<string, number>();
+  const parts: string[] = [];
+  for (const prior of conflicts.slice(0, 3)) {
+    let changed: string;
+    if (!prior.amounts) {
+      changed = "the earlier release's amounts were not recorded";
+    } else {
+      const pairs = [...new Set([...prior.amounts.keys(), ...now.keys()])].sort();
+      for (const p of pairs) fields.add(fieldOfPair(p));
+      const name = (p: string) =>
+        fields.size > 1 ? `${outletOfPair(p)} · ${run.fieldNames[fieldOfPair(p)] ?? prior.fieldNames[fieldOfPair(p)] ?? fieldOfPair(p)}` : outletOfPair(p);
+      const diffs = pairs
+        .filter((p) => (prior.amounts!.get(p) ?? 0) !== (now.get(p) ?? 0))
+        .map((p) => {
+          const was = prior.amounts!.get(p);
+          const is = now.get(p);
+          return was === undefined ? `${name(p)} (new ${sign(is!)})` : is === undefined ? `${name(p)} (${sign(was)} → removed)` : `${name(p)} (${sign(was)} → ${sign(is)})`;
+        });
+      changed = diffs.length
+        ? `${diffs.slice(0, 10).join(', ')}${diffs.length > 10 ? `, … (+${diffs.length - 10} more)` : ''}`
+        : 'no outlet amount changed (the rules or settings behind the run changed)';
+    }
+    const remedy =
+      prior.route === 'directCredit'
+        ? prior.batchStatus === 'PENDING_CONFIRM'
+          ? 'That batch is not confirmed yet — confirm it (or delete it) in Credits & Payouts; a new run cannot replace it.'
+          : 'Reverse that batch in full in Credits & Payouts, then try again.'
+        : `If that ${ROUTE_WORDS[prior.route]} was not used, a Gifsy admin can void it on the Compute page (with a reason); then download again.`;
+    parts.push(`${label}'s points were already released by ${describeRelease(prior)}. Changed since: ${changed}. ${remedy}`);
+  }
+  if (conflicts.length > 3) parts.push(`(+${conflicts.length - 3} more earlier release${conflicts.length - 3 === 1 ? '' : 's'}.)`);
+  return parts.join(' ');
+}
+
 export function refusalMessage(conflicts: PriorRelease[], period: string, route: ReleaseRoute, run?: RunRelease): string {
+  // Opted-in tenant's run (amounts tracked) on a points path → name exactly what changed (2026-12-22).
+  if (run?.amounts && route !== 'payoutReport') return changedSinceMessage(conflicts, period, route, run);
   const label = periodWords(period);
   const parts: string[] = [];
   for (const prior of conflicts.slice(0, 3)) {
@@ -740,7 +579,7 @@ export async function assertNotPaidAgain(
   if (run.paid.size === 0) return; // pays nothing → nothing to lock or refuse
   const priors = await loadPriorReleases(db, user.clientId, preview.period, user);
   if (opts.lockHeld) await failStaleBuilds(db, user.clientId, priors);
-  const conflicts = findConflicts(priors, route, runKeyOf(preview, route), true, run.paid);
+  const conflicts = findConflicts(priors, route, runKeyOf(preview, route), true);
   if (conflicts.length) throw refuse(refusalMessage(conflicts, preview.period, route, run));
 }
 
@@ -860,10 +699,9 @@ export async function recordRelease(
         key,
         filter: { program: preview.filter?.program ?? null, kpiCode: preview.filter?.kpiCode ?? null },
         paid: byField(run.paid),
-        withheld: byField(run.withheld),
+        ...(run.amounts ? { amounts: amountsByField(run.amounts) } : {}),
         ...(run.deducted?.size ? { deducted: byField(run.deducted) } : {}),
-        ...(run.amounts?.size ? { paidAmounts: amountsByField(run.amounts) } : {}),
-        ...(run.deductedAmounts?.size ? { deductedAmounts: amountsByField(run.deductedAmounts) } : {}),
+        withheld: byField(run.withheld),
         fieldNames: run.fieldNames,
         ...(extra.batchId ? { batchId: extra.batchId } : {}),
         ...(extra.batchCode ? { batchCode: extra.batchCode } : {}),
@@ -990,18 +828,15 @@ async function requestsOfOtherLiveReleases(
 export interface RunFacts {
   period: string;
   filtered: boolean;
-  /** `deductions` = the run's deduction pairs (negative points); `deductionAmounts` = their magnitudes. */
-  points: { key: string; run: RunRelease; deductions?: Set<string>; deductionAmounts?: Map<string, number> };
+  points: { key: string; run: RunRelease };
   payout: { key: string; run: RunRelease };
 }
 
 export function runFactsOf(preview: ComputePreview): RunFacts {
-  const deductions = deductionPairsOf(preview);
-  const deductionAmounts = deductionAmountsOf(preview);
   return {
     period: preview.period,
     filtered: !!((preview.filter?.program ?? '').trim() || (preview.filter?.kpiCode ?? '').trim()),
-    points: { key: preview.sourceKey, run: runReleaseOf(preview, 'creditUpload'), ...(deductions.size ? { deductions, deductionAmounts } : {}) },
+    points: { key: preview.sourceKey, run: runReleaseOf(preview, 'creditUpload') },
     payout: { key: preview.payoutKey, run: runReleaseOf(preview, 'payoutReport') },
   };
 }
@@ -1012,29 +847,13 @@ export async function describeReleases(db: ReleaseDb, user: Pick<JwtPayload, 'cl
   if (priors.length === 0) return undefined;
   const refused: ComputeReleasesView['refused'] = {};
   for (const route of ['creditUpload', 'directCredit', 'payoutReport'] as const) {
-    let { key, run } = route === 'payoutReport' ? facts.payout : facts.points;
-    // The credit file's plan (round 4): reproduce this run's own file, a full file leaving out deductions released
-    // before, the deductions-only follow-up, or a loud refusal — the same planner the file build uses.
-    if (route === 'creditUpload') {
-      const plan = planCreditFile(priors, {
-        sourceKey: key,
-        period: facts.period,
-        credits: run.amounts ?? new Map(),
-        deductions: facts.points.deductionAmounts ?? new Map([...(facts.points.deductions ?? [])].map((x) => [x, Number.NaN])),
-      });
-      if (plan.kind === 'REFUSED') {
-        refused.creditUpload = plan.message;
-        continue;
-      }
-      if (plan.kind === 'FULL_EXCL') {
-        key = plan.key;
-        run = { ...run, paid: new Set([...run.paid].filter((x) => !plan.excluded.has(x) || (run.amounts?.has(x) ?? false))) };
-      } else if (plan.kind === 'DEDUCTIONS_ONLY') {
-        key = plan.key;
-        run = { ...run, paid: plan.remaining };
-      }
+    const { key, run } = route === 'payoutReport' ? facts.payout : facts.points;
+    if (route === 'directCredit' && run.deducted?.size) {
+      const ded = [...run.deducted].sort().map((p) => [outletOfPair(p), run.amounts?.get(p) ?? 0] as [string, number]);
+      refused.directCredit = inPortalDeductionsMessage(facts.period, ded);
+      continue;
     }
-    const conflicts = findConflicts(priors, route, key, run.paid.size > 0, run.paid);
+    const conflicts = findConflicts(priors, route, key, run.paid.size > 0);
     if (conflicts.length) refused[route] = refusalMessage(conflicts, facts.period, route, run);
   }
   return {
@@ -1101,18 +920,10 @@ export async function voidRelease(
       });
       const net = await netReversed(tx, user.clientId, (batches ?? []).filter((b) => b.status !== 'PENDING_CONFIRM').map((b) => b.id));
       for (const b of batches ?? []) {
-        // A credit-upload file's DEDUCTION rows uploaded in a batch (negative rows) also mean "this file was used" —
-        // conservative: an undone deduction still counts (voiding would allow a second deduction file).
-        // A deductions-only file (audit 4ae46fa1 #3) is "used" only when a batch DEDUCTS one of its exact pairs — a batch
-        // crediting the same outlets (e.g. the in-portal batch that holds the period's credits) is not this file.
-        const dedOnly = m.route === 'creditUpload' && String(m.key ?? '').endsWith(DEDUCTIONS_ONLY_SUFFIX);
-        // Round 4 nit: ANY negative row on any of its outlets (any field) counts — conservative.
-        const used = dedOnly
-          ? new Set([...batchDeductionPairs(b.rows)].filter((x) => outlets.has(outletOfPair(x))))
-          : m.route === 'creditUpload'
-            ? new Set([...stillPaid(b, net), ...batchDeductionPairs(b.rows)])
-            : stillPaid(b, net);
-        const codes = [...new Set([...used].filter(counts).map(outletOfPair))].sort();
+        // A file that carried DEDUCTION rows also looks used when a batch holds a negative row of one of its outlets (any
+    // field). Every other file keeps the original rule exactly (2026-12-22, audit: never widen it for other tenants).
+    const used = m.deducted ? new Set([...stillPaid(b, net), ...batchDeductionPairs(b.rows)]) : stillPaid(b, net);
+    const codes = [...new Set([...used].filter(counts).map(outletOfPair))].sort();
         if (codes.length) {
           const what = m.route === 'payoutReport' ? 'report' : 'file';
           throw new BadRequestException(

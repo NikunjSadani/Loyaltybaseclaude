@@ -45,11 +45,6 @@ import {
   assertNotPaidAgain,
   confirmReleaseReady,
   assertUnfilteredRun,
-  failStaleBuilds,
-  planCreditFile,
-  planInputOf,
-  previewForPlan,
-  loadPriorReleases,
   lockReleases,
   recordRelease,
   voidFailedBuildRelease,
@@ -163,6 +158,11 @@ function pointsKind(opts: {
         program: p.program,
         kpiCode: p.kpiCode,
       });
+      // One credit file per month (owner 2026-12-22): a run with deductions while the client's credit-upload deductions
+      // are OFF is REFUSED — never a file that silently drops the deductions (they would be lost).
+      if (opts.release === 'creditUpload' && preview.deductionsNotExportable) {
+        throw new ExportRefusedException(await deductionsSwitchOffMessage(ctx, preview));
+      }
       const importedEntity = ctx.requestId ?? `${ctx.clientId}:${p.period}`;
       let confirmationId: string | null = null;
       if (opts.expectedKeyOf) PointsComputeService.assertExpectedKey(opts.expectedKeyOf(preview), p.expectedKey, opts.label.toLowerCase());
@@ -181,30 +181,18 @@ function pointsKind(opts: {
       // build is not feasible). It turns LIVE only when the worker marks the file READY (`onReady`); a build the worker
       // records FAILED voids it (`onFailed`) — never from inside run(), so a stop / requeue keeps it PENDING and the
       // retried build completes it (audit MED-2). A re-download of the same run (same key) is always allowed.
-      // The preview the FILE is built from — normally the run itself. Credit-upload file of a run whose credits are
-      // already in THIS run's in-portal batch (owner 2026-12-21: direct credit never deducts): the deductions-only file.
-      let filePreview = preview;
       if (opts.release) {
         const route = opts.release;
         await ctx.prisma.$transaction(async (tx) => {
           await lockReleases(tx, ctx.clientId, preview.period);
           await assertStillOwnBuild(tx, ctx);
-          // Round 4: the credit file's plan — reproduce this run's own file (re-download / worker retry), a full file
-          // leaving out deductions released before (#excl), the deductions-only follow-up, or a loud refusal.
-          if (route === 'creditUpload') {
-            const priors = await loadPriorReleases(tx, ctx.clientId, preview.period, ctx.user);
-            await failStaleBuilds(tx, ctx.clientId, priors);
-            const plan = planCreditFile(priors, planInputOf(preview));
-            if (plan.kind === 'REFUSED') throw new ExportRefusedException(plan.message);
-            filePreview = previewForPlan(preview, plan);
-          }
-          await assertNotPaidAgain(tx, ctx.user, filePreview, route, (m) => new ExportRefusedException(m), { lockHeld: true });
-          return recordRelease(tx, ctx.user, filePreview, route, { exportRequestId: ctx.requestId ?? null });
+          await assertNotPaidAgain(tx, ctx.user, preview, route, (m) => new ExportRefusedException(m), { lockHeld: true });
+          return recordRelease(tx, ctx.user, preview, route, { exportRequestId: ctx.requestId ?? null });
         });
       }
       let rowCount: number;
       try {
-        rowCount = await opts.write(filePreview, out);
+        rowCount = await opts.write(preview, out);
       } catch (e) {
         if (opts.requiresVisibilityAcceptance) {
           await PointsComputeService.recordImportedMonthsOutcome(ctx.prisma, ctx.user, preview, confirmationId, {
@@ -261,6 +249,22 @@ async function releaseReady(ctx: ExportRunContext): Promise<void> {
 /** Kind `onFailed`: the worker recorded the build FAILED → the PENDING release of THIS request is voided (MED-2). */
 async function releaseFailed(ctx: ExportRunContext): Promise<void> {
   if (ctx.requestId) await voidFailedBuildRelease((fn) => ctx.prisma.$transaction((tx) => fn(tx as never)), ctx.prisma, ctx.user, ctx.requestId);
+}
+
+/** The refusal for a credit file whose deductions the client's credit-upload switch would refuse (2026-12-22). */
+async function deductionsSwitchOffMessage(ctx: ExportRunContext, preview: ComputePreview): Promise<string> {
+  const n = preview.deductions?.rows ?? preview.rows.filter((r) => r.status === 'OK' && r.awardType !== 'PAYOUT' && (r.points ?? 0) < 0).length;
+  let name = ctx.clientId; // the tenant slug (e.g. "bajaj")
+  try {
+    const c = await ctx.prisma.client.findUnique({ where: { id: ctx.clientId }, select: { internalName: true } });
+    if (c?.internalName) name = c.internalName;
+  } catch {
+    /* the name is only for the message */
+  }
+  return (
+    `Turn on credit-upload deductions for ${name} (a Gifsy setting — ask Gifsy), or these ${n.toLocaleString('en-IN')} deduction${n === 1 ? '' : 's'} would be lost. ` +
+    'The credit file carries the whole month (credits and deductions together), so it is not prepared without them.'
+  );
 }
 
 /** A 400 refusal (plain words) re-thrown as the Downloads page's refusal (409) with the SAME words. */

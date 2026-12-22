@@ -48,10 +48,7 @@ export interface PriorDeduction {
   fieldId:     string;
   batchId:     string;
   batchCode:   string;
-  /** null for a batch still awaiting confirmation (`pending`). */
-  confirmedAt: string | null;
-  /** The deduction is in another batch still AWAITING confirmation (2026-12-21). */
-  pending?: boolean;
+  confirmedAt: string;
   /** Points STILL deducted (net of give-backs; fully undone deductions are omitted by the server). */
   points:      number;
   givenBack?:  number;
@@ -334,10 +331,7 @@ export function presentCategories(
       items: repeats.map(({ row, prior }) => ({
         key: `${prior.outletCode}|${prior.fieldId}|${prior.batchId}|${String(prior.points)}`,
         text: `${rowRef(row)} · ${deductionAmountText(row)}`,
-        detail:
-          prior.pending || !prior.confirmedAt
-            ? `Also deducted in batch ${prior.batchCode}, still awaiting confirmation (${n(Math.abs(prior.points))} pts) — confirming both would deduct twice.`
-            : `Already deducted on ${day(prior.confirmedAt)} in batch ${prior.batchCode} (${n(Math.abs(prior.points))} pts still deducted) — check this isn't a repeat.`,
+        detail: `Already deducted on ${day(prior.confirmedAt)} in batch ${prior.batchCode} (${n(Math.abs(prior.points))} pts still deducted) — check this isn't a repeat.`,
       })),
     });
   }

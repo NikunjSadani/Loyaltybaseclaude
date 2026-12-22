@@ -538,29 +538,8 @@ describe('returns exceeded sales — deduction rows in the exports (owner 2026-1
     expect(about).toContain('N2 · Scheme Q3 · +100 · −30 · 70');
   });
 
-  it('audit I3: upload deduction switch OFF → the file carries the credits only; About lists every deduction as not exportable', async () => {
-    const buf = await buildCreditUploadXlsx({ ...withDeduction(), deductionsNotExportable: true });
-    const aoa = readCreditAoa(buf);
-    expect(aoa.slice(2).map((r) => r[0])).not.toContain('O9');
-    const about = aboutLines(buf).join('\n');
-    expect(about).toContain("NOT EXPORTABLE — this client's credit-upload deduction switch is OFF, so 1 deduction row (−50 pts, returns exceeded sales) are NOT in this file");
-    expect(about).toContain('Not exportable — upload switch is OFF: O9 · Scheme Q3 · −50 pts');
-    expect(about).not.toContain('Negative values are DEDUCTIONS');
-  });
-
   it('a file without deductions is unchanged: one sheet, no About', async () => {
     expect(sheetNames(await buildCreditUploadXlsx(samplePreview()))).toEqual(['Credits & Payouts']);
-  });
-
-  it('the deductions-only file (credits already in this run\'s in-portal batch) says so', async () => {
-    const p = { ...withDeduction(), rows: [ded], deductionsOnlyAfter: { releasedBy: ['credit batch CB-2026-07-001 (in-portal credit, confirmed)'], rows: 1 } };
-    const buf = await buildCreditUploadXlsx(p);
-    expect(readCreditAoa(buf).slice(2).map((r) => r[0])).toEqual(['O9']);
-    expect(aboutLines(buf)[1]).toBe(
-      "DEDUCTIONS ONLY — this period's credits were already released by credit batch CB-2026-07-001 (in-portal credit, confirmed). " +
-        'This file carries only the 1 deduction (outlet × field) no earlier file deducted — no credits. ' +
-        'Upload it in Credits & Payouts → Upload to deduct them; it cannot be downloaded as a second deductions file for the same rows.',
-    );
   });
 
   it('the preview report shows the negative points + reason and splits credited / deducted / net in the Summary', async () => {

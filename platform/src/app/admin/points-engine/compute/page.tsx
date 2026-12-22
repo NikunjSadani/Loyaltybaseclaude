@@ -109,40 +109,30 @@ function shortMonth(yyyyMm: string): string {
 
 const rupees = (n: number) => `₹${n.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
 
-/** The run's paid (outlet, field) pairs per class — what the releases refresh needs to keep the KYC lines exact. */
-function paidPairs(rows: ComputePreviewRow[], payout: boolean): string[] {
+/**
+ * The run's paid (outlet, field) pairs per class — what the releases refresh needs to keep the KYC lines exact.
+ * `withDeductions` (POINTS only, tenant setting allowNegativeRatePoints ON): a deduction pair (points < 0) is on the
+ * credit file too, so it counts (points ≠ 0). Off → the old `> 0` filter, unchanged for every other tenant.
+ */
+function paidPairs(rows: ComputePreviewRow[], payout: boolean, withDeductions = false): string[] {
   return rows
-    .filter((r) => r.status === 'OK' && !!r.fieldId && (r.awardType === 'PAYOUT') === payout && (payout ? r.payoutRupees ?? 0 : r.points ?? 0) > 0)
+    .filter((r) => {
+      if (r.status !== 'OK' || !r.fieldId || (r.awardType === 'PAYOUT') !== payout) return false;
+      const v = payout ? r.payoutRupees ?? 0 : r.points ?? 0;
+      return !payout && withDeductions ? v !== 0 : v > 0;
+    })
     .map((r) => `${r.outletCode}\t${r.fieldId}`);
 }
 
-/** The run's credit amount per pair (Σ OK POINTS rows with points > 0), "<outlet>\t<fieldId>" → points. */
-function creditAmounts(rows: ComputePreviewRow[]): Record<string, number> {
+/** Signed NET points per (outlet, field) pair over OK POINTS rows, "<outlet>\t<fieldId>" → Σ points (setting ON only). */
+function pointsAmounts(rows: ComputePreviewRow[]): Record<string, number> {
   const out: Record<string, number> = {};
   for (const r of rows) {
-    if (r.status !== 'OK' || !r.fieldId || r.awardType === 'PAYOUT' || !((r.points ?? 0) > 0)) continue;
+    if (r.status !== 'OK' || !r.fieldId || r.awardType === 'PAYOUT' || r.points == null) continue;
     const k = `${r.outletCode}\t${r.fieldId}`;
-    out[k] = (out[k] ?? 0) + (r.points as number);
+    out[k] = (out[k] ?? 0) + r.points;
   }
   return out;
-}
-
-/** The run's deduction magnitude per pair (Σ −points of OK POINTS rows with points < 0), same key format. */
-function deductionAmounts(rows: ComputePreviewRow[]): Record<string, number> {
-  const out: Record<string, number> = {};
-  for (const r of rows) {
-    if (r.status !== 'OK' || !r.fieldId || r.awardType === 'PAYOUT' || !((r.points ?? 0) < 0)) continue;
-    const k = `${r.outletCode}\t${r.fieldId}`;
-    out[k] = (out[k] ?? 0) - (r.points as number);
-  }
-  return out;
-}
-
-/** The run's deduction pairs (OK POINTS rows with negative points — returns exceeded sales), same format. */
-function deductionPairs(rows: ComputePreviewRow[]): string[] {
-  return rows
-    .filter((r) => r.status === 'OK' && !!r.fieldId && r.awardType !== 'PAYOUT' && (r.points ?? 0) < 0)
-    .map((r) => `${r.outletCode}\t${r.fieldId}`);
 }
 
 /** Poll a queued payment file this often (ms) and at most this many times, then refresh the releases once. */
@@ -388,8 +378,8 @@ function OkGroup({
             · {deductionRows.toLocaleString('en-IN')} of them {deductionRows === 1 ? 'is a deduction' : 'are deductions'} (returns
             exceeded sales) —{' '}
             {deductionsNotExportable
-              ? "cannot be applied (the client's credit-upload deduction switch is OFF)"
-              : 'applied only through the credit-upload file'}
+              ? "the credit file is blocked (this client's credit-upload deductions are OFF)"
+              : "they go out in this month's credit file with the credits"}
           </p>
         )}
       </div>
@@ -649,11 +639,11 @@ export default function PointsComputePage() {
       period: cur.applied.period,
       sourceKey: cur.preview.sourceKey,
       payoutKey: cur.preview.payoutKey,
-      pointsPaid: paidPairs(cur.preview.rows, false),
+      pointsPaid: paidPairs(cur.preview.rows, false, !!cur.preview.allowNegativeRatePoints),
       payoutPaid: paidPairs(cur.preview.rows, true),
       filtered: !!(cur.applied.program || cur.applied.kpiCode),
-      // Not when the client's upload deduction switch is OFF — the credit file then carries no deductions.
-      ...(cur.preview.deductions && !cur.preview.deductionsNotExportable ? { pointsDeductions: deductionPairs(cur.preview.rows), pointsCredits: creditAmounts(cur.preview.rows), pointsDeductionAmounts: deductionAmounts(cur.preview.rows) } : {}),
+      // Negative rate points ON only: the signed NET points per pair (credits and deductions share one monthly file).
+      ...(cur.preview.allowNegativeRatePoints ? { pointsAmounts: pointsAmounts(cur.preview.rows) } : {}),
     });
     if (res?.success) setReleases(res.data.items.length > 0 ? res.data : null);
     if (recheck && cur.preview.payoutReportFormat === 'CLIENT_TRACKER') await runCheck(cur.applied.period, cur.preview.payoutKey, true);
@@ -816,17 +806,31 @@ export default function PointsComputePage() {
     ...(imported && !importedConfirmed ? ['Imported months need the Gifsy confirmation above.'] : []),
     ...(filtersChanged ? ['You changed the selection — run the preview again.'] : []),
     ...(refused.creditUpload ? ['Credit-upload file: this period has already been paid (see above).'] : []),
+    ...(notExportableReason ? [notExportableReason] : []),
     ...(!clientFormat && refused.payoutReport ? ['Payout report: this period has already been paid (see above).'] : []),
     ...(clientFormat && clientFileBlock ? [`Payout report (${clientFormatName} format): ${clientFileBlock}`] : []),
   ];
   // Direct credit is offered only when the engine is on AND Gifsy has enabled in-portal crediting AND
   // there are POINTS rows to credit — known from the preview BEFORE the click (the backend still enforces it).
-  // Returns exceeded sales: deduction rows are never applied in portal. A run whose ONLY non-zero points rows are deductions
-  // has nothing to credit in portal (the server answers 400) — explain instead of offering the button.
-  const deductionRowCount = pointsOkRows.filter((r) => r.returns === 'DEDUCTION').length;
-  const creditablePointsRows = pointsOkRows.length - deductionRowCount;
-  const onlyDeductions = !!preview?.deductions && !pointsOkRows.some((r) => r.returns !== 'DEDUCTION' && (r.points ?? 0) > 0);
-  const canDirectCredit = !!preview && !preview.engineDisabled && preview.directCreditEnabled && hasPointsOkRows && !onlyDeductions;
+  // Returns exceeded sales (owner 2026-12-22, ONE credit file per month): a run with ANY deduction is refused in-portal
+  // credit by the server — the button is not offered; the credit file carries credits + deductions together.
+  const hasDeductions = !!preview?.deductions;
+  const firstDeduction = pointsOkRows.find((r) => r.returns === 'DEDUCTION');
+  const deductionCount = preview?.deductions?.rows ?? 0;
+  const inPortalDeductionMsg =
+    hasDeductions && applied
+      ? `${monthLabel(applied.period)} has ${deductionCount.toLocaleString('en-IN')} deduction${deductionCount === 1 ? '' : 's'}` +
+        (firstDeduction ? ` (e.g. ${firstDeduction.outletCode} ${signed(firstDeduction.points ?? 0)})` : '') +
+        '. In-portal credit can\'t deduct — ' +
+        (preview?.deductionsNotExportable
+          ? 'and the credit file is blocked until credit-upload deductions are turned on (see above).'
+          : 'download the credit file instead.')
+      : null;
+  // Setting ON + upload deduction switch OFF: the server refuses the credit file (the deductions would be lost).
+  const notExportableReason = preview?.deductionsNotExportable
+    ? `The credit file can't be downloaded: this client's credit-upload deductions are OFF, so ${deductionCount === 1 ? 'this 1 deduction' : `these ${deductionCount.toLocaleString('en-IN')} deductions`} would be lost. Ask Gifsy to turn on credit-upload deductions for this client, then run the preview again.`
+    : null;
+  const canDirectCredit = !!preview && !preview.engineDisabled && preview.directCreditEnabled && hasPointsOkRows && !hasDeductions;
   // Engine on + POINTS OK rows but Gifsy hasn't turned on in-portal crediting → explain, point to Export.
   const directCreditOffByGifsy = !!preview && !preview.engineDisabled && !preview.directCreditEnabled && hasPointsOkRows;
   // The SELECT inputs stay editable; if they drift from the previewed snapshot, block Export/Credit (which
@@ -1324,21 +1328,12 @@ export default function PointsComputePage() {
             );
           })()}
 
-          {/* Returns exceeded sales (owner 2026-12-21): deductions are NEVER applied by Credit in portal. */}
-          {preview.deductions && preview.deductionsNotExportable && (
-            // The setting is ON but the client's credit-upload deduction switch is OFF: the deductions go nowhere.
+          {/* Returns exceeded sales (owner 2026-12-22): ONE credit file per month carries credits + deductions together. */}
+          {preview.deductionsNotExportable && (
+            // The setting is ON but the client's credit-upload deduction switch is OFF: the server refuses the credit file.
             <div className="flex items-start gap-3 rounded-xl border border-red-300 bg-red-50 p-4" data-testid="deductions-not-exportable" role="alert">
               <XCircle className="mt-0.5 h-5 w-5 shrink-0 text-red-600" />
-              <div className="text-xs text-red-800">
-                <p className="text-sm font-semibold">
-                  The client&apos;s credit-upload deduction switch is OFF — the {preview.deductions.rows.toLocaleString('en-IN')} deduction
-                  row{preview.deductions.rows === 1 ? '' : 's'} (−{preview.deductions.points.toLocaleString('en-IN')} pts) cannot be exported
-                  or applied.
-                </p>
-                <p className="mt-0.5">
-                  The credit file carries the credits only. Ask Gifsy to turn deductions on, then re-run.
-                </p>
-              </div>
+              <p className="text-sm font-semibold text-red-800">{notExportableReason}</p>
             </div>
           )}
           {preview.deductions && !preview.deductionsNotExportable && (
@@ -1350,9 +1345,8 @@ export default function PointsComputePage() {
                   {preview.deductions.points.toLocaleString('en-IN')} pts) — returns exceeded sales on rate rules.
                 </p>
                 <p className="mt-0.5">
-                  They are NOT deducted by Credit in portal; download the credit file and upload it in Credits &amp; Payouts →
-                  Upload to deduct (the client&apos;s deduction switch must be on). If you credit this run in portal instead, the
-                  deductions-only credit file is offered once that batch is confirmed in Credits &amp; Payouts.
+                  They go out in this month&apos;s credit file together with the credits (one file per month); upload it in
+                  Credits &amp; Payouts → Upload. In-portal credit is not available for a month with deductions.
                 </p>
               </div>
             </div>
@@ -1511,7 +1505,7 @@ export default function PointsComputePage() {
               <div className="flex flex-wrap gap-3">
                 <button
                   onClick={() => void handleExport()}
-                  disabled={fileAction.blocked || preview.engineDisabled || !hasPointsOkRows || filtersChanged || visBlocked || moneyBlocked || runFiltered || !!refused.creditUpload}
+                  disabled={fileAction.blocked || preview.engineDisabled || !hasPointsOkRows || filtersChanged || visBlocked || moneyBlocked || runFiltered || !!refused.creditUpload || !!notExportableReason}
                   title={
                     preview.engineDisabled
                       ? 'Unavailable while the engine is disabled'
@@ -1521,7 +1515,7 @@ export default function PointsComputePage() {
                           ? UNFILTERED_ONLY
                           : refused.creditUpload
                             ? 'This period has already been paid — see above'
-                            : undefined
+                            : notExportableReason ?? undefined
                   }
                   className="inline-flex items-center gap-2 rounded-xl bg-[var(--brand-primary)] px-4 py-2.5 text-sm font-semibold text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
                 >
@@ -1611,26 +1605,11 @@ export default function PointsComputePage() {
               <div className="space-y-3 border-t border-gray-100 pt-4">
                 <div className="flex items-start gap-2">
                   <Wallet className="mt-0.5 h-4 w-4 shrink-0 text-[var(--brand-primary)]" />
-                  {deductionRowCount > 0 ? (
-                    <p className="text-xs text-gray-500" data-testid="direct-credit-with-deductions">
-                      Or credit the {creditablePointsRows.toLocaleString('en-IN')} OK points row
-                      {creditablePointsRows !== 1 ? 's' : ''} directly. This creates a <strong>pending</strong> batch
-                      you then review &amp; confirm in Credits &amp; Payouts — wallets are only credited there.{' '}
-                      <strong className="text-red-700">
-                        The {deductionRowCount.toLocaleString('en-IN')} deduction row{deductionRowCount !== 1 ? 's are' : ' is'} NOT
-                        applied here
-                        {preview?.deductionsNotExportable
-                          ? " — and cannot be applied at all while the client's credit-upload deduction switch is OFF."
-                          : ' — after you confirm the batch in Credits & Payouts, download the credit file (it then holds only the deductions) and upload it to deduct.'}
-                      </strong>
-                    </p>
-                  ) : (
-                    <p className="text-xs text-gray-500">
-                      Or credit the {pointsOkRows.length.toLocaleString('en-IN')} OK points row
-                      {pointsOkRows.length !== 1 ? 's' : ''} directly. This creates a <strong>pending</strong> batch
-                      you then review &amp; confirm in Credits &amp; Payouts — wallets are only credited there.
-                    </p>
-                  )}
+                  <p className="text-xs text-gray-500">
+                    Or credit the {pointsOkRows.length.toLocaleString('en-IN')} OK points row
+                    {pointsOkRows.length !== 1 ? 's' : ''} directly. This creates a <strong>pending</strong> batch
+                    you then review &amp; confirm in Credits &amp; Payouts — wallets are only credited there.
+                  </p>
                 </div>
                 <button
                   onClick={() => void handleCommit()}
@@ -1653,16 +1632,11 @@ export default function PointsComputePage() {
               </div>
             )}
 
-            {/* Only deductions in this run → nothing to credit in portal (the server would refuse it too). */}
-            {onlyDeductions && !preview.engineDisabled && preview.directCreditEnabled && !commitResult && (
-              <div className="flex items-start gap-2 border-t border-gray-100 pt-4 text-xs text-amber-800" data-testid="direct-credit-only-deductions">
+            {/* A month with ANY deduction: in-portal credit is refused by the server (one credit file per month). */}
+            {inPortalDeductionMsg && !preview.engineDisabled && preview.directCreditEnabled && hasPointsOkRows && !commitResult && (
+              <div className="flex items-start gap-2 border-t border-gray-100 pt-4 text-xs font-medium text-amber-800" data-testid="direct-credit-deductions">
                 <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-                <span>
-                  Nothing to credit in portal — this run has only deduction rows (returns exceeded sales).
-                  {preview.deductionsNotExportable
-                    ? " They cannot be applied while the client's credit-upload deduction switch is OFF."
-                    : ' Download the credit file and upload it in Credits & Payouts → Upload to deduct.'}
-                </span>
+                <span>{inPortalDeductionMsg}</span>
               </div>
             )}
 
@@ -1696,25 +1670,6 @@ export default function PointsComputePage() {
                     </p>
                   </div>
                 </div>
-
-                {commitResult.deductionsNotApplied && (
-                  <div
-                    className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900"
-                    data-testid="commit-deductions-not-applied"
-                    role="alert"
-                  >
-                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-                    <span>
-                      <strong>{commitResult.deductionsNotApplied.message}</strong>
-                      {' '}(−{commitResult.deductionsNotApplied.points.toLocaleString('en-IN')} pts,{' '}
-                      {commitResult.deductionsNotApplied.outlets.toLocaleString('en-IN')} outlet
-                      {commitResult.deductionsNotApplied.outlets === 1 ? '' : 's'}).{' '}
-                      {preview.deductionsNotExportable
-                        ? "They cannot be applied while the client's credit-upload deduction switch is OFF."
-                        : 'Once this batch is confirmed in Credits & Payouts, download the credit file here — it then holds only the deductions, because this batch already has the credits — and upload it in Credits & Payouts → Upload.'}
-                    </span>
-                  </div>
-                )}
 
                 {commitResult.priorBatchesThisPeriod > 0 && (() => {
                   const list = commitResult.priorBatches ?? [];

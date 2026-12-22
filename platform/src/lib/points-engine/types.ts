@@ -291,7 +291,10 @@ export interface ComputePreview {
   heldAtZero?: { rows: number; outlets: number; pointsNotDeducted: number; payoutRupeesNotDeducted: number };
   /** True only when the tenant's allowNegativeRatePoints setting is ON. */
   allowNegativeRatePoints?: boolean;
-  /** The setting is ON but the client's credit-upload deduction switch is OFF — deductions can't be exported or applied. */
+  /**
+   * The setting is ON but the client's credit-upload deduction switch is OFF — the server REFUSES the credit-file download
+   * (the deductions would be lost). In-portal credit is refused for any run with deductions (one credit file per month).
+   */
   deductionsNotExportable?: true;
   rows: ComputePreviewRow[];
   engineDisabled: boolean;
@@ -408,8 +411,6 @@ export interface ComputeCommitResult {
   /** The other batches of the period, named; `likelyDuplicate` = same kind of engine run crediting a same field. */
   priorBatches?: Array<{ batchCode: string; kind: 'QUARTER_ENGINE' | 'MONTHLY_ENGINE' | 'UPLOAD' | 'OTHER'; quarter?: string; likelyDuplicate: boolean }>;
   quarter?: { key: string; label: string };
-  /** Deduction rows are never applied by in-portal credit — only via the credit-upload file (Credits & Payouts → Upload). */
-  deductionsNotApplied?: { rows: number; outlets: number; points: number; message: string };
 }
 
 // ── Settings ─────────────────────────────────────────────────────────────────────
