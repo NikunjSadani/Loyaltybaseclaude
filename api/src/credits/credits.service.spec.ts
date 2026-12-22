@@ -674,6 +674,7 @@ describe('CreditsService', () => {
 
     it.each([
       ['a points-engine batch', { sourceKind: 'POINTS_ENGINE' }, /points-engine batch can't be discarded/],
+      ['a vendor-imported batch', { sourceKind: 'VENDOR_IMPORT' }, /vendor-imported batch can't be discarded/],
       ['a CONFIRMED batch', { status: 'CONFIRMED' }, /is already CONFIRMED — only a waiting/],
       ['an already-discarded batch', { status: 'DISCARDED' }, /is already discarded/],
     ])('refuses %s; nothing written', async (_n, over, msg) => {
