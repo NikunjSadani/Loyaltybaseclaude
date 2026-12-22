@@ -78,6 +78,13 @@ import {
   SalesPhotoCaptureRow,
   schemaHasFencePhoto,
 } from './visibility-sales-photos';
+import {
+  buildPhotoAttemptHistory,
+  buildRejectionPhotos,
+  cameraFieldsOf,
+  RejectionPhoto,
+  SalesCaptureHistory,
+} from './visibility-photo-history';
 import { SubmitCaptureDto, ResubmitCaptureDto } from './dto/visibility-capture.dto';
 import {
   OUT_OF_SCOPE_REASON_SELECT,
@@ -139,6 +146,15 @@ function boundedSet<K, V>(m: Map<K, V>, k: K, v: V): void {
 
 /** A capture row read with SALES_PHOTO_CAPTURE_SELECT (sales photo view). */
 type SalesPhotoCaptureWithForm = SalesPhotoCaptureRow & { outletId: string; formVersion: number };
+
+/** One stored version of a capture as the sales photo reads select it (readCaptureSubmissions). */
+type CaptureSubmissionRow = {
+  captureId: string;
+  version: number;
+  formValues: Prisma.JsonValue | null;
+  createdAt: Date;
+  submittedBy: { user: { name: string } | null } | null;
+};
 
 /** Per-outlet capture state for the sales listing (D8/D13). */
 export type CaptureUiState = 'due' | 'awaiting' | 'approved' | 'rejected' | 'late';
@@ -442,7 +458,8 @@ export class VisibilityCaptureService {
         // Per-photo review map — on a CHANGES_REQUESTED capture the rep needs to know WHICH
         // photos to re-shoot (and why); the whole-capture rejectionReason is null for per-photo.
         photoReviews: true,
-        // A3 UX: on a photo-view tenant a caller whose level is NOT listed still sees their OWN captures' photos.
+        // A3 UX: on a photo-view tenant a caller whose level is NOT listed still sees their OWN captures' photos (also
+        // the photo-beside-reason submitter rule — only ever needed in exactly this case).
         ...(ownCaptureFlag ? { submittedBySalesUserId: true } : {}),
       },
     });
@@ -462,6 +479,27 @@ export class VisibilityCaptureService {
       // The SAME server outlet context the merge validates with (e.g. __subProgram__).
       (c) => outletContextValues(outletById.get(c.outletId) ?? {}),
     );
+    // Photo beside the reason (owner 2026-12-22): sent-back captures this caller may view — every listed outlet is in
+    // the caller's team and in scope, and every capture is in the current window, so the rule reduces to: the caller
+    // submitted it, OR has a listed photo-view level, OR may re-capture it (capture level + photo-approval mode).
+    const sentBack = captures.filter((c) => c.status === 'REJECTED' || c.status === 'CHANGES_REQUESTED');
+    const photoMode =
+      sentBack.length > 0 && levelAllowed
+        ? (await this.tenant.resolveVisibilityCaptureMode(user.clientId)) === 'PHOTO_APPROVAL'
+        : false;
+    const viewOn = (config.salesPhotoViewLevels ?? []).length > 0;
+    const listedLevel = this.canViewPhotos(config, caller.levelCode);
+    const viewable = sentBack.filter(
+      (c) =>
+        (levelAllowed && photoMode) ||
+        (viewOn && (listedLevel || (c as { submittedBySalesUserId?: string | null }).submittedBySalesUserId === caller.id)),
+    );
+    const rejectionSchemas = await this.schemasForCaptures(
+      user.clientId,
+      viewable.filter((c) => !schemas.has(c.id)),
+    );
+    for (const [k, v] of schemas) rejectionSchemas.set(k, v);
+    const rejectionPhotos = await this.rejectionPhotosFor(user.clientId, viewable, rejectionSchemas);
 
     return {
       windowKey,
@@ -489,6 +527,8 @@ export class VisibilityCaptureService {
           photoReviews: cap?.photoReviews ?? null,
           // Why it was sent back, resolved once (words, else the code's label; flagged photos + their reasons).
           ...captureRejectionDisplay(cap, cap ? schemas.get(cap.id) : null),
+          // The rejected photo(s) to show beside the reason — only for a sent-back capture the caller may view.
+          ...(cap && rejectionPhotos.has(cap.id) ? { rejectionPhotos: rejectionPhotos.get(cap.id)! } : {}),
           // Only when the capture lacks answers the current form needs — otherwise no new keys (unchanged payload).
           ...(cap && missingByCapture.get(cap.id) ? { recaptureMissing: missingByCapture.get(cap.id)! } : {}),
           windowState: this.deriveState(cap?.status ?? null, windowClosed),
@@ -570,6 +610,8 @@ export class VisibilityCaptureService {
             rejectionReasonCode: true,
             formVersion: true,
             photoReviews: true,
+            // Photo-view tenant, level not listed: the caller's OWN sent-back capture still shows its photo by the reason.
+            ...((config.salesPhotoViewLevels ?? []).length > 0 ? { submittedBySalesUserId: true } : {}),
           },
     });
     const byWindow = new Map(captures.map((c) => [c.windowKey, c]));
@@ -579,6 +621,9 @@ export class VisibilityCaptureService {
       user.clientId,
       photoView ? captures : captures.filter((c) => c.status === 'CHANGES_REQUESTED'),
     );
+    // Photo view: this outlet's stored versions read ONCE, shared by the photo strip and the photo-beside-reason build.
+    const outletSubs =
+      photoView && captures.length > 0 ? await this.readCaptureSubmissions(user.clientId, captures.map((c) => c.id)) : undefined;
     // The CURRENT version's photos per window (this month only — windowKeys above), built once per capture.
     const photosByWindow = photoView
       ? await this.salesPhotosFor(
@@ -587,8 +632,30 @@ export class VisibilityCaptureService {
           config,
           captures as unknown as SalesPhotoCaptureWithForm[],
           rejectionSchemas,
+          outletSubs,
         )
       : null;
+    // Photo beside the reason (owner 2026-12-22): a sent-back window's rejected photo(s), when the caller may view that
+    // capture — the SAME rule as its current photos (assertSalesCaptureView): the outlet is in the caller's team
+    // (checked above) and this month (windowKeys), AND the caller submitted it / has a listed level (photo-view tenants),
+    // OR may re-capture it now (current window, capture level, outlet in scope, photo-approval mode).
+    const sentBack = captures.filter((c) => c.status === 'REJECTED' || c.status === 'CHANGES_REQUESTED');
+    const viewOn = (config.salesPhotoViewLevels ?? []).length > 0;
+    const currentKey = currentWindowKey(now, freq);
+    const recaptureOk =
+      sentBack.some((c) => c.windowKey === currentKey) && levelAllowed && inScope
+        ? (await this.tenant.resolveVisibilityCaptureMode(user.clientId)) === 'PHOTO_APPROVAL'
+        : false;
+    const viewable = sentBack.filter(
+      (c) =>
+        (recaptureOk && c.windowKey === currentKey) ||
+        (viewOn && (photoView || (c as { submittedBySalesUserId?: string | null }).submittedBySalesUserId === caller.id)),
+    );
+    const missingSchemas = viewable.filter((c) => !rejectionSchemas.has(c.id));
+    if (missingSchemas.length > 0) {
+      for (const [k, v] of await this.schemasForCaptures(user.clientId, missingSchemas)) rejectionSchemas.set(k, v);
+    }
+    const rejectionPhotos = await this.rejectionPhotosFor(user.clientId, viewable, rejectionSchemas, outletSubs);
 
     return {
       ...(photoView ? { photoView: true as const } : {}),
@@ -620,6 +687,7 @@ export class VisibilityCaptureService {
           photoReviews: cap?.photoReviews ?? null,
           // Why it was sent back, resolved once (words, else the code's label; flagged photos + their reasons).
           ...captureRejectionDisplay(cap, cap ? rejectionSchemas.get(cap.id) : null),
+          ...(cap && rejectionPhotos.has(cap.id) ? { rejectionPhotos: rejectionPhotos.get(cap.id)! } : {}),
           state: this.deriveState(cap?.status ?? null, closed),
           ...(photosByWindow && cap ? { photos: photosByWindow.get(key) ?? null } : {}),
         };
@@ -748,6 +816,71 @@ export class VisibilityCaptureService {
    * Cheap checks (status / level / window) run before the team reach and the outlet-scope read.
    */
   async getSalesCapturePhotos(user: JwtPayload, captureId: string): Promise<SalesCapturePhotos> {
+    const { capture, config } = await this.assertSalesCaptureView(user, captureId);
+    // (A re-capture grant is always the CURRENT window, so every path above is current-month only.)
+    const photos = await this.salesPhotosFor(user.clientId, capture.outletId, config, [
+      capture as unknown as SalesPhotoCaptureWithForm,
+    ]);
+    return photos.get(capture.windowKey)!;
+  }
+
+  /**
+   * GET sales/captures/:captureId/history (owner 2026-12-22) — every photo each field of this capture has held this
+   * window (oldest → newest) with its decision + reason; the reviewer is given only as the role word. The SAME access
+   * rules as the capture's current photos (assertSalesCaptureView — submitter, re-capture right, or listed level + team;
+   * tenant-scoped; current month only). Fixed reads: the capture, its submissions, its review events, its forms.
+   */
+  async getSalesCaptureHistory(user: JwtPayload, captureId: string): Promise<SalesCaptureHistory> {
+    const { capture } = await this.assertSalesCaptureView(user, captureId);
+    const [subs, events] = await Promise.all([
+      this.prisma.visibilityCaptureSubmission.findMany({
+        where: { clientId: user.clientId, captureId: capture.id },
+        select: {
+          version: true,
+          formVersion: true,
+          formValues: true,
+          photoReviews: true,
+          createdAt: true,
+          submittedBy: { select: { user: { select: { name: true } } } },
+          // Legacy fallback for a version older than the events / per-version snapshots.
+          status: true,
+          rejectionReason: true,
+          rejectionReasonCode: true,
+        },
+      }),
+      this.prisma.visibilityReviewEvent.findMany({
+        where: { clientId: user.clientId, captureId: capture.id },
+        // No actor columns: a sales viewer is never told which Gifsy user reviewed (role word only).
+        select: { id: true, version: true, action: true, fieldId: true, reasonCode: true, reason: true, createdAt: true },
+      }),
+    ]);
+    const subRows = subs ?? [];
+    // The capture's own form first (display order), then any older version's form (a field since removed keeps its label).
+    const forms = await this.schemasForCaptures(user.clientId, [
+      { id: capture.id, formVersion: (capture as { formVersion?: number | null }).formVersion ?? null },
+      ...subRows.map((s, i) => ({ id: `__sub${i}`, formVersion: s.formVersion })),
+    ]);
+    const photos = buildPhotoAttemptHistory(
+      capture,
+      cameraFieldsOf([...forms.values()]),
+      subRows,
+      (events ?? []).map((e) => ({ ...e, actorUserId: null, actorName: null })),
+      { audience: 'sales' },
+    );
+    return {
+      captureId: capture.id,
+      windowKey: capture.windowKey,
+      currentVersion: capture.currentVersion,
+      status: capture.status,
+      photos,
+    };
+  }
+
+  /**
+   * The access rule for ONE capture's photos (current or earlier attempts) for a sales viewer — see getSalesCapturePhotos.
+   * Returns the capture (SALES_PHOTO_CAPTURE_SELECT) + the tenant config, or throws 403 / 404.
+   */
+  private async assertSalesCaptureView(user: JwtPayload, captureId: string) {
     await this.assertEnabled(user.clientId);
     const config = await this.getConfig(user.clientId);
     const caller = await this.requireCallerSalesUser(user);
@@ -786,11 +919,7 @@ export class VisibilityCaptureService {
         }
       }
     }
-    // (A re-capture grant is always the CURRENT window, so every path above is current-month only.)
-    const photos = await this.salesPhotosFor(user.clientId, capture.outletId, config, [
-      capture as unknown as SalesPhotoCaptureWithForm,
-    ]);
-    return photos.get(capture.windowKey)!;
+    return { capture, config };
   }
 
   /**
@@ -805,6 +934,8 @@ export class VisibilityCaptureService {
     captures: SalesPhotoCaptureWithForm[],
     /** Already-read forms keyed by capture id (must cover every capture) — skips the form read. */
     knownSchemas?: Map<string, VisibilityFormSchema | null>,
+    /** Already-read versions of these captures (readCaptureSubmissions) — skips the version read. */
+    knownSubs?: CaptureSubmissionRow[],
   ): Promise<Map<string, SalesCapturePhotos>> {
     const out = new Map<string, SalesCapturePhotos>();
     if (captures.length === 0) return out;
@@ -813,17 +944,7 @@ export class VisibilityCaptureService {
     const fencePolicy = needFence ? await this.photoFencePolicy(clientId, outletId, config) : null;
     // Every stored version of these captures (indexed by captureId; a handful each) — dates / attributes a photo carried
     // forward from an earlier version to that version, not to the current one.
-    const subs =
-      (await this.prisma.visibilityCaptureSubmission.findMany({
-        where: { clientId, captureId: { in: captures.map((c) => c.id) } },
-        select: {
-          captureId: true,
-          version: true,
-          formValues: true,
-          createdAt: true,
-          submittedBy: { select: { user: { select: { name: true } } } },
-        },
-      })) ?? [];
+    const subs = knownSubs ?? (await this.readCaptureSubmissions(clientId, captures.map((c) => c.id)));
     const now = new Date();
     const freq = this.freqOf(config);
     for (const c of captures) {
@@ -834,6 +955,75 @@ export class VisibilityCaptureService {
           submissions: subs.filter((s) => s.captureId === c.id),
         }),
       );
+    }
+    return out;
+  }
+
+  /** Every stored version of these captures (one read, indexed by captureId) — the columns the sales photo reads use. */
+  private async readCaptureSubmissions(clientId: string, captureIds: string[]): Promise<CaptureSubmissionRow[]> {
+    return (
+      (await this.prisma.visibilityCaptureSubmission.findMany({
+        where: { clientId, captureId: { in: captureIds } },
+        select: {
+          captureId: true,
+          version: true,
+          formValues: true,
+          createdAt: true,
+          submittedBy: { select: { user: { select: { name: true } } } },
+        },
+      })) ?? []
+    );
+  }
+
+  /**
+   * Photo beside the reason (owner 2026-12-22): per sent-back capture (already filtered to ones the caller may view),
+   * the rejected photo(s) + each field's earlier-attempt count (buildRejectionPhotos). Two batched reads at most (the
+   * captures' current answers + their stored versions); none when nothing is sent back. Captures with no photo to show
+   * get no entry.
+   */
+  private async rejectionPhotosFor(
+    clientId: string,
+    captures: Array<{
+      id: string;
+      status: string | null;
+      photoReviews: Prisma.JsonValue | null;
+      rejectionReason: string | null;
+      rejectionReasonCode?: string | null;
+      formValues?: Prisma.JsonValue | null;
+    }>,
+    schemas: Map<string, VisibilityFormSchema | null>,
+    /** Already-read versions covering these captures — skips the version read. */
+    knownSubs?: Array<{ captureId: string; formValues: Prisma.JsonValue | null }>,
+  ): Promise<Map<string, RejectionPhoto[]>> {
+    const out = new Map<string, RejectionPhoto[]>();
+    if (captures.length === 0) return out;
+    const ids = captures.map((c) => c.id);
+    const needValues = captures.some((c) => c.formValues === undefined);
+    const [rows, subs] = await Promise.all([
+      needValues
+        ? this.prisma.visibilityCapture.findMany({ where: { clientId, id: { in: ids } }, select: { id: true, formValues: true } })
+        : Promise.resolve([] as Array<{ id: string; formValues: Prisma.JsonValue | null }>),
+      knownSubs
+        ? Promise.resolve(knownSubs)
+        : this.prisma.visibilityCaptureSubmission.findMany({
+            where: { clientId, captureId: { in: ids } },
+            select: { captureId: true, formValues: true },
+          }),
+    ]);
+    const valuesById = new Map((rows ?? []).map((r) => [r.id, r.formValues]));
+    const subsById = new Map<string, Array<{ formValues: Prisma.JsonValue | null }>>();
+    for (const s of subs ?? []) {
+      const list = subsById.get(s.captureId) ?? [];
+      list.push(s);
+      subsById.set(s.captureId, list);
+    }
+    for (const c of captures) {
+      const photos = buildRejectionPhotos(
+        { ...c, formValues: c.formValues !== undefined ? c.formValues : valuesById.get(c.id) ?? null },
+        schemas.get(c.id) ?? null,
+        subsById.get(c.id) ?? [],
+      );
+      if (photos.length > 0) out.set(c.id, photos);
     }
     return out;
   }
@@ -993,7 +1183,9 @@ export class VisibilityCaptureService {
    *     caller's team while the caller's level is listed, OR which the caller may re-capture right now (mayRecapture —
    *     the full resubmit gate: sent back, current window, capture level, photo-approval mode, in team, outlet still in
    *     visibility scope; owner 2026-12-10 — reach and the mode+scope result are cached for REACH_TTL_MS).
-   * Everything else → 403: another team's photo, an older month, a replaced older photo, a level not listed, an
+   *   • an OLDER version's photo (a previous attempt, owner 2026-12-22) of a current-month capture that passes the same
+   *     rule as the bullet above (capturesHoldingOlderKey — read only when the key is not on any current version).
+   * Everything else → 403: another team's photo (current or older), an older month, a level not listed, an
    * old-format upload (ownership cannot be proven), a `/vendor-import/` key. A key outside the caller's tenant folder
    * is left to viewMedia's existing check (unchanged). Cost per image: the cached settings / field ids / reach, one
    * capture lookup on the (clientId, windowKey) index, and one sales-user read.
@@ -1037,12 +1229,16 @@ export class VisibilityCaptureService {
       status?: string | null;
       windowKey?: string;
     }> = [];
-    if (typeof captureHint === 'string' && captureHint) {
+    const hint = typeof captureHint === 'string' && captureHint ? captureHint : undefined;
+    if (hint) {
       const row = await this.prisma.visibilityCapture.findFirst({
-        where: { id: captureHint, clientId: user.clientId, windowKey: { in: monthKeys } },
+        where: { id: hint, clientId: user.clientId, windowKey: { in: monthKeys } },
         select: rowSelect,
       });
       if (row && formValuesHoldKey(row.formValues, fieldIds, key)) current = [row];
+      // Previous attempt of the hinted capture: its own versions (by captureId) BEFORE any month-wide scan — an older
+      // key is never on a current version, so the scan below could not find it anyway.
+      else if (row) current = await this.capturesHoldingOlderKey(user.clientId, monthKeys, fieldIds, key, hint, rowSelect);
     }
     if (current.length === 0) {
       current = (
@@ -1051,6 +1247,12 @@ export class VisibilityCaptureService {
           select: rowSelect,
         })) ?? []
       ).filter((c) => formValuesHoldKey(c.formValues, fieldIds, key));
+    }
+    if (current.length === 0) {
+      // Previous attempts (owner 2026-12-22): an OLDER version's photo of a CURRENT-MONTH capture. The key must sit in a
+      // stored version (submission) of that capture; the access decision below is then made on the capture itself —
+      // exactly the rule for its current photos (submitter / re-capture right / listed level + team).
+      current = await this.capturesHoldingOlderKey(user.clientId, monthKeys, fieldIds, key, undefined, rowSelect);
     }
     if (current.length === 0) throw deny();
 
@@ -1069,6 +1271,43 @@ export class VisibilityCaptureService {
     if (!viewLevels.includes(caller.levelCode)) throw deny();
     const team = await reach();
     if (!current.some((c) => team.has(c.outletId))) throw deny();
+  }
+
+  /**
+   * The current-month captures (this tenant) one of whose stored versions holds `key` in a photo field — the media
+   * check's "previous attempt" path. With the capture hint: that capture's versions only (indexed by captureId); else
+   * the month's versions holding the key (indexed by clientId + windowKey, exact JSON match), then their captures.
+   */
+  private async capturesHoldingOlderKey<S extends Record<string, true>>(
+    clientId: string,
+    monthKeys: string[],
+    fieldIds: string[],
+    key: string,
+    captureHint: string | undefined,
+    rowSelect: S,
+  ): Promise<Array<{ outletId: string; formValues: Prisma.JsonValue | null; submittedBySalesUserId: string | null; status?: string | null; windowKey?: string }>> {
+    const hint = typeof captureHint === 'string' && captureHint ? captureHint : null;
+    const subs =
+      (await this.prisma.visibilityCaptureSubmission.findMany({
+        where: hint
+          ? { clientId, captureId: hint, windowKey: { in: monthKeys } }
+          : { clientId, windowKey: { in: monthKeys }, OR: mediaKeyRefWhere(fieldIds, key) },
+        select: { captureId: true, formValues: true },
+      })) ?? [];
+    const ids = [...new Set(subs.filter((s) => formValuesHoldKey(s.formValues, fieldIds, key)).map((s) => s.captureId))];
+    if (ids.length === 0) return [];
+    const rows =
+      (await this.prisma.visibilityCapture.findMany({
+        where: { id: { in: ids }, clientId, windowKey: { in: monthKeys } },
+        select: rowSelect,
+      })) ?? [];
+    return rows as unknown as Array<{
+      outletId: string;
+      formValues: Prisma.JsonValue | null;
+      submittedBySalesUserId: string | null;
+      status?: string | null;
+      windowKey?: string;
+    }>;
   }
 
   /** Map a capture status + window-closed flag to a UI state (D7). */

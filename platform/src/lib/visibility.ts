@@ -32,6 +32,7 @@ import type {
   OutletStatusResponse,
   Pagination,
   SalesCapturePhotos,
+  SalesCaptureHistory,
   SalesEligibleResponse,
   SubmitCaptureResult,
   VisibilityCapture,
@@ -260,6 +261,10 @@ export const visibilityApi = {
   /** One capture's CURRENT photos (sales photo view — only when the tenant lets the caller's level see photos). */
   getSalesCapturePhotos(captureId: string) {
     return api.get<SalesCapturePhotos>(`${BASE}/sales/captures/${encodeURIComponent(captureId)}/photos`);
+  },
+  /** Previous attempts: every photo each field of this capture held this window + its decision (same access as the photos). */
+  getSalesCaptureHistory(captureId: string) {
+    return api.get<SalesCaptureHistory>(`${BASE}/sales/captures/${encodeURIComponent(captureId)}/history`);
   },
   /**
    * DISPLAY ONLY: the fence's own distance (metres) for one phone fix at this outlet + the radius it uses — the

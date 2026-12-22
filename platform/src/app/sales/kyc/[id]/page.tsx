@@ -1054,10 +1054,13 @@ function VisibilityPeriodCard({ outletId, enabled }: { outletId: string; enabled
           // note gives only the headline) and the note gives the whole-capture reason (so the strip does not).
           const sentBack = w.status === 'REJECTED' || w.status === 'CHANGES_REQUESTED';
           const stripShown = !!w.photos && w.photos.photos.length > 0;
+          // Photo beside the reason (owner 2026-12-22): when the backend sent the sent-back photos, the note shows each
+          // reason NEXT TO its photo (+ previous attempts) — the strip then lists no reasons of its own.
+          const besideReason = sentBack && (w.rejectionPhotos?.length ?? 0) > 0;
           const row = sentBack ? (
             <div key={w.windowKey} className="space-y-0.5">
               {chip}
-              <VisibilityRejectionNote row={w} hidePhotoList={stripShown} testId={`visibility-reason-${w.windowKey}`} />
+              <VisibilityRejectionNote row={w} hidePhotoList={stripShown && !besideReason} testId={`visibility-reason-${w.windowKey}`} />
             </div>
           ) : chip;
           // Sales photo view — only when the backend sent this window's photos (tenant + level allow it);
@@ -1071,6 +1074,7 @@ function VisibilityPeriodCard({ outletId, enabled }: { outletId: string; enabled
                 data={photos}
                 testId={`visibility-photos-${w.windowKey}`}
                 hideCaptureReason={w.status === 'REJECTED'}
+                hidePhotoReasons={besideReason}
                 onOpen={(index) => setViewer({ windowKey: w.windowKey, index })}
               />
             </div>

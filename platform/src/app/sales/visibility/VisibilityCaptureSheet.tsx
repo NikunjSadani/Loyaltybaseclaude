@@ -26,7 +26,7 @@
  *   - `success:true` with a real schema       → the capture form.
  */
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   X, CheckCircle2, Loader2, AlertTriangle, MapPin, Camera, Info, RefreshCw,
 } from 'lucide-react';
@@ -56,6 +56,7 @@ import { getSalesMe } from '@/lib/cached-reads';
 import { GuideRepNotice, guideShownFieldIds } from '@/components/visibility/GuideExpectation';
 import { istMonthKey } from '@/lib/ist-date';
 import { useLastCapturePhotos } from '@/components/visibility/RecapturePhotos';
+import { RejectionPhotoList } from '@/components/visibility/PhotoAttempts';
 
 /** Human labels for the non-blocking server flags surfaced on a successful capture. */
 const FLAG_LABELS: Record<string, string> = {
@@ -283,6 +284,14 @@ export function VisibilityCaptureSheet({
   // Owner 2026-12-10 (every client): the partial re-capture shows the kept (approved) photos and each flagged photo as
   // thumbnails — loaded once when the sheet opens, in parallel with the form + guide; never blocks the capture.
   const lastPhotos = useLastCapturePhotos(outlet.captureId, isPartial);
+  // Previous attempts (owner 2026-12-22): per flagged photo, how many earlier photos it had this window (list payload —
+  // only present when the caller may view this capture). None → the sheet shows no history section.
+  const previousAttempts = useMemo(() => {
+    if (!isPartial || !outlet.captureId || !Array.isArray(outlet.rejectionPhotos)) return null;
+    const counts: Record<string, number> = {};
+    for (const p of outlet.rejectionPhotos) if (p.previousAttempts > 0) counts[p.fieldId] = p.previousAttempts;
+    return Object.keys(counts).length > 0 ? { captureId: outlet.captureId, counts } : null;
+  }, [isPartial, outlet.captureId, outlet.rejectionPhotos]);
 
   // DISPLAY ONLY (owner 2026-11-28): the server fence's distance (whole metres) + radius for a photo's fix — the
   // "Distance from outlet" line. distanceMeters null = the fence doesn't apply (no outlet coordinates, fence off) →
@@ -434,9 +443,22 @@ export function VisibilityCaptureSheet({
             {!changesRequested && isResubmit && (
               <div className="mb-4 flex items-start gap-2 bg-red-50 border border-red-200 rounded-xl px-3 py-2.5">
                 <AlertTriangle className="h-3.5 w-3.5 text-red-500 shrink-0 mt-0.5" />
-                <p data-testid="sheet-rejection-reason" className="text-xs text-red-700 break-words">
-                  Previous capture was rejected: {visibilityRejectionText(outlet)}
-                </p>
+                <div className="min-w-0 flex-1">
+                  <p data-testid="sheet-rejection-reason" className="text-xs text-red-700 break-words">
+                    Previous capture was rejected: {visibilityRejectionText(outlet)}
+                  </p>
+                  {/* Photo beside the reason (owner 2026-12-22): the rejected photos + their earlier attempts — only
+                      when the list row carried them (the caller may view this capture). */}
+                  {outlet.status === 'REJECTED' && (outlet.rejectionPhotos?.length ?? 0) > 0 && (
+                    <RejectionPhotoList
+                      captureId={outlet.captureId}
+                      photos={outlet.rejectionPhotos!}
+                      captureReason={visibilityRejectionText(outlet)}
+                      compact
+                      testId="sheet-rejection-photos"
+                    />
+                  )}
+                </div>
               </div>
             )}
 
@@ -523,6 +545,7 @@ export function VisibilityCaptureSheet({
                 guide={guide}
                 // Partial re-capture: the kept + flagged photos of the last submission as tap-to-enlarge thumbnails.
                 lastPhotos={lastPhotos}
+                previousAttempts={previousAttempts}
               />
               </>
             )}

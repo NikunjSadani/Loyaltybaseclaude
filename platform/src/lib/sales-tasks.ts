@@ -7,6 +7,7 @@ import {
   VISIBILITY_NO_REASON,
   VISIBILITY_STATUS_WORDS,
   type SalesEligibleResponse,
+  type VisibilityRejectionPhoto,
 } from '@/lib/visibility-types';
 
 /**
@@ -75,6 +76,11 @@ export interface VisibilityTaskItem {
   subtitle: string;
   href: string;
   priority: 'high' | 'medium' | 'low';
+  /**
+   * Photo beside the reason (owner 2026-12-22): a sent-back capture's photos (only when the backend sent them — the
+   * caller may view this capture). The Tasks page shows each beside its reason; absent → the text subtitle alone.
+   */
+  rejection?: { captureId: string | null; photos: VisibilityRejectionPhoto[]; captureReason: string | null };
 }
 
 /** Build the per-outlet Visibility task items for the AMOUNT_UPLOAD capture mode:
@@ -128,8 +134,13 @@ export function buildPhotoCaptureTaskItems(
   return eligible.outlets
     .filter((o) => o.canCapture && (ACTIONABLE.has(o.windowState) || isChangesRequested(o)))
     .map((o) => {
+      // Photo beside the reason: when the backend sent the sent-back photos, each reason is shown NEXT TO its photo —
+      // a CHANGES_REQUESTED subtitle then gives only the status words (never the same reasons twice).
+      const besidePhotos = isChangesRequested(o) && Array.isArray(o.rejectionPhotos) && o.rejectionPhotos.length > 0;
       // Lead word = the shared plain status words (VISIBILITY_STATUS_WORDS).
-      const subtitle = isChangesRequested(o)
+      const subtitle = besidePhotos
+        ? `${VISIBILITY_STATUS_WORDS.CHANGES_REQUESTED}`
+        : isChangesRequested(o)
         ? `${VISIBILITY_STATUS_WORDS.CHANGES_REQUESTED} — ${
             visibilityFlaggedPhotosSummary(visibilityFlaggedPhotos(o)) || VISIBILITY_NO_REASON
           }`
@@ -142,12 +153,23 @@ export function buildPhotoCaptureTaskItems(
             : o.windowState === 'late'
               ? `${VISIBILITY_STATUS_WORDS.NOT_CAPTURED} — overdue, capture visibility now`
               : `${VISIBILITY_STATUS_WORDS.NOT_CAPTURED} — capture visibility this period`;
+      const sentBack = isChangesRequested(o) || o.status === 'REJECTED';
+      const photos = sentBack && Array.isArray(o.rejectionPhotos) ? o.rejectionPhotos : [];
       return {
         id:       `vis-${o.outletId}`,
         title:    o.outletName,
         subtitle,
         href:     `/sales/visibility?outletId=${encodeURIComponent(o.outletId)}`,
         priority: 'high' as const,
+        ...(photos.length > 0
+          ? {
+              rejection: {
+                captureId: o.captureId ?? null,
+                photos,
+                captureReason: o.status === 'REJECTED' ? visibilityRejectionText(o) : null,
+              },
+            }
+          : {}),
       };
     });
 }

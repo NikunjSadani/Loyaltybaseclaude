@@ -431,6 +431,8 @@ describe('VisibilityReviewService', () => {
           'geo', 'geoFence', 'duplicateMatches', 'reviewHistory', 'lastReview',
           // Additive (2026-12-14, every tenant): "Captured values" labels — not guide-related.
           'fieldLabels',
+          // Additive (2026-12-22, every tenant with visibility): per-photo previous attempts.
+          'photoHistory',
         ].sort(),
       );
       expect(mockPrisma.visibilityGuide.findUnique).toHaveBeenCalledWith({ where: { clientId: 't1' }, select: { enabled: true } });

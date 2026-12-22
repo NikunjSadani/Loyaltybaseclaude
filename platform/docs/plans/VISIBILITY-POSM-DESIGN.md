@@ -705,8 +705,9 @@ sales caller a photo key is served only when it is (a) a sample image of the act
 OWN upload of this month (the capture form's read-back before submit — the form shows the phone's local copy first
 anyway), or (c) a photo of the current version of a this-month capture that the caller submitted, or of an outlet in
 the caller's team while the caller's level is listed. Everything else → 403 "You don't have access to this photo.":
-another team's photo, an older month, a replaced older photo, a level that is not listed, an old-format upload
-(ownership can't be proven), an imported old-app photo. Gifsy / client admin access is unchanged. Tenants without the
+another team's photo, an older month, a level that is not listed, an old-format upload (ownership can't be proven), an
+imported old-app photo. *(Superseded 2026-12-22, §22: an OLDER version's photo of a this-month capture the caller may
+view is now served — "Previous attempts".)* Gifsy / client admin access is unchanged. Tenants without the
 setting keep exactly today's behaviour (same upload key, same media rules) — this was deliberately NOT applied to every
 tenant (that would be a platform-wide change needing owner approval). On these tenants a sales caller's photo response
 is `Cache-Control: private, max-age=300` (the key never changes and access is re-checked on every request), so the full
@@ -934,3 +935,76 @@ tick Privilege + TOT → Save (new form version). Older captures keep their own 
 still valid), `visibility-capture.service.spec.ts` (`__program__ in` requires Photo 2 at a TOT-programme outlet; other
 programme submits one photo; client-sent `__program__` ignored + not stored); platform
 `visibility-clause-in.test.ts` (same case table as the api), `visibility-form-builder.test.tsx` VISFORM11–14.
+
+## 22. Previous attempts — photo beside the reason + per-photo attempt history (2026-12-22, ⚠️ PLATFORM-WIDE — owner-approved 2026-12-22 — `feat/visibility-previous-attempts`)
+
+**What.** Within the CURRENT capture window, every sales surface that shows a rejection reason (Visibility list row,
+capture sheet, outlet "Visibility — this period" card, Tasks) now shows the rejected photo itself BESIDE its reason
+(fixed thumbnail, tap → full screen) and, per photo, a collapsible **"Previous attempts (N)"**: every earlier photo of
+that field this window, oldest → newest, each with a decision chip (Approved / Rejected / Waiting / Replaced) + reason.
+The partial re-take sheet keeps "Your last photo" and shows the earlier attempts under it (open by default). The admin
+review dialog shows each photo's earlier attempts (images, decision, reason, reviewer name, date) under the current
+photo so the reviewer can compare. No schema change (old photo files were never deleted).
+
+**Source of truth (pure helper `api/src/visibility/visibility-photo-history.ts`).** An *attempt* = one distinct photo key
+of one field across the capture's versions (`VisibilityCaptureSubmission.formValues`, frozen per version); a photo
+carried forward unchanged (approved photo kept on a partial re-take) is ONE attempt, dated / attributed to the version
+that first held it. Decisions: `VisibilityReviewEvent` is authoritative (PHOTO_APPROVED / PHOTO_REJECTED for that field;
+CAPTURE_APPROVED_ALL / CAPTURE_REJECTED_ALL for every photo the version held — a reject-all is mapped onto each photo,
+`wholeCapture: true`), events across every version that held the photo first (newest version, newest event wins);
+only when no event exists, the version's `photoReviews` snapshot, then (current version) the live row, then (legacy
+version) its own `status = REJECTED` + rejection columns. An EARLIER version's decision carries to a later version that
+still holds the same photo only when it is an APPROVAL (exactly what resubmit carries) — a rejected photo re-sent
+unchanged reads `PENDING`, not "rejected". No decision → `PENDING` for the current photo, `REPLACED` for an older one.
+Sales never gets a photo field unknown to every stored form (the media check could not serve it); admin sees it as
+"Photo". Reviewer: admin = the event's name snapshot (else the
+user's current name; imported capture = the old-app label); sales = the role word "Reviewer" only (the sales read never
+selects actor columns).
+
+**API.**
+- `GET /v1/visibility/sales/captures/:captureId/history` → `{ captureId, windowKey, currentVersion, status, photos:
+  [{ fieldId, label, attempts: [{ attempt, version, mediaKey, viewPath, submittedAt, submittedBy, decision, reasonCode,
+  reasonLabel, reason, reasonText, wholeCapture, reviewer, reviewedAt, current }] }] }`. SAME access rule as the
+  capture's current photos (`assertSalesCaptureView`, shared with `…/photos`): tenant-scoped; photo-view tenants —
+  current month, and submitter OR re-capture right OR listed level + outlet in team; other tenants — the re-capture
+  right only (unknown id = the same 403).
+- `GET sales/eligible` rows and `GET outlet/:id/status` windows gain `rejectionPhotos: [{ fieldId, label, reason,
+  viewPath, previousAttempts }]` — ONLY on a REJECTED / CHANGES_REQUESTED capture the caller may view (the same rule,
+  evaluated without per-row reads: the list/card are already team + scope filtered; re-capture = capture level +
+  photo-approval mode + current window). CHANGES_REQUESTED → the rejected photos with their own reason; REJECTED → every
+  photo, reason null (the capture reason is shown once) unless a photo's own reason differs. Absent otherwise — a
+  caller without access (or a tenant with visibility off) gets exactly the payload of before. Cost: ≤ 2 batched reads
+  (sent-back captures' answers + their versions), none when nothing is sent back; the outlet card shares its one
+  versions read with the photo strip.
+- Admin `GET captures/:id` gains `capture.photoHistory` (audience admin) and `submissions[].submittedBy.user.name`.
+- Media stream (`assertSalesMediaAccess`, photo-view tenants only — other tenants' sales media rule is unchanged): a key
+  not on any current version is looked up in the current-month versions (`capturesHoldingOlderKey`): with the `c` hint,
+  that capture's own versions FIRST (no month-wide scan on the normal path); only a wrong / stale hint falls back to the
+  month scans (current versions, then versions by exact JSON match, then their captures) and then judged on the CAPTURE by the
+  same rule as its current photos. Still 403: another team's capture, another tenant (left to viewMedia's prefix pin),
+  another month, a capture the caller can't view. Admin path unchanged.
+
+**UI.** `platform/src/components/visibility/PhotoAttempts.tsx` — `RejectionPhotoList` (thumbnail beside reason +
+`PreviousAttempts`), `PreviousAttempts` (disclosure, `aria-expanded`; loads the history on first open — one request per
+capture shared by all its photos for 30 s; skeleton / refusal (server words, no Retry) / failure + Retry / "No earlier
+photos"), `attemptAlt` ("Attempt 2 — rejected: Photo is blurry / unclear"), full screen via `SalesPhotoLightbox`.
+Wired into `VisibilityRejectionNote` (replaces the text photo list when `rejectionPhotos` is present; the outlet card's
+photo strip then hides its own per-photo reasons — `hidePhotoReasons`), the Tasks page (`VisibilityTaskItem.rejection`),
+the capture sheet (whole-reject banner + partial re-take `previousAttempts` prop) and the admin dialog
+(`PreviousAttemptsPanel` in `PhotoCard`, opens full size in a new tab like the current photo).
+
+**Tests.** `api/src/visibility/visibility-photo-history.spec.ts` (assembly: per-photo reject, reject-all, carried
+approved photo, multiple rejections, event precedence, reviewer wording, rejectionPhotos), `visibility-sales-photos.spec.ts`
+(history endpoint access, list/card `rejectionPhotos`, older-photo media access incl. non-team / not-listed / other
+month / look-alike / other tenant), `platform/.../__tests__/photo-attempts.test.tsx`, `admin/__tests__/visibility-capture-queue-attempts.test.tsx`.
+
+**Independent audit (2026-12-22).** Access rules: no finding. Fixed from it: the hinted older-photo read ran a
+month-wide scan first (per image); approvals-only carry-forward; legacy-version fallback; sales unknown-field drop;
+Tasks subtitle no longer repeats the per-photo reasons shown beside the photos; history-cache race; thumbnail state
+reset on a new photo (`key={viewPath}`).
+
+**Known limits.** Current window only (by design). On the admin dialog the photo-height rule does not count the new
+panel, so a card with earlier attempts can make the dialog scroll slightly more. A field that held photos earlier but
+holds none now has no photo card in the admin dialog, so its earlier attempts are not shown there (sales history
+shows them). On the outlet card (photo-view managers) a rejected photo appears both beside its reason and in the
+full photo strip (the strip no longer repeats the reason).

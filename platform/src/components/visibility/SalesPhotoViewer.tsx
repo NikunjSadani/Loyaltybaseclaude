@@ -172,13 +172,15 @@ function SafeImage({
  * (a whole-capture reason once); who submitted the current version and when. Tapping a thumbnail calls `onOpen(index)`.
  */
 export function SalesPhotoThumbStrip({
-  data, onOpen, testId = 'photo-strip', hideCaptureReason = false,
+  data, onOpen, testId = 'photo-strip', hideCaptureReason = false, hidePhotoReasons = false,
 }: {
   data: SalesCapturePhotos;
   onOpen: (index: number) => void;
   testId?: string;
   /** The whole-capture reason is already shown next to the strip (outlet card note) — don't repeat it here. */
   hideCaptureReason?: boolean;
+  /** The per-photo re-take reasons are already shown beside their photos (outlet card note) — don't repeat them. */
+  hidePhotoReasons?: boolean;
 }) {
   // Per-thumbnail load failure + retry count (the thumbnail button retries a failed photo instead of opening it).
   const [failed, setFailed] = useState<Record<string, boolean>>({});
@@ -190,7 +192,7 @@ export function SalesPhotoThumbStrip({
   const wholeReject = data.status === 'REJECTED';
   // Per-photo re-takes (never silent: a flagged photo with no reason says so). A whole-capture reject's reason is given
   // once (captureReason), so its photos list no reason of their own unless one differs.
-  const reasons = data.photos.filter((p) => p.status === 'needs_retake' && (p.reason || !wholeReject));
+  const reasons = hidePhotoReasons ? [] : data.photos.filter((p) => p.status === 'needs_retake' && (p.reason || !wholeReject));
   return (
     <div data-testid={testId} className="space-y-1.5">
       <ul className="flex gap-2 overflow-x-auto pb-1 -mx-1 px-1" aria-label="Visibility photos">

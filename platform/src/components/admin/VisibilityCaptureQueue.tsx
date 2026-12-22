@@ -47,9 +47,13 @@ import {
   type VisibilityCaptureStatus,
   type VisibilityGeoRef,
   type VisibilityMediaRef,
+  type VisibilityPhotoAttempt,
+  type VisibilityPhotoAttemptHistory,
   type VisibilityPhotoDecision,
   type VisibilityRejectReasonCode,
 } from '@/lib/visibility-types';
+import { attemptAlt, DecisionChip } from '@/components/visibility/PhotoAttempts';
+import { formatISTDateTime } from '@/lib/ist-date';
 import type { GuideResolution } from '@/lib/visibility-guide-types';
 import { GuideExpectation, GuidePhotoExpectation, guideExtraRem } from '@/components/visibility/GuideExpectation';
 
@@ -370,11 +374,87 @@ export function photoHeightStyle(single: boolean, tight: boolean, guideExtraPx =
   return { ['--guide-photo-h' as string]: `calc(90vh - ${chromeRem}rem - ${Math.ceil(guideExtraPx)}px)` } as CSSProperties;
 }
 
+/**
+ * One earlier photo of a field (previous attempt): a FIXED 64 px thumbnail that opens full size in a new tab (the same
+ * pattern as the current photo), never a broken image (a failed load shows a placeholder + "Retry").
+ */
+function AttemptThumbLink({ attempt: a, label, testId }: { attempt: VisibilityPhotoAttempt; label: string; testId: string }) {
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const base = rewriteMediaViewPath(a.viewPath);
+  const src = retry > 0 ? `${base}${base.includes('?') ? '&' : '?'}r=${retry}` : base;
+  const alt = attemptAlt(a);
+  const box = 'h-16 w-16 shrink-0 rounded-md border border-gray-200 overflow-hidden bg-gray-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)]';
+  if (failed) {
+    return (
+      <button
+        type="button"
+        data-testid={`${testId}-error`}
+        aria-label={`${label}: ${alt} — photo couldn't load. Retry`}
+        onClick={() => { setFailed(false); setRetry((n) => n + 1); }}
+        className={`${box} flex flex-col items-center justify-center text-gray-400`}
+      >
+        <ImageIcon className="w-4 h-4" aria-hidden />
+        <span className="text-[9px] font-semibold text-[var(--brand-primary)]">Retry</span>
+      </button>
+    );
+  }
+  return (
+    <a href={base} target="_blank" rel="noopener noreferrer" title="Open full size in a new tab"
+      aria-label={`Open ${label}: ${alt} full size`} className={`block ${box}`} data-testid={`${testId}-open`}>
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img key={retry} src={src} alt={alt} loading="lazy" decoding="async" data-testid={`${testId}-img`}
+        onError={() => setFailed(true)} className="h-full w-full object-cover" />
+    </a>
+  );
+}
+
+/**
+ * Previous attempts (owner 2026-12-22): this field's EARLIER photos this window, oldest → newest, so the reviewer can
+ * compare them with the current one — thumbnail, decision, reason, "by <reviewer> · <when>". Nothing renders when the
+ * field has no earlier photo (single-attempt captures are unchanged).
+ */
+function PreviousAttemptsPanel({ history, label }: { history: VisibilityPhotoAttemptHistory | null | undefined; label: string }) {
+  const earlier = (history?.attempts ?? []).filter((a) => !a.current);
+  if (!history || earlier.length === 0) return null;
+  const tid = `photo-attempts-${history.fieldId}`;
+  return (
+    <div className="px-3 py-2 border-t border-gray-100 bg-gray-50/60" data-testid={tid}>
+      <p className="text-[11px] font-semibold text-gray-600 mb-1.5">Previous attempts ({earlier.length})</p>
+      <ul className="flex gap-3 overflow-x-auto pb-1" aria-label={`Previous attempts: ${label}`}>
+        {earlier.map((a) => {
+          const when = formatISTDateTime(a.reviewedAt);
+          const by = a.reviewer ? `by ${a.reviewer}${when ? ` · ${when}` : ''}` : when;
+          return (
+            <li key={`${a.mediaKey}#${a.attempt}`} className="flex gap-2 min-w-[12rem] max-w-[16rem]" data-testid={`${tid}-item-${a.attempt}`}>
+              <AttemptThumbLink attempt={a} label={label} testId={`${tid}-thumb-${a.attempt}`} />
+              <div className="min-w-0 space-y-0.5 text-[11px]">
+                <div className="flex items-center gap-1">
+                  <span className="text-gray-500">Attempt {a.attempt}</span>
+                  <DecisionChip decision={a.decision} />
+                </div>
+                {a.decision === 'REJECTED' && (
+                  <p className="text-red-700 break-words line-clamp-3" data-testid={`${tid}-reason-${a.attempt}`}>
+                    {a.reasonText || 'No reason recorded'}
+                  </p>
+                )}
+                {by && <p className="text-gray-500 break-words" data-testid={`${tid}-by-${a.attempt}`}>{by}</p>}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
 function PhotoCard({
   media: m, outletName, single, tight, showReview, reviewable, busy, disabled, onReview, captureRejected = false,
-  guide = null, guideExtraPx = 0,
+  guide = null, guideExtraPx = 0, history = null,
 }: {
   media: VisibilityMediaRef;
+  /** Previous attempts (owner 2026-12-22): this field's photo history (earlier photos shown under the current one). */
+  history?: VisibilityPhotoAttemptHistory | null;
   /** Visibility Guide (guide clients only): this photo's own "Expected" line, matched by fieldId. */
   guide?: GuideResolution | null;
   /** Guide space (px, measured) for the tight height rule (0 = no guide → heights unchanged). */
@@ -451,6 +531,7 @@ function PhotoCard({
           </span>
         )}
       </figcaption>
+      <PreviousAttemptsPanel history={history} label={m.label} />
       {guide && (
         <div data-guide-photo-line>
           <GuidePhotoExpectation guide={guide} fieldId={m.fieldId} className="px-3 pb-2" />
@@ -1010,6 +1091,7 @@ function CaptureReview({
                   captureRejected={detail.status === 'REJECTED'}
                   guide={guide}
                   guideExtraPx={guideExtraPx}
+                  history={detail.photoHistory?.find((h) => h.fieldId === m.fieldId) ?? null}
                 />
               ))}
             </div>

@@ -871,5 +871,169 @@ describe('Sales photo view (salesPhotoViewLevels)', () => {
       expect(out.flaggedPhotos).toEqual([{ fieldId: 'w2', label: 'Photo', reason: 'Location mismatch' }]);
     });
   });
-});
+  // ── Previous attempts (owner 2026-12-22) ─────────────────────────────────────────
+  describe('previous attempts — history endpoint, photo beside the reason, older-photo media access', () => {
+    const OLD_KEY2 = 'visibility-media/t1/2026-11/old-w2.jpg';
+    const v1 = { captureId: 'cap1', version: 1, formVersion: 4, formValues: { w1: { key: KEY1 }, w2: OLD_KEY2 }, photoReviews: null, createdAt: new Date('2026-11-02T05:00:00.000Z'), submittedBy: { user: { name: 'Ravi ISR' } } };
+    const v2 = { captureId: 'cap1', version: 2, formVersion: 4, formValues: captureRow().formValues, photoReviews: captureRow().photoReviews, createdAt: new Date('2026-11-03T05:00:00.000Z'), submittedBy: { user: { name: 'Ravi ISR' } } };
+    const events = [
+      { id: 'e1', version: 1, action: 'PHOTO_APPROVED', fieldId: 'w1', reasonCode: null, reason: null, createdAt: new Date('2026-11-02T06:00:00.000Z') },
+      { id: 'e2', version: 1, action: 'PHOTO_REJECTED', fieldId: 'w2', reasonCode: 'POSM_NOT_VISIBLE', reason: null, createdAt: new Date('2026-11-02T06:00:00.000Z') },
+      { id: 'e3', version: 2, action: 'PHOTO_REJECTED', fieldId: 'w2', reasonCode: 'BLURRY', reason: null, createdAt: new Date('2026-11-03T06:00:00.000Z') },
+    ];
 
+    describe('getSalesCaptureHistory', () => {
+      beforeEach(() => {
+        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(captureRow({ submittedBySalesUserId: 'su9' }));
+        mockPrisma.visibilityCaptureSubmission.findMany.mockResolvedValue([v1, v2]);
+        (mockPrisma as unknown as Record<string, unknown>).visibilityReviewEvent = { findMany: jest.fn().mockResolvedValue(events) };
+      });
+
+      it('allowed viewer (listed level + team) → per photo, oldest → newest, decision + reason; reviewer = role word', async () => {
+        const res = await service.getSalesCaptureHistory(user, 'cap1');
+        expect(res).toMatchObject({ captureId: 'cap1', windowKey: CUR, currentVersion: 2, status: 'CHANGES_REQUESTED' });
+        const w2 = res.photos.find((p) => p.fieldId === 'w2')!;
+        expect(w2.label).toBe('Counter');
+        expect(w2.attempts.map((a) => [a.mediaKey, a.decision, a.reasonText, a.reviewer, a.current])).toEqual([
+          [OLD_KEY2, 'REJECTED', 'POSM not visible', 'Reviewer', false],
+          [KEY2, 'REJECTED', 'Photo is blurry / unclear', 'Reviewer', true],
+        ]);
+        expect(res.photos.find((p) => p.fieldId === 'w1')!.attempts).toHaveLength(1);
+        // Never asks for reviewer identity columns.
+        const sel = ((mockPrisma as unknown as { visibilityReviewEvent: { findMany: jest.Mock } }).visibilityReviewEvent.findMany.mock.calls[0][0]).select;
+        expect(sel).not.toHaveProperty('actorName');
+        expect(sel).not.toHaveProperty('actorUserId');
+      });
+
+      it('non-team rep (listed level, outlet out of reach, not submitter, cannot re-capture) → 403', async () => {
+        mockPrisma.salesUserAssignment.findMany.mockResolvedValue([{ outletId: 'o9' }]);
+        await expect(service.getSalesCaptureHistory(user, 'cap1')).rejects.toThrow(ForbiddenException);
+      });
+
+      it('another tenant / unknown capture → 404 (photo-view tenant), never read', async () => {
+        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(null);
+        await expect(service.getSalesCaptureHistory(user, 'capX')).rejects.toThrow(NotFoundException);
+        expect(mockPrisma.visibilityCapture.findFirst.mock.calls[0][0].where).toEqual({ id: 'capX', clientId: 't1' });
+      });
+
+      it('a capture of another month → 403', async () => {
+        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(captureRow({ windowKey: OLD }));
+        await expect(service.getSalesCaptureHistory(user, 'cap1')).rejects.toThrow(ForbiddenException);
+      });
+
+      it('feature OFF: the rep with the re-capture right gets the history; without it → 403', async () => {
+        mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: { ...baseConfig, allowedSalesLevels: ['ASM'] } });
+        await expect(service.getSalesCaptureHistory(user, 'cap1')).resolves.toMatchObject({ captureId: 'cap1' });
+        mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: { ...baseConfig } });
+        await expect(service.getSalesCaptureHistory(user, 'cap1')).rejects.toThrow(ForbiddenException);
+      });
+    });
+
+    describe('rejectionPhotos on the list + outlet card', () => {
+      it('getOutletStatus (photo view) → the rejected photo + previous count; versions read ONCE', async () => {
+        mockPrisma.visibilityCaptureSubmission.findMany.mockResolvedValue([v1, v2]);
+        const res = await service.getOutletStatus(user, 'o1');
+        const w = res.windows.find((x: { windowKey: string }) => x.windowKey === CUR) as Record<string, unknown>;
+        expect(w.rejectionPhotos).toEqual([
+          { fieldId: 'w2', label: 'Counter', reason: 'Photo is blurry / unclear', viewPath: expect.stringContaining('&c=cap1'), previousAttempts: 1 },
+        ]);
+        expect(mockPrisma.visibilityCaptureSubmission.findMany).toHaveBeenCalledTimes(1);
+      });
+
+      it('getOutletStatus: feature OFF and the caller cannot re-capture → no rejectionPhotos key', async () => {
+        mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: { ...baseConfig } }); // ASM not a capture level
+        const res = await service.getOutletStatus(user, 'o1');
+        const w = res.windows.find((x: { windowKey: string }) => x.windowKey === CUR) as Record<string, unknown>;
+        expect(w).not.toHaveProperty('rejectionPhotos');
+      });
+
+      it('getSalesEligible: feature OFF but the caller may re-capture → rejectionPhotos on the sent-back row', async () => {
+        mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: { ...baseConfig, allowedSalesLevels: ['ASM'] } });
+        mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1', hierarchyLevel: { code: 'ASM' }, subordinates: [] });
+        mockPrisma.salesUserAssignment.findMany.mockResolvedValue([{ outletId: 'o1', salesUser: { userId: 'u1' } }]);
+        mockPrisma.outlet.findMany.mockResolvedValue([{ id: 'o1', outletCode: 'OC1', name: 'Shop 1', outletType: { code: 'SSS', name: 'Retail' } }]);
+        mockPrisma.visibilityCapture.findMany.mockImplementation((args: { select?: Record<string, unknown> }) =>
+          Promise.resolve(args?.select && 'formValues' in args.select && !('status' in args.select)
+            ? [{ id: 'cap1', formValues: captureRow().formValues }]
+            : [captureRow()]),
+        );
+        mockPrisma.visibilityCaptureSubmission.findMany.mockResolvedValue([v1, v2]);
+        const res = await service.getSalesEligible(user);
+        expect(res.outlets[0]).toMatchObject({
+          rejectionPhotos: [expect.objectContaining({ fieldId: 'w2', previousAttempts: 1 })],
+        });
+      });
+
+      it('getSalesEligible: feature OFF and NOT a capture level → no rejectionPhotos (text reason only, as before)', async () => {
+        mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: { ...baseConfig } });
+        mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1', hierarchyLevel: { code: 'ASM' }, subordinates: [] });
+        mockPrisma.salesUserAssignment.findMany.mockResolvedValue([{ outletId: 'o1', salesUser: { userId: 'u1' } }]);
+        mockPrisma.outlet.findMany.mockResolvedValue([{ id: 'o1', outletCode: 'OC1', name: 'Shop 1', outletType: { code: 'SSS', name: 'Retail' } }]);
+        const res = await service.getSalesEligible(user);
+        expect(res.outlets[0]).not.toHaveProperty('rejectionPhotos');
+        expect(mockPrisma.visibilityCaptureSubmission.findMany).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('assertSalesMediaAccess — an OLDER version photo', () => {
+      const capRow = (over: Record<string, unknown> = {}) => ({
+        outletId: 'o1', formValues: captureRow().formValues, submittedBySalesUserId: 'su9', status: 'CHANGES_REQUESTED', windowKey: CUR, ...over,
+      });
+      beforeEach(() => {
+        // 1st findMany = current-version scan (miss); 2nd = the captures of the versions that hold the key.
+        mockPrisma.visibilityCapture.findMany.mockResolvedValueOnce([]).mockResolvedValueOnce([capRow()]);
+        mockPrisma.visibilityCaptureSubmission.findMany.mockResolvedValue([{ captureId: 'cap1', formValues: v1.formValues }]);
+      });
+
+      it('allowed viewer (listed level + team) → an older attempt of a current-month capture is allowed', async () => {
+        await expect(service.assertSalesMediaAccess(user, OLD_KEY2)).resolves.toBeUndefined();
+        const where = mockPrisma.visibilityCaptureSubmission.findMany.mock.calls[0][0].where;
+        expect(where).toMatchObject({ clientId: 't1', windowKey: { in: CUR_MONTH_KEYS } });
+        expect(mockPrisma.visibilityCapture.findMany.mock.calls[1][0].where).toEqual({ id: { in: ['cap1'] }, clientId: 't1', windowKey: { in: CUR_MONTH_KEYS } });
+      });
+
+      it('with the capture hint → that capture versions only (by captureId), and NO month-wide scan', async () => {
+        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(capRow()); // current version does NOT hold OLD_KEY2
+        mockPrisma.visibilityCapture.findMany.mockReset().mockResolvedValue([capRow()]);
+        await expect(service.assertSalesMediaAccess(user, OLD_KEY2, 'cap1')).resolves.toBeUndefined();
+        expect(mockPrisma.visibilityCaptureSubmission.findMany.mock.calls[0][0].where).toEqual({
+          clientId: 't1', captureId: 'cap1', windowKey: { in: CUR_MONTH_KEYS },
+        });
+        // The only capture findMany is the by-id read of the hinted capture — never the month scan (no OR filter).
+        expect(mockPrisma.visibilityCapture.findMany).toHaveBeenCalledTimes(1);
+        expect(mockPrisma.visibilityCapture.findMany.mock.calls[0][0].where).not.toHaveProperty('OR');
+      });
+
+      it('non-team rep → 403 for the older photo too', async () => {
+        mockPrisma.salesUserAssignment.findMany.mockResolvedValue([{ outletId: 'o9' }]);
+        await expect(service.assertSalesMediaAccess(user, OLD_KEY2)).rejects.toThrow(ForbiddenException);
+      });
+
+      it('level not listed and no re-capture right → 403 (a capture they cannot see)', async () => {
+        mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: { ...ON, salesPhotoViewLevels: ['XSR'] } });
+        await expect(service.assertSalesMediaAccess(user, OLD_KEY2)).rejects.toThrow(ForbiddenException);
+      });
+
+      it('older photo of another month / not on any version this month → 403 (versions are month-filtered)', async () => {
+        mockPrisma.visibilityCaptureSubmission.findMany.mockResolvedValue([]);
+        await expect(service.assertSalesMediaAccess(user, OLD_KEY2)).rejects.toThrow(ForbiddenException);
+      });
+
+      it('a version row that does not REALLY hold the key (substring look-alike) → 403', async () => {
+        mockPrisma.visibilityCaptureSubmission.findMany.mockResolvedValue([{ captureId: 'cap1', formValues: { w2: `${OLD_KEY2}x` } }]);
+        await expect(service.assertSalesMediaAccess(user, OLD_KEY2)).rejects.toThrow(ForbiddenException);
+      });
+
+      it('another tenant key → left to viewMedia (no lookups here)', async () => {
+        await expect(service.assertSalesMediaAccess(user, 'visibility-media/t2/2026-11/x.jpg')).resolves.toBeUndefined();
+        expect(mockPrisma.visibilityCaptureSubmission.findMany).not.toHaveBeenCalled();
+      });
+
+      it('the capture-owner (submitter) sees older attempts even when level is not listed', async () => {
+        mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: { ...ON, salesPhotoViewLevels: ['XSR'] } });
+        mockPrisma.visibilityCapture.findMany.mockReset().mockResolvedValueOnce([]).mockResolvedValueOnce([capRow({ submittedBySalesUserId: 'su1' })]);
+        await expect(service.assertSalesMediaAccess(user, OLD_KEY2)).resolves.toBeUndefined();
+      });
+    });
+  });
+});

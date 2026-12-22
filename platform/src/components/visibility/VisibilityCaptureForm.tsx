@@ -60,6 +60,7 @@ import {
   LastPhotoRow, LastPhotosNotice, lastPhotoAlt, lastPhotoFor, type LastPhotosState,
 } from '@/components/visibility/RecapturePhotos';
 import { SalesPhotoLightbox } from '@/components/visibility/SalesPhotoViewer';
+import { PreviousAttempts } from '@/components/visibility/PhotoAttempts';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Props contract (implemented EXACTLY so the sales stream can code against it)
@@ -147,6 +148,12 @@ export interface VisibilityCaptureFormProps {
    * the full-screen viewer. Display only — never affects validation or submit; absent → the plain kept / flagged rows.
    */
   lastPhotos?: LastPhotosState | null;
+  /**
+   * PARTIAL re-capture only (owner 2026-12-22): the sent-back capture's id + per flagged photo the number of EARLIER
+   * photos this window (from the list row's `rejectionPhotos`). A flagged photo with ≥ 1 shows "Previous attempts (N)"
+   * (open by default) under "Your last photo". Absent → nothing new. Display only.
+   */
+  previousAttempts?: { captureId: string; counts: Record<string, number> } | null;
   /**
    * PARTIAL re-capture only (owner 2026-12-12, every client): the current-form fields the sent-back capture has NO
    * answer for (server-computed — e.g. a required field an admin added after the capture). They are shown editable next
@@ -396,6 +403,7 @@ export function VisibilityCaptureForm({
   measureFenceDistance,
   guide = null,
   lastPhotos = null,
+  previousAttempts = null,
   recaptureMissing = null,
 }: VisibilityCaptureFormProps) {
   // Full-screen viewer over the last capture's photos (partial re-capture thumbnails); index into its photo list.
@@ -832,6 +840,17 @@ export function VisibilityCaptureForm({
                     caption={<p className="text-xs font-medium text-gray-700">Your last photo <span className="font-normal text-gray-500">· {field.label}</span></p>}
                     onOpen={openLastPhoto}
                     testId={`last-photo-${field.id}`}
+                  />
+                )}
+                {previousAttempts && (previousAttempts.counts[field.id] ?? 0) > 0 && (
+                  // Every earlier photo of this field this window (oldest → newest) with why each was sent back.
+                  <PreviousAttempts
+                    captureId={previousAttempts.captureId}
+                    fieldId={field.id}
+                    label={field.label}
+                    count={previousAttempts.counts[field.id]}
+                    defaultOpen
+                    testId={`previous-attempts-${field.id}`}
                   />
                 )}
                 <FieldRenderer

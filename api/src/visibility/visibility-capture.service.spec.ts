@@ -59,7 +59,7 @@ const mockPrisma = {
     create: jest.fn(),
     update: jest.fn(),
   },
-  visibilityCaptureSubmission: { create: jest.fn() },
+  visibilityCaptureSubmission: { create: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
   // Permanent review history: submit / resubmit append an event in the same tx.
   visibilityReviewEvent: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
   visibilityImageHash: { findMany: jest.fn() },

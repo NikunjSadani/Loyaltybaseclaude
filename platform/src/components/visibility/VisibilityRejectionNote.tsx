@@ -11,9 +11,15 @@
  *  - Anything else: renders nothing.
  *
  * `compact` (list rows): wraps to at most two lines (line-clamp-2) — readable on a phone, no hover-only text.
+ *
+ * Photo beside the reason (owner 2026-12-22): when the backend sent `rejectionPhotos` (only when the caller may view this
+ * capture's photos), each sent-back photo is a fixed thumbnail BESIDE its reason (tap → full screen) with a collapsible
+ * "Previous attempts (N)" — this replaces the text-only photo list (and wins over `hidePhotoList`, because the reasons
+ * now live next to their photos). No `rejectionPhotos` → exactly the text note of before.
  */
 
 import React from 'react';
+import { RejectionPhotoList } from '@/components/visibility/PhotoAttempts';
 import {
   isChangesRequested,
   visibilityFlaggedPhotos,
@@ -37,6 +43,32 @@ export function VisibilityRejectionNote({
   testId?: string;
   className?: string;
 }) {
+  const rejectionPhotos = Array.isArray(row.rejectionPhotos) ? row.rejectionPhotos : [];
+  if (isChangesRequested({ status: row.status ?? null }) && rejectionPhotos.length > 0) {
+    return (
+      <div data-testid={testId} className={compact ? className : `text-xs text-orange-700 ${className}`}>
+        <p className={compact ? 'text-[11px] text-orange-600 mt-0.5' : 'font-semibold'}>Some photos flagged — re-capture required</p>
+        <RejectionPhotoList captureId={row.captureId} photos={rejectionPhotos} compact={compact} testId={`${testId}-photos`} />
+      </div>
+    );
+  }
+  if (row.status === 'REJECTED' && rejectionPhotos.length > 0) {
+    const text = visibilityRejectionText(row);
+    return (
+      <div data-testid={testId} className={className}>
+        <p className={compact ? 'text-[11px] text-red-500 mt-0.5 line-clamp-2 break-words' : 'text-xs text-red-700 break-words'}>
+          {compact ? 'Rejected: ' : <span className="font-semibold">Rejected: </span>}{text}
+        </p>
+        <RejectionPhotoList
+          captureId={row.captureId}
+          photos={rejectionPhotos}
+          compact={compact}
+          captureReason={text}
+          testId={`${testId}-photos`}
+        />
+      </div>
+    );
+  }
   if (isChangesRequested({ status: row.status ?? null })) {
     const photos = visibilityFlaggedPhotos(row);
     if (compact) {

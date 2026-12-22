@@ -45,6 +45,12 @@ import {
   ReviewEventInput,
 } from './visibility-review-events';
 import { isImportedVisibilityCapture } from './visibility-portal-go-live';
+import {
+  buildPhotoAttemptHistory,
+  cameraFieldsOf,
+  HistoryEventRow,
+  PhotoAttemptHistory,
+} from './visibility-photo-history';
 import { windowClosedSafe } from './visibility-metrics';
 import { guidePhotoFields } from './visibility-guide.read';
 import { VisibilityGuideService } from './visibility-guide.service';
@@ -502,7 +508,8 @@ export class VisibilityReviewService {
     const capture = await this.prisma.visibilityCapture.findFirst({
       where: { id: captureId, clientId: user.clientId },
       include: {
-        submissions: { orderBy: { version: 'desc' } },
+        // Additive: each version's submitter name (the per-photo attempts history shows who took each attempt).
+        submissions: { orderBy: { version: 'desc' }, include: { submittedBy: { select: { user: { select: { name: true } } } } } },
         imageHashes: { select: { hash: true } },
         submittedBy: { select: { id: true, employeeCode: true } },
         approvedBy: { select: { id: true, name: true } },
@@ -558,6 +565,7 @@ export class VisibilityReviewService {
       capture.currentVersion,
       imported,
     );
+    const photoHistory = await this.capturePhotoHistory(capture, schema, reviewHistory, imported);
     // Visibility Guide (display only, D1/D2): what this outlet was expected to photograph in the CAPTURE's month.
     // Only for a client with an ENABLED guide — every other client gets no `guide` key (Deoleo byte-identical).
     // D-F3: a failed guide read never fails the review detail — the guide is omitted and `guideError: true` tells the
@@ -600,6 +608,9 @@ export class VisibilityReviewService {
         // CURRENT version (header "Reviewed by <name> on <date>"; null = not reviewed yet).
         reviewHistory,
         lastReview,
+        // Additive (owner 2026-12-22): per photo field, every photo it held this window (oldest → newest) with its
+        // decision, reason, reviewer and view path — the review dialog's "Previous attempts" comparison.
+        photoHistory,
         ...(guide ? { guide } : {}),
         ...(guideError ? { guideError: true } : {}),
       },
@@ -630,6 +641,57 @@ export class VisibilityReviewService {
       month,
       guidePhotoFields(schema, evalValues, stored),
     );
+  }
+
+  /**
+   * The per-photo attempts history for the admin detail (buildPhotoAttemptHistory, audience 'admin'): the capture's own
+   * form first, then any older version's form (each distinct version read once); reviewer names from the events, else
+   * (photoReviews fallback) the reviewer's current name — one user read, only for ids the events don't name.
+   */
+  private async capturePhotoHistory(
+    capture: {
+      id: string;
+      clientId: string;
+      currentVersion: number;
+      formVersion: number;
+      formValues: Prisma.JsonValue | null;
+      photoReviews: Prisma.JsonValue | null;
+      receivedAt?: Date | null;
+      submissions?: Array<{
+        version: number;
+        formVersion: number;
+        formValues: Prisma.JsonValue | null;
+        photoReviews: Prisma.JsonValue | null;
+        createdAt: Date;
+        submittedBy?: { user?: { name?: string | null } | null } | null;
+      }>;
+    },
+    schema: VisibilityFormSchema | null,
+    events: HistoryEventRow[],
+    imported: boolean,
+  ): Promise<PhotoAttemptHistory[]> {
+    const subs = capture.submissions ?? [];
+    const otherVersions = [...new Set(subs.map((s) => s.formVersion))].filter((v) => v !== capture.formVersion);
+    const otherSchemas: Array<VisibilityFormSchema | null> = [];
+    for (const v of otherVersions) otherSchemas.push(await this.resolveFormSnapshot(capture.clientId, v));
+    const named = new Set(events.filter((e) => e.actorName).map((e) => e.actorUserId).filter(Boolean) as string[]);
+    const reviewerIds = new Set<string>();
+    for (const blob of [capture.photoReviews, ...subs.map((s) => s.photoReviews)]) {
+      for (const r of Object.values(readPhotoReviews(blob))) {
+        if (r.reviewedByUserId && !named.has(r.reviewedByUserId)) reviewerIds.add(r.reviewedByUserId);
+      }
+    }
+    const userNames = new Map<string, string>();
+    if (reviewerIds.size > 0 && !imported) {
+      const users =
+        (await this.prisma.user.findMany({ where: { id: { in: [...reviewerIds] } }, select: { id: true, name: true } })) ?? [];
+      for (const u of users) userNames.set(u.id, u.name);
+    }
+    return buildPhotoAttemptHistory(capture, cameraFieldsOf([schema, ...otherSchemas]), subs, events, {
+      audience: 'admin',
+      userNames,
+      imported,
+    });
   }
 
   /**

@@ -75,6 +75,13 @@ export class VisibilityCaptureController {
     return this.capture.getSalesCapturePhotos(user, captureId);
   }
 
+  /** Previous attempts (owner 2026-12-22): every photo each field of this capture held this window + its decision. */
+  @Get('sales/captures/:captureId/history')
+  @RequirePermission('visibility:read')
+  captureHistory(@CurrentUser() user: JwtPayload, @Param('captureId') captureId: string) {
+    return this.capture.getSalesCaptureHistory(user, captureId);
+  }
+
   // ── Capture-photo upload (sales-reachable; returns the stored key for a CAMERA field) ──
   // The GIFSY `POST media` route (admin form-builder sample images) is unchanged; this is
   // the SALES capture-photo upload. Static two-segment path — no `:id` collision.

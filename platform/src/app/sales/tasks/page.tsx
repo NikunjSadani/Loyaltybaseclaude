@@ -31,10 +31,11 @@ import {
 } from './SchemeEnrollSheet';
 import { authHeader } from '@/lib/api-client';
 import {
-  buildKycSubRows, buildVisibilityTaskItems, buildPhotoCaptureTaskItems, type KycSubRow,
+  buildKycSubRows, buildVisibilityTaskItems, buildPhotoCaptureTaskItems, type KycSubRow, type VisibilityTaskItem,
 } from '@/lib/sales-tasks';
 import { getGifsySettings } from '@/lib/gifsy-settings';
 import { visibilityApi } from '@/lib/visibility';
+import { RejectionPhotoList } from '@/components/visibility/PhotoAttempts';
 
 /* ─── Types ──────────────────────────────────────────────────────────────────── */
 
@@ -54,6 +55,8 @@ interface TaskItem {
   id: string; title: string; subtitle: string;
   href?: string; priority: 'high' | 'medium' | 'low';
   ageDays?: number;
+  /** Visibility: the sent-back photo(s) beside their reason (only when the backend sent them). */
+  rejection?: VisibilityTaskItem['rejection'];
 }
 
 interface TaskGroup {
@@ -183,6 +186,15 @@ function TaskGroupRow({ group }: { group: TaskGroup }) {
                   <AgeBadge ageDays={item.ageDays} />
                 </div>
                 <p className="text-[11px] text-gray-400 mt-0.5 leading-snug">{item.subtitle}</p>
+                {item.rejection && (
+                  <RejectionPhotoList
+                    captureId={item.rejection.captureId}
+                    photos={item.rejection.photos}
+                    captureReason={item.rejection.captureReason}
+                    compact
+                    testId={`task-photos-${item.id}`}
+                  />
+                )}
               </div>
               {item.href && (
                 <Link href={item.href} onClick={(e) => e.stopPropagation()} className="shrink-0 p-1 rounded-lg hover:bg-gray-100 text-gray-400 transition-colors">

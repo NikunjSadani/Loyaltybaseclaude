@@ -513,6 +513,58 @@ export interface VisibilityRejectionFields {
   /** Backend-resolved flagged photos (CHANGES_REQUESTED only). */
   flaggedPhotos?: VisibilityFlaggedPhoto[] | null;
   photoReviews?: VisibilityPhotoReviews | null;
+  /** The sent-back photo(s) to show BESIDE the reason — only when the caller may view this capture's photos. */
+  rejectionPhotos?: VisibilityRejectionPhoto[] | null;
+  /** The capture id (needed to load "Previous attempts"). */
+  captureId?: string | null;
+}
+
+/** A sent-back photo shown beside its reason (sales list row / outlet card / Tasks). */
+export interface VisibilityRejectionPhoto {
+  fieldId: string;
+  label: string;
+  /** This photo's own reason; null on a whole-capture reject (the capture's reason is shown once). */
+  reason: string | null;
+  /** Backend auth-gated stream path — rewrite with rewriteMediaViewPath. */
+  viewPath: string;
+  /** Earlier photos of this field in this window (the "Previous attempts (N)" count). */
+  previousAttempts: number;
+}
+
+/** One photo a field held this window (previous attempts history). */
+export type VisibilityAttemptDecision = 'APPROVED' | 'REJECTED' | 'PENDING' | 'REPLACED';
+export interface VisibilityPhotoAttempt {
+  attempt: number;
+  version: number;
+  mediaKey: string;
+  viewPath: string;
+  submittedAt: string | null;
+  submittedBy: string | null;
+  decision: VisibilityAttemptDecision;
+  reasonCode: string | null;
+  reasonLabel: string | null;
+  reason: string | null;
+  reasonText: string | null;
+  wholeCapture: boolean;
+  /** Admin: the reviewer's name; sales: "Reviewer". */
+  reviewer: string | null;
+  reviewedAt: string | null;
+  /** The photo the capture holds now. */
+  current: boolean;
+}
+export interface VisibilityPhotoAttemptHistory {
+  fieldId: string;
+  label: string;
+  /** Oldest → newest. */
+  attempts: VisibilityPhotoAttempt[];
+}
+/** GET /visibility/sales/captures/:captureId/history */
+export interface SalesCaptureHistory {
+  captureId: string;
+  windowKey: string;
+  currentVersion: number;
+  status: VisibilityCaptureStatus | string;
+  photos: VisibilityPhotoAttemptHistory[];
 }
 
 /**
@@ -601,6 +653,8 @@ export interface SalesEligibleOutlet {
    * reasons) vs carried forward (APPROVED). Absent for a fresh / whole-capture-rejected row.
    */
   photoReviews?: VisibilityPhotoReviews | null;
+  /** The sent-back photo(s) beside the reason (only when the caller may view this capture's photos). */
+  rejectionPhotos?: VisibilityRejectionPhoto[] | null;
   /**
    * CHANGES_REQUESTED only, and only when non-empty (owner 2026-12-12): the current-form fields this capture has NO
    * answer for (e.g. a required field an admin added after it was taken). The partial re-capture shows them next to
@@ -796,6 +850,8 @@ export interface OutletStatusWindow {
   flaggedPhotos?: VisibilityFlaggedPhoto[] | null;
   /** Per-CAMERA-field review state of this window's capture (present for CHANGES_REQUESTED). */
   photoReviews?: VisibilityPhotoReviews | null;
+  /** The sent-back photo(s) beside the reason (only when the caller may view this capture's photos). */
+  rejectionPhotos?: VisibilityRejectionPhoto[] | null;
   state: CaptureUiState;
   /** Sales photo view: this window's capture photos (present only when the feature is on for the caller). */
   photos?: SalesCapturePhotos | null;
@@ -1069,6 +1125,8 @@ export interface VisibilityCaptureDetail extends VisibilityCapture {
   guideError?: boolean;
   /** Permanent review timeline, newest first (absent on an older API). */
   reviewHistory?: VisibilityReviewEvent[];
+  /** Per photo field, every photo it held this window (oldest → newest) + decision / reason / reviewer. */
+  photoHistory?: VisibilityPhotoAttemptHistory[];
   /** Imported old-app capture (photos under /vendor-import/) — reviewer = the old app, never an admin. */
   imported?: boolean;
   /** The capture's window has closed (IST) — a re-take / rejection is then final ("Not approved — window closed"). */
