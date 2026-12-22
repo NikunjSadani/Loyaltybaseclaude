@@ -51,6 +51,7 @@ import {
   teamSortOptions,
   isTeamSortOffered,
   overviewBadge,
+  salesBadgeLabel,
   type TeamBadgeBasis,
   parseTeamSort,
   anyMemberHasTarget,
@@ -101,8 +102,12 @@ function pctClasses(pct: number): string {
 /** Shared avatar + name + score badge header (both modes). */
 function MemberHeader({
   name, pct, meta,
-  status,
-}: { name: string; pct: number | null; meta: string; status?: TeamScoreStatus }) {
+  status, salesLabel,
+}: {
+  name: string; pct: number | null; meta: string; status?: TeamScoreStatus;
+  /** ₹-line badge only (flag ON): its accessible name/title; also adds the small visible "₹" prefix. */
+  salesLabel?: string;
+}) {
   return (
     <div className="flex items-center gap-3 min-w-0">
       <div className="w-10 h-10 rounded-full bg-[var(--brand-primary)]/10 flex items-center justify-center shrink-0">
@@ -113,9 +118,23 @@ function MemberHeader({
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2 flex-wrap">
           <p className="text-sm font-semibold text-gray-900 truncate">{name}</p>
-          <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-sm font-bold ${pct === null ? 'text-gray-400 bg-gray-100' : pctClasses(pct)}`}>
-            {pct === null ? noScoreText(status) : `${pct}%`}
-          </span>
+          {salesLabel !== undefined ? (
+            // ₹-line badge (flag ON): a tiny "₹" so it reads differently from the KPI-% chips (not before "No sales yet").
+            <span
+              role="img"
+              aria-label={salesLabel}
+              title={salesLabel}
+              data-testid="team-sales-badge"
+              className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-sm font-bold ${pct === null ? 'text-gray-400 bg-gray-100' : pctClasses(pct)}`}
+            >
+              {(pct !== null || status !== 'NO_DATA') && <span aria-hidden="true" className="text-[10px] font-semibold opacity-70 mr-0.5">₹</span>}
+              {pct === null ? noScoreText(status) : `${pct}%`}
+            </span>
+          ) : (
+            <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-sm font-bold ${pct === null ? 'text-gray-400 bg-gray-100' : pctClasses(pct)}`}>
+              {pct === null ? noScoreText(status) : `${pct}%`}
+            </span>
+          )}
         </div>
         <p className="text-xs text-gray-500 truncate">{meta}</p>
       </div>
@@ -292,17 +311,22 @@ function MemberRow({ m, href, moneyKpi }: { m: TeamViewMember; href: string; mon
 /* ─── OVERVIEW mode: expanded card with an all-KPI grid ─────────────────────────── */
 
 function MemberCard({
-  m, href, kpis, moneyKpi, badgeBasis,
-}: { m: OverviewMember; href: string; kpis: OverviewResponse['kpis']; moneyKpi: MoneyKpi | null; badgeBasis?: TeamBadgeBasis }) {
+  m, href, kpis, moneyKpi, badgeBasis, badgeKpiLabel,
+}: {
+  m: OverviewMember; href: string; kpis: OverviewResponse['kpis']; moneyKpi: MoneyKpi | null; badgeBasis?: TeamBadgeBasis;
+  /** Names the ₹ KPI in the badge's label when it isn't the tenant's usual primary (OTHER_RUPEE_KPI). */
+  badgeKpiLabel?: string;
+}) {
   const meta = [m.roleLabel, m.employeeCode, m.mobile].filter(Boolean).join(' · ');
   // Badge: the server's ₹-line % (badgeBasis SALES_VS_TARGET, tenant flag) or today's KPI-average score.
   const badge = overviewBadge(m, badgeBasis);
+  const salesLabel = badgeBasis === 'SALES_VS_TARGET' ? salesBadgeLabel(badge.pct, badge.status, badgeKpiLabel) : undefined;
   return (
     <Link href={href} className="relative block rounded-xl border border-gray-100 bg-white p-3 hover:bg-gray-50 transition-colors active:scale-[0.99]">
       <LinkPendingHint />
       <div className="flex items-center gap-3">
         <div className="flex-1 min-w-0">
-          <MemberHeader name={m.name} pct={badge.pct} meta={meta} status={badge.status} />
+          <MemberHeader name={m.name} pct={badge.pct} meta={meta} status={badge.status} salesLabel={salesLabel} />
         </div>
         <ChevronRight className="h-4 w-4 text-gray-300 shrink-0" />
       </div>
@@ -359,13 +383,19 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
     return () => { cancelled = true; };
   }, [memberId, outletType, program, kpi]);
 
+  // ₹-line badge basis (OVERVIEW, tenant flag) — absent for every other tenant / mode → today's behaviour.
+  const badgeBasis: TeamBadgeBasis | undefined = data?.mode === 'OVERVIEW' ? data.badgeBasis : undefined;
+  // The sort carried in the URL + drill-down links: a sort this view doesn't offer (a HIGHEST_PCT carried into a
+  // single-KPI view) is dropped. Offered sorts are carried as before (so links are unchanged for every other case).
+  const linkSort: TeamSort = data && !isTeamSortOffered(sort, data.mode, badgeBasis) ? 'LOWEST_PCT' : sort;
+
   // Keep the current URL in sync with the active filters, so refresh / browser-back preserve them.
   const syncUrl = useCallback((next: { outletType?: string; program?: string; kpi?: string; sort?: TeamSort }) => {
-    const q = teamFilterQuery({ outletType, program, kpi, sort, ...next });
+    const q = teamFilterQuery({ outletType, program, kpi, sort: linkSort, ...next });
     router.replace(`${pathname}${q}`, { scroll: false });
-  }, [router, pathname, outletType, program, kpi, sort]);
+  }, [router, pathname, outletType, program, kpi, linkSort]);
 
-  const filterSuffix = teamFilterQuery({ outletType, program, kpi, sort });
+  const filterSuffix = teamFilterQuery({ outletType, program, kpi, sort: linkSort });
   const kpiActive = kpi !== OVERVIEW_KPI && kpi !== '';
   const anyFilter = (outletType !== 'ALL') || (program !== 'ALL') || kpiActive;
 
@@ -380,19 +410,26 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
     // Flag ON (badgeBasis SALES_VS_TARGET): the tile is the TEAM's ₹ sales ÷ ₹ target (server, = the team strip's pair),
     // consistent with the member badges; otherwise today's "Avg Score" (average of the members' KPI averages).
     const salesTile = data?.mode === 'OVERVIEW' && data.badgeBasis === 'SALES_VS_TARGET';
-    const fourth = !kpiActive
+    // `key` = the stable test id; the three KYC tiles + Avg Score/Avg Target keep their established ids.
+    type Fourth = { key: string; label: string; value: string; caption?: string; fullLabel?: string };
+    const fourth: Fourth = !kpiActive
       ? salesTile && data?.mode === 'OVERVIEW'
-        ? { label: 'Team achievement (₹ sales vs target)',
-            ...pctTile(data.summary.salesPct ?? null, data.summary.salesPctStatus ?? 'NO_TARGET') }
-        : { label: 'Avg Score', ...(data && data.mode === 'OVERVIEW'
+        ? {
+            // Short visible label (fits a quarter-width tile at 375 px); the full name is the aria-label + title,
+            // naming the ₹ KPI when this filter uses a different one than the tenant's usual primary.
+            key: 'team-achievement', label: '₹ achieved',
+            fullLabel: `Team achievement (₹ sales vs target)${data.badgeFallback === 'OTHER_RUPEE_KPI' && data.moneyKpi ? ` — ${data.moneyKpi.label}` : ''}`,
+            ...pctTile(data.summary.salesPct ?? null, data.summary.salesPctStatus ?? 'NO_TARGET'),
+          }
+        : { key: 'Avg Score', label: 'Avg Score', ...(data && data.mode === 'OVERVIEW'
           ? pctTile(data.summary.avgScore, data.summary.avgScoreStatus) : { value: '—' }) }
-      : { label: 'Avg Target', ...(data && data.mode === 'SINGLE'
+      : { key: 'Avg Target', label: 'Avg Target', ...(data && data.mode === 'SINGLE'
           ? pctTile(data.summary.avgTargetPct, data.summary.avgTargetStatus) : { value: '—' }) };
-    const cards: { label: string; value: string; caption?: string; icon: typeof MapPin; color: string }[] = [
-      { label: 'Outlets', value: s ? String(s.outlets) : '—', icon: MapPin, color: 'text-gray-600' },
-      { label: 'KYC Done', value: s ? String(s.kycDone) : '—', icon: FileCheck, color: 'text-emerald-600' },
-      { label: 'KYC Pending', value: s ? String(s.kycPending) : '—', icon: AlertTriangle, color: 'text-amber-600' },
-      { label: fourth.label, value: fourth.value, caption: 'caption' in fourth ? fourth.caption : undefined, icon: TrendingUp, color: 'text-[var(--brand-primary)]' },
+    const cards: { key: string; label: string; fullLabel?: string; value: string; caption?: string; icon: typeof MapPin; color: string }[] = [
+      { key: 'Outlets', label: 'Outlets', value: s ? String(s.outlets) : '—', icon: MapPin, color: 'text-gray-600' },
+      { key: 'KYC Done', label: 'KYC Done', value: s ? String(s.kycDone) : '—', icon: FileCheck, color: 'text-emerald-600' },
+      { key: 'KYC Pending', label: 'KYC Pending', value: s ? String(s.kycPending) : '—', icon: AlertTriangle, color: 'text-amber-600' },
+      { key: fourth.key, label: fourth.label, fullLabel: fourth.fullLabel, value: fourth.value, caption: fourth.caption, icon: TrendingUp, color: 'text-[var(--brand-primary)]' },
     ];
     return cards;
   }, [data, kpiActive]);
@@ -408,8 +445,6 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
   // The money sorts only mean something when a member has a target for the money KPI → otherwise the control
   // is hidden and the server order is used (a stale `sort=` in the URL is ignored, not applied).
   const sortable = !!moneyKpi && !!data && anyMemberHasTarget(data.members);
-  // ₹-line badge basis (OVERVIEW, tenant flag) — absent for every other tenant / mode → today's behaviour.
-  const badgeBasis: TeamBadgeBasis | undefined = data?.mode === 'OVERVIEW' ? data.badgeBasis : undefined;
   // A sort not offered in this view (e.g. a carried-over HIGHEST_PCT in a single-KPI view) → the default.
   const effectiveSort: TeamSort = sortable && data && isTeamSortOffered(sort, data.mode, badgeBasis) ? sort : 'LOWEST_PCT';
   const overviewMembers = data?.mode === 'OVERVIEW'
@@ -480,7 +515,15 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
       {/* Summary cards (filtered) */}
       <div className="grid grid-cols-4 gap-2">
         {summaryCards.map((c) => (
-          <div key={c.label} className="min-w-0 bg-white rounded-xl border border-gray-100 p-3 flex flex-col items-center gap-1" data-testid={`team-tile-${c.label}`}>
+          <div
+            key={c.key}
+            className="min-w-0 bg-white rounded-xl border border-gray-100 p-3 flex flex-col items-center gap-1"
+            data-testid={`team-tile-${c.key}`}
+            // Only the ₹-achievement tile (flag ON) carries a full name; every other tile renders as before.
+            role={c.fullLabel ? 'group' : undefined}
+            aria-label={c.fullLabel ? `${c.fullLabel}: ${c.value}` : undefined}
+            title={c.fullLabel}
+          >
             <c.icon className={`h-4 w-4 ${c.color}`} />
             <p className={`text-base font-bold whitespace-nowrap ${c.value === '—' ? 'text-gray-400' : c.color}`} data-testid="team-tile-value">{c.value}</p>
             {c.caption && <p className="text-[9px] text-gray-400 text-center leading-tight -mt-1" data-testid="team-tile-caption">{c.caption}</p>}
@@ -541,8 +584,17 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
       ) : data.mode === 'OVERVIEW' ? (
         // OVERVIEW — expanded per-member cards with the all-KPI grid.
         <div className="space-y-2.5">
+          {/* Flag ON but this filter has no ₹ line → the badge falls back to the KPI average: said, never silent. */}
+          {data.badgeFallback === 'KPI_AVERAGE' && (
+            <p className="text-[11px] text-amber-700 bg-amber-50 rounded-lg px-2.5 py-1.5" role="note" data-testid="team-badge-fallback-note">
+              Badge shows KPI average — no ₹ target for this filter
+            </p>
+          )}
           {overviewMembers.map((m) => (
-            <MemberCard key={m.id} m={m} kpis={data.kpis} href={memberHref(m)} moneyKpi={moneyKpi} badgeBasis={badgeBasis} />
+            <MemberCard
+              key={m.id} m={m} kpis={data.kpis} href={memberHref(m)} moneyKpi={moneyKpi} badgeBasis={badgeBasis}
+              badgeKpiLabel={data.badgeFallback === 'OTHER_RUPEE_KPI' ? moneyKpi?.label : undefined}
+            />
           ))}
         </div>
       ) : (

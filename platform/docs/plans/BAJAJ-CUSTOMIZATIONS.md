@@ -476,7 +476,15 @@ the badge is ₹ sales ÷ ₹ target of that SAME ₹ line → 47%.
   `flooredTargetPct` like every target %. Only when the money KPI is an amount KPI in ₹ (`isRupeeMoneyKpi`; an
   OUTLET_COUNT or non-₹ primary keeps the KPI average). Response: `badgeBasis: 'SALES_VS_TARGET'` + per member
   `salesPct` / `salesPctStatus`. `score` is still sent (the KPI average) but no longer drives the badge.
-- **4th summary tile** (flag ON, Overview): "Team achievement (₹ sales vs target)" = `summary.salesPct` — ₹ sales ÷ ₹
+- **Badge markup** (flag ON): a small visible "₹" before the % / "—" (not before "No sales yet") so it reads apart from
+  the KPI chips; `aria-label`/`title` "₹ sales vs target: 47%" / "No ₹ target" / "₹ sales vs target: No sales yet".
+- **Fallbacks are stated** (`badgeFallback`, flag ON only): a filter with no ₹ line → `KPI_AVERAGE` → note "Badge
+  shows KPI average — no ₹ target for this filter"; a filter whose primary is a different ₹ KPI → `OTHER_RUPEE_KPI` →
+  that KPI is named in the tile title and the badge label.
+- **Sort in links:** a sort the view doesn't offer (Highest carried into a single-KPI view) is dropped from the URL and
+  drill-down links; offered sorts are carried as before.
+- **4th summary tile** (flag ON, Overview): visible label "₹ achieved" (full "Team achievement (₹ sales vs target)" in
+  its aria-label + title; test id `team-tile-team-achievement`) = `summary.salesPct` — ₹ sales ÷ ₹
   target of the TEAM strip's pair (`summary.total`, the root's unique counted outlets, same filters — never an average
   or sum of the member rows); no ₹ target → "—". Flag OFF → today's "Avg Score" (average of member KPI averages).
 - **No ₹ target** → "—", sorts last; **target, no sales yet** → "No sales yet", just before them. Never Infinity/NaN.
