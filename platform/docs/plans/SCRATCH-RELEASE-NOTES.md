@@ -139,7 +139,7 @@ Scratch tables on production are empty or near-empty, so the index builds are in
 2. On the Pladis client page: turn on scratch-only (Gifsy asks to confirm), "Outlet beats + ISR mapping", and "Hide the tier" if Pladis wants it.
 3. Load the employee hierarchy and outlet list from Pladis's filled templates.
 4. Deploy the scratch-card edge worker and set EDGE_SECRET.
-5. Waiting on Pladis: hierarchy file, outlet list, clubs and amounts, terms and conditions, WhatsApp templates (approval takes days — urgent), approver names, logo and colours.
+5. Waiting on Pladis: hierarchy file, outlet list, clubs and amounts, WhatsApp templates (approval takes days — urgent), approver names, logo and colours.
 6. **Added 2026-12-15 (owner decisions):**
    - On the real campaign, set the outlet ID format to letters + digits: `[A-Za-z0-9]{3,20}` (a new campaign defaults to 5–10 digits).
    - Set the 4 WhatsApp template names — link + link resend `scratch_link_pladis`, amount revealed `scratched`, approved `approved_scratch_pladis`, credited `credit_scratch_pladis` — and productLabel **"Pladis India"**.
@@ -148,6 +148,7 @@ Scratch tables on production are empty or near-empty, so the index builds are in
    - Get the OTP and SMS template IDs from Pladis (staging still uses placeholders).
 7. **Added 2026-12-17 (owner):** on the real campaign, set **Measure outlets by = Sales value (₹)** in Setup **BEFORE creating any cards** — it locks once the campaign has cards (§8). Settle with Pladis first: value incl. or excl. GST; invoice value vs MRP; whole rupees vs paise; the ₹ minimum per club and card counts per band; denomination mix per club.
 8. **Added 2026-12-18 (owner):** on the real campaign's Templates page set **Payout promise text** = "Your prize will be paid to your UPI within 7 working days of approval." (matches the WhatsApp "approved" template; shown to the outlet after scratching; per-campaign setting, no code). Already set on staging PLUAT1 + INRTST.
+9. **Added 2026-12-22 (owner):** Pladis T&C PDF (dated 22 December 2026, Gurugram courts) = `platform/public/brand/pladis-scratch-card-terms-v1.pdf`; `/brand/` opens without login. Once it is on prod, set **Terms & conditions link** on the real campaign to `https://pladisindia.gifsy.in/brand/pladis-scratch-card-terms-v1.pdf`. New wording ⇒ add a NEW file (`-v2`) and change the link; never overwrite v1 (caches, and outlets agreed to v1).
 
 ### 2.8 Evidence that it is ready
 
