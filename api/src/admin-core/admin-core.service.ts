@@ -88,7 +88,9 @@ import {
 } from './dto/config.dto';
 import {
   DEOLEO_HIERARCHY,
+  displayablePhone,
   HierarchyEmployee,
+  hierarchyVacantWarning,
   isSyntheticPlaceholderPhone,
   isVacantPlaceholderUser,
   mapRoleCodeToUserRole,
@@ -2259,7 +2261,9 @@ export class AdminCoreService {
         ...e,
         ...(e.status === 'PLACEHOLDER' && live.user?.status === 'ACTIVE' ? { status: 'ACTIVE' } : {}),
         name: live.user?.name ?? e.name,
-        mobile: live.user?.phone ?? e.mobile,
+        // Vacant logins (2026-12-22): a synthetic '__vacant__:' phone on a still-ACTIVE login (pre-fix uploads) is not a
+        // phone — shown blank, so "Download Current" → re-upload round-trips (and the upload then vacates the row).
+        mobile: live.user?.phone != null ? displayablePhone(live.user.phone) || null : e.mobile,
         roleCode: live.hierarchyLevel?.code ?? e.roleCode,
         roleLabel: live.hierarchyLevel?.name ?? e.roleLabel,
         reportsToId: live.reportingTo?.employeeCode ?? null,
@@ -2807,11 +2811,16 @@ export class AdminCoreService {
     // failures logged loudly + returned — same rule as resign / deactivate.
     const { vacatedUserIds = [], ...persisted } = result;
     const failures = await this.revokeSessionsAfterCommit(vacatedUserIds, 'hierarchy_placeholder');
+    // Vacant logins (owner 2026-12-22): rows named "Vacant" (saved as vacant positions) and named people with no phone
+    // (can't log in / approve until a phone is added) are called out LOUDLY (message + lists) — never silent.
+    const vacantWarning = hierarchyVacantWarning(persisted.treatedAsVacant, persisted.noPhone);
+    const base = failures.length
+      ? `Employee hierarchy saved, but ${failures.length} vacated login(s) could not be signed out — log them out manually.`
+      : 'Employee hierarchy saved';
     return {
-      message: failures.length
-        ? `Employee hierarchy saved, but ${failures.length} vacated login(s) could not be signed out — log them out manually.`
-        : 'Employee hierarchy saved',
+      message: vacantWarning ? `${base}. ${vacantWarning}` : base,
       persisted,
+      ...(vacantWarning ? { vacantWarning } : {}),
       ...(failures.length ? { sessionRevokeFailures: failures } : {}),
     };
   }

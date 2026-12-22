@@ -150,3 +150,60 @@ describe('KYC — "Pending — Gifsy" filter (awaiting Gifsy review)', () => {
     expect(screen.getByText(/showing 1 of 3/i)).toBeInTheDocument();
   });
 });
+
+// "Follow the LIVE hierarchy" (owner 2026-12-22): a field-stage KYC with nobody live above the rep is shown LOUDLY,
+// with the SERVER's full count (not the 500 loaded rows), one consistent text, a Hierarchy link and an exact filter.
+describe('KYC — no active manager above the rep (live hierarchy)', () => {
+  const TEXT = "No active manager above this rep. Fix it in Hierarchy: add a phone/name to their manager's position, or change who the rep reports to.";
+  const row = (id: string, name: string, extra: Record<string, unknown> = {}) => ({
+    id, status: 'PENDING_SO_APPROVAL', submittedAt: '2026-05-01T00:00:00.000Z',
+    user: { id: `u-${id}`, name: 'Rep', phone: '9820184321' }, partner: { id: `p-${id}`, businessName: name }, documents: [], ...extra,
+  });
+  function mockServer(rows: unknown[], noActiveApprover: number, filtered: unknown[] = []) {
+    const fetchMock = vi.fn().mockImplementation((url: string) => Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve({
+        success: true,
+        data: url.includes('noActiveApprover=true')
+          ? { submissions: filtered, pagination: { page: 1, limit: 500, total: filtered.length, pages: 1 }, statusCounts: {} }
+          : { submissions: rows, pagination: { page: 1, limit: 500, total: rows.length, pages: 1 }, statusCounts: {}, ...(noActiveApprover ? { noActiveApprover } : {}) },
+      }),
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  }
+
+  it('NA1: the banner uses the SERVER count (7, beyond the loaded rows) + the one text + a Hierarchy link; flagged rows carry the text', async () => {
+    mockServer([row('N1', 'Orphan Store', { noActiveApprover: true, awaitingMessage: TEXT }), row('N2', 'Normal Store')], 7);
+    render(<KYCPage />);
+    await screen.findByText('Orphan Store');
+    const banner = screen.getByTestId('kyc-no-approver-banner');
+    expect(banner).toHaveAttribute('role', 'status');
+    expect(banner).toHaveTextContent(`7 KYCs waiting: ${TEXT}`);
+    expect(within(banner).getByRole('link', { name: /Employee Hierarchy/i })).toHaveAttribute('href', '/admin/hierarchy');
+    const tags = screen.getAllByTestId('kyc-row-no-approver');
+    expect(tags).toHaveLength(1);
+    expect(tags[0]).toHaveTextContent(TEXT);
+  });
+
+  it('NA2: the "No active manager" filter lists EXACTLY the server\'s no-approver KYCs (a separate exact read)', async () => {
+    const fetchMock = mockServer(
+      [row('N1', 'Orphan Store', { noActiveApprover: true }), row('N2', 'Normal Store')],
+      2,
+      [row('N1', 'Orphan Store', { noActiveApprover: true }), row('N9', 'Orphan Beyond 500', { noActiveApprover: true })],
+    );
+    render(<KYCPage />);
+    await screen.findByText('Orphan Store');
+    fireEvent.click(within(screen.getByTestId('kyc-no-approver-banner')).getByRole('button', { name: /Show them/i }));
+    expect(await screen.findByText('Orphan Beyond 500')).toBeInTheDocument();
+    expect(screen.queryByText('Normal Store')).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).includes('noActiveApprover=true'))).toBe(true);
+  });
+
+  it('NA3: none → no banner', async () => {
+    mockServer([row('N2', 'Normal Store')], 0);
+    render(<KYCPage />);
+    await screen.findByText('Normal Store');
+    expect(screen.queryByTestId('kyc-no-approver-banner')).not.toBeInTheDocument();
+  });
+});

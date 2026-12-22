@@ -55,9 +55,11 @@ const kycConfig: Record<KYCStatus, { icon: React.ReactNode; label: string; varia
   [KYCStatus.DRAFT]: { icon: <Clock className="h-4 w-4" />, label: 'Pending', variant: 'warning' },
   [KYCStatus.SUBMITTED]: { icon: <Clock className="h-4 w-4" />, label: 'KYC Submitted', variant: 'info' },
   [KYCStatus.UNDER_REVIEW]: { icon: <Clock className="h-4 w-4" />, label: 'Under Review', variant: 'info' },
-  [KYCStatus.PENDING_SO_APPROVAL]:  { icon: <Clock className="h-4 w-4" />, label: 'Awaiting SO',    variant: 'warning' },
-  [KYCStatus.PENDING_ASM_APPROVAL]: { icon: <Clock className="h-4 w-4" />, label: 'Awaiting ASM',   variant: 'warning' },
-  [KYCStatus.PENDING_RSM_APPROVAL]: { icon: <Clock className="h-4 w-4" />, label: 'Awaiting RSM',   variant: 'warning' },
+  // Live hierarchy (2026-12-22): the stored field level may lag the live approver, and an owner never sees staff
+  // levels/names anyway — every field stage reads the same, accurate label.
+  [KYCStatus.PENDING_SO_APPROVAL]:  { icon: <Clock className="h-4 w-4" />, label: 'Awaiting manager approval', variant: 'warning' },
+  [KYCStatus.PENDING_ASM_APPROVAL]: { icon: <Clock className="h-4 w-4" />, label: 'Awaiting manager approval', variant: 'warning' },
+  [KYCStatus.PENDING_RSM_APPROVAL]: { icon: <Clock className="h-4 w-4" />, label: 'Awaiting manager approval', variant: 'warning' },
   [KYCStatus.PENDING_GIFSY]:        { icon: <Clock className="h-4 w-4" />, label: 'Awaiting Gifsy', variant: 'info'    },
   [KYCStatus.REJECTED]: { icon: <AlertTriangle className="h-4 w-4" />, label: 'KYC Rejected', variant: 'danger' },
   [KYCStatus.RE_UPLOAD_REQUIRED]: { icon: <AlertTriangle className="h-4 w-4" />, label: 'KYC Rejected', variant: 'danger' },

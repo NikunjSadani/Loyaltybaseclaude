@@ -23,9 +23,11 @@ export interface PendingKyc {
   awaitingRole: string;
   /** N1: the pending KYC was filed via ANOTHER outlet of the same owner (name null when hidden from this caller). */
   filedViaOutlet: { name: string | null; code: string | null } | null;
+  /** Live hierarchy (2026-12-22): nobody live is left above the rep — Gifsy/admin action needed (staff only). */
+  noActiveApprover?: boolean;
   /**
-   * 2026-12-21: the SERVER says the viewer is themselves an approver its approve guard would accept (same routed-approver
-   * rule). Only ever true with a kycId the viewer can open.
+   * 2026-12-21: the SERVER says the viewer is the LIVE approver (its canAct — live hierarchy 2026-12-22). Only ever true
+   * with a kycId the viewer can open.
    */
   awaitingYou: boolean;
 }
@@ -51,6 +53,7 @@ export function asPendingKyc(v: unknown): PendingKyc | null {
       const code = typeof f.code === 'string' && f.code.trim() ? f.code : null;
       return name || code ? { name, code } : null;
     })(),
+    ...(o.noActiveApprover === true ? { noActiveApprover: true } : {}),
   };
 }
 
@@ -75,6 +78,11 @@ export function pendingKycSentence(p: PendingKyc): string {
   // N1: KYC is owner-level — when it was filed via ANOTHER outlet of the same owner, say so (never "this outlet's").
   const via = p.filedViaOutlet ? [p.filedViaOutlet.name, p.filedViaOutlet.code].filter(Boolean).join(' · ') : '';
   const subject = p.filedViaOutlet ? `This owner's KYC${via ? ` (filed via ${via})` : ''}` : "This outlet's KYC";
+  // Live hierarchy: nobody live above the rep — say so plainly (awaitingRole carries the server's loud message).
+  if (p.noActiveApprover) {
+    const msg = p.awaitingRole.replace(/\.\s*$/, '');
+    return `${subject} is already submitted${submitted}, but ${msg.charAt(0).toLowerCase()}${msg.slice(1)}.`;
+  }
   // 2026-12-21: never "waiting for approval by <your own name>" — the viewer IS the approver.
   if (p.awaitingYou) return `${subject} is waiting for your approval${submitted}.`;
   return `${subject} is already submitted and waiting for approval by ${awaitingLabel(p)}${submitted}.`;

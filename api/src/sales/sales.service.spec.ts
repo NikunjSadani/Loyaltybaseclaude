@@ -737,12 +737,39 @@ describe('SalesService', () => {
         { id: 'k-pending', partnerId: 'cp-pending', status: 'PENDING_SO_APPROVAL', submittedAt: new Date('2026-12-10T05:00:00Z'),
           createdAt: new Date('2026-12-10T05:00:00Z'), userId: 'u-isr', submitterManagerChain: [], user: { name: 'Ishaan ISR' } },
       ]);
-      // The approve guard checks the TOKEN role: SALES_SO → true; any other token role (e.g. a stale DB role of
-      // SALES_SO but a SALES_ASM token) → false (the guard would 403, so no button).
+      // Live hierarchy (2026-12-22): awaitingYou = the server's canAct — the viewer IS the live approver. The approve
+      // guard checks the PERSON, not the token role, so the same person is awaited whatever their token role says.
       const res = await service.getMyOutlets({ ...caller, role: 'SALES_SO' });
       expect(res.outlets[0].pendingKyc).toMatchObject({ kycId: 'k-pending', awaitingName: 'Me SO', awaitingYou: true });
-      const asAsm = await service.getMyOutlets({ ...caller, role: 'SALES_ASM' });
-      expect(asAsm.outlets[0].pendingKyc).toMatchObject({ kycId: 'k-pending', awaitingYou: false });
+      const otherToken = await service.getMyOutlets({ ...caller, role: 'SALES_ASM' });
+      expect(otherToken.outlets[0].pendingKyc).toMatchObject({ kycId: 'k-pending', awaitingYou: true });
+    });
+
+    it('live hierarchy: a viewer who is NOT the live approver (the ASM above a live SO) → pendingKyc.awaitingYou false', async () => {
+      const EDGES = [
+        { id: 'asm', reportingToId: null, userId: 'user-mgr', isActive: true, deletedAt: null },
+        { id: 'so', reportingToId: 'asm', userId: 'u-so', isActive: true, deletedAt: null },
+        { id: 'isr', reportingToId: 'so', userId: 'u-isr', isActive: true, deletedAt: null },
+      ];
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'asm' });
+      mockPrisma.salesUser.findMany.mockImplementation((args: { where: { id?: { in: string[] } } }) =>
+        Promise.resolve(
+          args.where.id
+            ? [{ id: 'so', userId: 'u-so', user: { name: 'Sunil SO', role: 'SALES_SO' }, hierarchyLevel: { code: 'SO', name: 'Sales Officer' } }]
+            : EDGES,
+        ),
+      );
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        { outlet: { id: 'pending', outletCode: 'pending', name: 'pending', city: 'C', district: 'D', state: 'S', outletType: { code: 'RETAIL' },
+          partner: { id: 'cp-pending', wallets: [], _count: { kycSubmissions: 0 },
+            kycSubmissions: [{ id: 'k-pending', status: 'PENDING_SO_APPROVAL', createdAt: new Date('2026-12-10T05:00:00Z'), outletId: null, userId: 'u-isr', submitterManagerChain: [] }] } } },
+      ]);
+      mockPrisma.kycSubmission.findMany.mockResolvedValue([
+        { id: 'k-pending', partnerId: 'cp-pending', status: 'PENDING_SO_APPROVAL', submittedAt: new Date('2026-12-10T05:00:00Z'),
+          createdAt: new Date('2026-12-10T05:00:00Z'), userId: 'u-isr', submitterManagerChain: [], user: { name: 'Ishaan ISR' } },
+      ]);
+      const res = await service.getMyOutlets({ ...caller, role: 'SALES_ASM' });
+      expect(res.outlets[0].pendingKyc).toMatchObject({ kycId: 'k-pending', awaitingName: 'Sunil SO', awaitingYou: false });
     });
 
     it('pendingKyc read failure never fails the list — enrolled rows are marked pendingKycUnavailable (loud)', async () => {
@@ -3080,6 +3107,24 @@ describe('SalesService', () => {
       expect(r('UnderDeleted')).toBe('Sukanta Das'); // G3: next live manager up
       expect(res.entries.some((e) => /\(vacant\)/i.test(e.reportsTo))).toBe(false);
       expect(res.entries.every((e) => !('territory' in e))).toBe(true);
+    });
+
+    it('N5 (2026-12-22): reportsTo uses the approver walks\' vacant-login rule — an ACTIVE "Vacant (X)" login or a no-phone login → \'\'', async () => {
+      const users = [
+        su('znm', 'user-znm', null, 'Sukanta Das', 'LZ'),
+        su('so-n', 'user-son', 'znm', 'Vacant (Paramesha)', 'L2', { user: { name: 'Vacant (Paramesha)', phone: '9811111111', status: 'ACTIVE' } }),
+        su('so-p', 'user-sop', 'znm', 'Ramesh', 'L2', { user: { name: 'Ramesh', phone: '__vacant__:SO9', status: 'ACTIVE' } }),
+        su('so-a', 'user-soa', 'znm', 'Ravi Kumar', 'L2', { user: { name: 'Ravi Kumar', phone: '9822222222', status: 'ACTIVE' } }),
+        su('su-me', 'user-mgr', 'so-a', 'Me', 'L1'),
+        su('isr-n', 'user-n', 'so-n', 'UnderNamedVacant', 'L1'),
+        su('isr-p', 'user-p', 'so-p', 'UnderNoPhone', 'L1'),
+      ];
+      wire({ caller: { id: 'su-me', userId: 'user-mgr', reportingToId: 'so-a', hierarchyLevelId: 'L1', region: 'North' }, users, kpis: PRIMARY });
+      const res = await service.getLeaderboard(caller, 'znm', '2026-06');
+      const r = (n: string) => res.entries.find((e) => e.name === n)!.reportsTo;
+      expect(r('Me')).toBe('Ravi Kumar');
+      expect(r('UnderNamedVacant')).toBe('');
+      expect(r('UnderNoPhone')).toBe('');
     });
 
     it('a manager literally NAMED "Vacant" (Deoleo hierarchy rows) → reportsTo \'\' and the tab reads the level name (2026-12-21)', async () => {

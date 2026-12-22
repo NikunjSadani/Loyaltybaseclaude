@@ -34,6 +34,7 @@ import {
   PartnerDisplayIdentity,
 } from '../partner/partner-display.helper';
 import { resolveNextActiveManager } from '../sales/sales-hierarchy.loader';
+import { isVacantLogin } from '../admin-core/hierarchy-persistence';
 import * as crypto from 'crypto';
 
 /**
@@ -179,7 +180,7 @@ export class AuthService implements OnModuleInit {
               id: true,
               isActive: true,
               deletedAt: true,
-              user: { select: { name: true, phone: true } },
+              user: { select: { name: true, phone: true, status: true } },
               hierarchyLevel: { select: { name: true } },
             },
           },
@@ -205,8 +206,13 @@ export class AuthService implements OnModuleInit {
     if (salesUser) {
       const { reportingTo, clientId: suClientId, ...rest } = salesUser;
       let manager: { user: { name: string | null; phone: string | null } | null; hierarchyLevel: { name: string } | null } | null =
-        reportingTo && reportingTo.isActive && reportingTo.deletedAt == null
-          ? { user: reportingTo.user, hierarchyLevel: reportingTo.hierarchyLevel }
+        // Vacant logins (2026-12-22): a direct manager whose login can never act (no real phone / not ACTIVE /
+        // "Vacant") is a vacant level — walk up exactly like the approver walks do.
+        reportingTo && reportingTo.isActive && reportingTo.deletedAt == null && !isVacantLogin(reportingTo.user)
+          ? {
+              user: reportingTo.user ? { name: reportingTo.user.name, phone: reportingTo.user.phone } : null,
+              hierarchyLevel: reportingTo.hierarchyLevel,
+            }
           : null;
       if (!manager && reportingTo) {
         const next = await resolveNextActiveManager(this.prisma, suClientId, reportingTo.id);

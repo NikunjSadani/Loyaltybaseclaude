@@ -370,14 +370,6 @@ export default function TasksPage() {
     if (!taskConfig) return [];
 
     const isFieldRole  = canEnroll(role, slug);
-    const approvalStatus =
-      role === 'SO'  ? KYCStatus.PENDING_SO_APPROVAL  :
-      role === 'ASM' ? KYCStatus.PENDING_ASM_APPROVAL :
-      null;
-    const approverLabel =
-      role === 'SO'  ? 'XSR' :
-      role === 'ASM' ? 'SO'  :
-      null;
     const groups: TaskGroup[] = [];
 
     if (isFieldRole) {
@@ -448,17 +440,18 @@ export default function TasksPage() {
       }
     }
 
-    if (approvalStatus) {
+    {
       // From SUBMISSIONS (shared buildKycSubRows) so the count matches the dashboard
       // + the KYC list "Approval Pending" — including no-outlet submissions.
-      const approvalSubs = kycSubs.filter((s) => s.status === approvalStatus);
+      // Live hierarchy (2026-12-22): the KYCs the SERVER says this caller can act on (canAct) — at any level.
+      const approvalSubs = kycSubs.filter((s) => s.canAct);
       if (approvalSubs.length > 0) {
         groups.push({
           id: 'approval_required', label: 'Approval Required',
           icon: <FileCheck className="h-4 w-4 text-blue-600" />,
           items: approvalSubs.map((s) => ({
             id: s.id, title: s.title,
-            subtitle: `KYC submitted by ${approverLabel} — awaiting your approval`,
+            subtitle: 'KYC awaiting your approval',
             href: `/sales/kyc/${s.id}`, priority: 'high' as const,
             ageDays: ageInDays(s.updatedAt),
           })),

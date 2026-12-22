@@ -3230,7 +3230,11 @@ describe('RewardsService', () => {
       await redeem(jwt('su-asm'));
       expect(mockPrisma.salesUser.findMany).toHaveBeenCalledWith({
         where: { clientId: 'deoleo' },
-        select: { id: true, reportingToId: true, userId: true, isActive: true, deletedAt: true },
+        select: {
+          id: true, reportingToId: true, userId: true, isActive: true, deletedAt: true,
+          // Vacant logins (2026-12-22): the shared loader joins the login fields the approver walks need.
+          user: { select: { name: true, phone: true, status: true } },
+        },
       });
       const where = mockPrisma.salesUserAssignment.findFirst.mock.calls[0][0].where;
       expect([...where.salesUserId.in].sort()).toEqual(['su-asm', 'su-isr1', 'su-isr2', 'su-so']);

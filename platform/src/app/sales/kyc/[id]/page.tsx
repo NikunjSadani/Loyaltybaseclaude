@@ -4,6 +4,7 @@ import { use, useState, useEffect, useCallback, useRef, type ReactNode } from 'r
 import Link from '@/components/navigation/no-prefetch-link';
 import { OutletDetailSkeleton } from '@/components/sales/outlet-detail-skeleton';
 import { getOutletTargets } from '@/lib/cached-reads';
+import { asCanAct, NO_ACTIVE_APPROVER_TEXT } from '@/lib/kyc-live-approver';
 import { useRouter } from 'next/navigation';
 import {
   ArrowLeft, Building2, Phone, MapPin, User, Users,
@@ -131,6 +132,10 @@ interface KYCDetail {
   // GIFSY-reject fast-track (Bajaj flag gifsyRejectFastTrack): this resubmission went straight to
   // GIFSY, skipping manager approval. null/absent = normal flow (nothing extra rendered).
   fastTrack?: KycFastTrack | null;
+  // Live hierarchy (2026-12-22): nobody live is left above the rep — the server's loud message (null = someone can act).
+  noActiveApproverMessage?: string | null;
+  // Live hierarchy: the server's verdict that THIS caller is the live approver (drives Approve / Reject).
+  canAct?: boolean;
   // Government Registration Document summary — present ONLY for a kycGovRegistrationDoc tenant (null → not rendered).
   govRegistration?: GovRegistrationView | null;
 }
@@ -262,6 +267,10 @@ interface ApiSalesKYC {
     fileName?: string | null; metadata?: unknown }[];
   // GIFSY-reject fast-track marker; null/absent for every normal submission (older API too).
   fastTrack?: { previousSubmissionId: string; previousRejectedAt: string } | null;
+  // Live hierarchy (2026-12-22): present only when nobody live is left above the rep.
+  noActiveApprover?: boolean;
+  awaitingMessage?: string | null;
+  canAct?: boolean;
 }
 
 /** Mimes safe to RENDER in a top-level tab. A doc's mime is client-supplied at upload,
@@ -549,6 +558,8 @@ function mapApiSalesKYC(s: ApiSalesKYC): KYCDetail {
       .map(d => ({ label: docLabel(d.documentType), url: d.viewUrl as string, documentType: d.documentType })),
     approvalHistory: [],
     fastTrack: parseFastTrack(s.fastTrack),
+    noActiveApproverMessage: s.noActiveApprover === true ? (s.awaitingMessage || NO_ACTIVE_APPROVER_TEXT) : null,
+    canAct: asCanAct(s.canAct),
   };
 }
 
@@ -1524,6 +1535,10 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
           asmSignatureViewUrl: (s.asmSignatureViewUrl as string | null | undefined) ?? null,
           // GIFSY-reject fast-track: manager approval was skipped (drives the timeline + note).
           fastTrack:       parseFastTrack(s.fastTrack),
+          // Live hierarchy (2026-12-22): the server's verdict that THIS caller is the live approver + the loud
+          // no-approver state (one text everywhere).
+          canAct:          asCanAct(s.canAct),
+          noActiveApproverMessage: s.noActiveApprover === true ? (s.awaitingMessage || NO_ACTIVE_APPROVER_TEXT) : null,
           // Government Registration Document (flag-ON tenants only; absent key → null → today's rendering).
           govRegistration: parseGovRegistration(s.govRegistration),
         });
@@ -1573,10 +1588,10 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
   // SO → ASM → RSM/State-Head. Mirrors the backend `canFirstApprove` (SALES_STATE_HEAD ↔
   // PENDING_RSM_APPROVAL) so an escalated approver (e.g. ASM vacant → RSM) can actually sign off,
   // not just see the queue. Applies to STANDARD and SO Declaration alike.
-  const canApprove =
-    (role === 'SO'  && kyc.status === KYCStatus.PENDING_SO_APPROVAL) ||
-    (role === 'ASM' && kyc.status === KYCStatus.PENDING_ASM_APPROVAL) ||
-    (role === 'RSM' && kyc.status === KYCStatus.PENDING_RSM_APPROVAL);
+  // Live hierarchy (2026-12-22): the SERVER says whether this caller is the live approver (canAct) — the exact
+  // check the approve / reject endpoints apply — so an escalated approver at ANY level (incl. an NSM / SALES_HO) gets
+  // the buttons and a non-live manager never does. No role-vs-status guess on the client.
+  const canApprove = kyc.canAct === true;
 
   const handleApprove = async () => {
     setApproving(true);
@@ -2032,6 +2047,15 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
             </div>
           </CardContent>
         </Card>
+      )}
+
+      {/* Live hierarchy (2026-12-22): nobody live is left above the submitting rep — said LOUDLY (nobody in the field
+          can approve this; Gifsy/admin action needed). */}
+      {kyc.noActiveApproverMessage && (
+        <div role="status" data-testid="kyc-no-active-approver" className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 flex items-start gap-2">
+          <AlertTriangle className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
+          <p className="text-sm font-semibold text-red-800">{kyc.noActiveApproverMessage}</p>
+        </div>
       )}
 
       {/* Pending Gifsy notice. GIFSY-reject fast-track: ONE extra line inside this same box (no second

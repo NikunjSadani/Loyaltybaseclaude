@@ -280,8 +280,14 @@ describe('audit 2026-12-02 fixes', () => {
     const out = await svcOf(p).unclaimed(u('CLIENT_ADMIN'), 'camp1', {});
     // (the zone-label read of the page's ZNM ids is separate — it selects isActive)
     const byId = p.salesUser.findMany.mock.calls.filter((c: any[]) => c[0].where.id?.in && c[0].select?.hierarchyLevel);
-    // …and no whole-tenant read of people's names (only the light reporting edges, which select no names).
-    expect(p.salesUser.findMany.mock.calls.filter((c: any[]) => !c[0].where.id && c[0].select?.user)).toHaveLength(0);
+    // …and no whole-tenant read of people's display data: the only whole-tenant read is the shared reporting-edge loader,
+    // whose login join is limited to the vacancy fields the approver walks need (vacant logins, 2026-12-22) — never
+    // the level / employee code / anything this report renders.
+    const tenantWide = p.salesUser.findMany.mock.calls.filter((c: any[]) => !c[0].where.id && c[0].select?.user);
+    for (const c of tenantWide) {
+      expect(c[0].select.user).toEqual({ select: { name: true, phone: true, status: true } });
+      expect(c[0].select.hierarchyLevel).toBeUndefined();
+    }
     expect(byId).toHaveLength(1);
     expect(byId[0][0].where.id.in.sort()).toEqual(['su-A', 'su-N', 'su-S', 'su-Z']);
     expect(out.items[0].managers).toContain('ZNM: Person su-Z');
