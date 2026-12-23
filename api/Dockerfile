@@ -43,6 +43,8 @@ RUN npm ci --omit=dev --ignore-scripts
 # Boot-crash guard: runtime deps of the Sales Import worker must be in package.json "dependencies"
 # (an unlisted/dev-only import builds green but crashes the prod image at start-up).
 RUN node -e "require('exceljs')"
+# Same guard for the Sub-Stockist KYC server-built declaration PDF (kyc/asm-declaration-pdf.ts).
+RUN node -e "require('pdf-lib')"
 
 # Copy built output and Prisma client
 COPY --from=builder /app/dist ./dist

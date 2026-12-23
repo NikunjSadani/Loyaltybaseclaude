@@ -25,6 +25,10 @@ export const ASM_DECLARATION_DOC_REFUSED_MESSAGE = 'The ASM declaration can only
 export const DECLARATION_NOT_CONFIGURED_MESSAGE = 'Declaration text not set — ask Gifsy to configure it';
 export const DECLARATION_NOT_NEEDED_MESSAGE = 'No declaration is needed at this approval step.';
 export const DECLARATION_MISSING_PARTS_MESSAGE = 'Sign the declaration and verify the OTP sent to your mobile to approve.';
+export const DECLARATION_CLIENT_PDF_MESSAGE =
+  'The declaration PDF is built by the server — do not send approverDeclarationPdfFileKey.';
+export const DECLARATION_SIGNATURE_IMAGE_MESSAGE = 'The signature must be a PNG or JPEG image.';
+export const DECLARATION_PDF_STORE_FAILED_MESSAGE = 'Could not save the signed declaration — please try again.';
 export const DECLARATION_INVALID_REF_MESSAGE = 'Invalid declaration document reference';
 export const DECLARATION_CHANGED_MESSAGE = 'The declaration text changed — reload it, then sign and verify again.';
 export const DECLARATION_NOT_FIELD_STAGE_MESSAGE = 'This KYC is not waiting for a manager approval.';

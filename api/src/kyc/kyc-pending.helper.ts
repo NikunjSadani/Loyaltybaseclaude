@@ -161,6 +161,8 @@ export async function loadPendingKycs(
         createdAt: true,
         userId: true,
         submitterManagerChain: true,
+        // Sub-Stockist KYC: the policy decides the climb + the "Waiting for an ASM" text (resolveLiveApprovals).
+        kycPolicy: true,
         user: { select: { name: true } },
         outletId: true,
         outlet: { select: { name: true, outletCode: true } },
@@ -190,7 +192,7 @@ export async function loadPendingKycs(
     if (l) {
       if (l.noActiveApprover) {
         noActiveApprover = true;
-        awaitingRole = NO_ACTIVE_APPROVER_MESSAGE;
+        awaitingRole = l.awaitingMessage ?? NO_ACTIVE_APPROVER_MESSAGE;
       } else {
         status = l.effectiveStatus;
         approverSalesUserId = l.approverSalesUserId;

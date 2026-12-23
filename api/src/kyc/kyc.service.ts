@@ -232,13 +232,19 @@ import {
   FIELD_APPROVAL_STATUSES as FIELD_APPROVAL_STATUS_LIST,
   isFieldApprovalStatus,
   NO_ACTIVE_APPROVER_MESSAGE,
+  SS_WAITING_FOR_ASM_MESSAGE,
+  levelRank,
   resolveLiveApprovals,
   type LiveApproval,
   type LiveApprovalSubmission,
 } from './kyc-live-approver';
+import { buildAsmDeclarationPdf, signatureImageKind } from './asm-declaration-pdf';
 import {
   APPROVER_NO_PHONE_MESSAGE,
   ASM_DECLARATION_DOC_REFUSED_MESSAGE,
+  DECLARATION_CLIENT_PDF_MESSAGE,
+  DECLARATION_PDF_STORE_FAILED_MESSAGE,
+  DECLARATION_SIGNATURE_IMAGE_MESSAGE,
   DECLARATION_CHANGED_MESSAGE,
   DECLARATION_INVALID_REF_MESSAGE,
   DECLARATION_MISSING_PARTS_MESSAGE,
@@ -1882,7 +1888,7 @@ export class KycService {
     if (!live || !canSeeNames) return {};
     const canAct = !!callerSalesUserId && live.approverSalesUserId === callerSalesUserId;
     if (live.noActiveApprover) {
-      return { canAct: false, noActiveApprover: true as const, awaitingMessage: NO_ACTIVE_APPROVER_MESSAGE, awaitingApprover: null };
+      return { canAct: false, noActiveApprover: true as const, awaitingMessage: live.awaitingMessage ?? NO_ACTIVE_APPROVER_MESSAGE, awaitingApprover: null };
     }
     return {
       canAct,
@@ -1892,7 +1898,7 @@ export class KycService {
 
   private async assertLiveApprover(
     user: JwtPayload,
-    submission: { id: string; status: string; userId: string; submitterManagerChain?: string[] | null },
+    submission: { id: string; status: string; userId: string; submitterManagerChain?: string[] | null; kycPolicy?: string | null },
   ): Promise<LiveApproval> {
     const forbidden = () => new ForbiddenException('Only the submitting rep’s reporting manager can approve this KYC.');
     const caller = await this.prisma.salesUser.findFirst({
@@ -4220,7 +4226,7 @@ export class KycService {
       const rows =
         (await this.prisma.kycSubmission.findMany({
           where: scanWhere,
-          select: { id: true, status: true, userId: true, submitterManagerChain: true, user: { select: { clientId: true } } },
+          select: { id: true, status: true, userId: true, submitterManagerChain: true, kycPolicy: true, user: { select: { clientId: true } } },
         })) ?? [];
       const live = await this.liveApprovalsFor(user, rows.map((s) => ({ ...s, clientId: s.user?.clientId ?? null })));
       return { rows, live };
@@ -5239,16 +5245,29 @@ export class KycService {
    */
   private async approvalStep(
     user: JwtPayload,
-    submission: { id: string; status: string; userId: string; submitterManagerChain?: string[] | null },
+    submission: { id: string; status: string; userId: string; submitterManagerChain?: string[] | null; kycPolicy?: string | null },
   ): Promise<{ live: LiveApproval; effectiveStatus: string; nextStatus: string }> {
     const live = await this.assertLiveApprover(user, submission);
     const effectiveStatus = live.effectiveStatus;
     // Multi-stage (Bajaj `multiLevelApproval`): an SO-level approval CLIMBS to the next active manager; every other
     // approval (and every single-stage tenant) goes to Gifsy. Decided on the level ACTUALLY acting (live hierarchy).
+    // Sub-Stockist KYC (owner 2026-12-23): a policy KYC ALWAYS climbs from the SO level, and when no live ASM-or-above
+    // exists it WAITS at PENDING_ASM_APPROVAL (nobody is its live approver → the loud "Waiting for an ASM" state) —
+    // the SO's approval never ends the manager stage and the SO never signs. An ASM-or-above who becomes active later
+    // is picked by the live hierarchy and signs as normal.
+    const ss = isSubstockistPolicy(submission.kycPolicy);
     let nextStatus = nextStatusAfterFirstApprove(effectiveStatus);
-    if (effectiveStatus === 'PENDING_SO_APPROVAL' && (await this.isMultiLevelApproval(user.clientId))) {
+    if (effectiveStatus === 'PENDING_SO_APPROVAL' && (ss || (await this.isMultiLevelApproval(user.clientId)))) {
       const nextLevel = await this.resolveNextActiveManagerLevel(user.sub, user.clientId);
-      if (nextLevel) nextStatus = statusForApproverCode(nextLevel);
+      if (ss) {
+        nextStatus = nextLevel && (levelRank(nextLevel) ?? 0) >= 3 ? statusForApproverCode(nextLevel) : 'PENDING_ASM_APPROVAL';
+      } else if (nextLevel) {
+        nextStatus = statusForApproverCode(nextLevel);
+      }
+    }
+    // Defence in depth: the declaration step's approver must be ASM level or above.
+    if (ss && nextStatus === 'PENDING_GIFSY' && (levelRank(live.approverLevelCode) ?? 0) < 3) {
+      throw new ConflictException(SS_WAITING_FOR_ASM_MESSAGE);
     }
     return { live, effectiveStatus, nextStatus };
   }
@@ -5549,17 +5568,20 @@ export class KycService {
     // claimed here and marked used inside the guarded transaction below.
     let approverSnapshot: Record<string, unknown> | null = null;
     let approverOtpId: string | null = null;
+    let serverPdfKey: string | null = null;
+    let approverPdfSize: number | null = null;
     if (isSubstockistPolicy(submission.kycPolicy) && nextStatus === 'PENDING_GIFSY') {
       const decl = await this.buildApproverDeclaration(user.clientId, submission.id, live);
       if (!decl.configured || !decl.text || !decl.textHash) throw new BadRequestException(DECLARATION_NOT_CONFIGURED_MESSAGE);
+      // The PDF is SERVER-built from the snapshot (owner 2026-12-23) — a client-supplied PDF is refused, never stored.
+      if (dto.approverDeclarationPdfFileKey?.trim()) throw new BadRequestException(DECLARATION_CLIENT_PDF_MESSAGE);
       const sigKey = dto.approverSignatureFileKey?.trim();
-      const pdfKey = dto.approverDeclarationPdfFileKey?.trim();
       const otp = dto.declarationOtp?.trim();
-      if (!sigKey || !pdfKey || !otp || !dto.declarationTextHash?.trim()) {
+      if (!sigKey || !otp || !dto.declarationTextHash?.trim()) {
         throw new BadRequestException(DECLARATION_MISSING_PARTS_MESSAGE);
       }
-      // Both are objects uploaded via POST /v1/kyc/documents (tenant-foldered kyc/<clientId>/…) — refuse a foreign key.
-      if (!sigKey.startsWith(`kyc/${user.clientId}/`) || !pdfKey.startsWith(`kyc/${user.clientId}/`)) {
+      // An object uploaded via POST /v1/kyc/documents (tenant-foldered kyc/<clientId>/…) — refuse a foreign key.
+      if (!sigKey.startsWith(`kyc/${user.clientId}/`)) {
         throw new BadRequestException(DECLARATION_INVALID_REF_MESSAGE);
       }
       // The approver must have signed EXACTLY the text the server renders now (template edit / data change / IST date
@@ -5567,6 +5589,10 @@ export class KycService {
       if (dto.declarationTextHash.trim() !== decl.textHash) throw new ConflictException(DECLARATION_CHANGED_MESSAGE);
       const phone = this.phoneLast10(decl.approver.phone ?? '');
       if (!/^\d{10}$/.test(phone)) throw new BadRequestException(APPROVER_NO_PHONE_MESSAGE);
+      // The signature image is read + checked BEFORE the OTP is claimed (a bad upload never burns an attempt).
+      const sig = await this.storage.downloadBytes(sigKey, 2 * 1024 * 1024);
+      const sigKind = signatureImageKind(sig?.bytes);
+      if (!sig || !sigKind) throw new BadRequestException(DECLARATION_SIGNATURE_IMAGE_MESSAGE);
       // OTP — sent to the approver's OWN phone for THIS submission (sendApproverDeclarationOtp). Claim-before-compare.
       const otpRecord = await this.prisma.otpCode.findFirst({
         where: { phone, purpose: 'KYC_APPROVER_DECLARATION', referenceId: submission.id, verifiedAt: null, expiresAt: { gt: new Date() } },
@@ -5587,7 +5613,45 @@ export class KycService {
         throw new UnauthorizedOtp(`Invalid OTP. ${Math.max(0, otpRecord.maxAttempts - claimed)} attempt(s) remaining.`);
       }
       approverOtpId = otpRecord.id;
-      const nowIso = new Date().toISOString();
+      const now = new Date();
+      const nowIso = now.toISOString();
+      // Server-built PDF from the snapshot values (owner 2026-12-23). Uploaded BEFORE the transaction (storage is not
+      // transactional); deleted again if the guarded transition below loses. A render / upload failure → 503, no write.
+      let pdfBytes: Uint8Array;
+      try {
+        pdfBytes = await buildAsmDeclarationPdf({
+          text: decl.text,
+          textHash: decl.textHash,
+          approverName: decl.approver.name,
+          approverLevelName: decl.approver.levelName,
+          approverEmployeeCode: decl.approver.employeeCode,
+          signedAtIst: istDateTime(now),
+          otpPhoneMasked: maskPhone(phone),
+          otpVerifiedAtIst: istDateTime(now),
+          outlet: {
+            name: decl.fields.outletName,
+            code: decl.fields.outletCode,
+            address: decl.fields.outletAddress,
+            ownerName: decl.fields.ownerName,
+            pan: decl.fields.pan,
+            gstin: decl.fields.gstin,
+          },
+          signature: { bytes: sig.bytes, kind: sigKind },
+        });
+      } catch (e) {
+        this.logger.error(`[asm-declaration-pdf] render failed for ${submission.id}: ${e instanceof Error ? e.message : String(e)}`);
+        // An undecodable image that passed the magic-byte sniff → the approver can re-sign.
+        throw new BadRequestException(DECLARATION_SIGNATURE_IMAGE_MESSAGE);
+      }
+      const pdfKey = this.storage.generateKey(`kyc/${user.clientId}`, 'asm-declaration.pdf');
+      try {
+        await this.storage.uploadFile(Buffer.from(pdfBytes), pdfKey, 'application/pdf');
+      } catch (e) {
+        this.logger.error(`[asm-declaration-pdf] upload failed for ${submission.id}: ${e instanceof Error ? e.message : String(e)}`);
+        throw new ServiceUnavailableException(DECLARATION_PDF_STORE_FAILED_MESSAGE);
+      }
+      serverPdfKey = pdfKey;
+      approverPdfSize = pdfBytes.length;
       approverSnapshot = {
         text: decl.text,
         textHash: decl.textHash,
@@ -5620,6 +5684,7 @@ export class KycService {
       asmDesignation = approver?.hierarchyLevel?.name ?? null;
     }
 
+    try {
     await this.prisma.$transaction(async (tx) => {
       // Guarded write (2026-12-22): only while the submission is STILL in the status this request read — two approvers
       // racing (or a double tap) can't both write: the loser gets a 409 and no second history row / declaration doc.
@@ -5661,6 +5726,7 @@ export class KycService {
             fileUrl: this.storage.publicUrl(pdfKey),
             fileName: 'asm-declaration.pdf',
             mimeType: 'application/pdf',
+            fileSizeBytes: approverPdfSize,
             status: 'PENDING',
           },
         });
@@ -5723,6 +5789,18 @@ export class KycService {
         },
       });
     });
+    } catch (e) {
+      // Sub-Stockist KYC: the server-built PDF was uploaded before the transaction — remove it when nothing committed
+      // (best-effort; an orphan object is only a storage cost, never a visible document).
+      if (serverPdfKey) {
+        try {
+          await this.storage.deleteFile(serverPdfKey);
+        } catch {
+          /* best-effort */
+        }
+      }
+      throw e;
+    }
 
     await this.notify({
       userId: submission.userId,
