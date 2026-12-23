@@ -108,9 +108,22 @@ practice:
 | SO submits | — | ASM declaration → Gifsy |
 | ASM vacant | SO as today | the live approver at that step (e.g. RSM) signs; their own name and level fill the placeholders |
 | SO vacant, XSR submits | skipped (live hierarchy) | ASM declaration → Gifsy |
-| Nobody active above the SO | the SO's approval is the last manager step → **the SO signs**. This is an edge case; without it the KYC would reach Gifsy unsigned. | — |
+| No active ASM or above (owner decision 2026-12-23: **wait for an ASM**) | the SO approves as today, but the KYC does **not** go to Gifsy: it moves to `PENDING_ASM_APPROVAL` and **waits** | nobody can act yet → loud "no approver" state (below). As soon as an ASM-or-above login is active in the rep's chain, it becomes the live approver and signs as normal |
+| SO submits, no active ASM or above | — | same: waits at the manager stage with the loud state |
 
-The detail endpoint tells the frontend whether the caller's step needs it (`approverDeclaration.requiredAtThisStep`).
+**The SO never signs.** The declaration step's approver must be at ASM level or above (level rank ≥ 3). If the SO's
+approval would otherwise end the manager stage, the KYC waits for an ASM instead. For a Sub-Stockist KYC this also
+holds on a single-stage tenant: the policy always forces the multi-level climb.
+
+**Waiting state (no silent pass-through).** This reuses the live-hierarchy "no active manager" mechanism:
+- the KYC detail and each list row carry `noActiveApprover: true`, `canAct: false`, `awaitingApprover: null`, and
+  `awaitingMessage: "Waiting for an ASM — no active ASM or above for this outlet."`;
+- STANDARD KYCs keep the existing no-approver text;
+- the admin KYC list filter `?noActiveApprover=true` and the banner count include these KYCs;
+- `POST first-approve` by anyone at this point → the existing `403` (nobody is the live approver).
+
+The detail endpoint tells the frontend whether the caller's step needs the declaration
+(`approverDeclaration.requiredAtThisStep`).
 
 ### 5.2 `GET /v1/kyc/:id/approver-declaration`
 Permission `kyc:approve`; roles are the same as first-approve. The caller must be the submission's **live approver**,
@@ -157,15 +170,19 @@ Body: none. Same access rules as 5.2, and only when `requiredAtThisStep && confi
 ```json
 { "remarks": "optional",
   "approverSignatureFileKey": "kyc/bajaj/…png",
-  "approverDeclarationPdfFileKey": "kyc/bajaj/…pdf",
   "declarationTextHash": "sha256-hex from 5.2",
   "declarationOtp": "123456" }
 ```
-The four declaration fields are required **only** when the step needs the declaration. Every other step (including
+**The server builds the PDF (owner decision 2026-12-23).** The client sends **no PDF**: `approverDeclarationPdfFileKey`
+is refused with `400 "The declaration PDF is built by the server — do not send approverDeclarationPdfFileKey."`.
+The signature must be a PNG or JPEG uploaded via `POST /v1/kyc/documents` (`documentType: SIGNATURE`). Any other
+type, or an unreadable file, gets `400 "The signature must be a PNG or JPEG image."`.
+
+The three declaration fields are required **only** when the step needs the declaration. Every other step (including
 all STANDARD and SO_DECLARATION steps) ignores them, so those requests behave exactly as today. Checks, in order
 (all before any write):
 1. The template is configured → else `400 "Declaration text not set — ask Gifsy to configure it"`.
-2. Signature key and PDF key are present and inside `kyc/<clientId>/` →
+2. The signature key is present and inside `kyc/<clientId>/` →
    `400 "Sign the declaration and verify the OTP sent to your mobile to approve."` /
    `400 "Invalid declaration document reference"`.
 3. `declarationTextHash` equals a fresh server re-render → else
@@ -181,10 +198,13 @@ all STANDARD and SO_DECLARATION steps) ignores them, so those requests behave ex
 
    The OTP is marked used inside the approval transaction.
 
+5. The server renders the PDF (pdf-lib) from the snapshot and the signature image, and uploads it to storage under
+   `kyc/<clientId>/…`. A render or upload failure → `503`, and nothing is written.
+
 Then, in the same guarded transaction as today's approval:
 - write `KycSubmission.approverDeclaration` (the immutable snapshot, §5.5);
-- create a `KycDocument` of type **`ASM_DECLARATION`** (the PDF; `mimeType application/pdf`,
-  `fileName asm-declaration.pdf`);
+- create a `KycDocument` of type **`ASM_DECLARATION`**: the **server-built** PDF, `mimeType application/pdf`,
+  `fileName asm-declaration.pdf`;
 - move the status → `PENDING_GIFSY`;
 - add history and audit rows (`metadata.approverDeclaration: true`).
 
@@ -245,19 +265,25 @@ status writer) is refused: `409 "This Sub-Stockist KYC has no signed ASM declara
 
 Rendering is plain text. Each `{name}` is replaced (all occurrences); line breaks are kept. Missing values render as `—`.
 
-## 7. PDF flow (client-side jsPDF, same as the SO Declaration)
+## 7. PDF flow (SERVER-built with pdf-lib; owner decision 2026-12-23. The frontend builds NO PDF: no jsPDF step)
 
-There is no server PDF library in `api/` (no pdfkit / pdf-lib), and adding a dependency is out of scope (see §9).
 1. The approver opens the KYC → `GET …/approver-declaration` → shows `text` (read-only) plus a signature pad.
 2. **Send OTP** → `POST …/approver-declaration/otp` → the OTP input is shown.
 3. On **Approve & Sign**:
    - upload the signature PNG via `POST /v1/kyc/documents` (`documentType: SIGNATURE`) → `approverSignatureFileKey`;
-   - build the PDF with jsPDF from the **server `text`**, plus the signature image, approver name/level/employee
-     code, date/time and "OTP verified to ******3210";
-   - upload it with `documentType: ASM_DECLARATION` → `approverDeclarationPdfFileKey`;
-   - call `first-approve` with both keys, `declarationTextHash` and `declarationOtp`.
-4. Tamper resistance: the **authoritative record is the server snapshot** (§5.5: the server-rendered text, its
-   hash, the signature key, the OTP time and the approver identity). The PDF is a rendering of it.
+   - call `first-approve` with `approverSignatureFileKey`, `declarationTextHash` and `declarationOtp`. **Nothing else.**
+4. The server builds the A4 PDF from **its own snapshot**:
+   - title, and the tenant/outlet details (outlet name, code, address, owner, PAN, GSTIN);
+   - the **exact declaration text**;
+   - the signature image;
+   - approver name, role (level name) and employee code;
+   - the signed time in IST;
+   - "OTP verified on the approver's registered mobile ******3210 at <IST time>";
+   - the SHA-256 of the text.
+
+   It stores the PDF as the `ASM_DECLARATION` KycDocument; its key is in the snapshot (`pdfKey`, `pdfDocumentId`).
+   Only Gifsy and the tenant's CLIENT_ADMIN can open it (§5.6).
+5. The SO-Declaration variant's client-side jsPDF flow is unchanged and unrelated.
 
 ## 8. OTP / MSG91 configuration the owner must do
 
@@ -273,9 +299,9 @@ There is no server PDF library in `api/` (no pdfkit / pdf-lib), and adding a dep
 
 ## 9. Decisions and known limits (reported to the owner)
 
-- **Server-side PDF:** not built, because it needs a new api dependency (`pdfkit` or `pdf-lib`). The snapshot makes
-  the record tamper-evident; the PDF stays client-rendered, as with the SO Declaration.
-- **"Nobody active above the SO":** the SO signs (§5.1). This rule keeps an SS KYC from reaching Gifsy unsigned.
+- **Server-side PDF:** built with `pdf-lib`, an owner-approved runtime dependency in `api/package.json` (§7).
+- **No active ASM or above:** the KYC waits at the manager stage with the loud no-approver state; the SO never signs
+  (§5.1).
 - **In-flight KYCs when the switch flips:** the policy is stored per submission at create (no Sub-Stockist exists on
   the portal yet, so there is no migration). Turning the switch ON affects only new creates and resubmits. Turning
   it OFF does not drop the declaration for KYCs already submitted under it.
