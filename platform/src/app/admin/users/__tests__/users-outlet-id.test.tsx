@@ -23,6 +23,11 @@ vi.mock('@/lib/platform/client-config-context', () => ({
 vi.mock('@/lib/auth-client', () => ({
   getAssumedBrand: () => 'Bajaj Consumer Care',
 }));
+// Non-staff caller: the permission layer is inert (ready, has() always true).
+vi.mock('@/lib/use-permissions', () => ({
+  STAFF_ROLE: 'GIFSY_STAFF',
+  usePermissions: () => ({ role: 'GIFSY_ADMIN', permissions: [], ready: true, error: false, has: () => true, retry: () => {} }),
+}));
 
 import AdminUsersPage from '../page';
 

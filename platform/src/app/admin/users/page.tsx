@@ -7,6 +7,7 @@ import {
 import { useAdminSession, type AdminRole } from '@/lib/admin-session';
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { getAssumedBrand } from '@/lib/auth-client';
+import { usePermissions, STAFF_ROLE } from '@/lib/use-permissions';
 import {
   EditUserModal,
   ROLE_META,
@@ -298,6 +299,25 @@ export default function AdminUsersPage() {
   );
   const canCreate = roles.length > 0;
 
+  // Row actions (Edit / Revoke sessions / Deactivate-Reactivate) are gated SEPARATELY from Create
+  // (owner 2026-12-23): GIFSY_ADMIN + CLIENT_ADMIN as before (canCreate), PLUS a GIFSY_STAFF whose
+  // GifsyRole grants users:write (e.g. "Project Manager"). Create stays owner/client-admin only.
+  // Staff gating fails CLOSED: no buttons until the permission set has loaded (no flash), and none if
+  // the permission source disagrees that the caller is staff. The backend re-checks every action
+  // (PATCH/revoke need users:write; operator rows are refused/hidden for staff — admin-core.service).
+  const perms = usePermissions();
+  const isStaff = session.role === STAFF_ROLE;
+  const staffCanWrite = isStaff && perms.ready && perms.role === STAFF_ROLE && perms.has('users:write');
+  const canManageRows = canCreate || staffCanWrite;
+  // Role choices for the EDIT modal. A staff caller is limited server-side to the tenant-assignable
+  // set (assertRoleAssignable: only a GIFSY_ADMIN may assign CLIENT_ADMIN/GIFSY_ADMIN), so offer only
+  // MIS_USER — the same as a CLIENT_ADMIN — never a role the server would 403.
+  const editRoles = useMemo(() => (isStaff ? ['MIS_USER'] : roles), [isStaff, roles]);
+  // An employee row's Edit saves through /api/admin/sales-users/:id, which needs
+  // sales_org:manage_hierarchy (not users:write). Hide Edit on employee rows for a staff caller
+  // without it rather than offer a form whose save would 403. Non-staff: has() is always true.
+  const canEditEmployees = !isStaff || (perms.ready && perms.has('sales_org:manage_hierarchy'));
+
   const loadUsers = useCallback(() => {
     setLoading(true);
     setError(null);
@@ -538,10 +558,11 @@ export default function AdminUsersPage() {
                         For the signed-in user's own row, show a muted dash instead. */}
                     {session.userId && u.id === session.userId ? (
                       <span className="text-xs text-gray-300">—</span>
-                    ) : canCreate ? (
+                    ) : canManageRows ? (
                       <div className="flex items-center justify-end gap-3">
-                        {/* A former employee's closed login (no position any more) is history, not editable. */}
-                        {!(isVacantPlaceholderPhone(u.phone) && !u.salesUser) && (
+                        {/* A former employee's closed login (no position any more) is history, not editable.
+                            An employee row's Edit also needs the hierarchy permission (see canEditEmployees). */}
+                        {!(isVacantPlaceholderPhone(u.phone) && !u.salesUser) && (!u.salesUser || canEditEmployees) && (
                           <button
                             onClick={() => setEditTarget(u)}
                             className="text-gray-500 hover:text-[var(--brand-primary)] transition-colors"
@@ -613,10 +634,10 @@ export default function AdminUsersPage() {
         />
       )}
 
-      {editTarget && canCreate && (
+      {editTarget && canManageRows && (
         <EditUserModal
           user={editTarget}
-          roles={roles}
+          roles={editRoles}
           employeeOptions={employeeOptions}
           onClose={() => setEditTarget(null)}
           onSaved={(r) => {
