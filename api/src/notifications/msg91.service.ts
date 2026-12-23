@@ -31,6 +31,31 @@ export interface EmailAttachment {
   contentType: string;
 }
 
+/**
+ * Why a WhatsApp template send failed — carried on the thrown error (message text unchanged) so a caller that may
+ * RETRY can tell a certain non-send from an ambiguous one:
+ *   - TIMEOUT          no answer within 10 s — MSG91 may have accepted it (AMBIGUOUS: never auto-retry);
+ *   - TRANSPORT_REFUSED connection refused / DNS / unreachable — the request never reached MSG91 (certain non-send);
+ *   - TRANSPORT_OTHER  the connection broke mid-request (reset / closed) — AMBIGUOUS;
+ *   - HTTP             MSG91 answered with a non-2xx status (`status` set) — not accepted;
+ *   - PROVIDER         HTTP 2xx with {type:'error'} — MSG91 rejected it (not accepted);
+ *   - UNREADABLE       HTTP 2xx whose body is not JSON — it may have been accepted (AMBIGUOUS).
+ */
+export type Msg91FailureKind = 'TIMEOUT' | 'TRANSPORT_REFUSED' | 'TRANSPORT_OTHER' | 'HTTP' | 'PROVIDER' | 'UNREADABLE';
+export class Msg91SendError extends Error {
+  constructor(message: string, readonly kind: Msg91FailureKind, readonly status: number | null = null) {
+    super(message);
+    this.name = 'Msg91SendError';
+  }
+}
+const REFUSED_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH']);
+/** The network error code of a failed fetch (undici puts it on `cause`). */
+function transportCode(e: unknown): string | null {
+  const err = e as { code?: unknown; cause?: { code?: unknown } } | null;
+  const code = err?.cause?.code ?? err?.code;
+  return typeof code === 'string' ? code : null;
+}
+
 export const msg91NonJsonReason =(status: number) => `MSG91 returned a non-JSON response (HTTP ${status})`;
 
 /**
@@ -282,7 +307,9 @@ export class Msg91Service {
       this.logger.error(
         `MSG91 WhatsApp template "${templateName}" request failed for ••••${phone.slice(-4)}: ${reason}`,
       );
-      throw new Error(`Failed to send WhatsApp template ${templateName}: ${reason}`);
+      const kind: Msg91FailureKind =
+        (e as Error)?.name === 'TimeoutError' ? 'TIMEOUT' : REFUSED_CODES.has(transportCode(e) ?? '') ? 'TRANSPORT_REFUSED' : 'TRANSPORT_OTHER';
+      throw new Msg91SendError(`Failed to send WhatsApp template ${templateName}: ${reason}`, kind);
     }
 
     // MSG91 can return HTTP 200 with {"type":"error"} — check the body too.
@@ -303,7 +330,11 @@ export class Msg91Service {
       this.logger.error(
         `MSG91 WhatsApp template "${templateName}" failed for ••••${phone.slice(-4)}: ${reason}`,
       );
-      throw new Error(`Failed to send WhatsApp template ${templateName}: ${reason}`);
+      throw new Msg91SendError(
+        `Failed to send WhatsApp template ${templateName}: ${reason}`,
+        !res.ok ? 'HTTP' : json?.message === msg91NonJsonReason(res.status) ? 'UNREADABLE' : 'PROVIDER',
+        res.ok ? null : res.status,
+      );
     }
 
     const requestId =

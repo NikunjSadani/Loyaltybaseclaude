@@ -5,7 +5,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { fullRowsEcho, problemRowsEcho } from '../common/upload-echo';
 import { NotificationsService } from '../notifications/notifications.service';
 import { Msg91Service } from '../notifications/msg91.service';
-import { NotificationOutboxService, type OutboxRowInput, type OutboxSummary } from '../notifications/notification-outbox.service';
+import { NotificationOutboxService, type OutboxItem, type OutboxRowInput, type OutboxSummary } from '../notifications/notification-outbox.service';
 import { UPLOAD_DEDUCTION_UNDO_KIND, WalletService } from '../wallet/wallet.service';
 import { UPLOAD_ACK_CATEGORIES, UPLOAD_ACK_LABELS, UploadAckCategory, uploadAckScope } from './upload-ack-scope';
 export { UPLOAD_ACK_CATEGORIES, UPLOAD_ACK_LABELS, type UploadAckCategory } from './upload-ack-scope';
@@ -1844,8 +1844,8 @@ export class CreditsService {
     const balance = new Map(wallets.map((w) => [w.partnerId, w.redeemablePoints]));
     const monthYear = monthYearIST(a.period);
     const dateCredited = formatDateIST(new Date());
-    const labelOf = (partnerId: string) =>
-      [(a.outletCodesByPartner.get(partnerId) ?? []).join(', '), byId.get(partnerId)?.ownerName?.trim()].filter(Boolean).join(' · ') || null;
+    // Outlet code(s) only — the label is shown in lists and kept after the row settles, so no personal name in it.
+    const labelOf = (partnerId: string) => (a.outletCodesByPartner.get(partnerId) ?? []).join(', ') || null;
     const base = { clientId: a.clientId, sourceType: CreditsService.CONFIRM_NOTIFY_SOURCE, sourceId: a.batchId };
 
     const rows: OutboxRowInput[] = [];
@@ -1877,6 +1877,9 @@ export class CreditsService {
             url: '/partner/wallet',
             event: 'WALLET_POINTS_EARNED',
           },
+          // {{3}} is re-read when the message is actually sent (the old inline send read it seconds after the commit);
+          // the value above is the fallback if that read fails.
+          refresh: { redeemableBalanceOfPartner: partnerId },
         },
       });
     }
@@ -1914,19 +1917,59 @@ export class CreditsService {
 
   // ─── GET /v1/admin/credits/batches/:id/notifications ───────────────────────
   /**
-   * Progress of a confirmed batch's outlet notifications (sent / failed / skipped / pending + the failed and skipped
-   * recipients with reasons), tenant-scoped. `channels` = the paid channels the tenant's POINTS_CREDITED config uses now.
-   * A batch confirmed before the outbox existed has no rows → total 0 (`tracked: false`).
+   * Progress of a confirmed batch's outlet notifications (counts per kind + the first 20 failed / not-sent recipients;
+   * the full list is `batchNotificationItems`), tenant-scoped. `channels` = the paid channels the tenant's
+   * POINTS_CREDITED config uses now. A batch confirmed before the outbox existed has no rows → `tracked: false`.
    */
   async batchNotifications(user: JwtPayload, id: string): Promise<OutboxSummary & { batchId: string; status: string; tracked: boolean; channels: ('WHATSAPP' | 'SMS')[] }> {
-    const batch = await this.prisma.creditBatch.findFirst({ where: { id, clientId: user.clientId }, select: { id: true, status: true } });
-    if (!batch) throw new NotFoundException('Batch not found');
-    if (!this.outbox) throw new Error('Notification outbox unavailable');
+    const batch = await this.assertBatchOf(user, id);
+    const outbox = this.requireOutbox();
     const [summary, paid] = await Promise.all([
-      this.outbox.summary(user.clientId, CreditsService.CONFIRM_NOTIFY_SOURCE, id),
+      outbox.summary(user.clientId, CreditsService.CONFIRM_NOTIFY_SOURCE, id, 20),
       this.notifications.paidChannelsFor(user.clientId, 'POINTS_CREDITED'),
     ]);
     return { ...summary, batchId: id, status: batch.status, tracked: summary.total > 0, channels: paid.channels };
+  }
+
+  // ─── GET /v1/admin/credits/batches/:id/notifications/items ─────────────────
+  /** The FULL failed / not-sent list, keyset-paged (no cap) — the "Download list" button walks the pages. */
+  async batchNotificationItems(user: JwtPayload, id: string, cursor: string | null, take?: number): Promise<{ items: OutboxItem[]; nextCursor: string | null }> {
+    await this.assertBatchOf(user, id);
+    return this.requireOutbox().itemsPage(user.clientId, CreditsService.CONFIRM_NOTIFY_SOURCE, id, cursor, take);
+  }
+
+  // ─── POST /v1/admin/credits/batches/:id/notifications/resend ───────────────
+  /**
+   * "Resend failed": puts back in the queue ONLY the messages that certainly did not go out (provider rejected, refused
+   * connection, settings unreadable …). A failure that may have been delivered (timeout / broken connection / send
+   * started then lost) or a partial send is never resent — no duplicate WhatsApp. Audited.
+   */
+  async resendBatchNotifications(user: JwtPayload, id: string): Promise<{ requeued: number }> {
+    await this.assertBatchOf(user, id);
+    const requeued = await this.requireOutbox().resendDefiniteFailures(user.clientId, CreditsService.CONFIRM_NOTIFY_SOURCE, id);
+    await this.prisma.auditLog
+      .create({
+        data: {
+          action: 'UPDATE',
+          entityType: 'CREDIT_BATCH',
+          entityId: id,
+          actorId: user.sub,
+          metadata: { event: 'CREDIT_BATCH_NOTIFICATIONS_RESENT', clientId: user.clientId, requeued },
+        },
+      })
+      .catch((e: unknown) => this.logger.warn(`resend audit failed for ${id}: ${(e as Error)?.message}`));
+    return { requeued };
+  }
+
+  private async assertBatchOf(user: JwtPayload, id: string) {
+    const batch = await this.prisma.creditBatch.findFirst({ where: { id, clientId: user.clientId }, select: { id: true, status: true } });
+    if (!batch) throw new NotFoundException('Batch not found');
+    return batch;
+  }
+
+  private requireOutbox(): NotificationOutboxService {
+    if (!this.outbox) throw new Error('Notification outbox unavailable');
+    return this.outbox;
   }
 
   // ─── Settings-enforcement helpers (Stream MONEY-CREDITS) ──────────────────
@@ -2769,6 +2812,8 @@ export class CreditsService {
     const deductionLines = hasNegative ? await this.walletService.uploadDeductionLinesOfBatch(this.prisma, id) : null;
     return {
       ...batch,
+      // A waiting batch whose confirm transaction is running right now (true) / not running (false) / couldn't tell (null).
+      ...(batch.status === 'PENDING_CONFIRM' ? { confirmInProgress: await this.confirmInProgress(id) } : {}),
       ...(m ? { notApplied: Array.isArray(m.notApplied) ? m.notApplied : [], acknowledged: Array.isArray(m.acknowledged) ? m.acknowledged : [] } : {}),
       // What the confirm actually applied (confirm audit row) — lets the upload screen show a confirmed result after a
       // dropped confirm response (it re-checks the batch instead of showing "couldn't confirm").
@@ -2776,6 +2821,25 @@ export class CreditsService {
       ...(m && typeof m.pointsDeductedTotal === 'number' ? { pointsDeductedTotal: m.pointsDeductedTotal } : {}),
       ...(deductionLines ? { deductionLines } : {}),
     };
+  }
+
+  /**
+   * Is a confirm transaction holding this batch's row right now? A read-only, NEVER-blocking probe: `FOR SHARE NOWAIT`
+   * conflicts with the confirm's guarded status claim (a row UPDATE held to commit) and fails at once instead of waiting
+   * (same technique as discardBatch). true = in progress · false = no confirm transaction running · null = couldn't tell.
+   * Note: a confirm still in its pre-transaction checks (held balances, wallet readiness) is not yet visible here.
+   */
+  private async confirmInProgress(id: string): Promise<boolean | null> {
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "credit_batches" WHERE id = ${id} FOR SHARE NOWAIT`;
+      });
+      return false;
+    } catch (e) {
+      if (isLockNotAvailable(e)) return true;
+      this.logger.warn(`confirm-in-progress probe failed for ${id}: ${(e as Error)?.message}`);
+      return null;
+    }
   }
 
   // ─── POST /v1/admin/credits/batches/:id/discard ────────────────────────────

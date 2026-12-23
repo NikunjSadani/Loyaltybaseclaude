@@ -907,6 +907,45 @@ describe('CreditsService', () => {
   });
 
   describe('getBatch', () => {
+    it('reports confirmInProgress for a waiting batch with a never-blocking FOR SHARE NOWAIT probe (55P03 → true)', async () => {
+      mockPrisma.creditBatch.findFirst.mockResolvedValue({ id: 'b1', status: 'PENDING_CONFIRM', rows: [] });
+      mockTx.auditLog.findFirst.mockResolvedValue(null);
+      (mockPrisma as unknown as { auditLog?: unknown }).auditLog = { findFirst: jest.fn().mockResolvedValue(null) };
+      try {
+        mockTx.$queryRaw.mockResolvedValueOnce([]);
+        expect((await service.getBatch(admin, 'b1')).confirmInProgress).toBe(false);
+        const sql = (mockTx.$queryRaw.mock.calls.at(-1)![0] as string[]).join('?');
+        expect(sql).toMatch(/FOR SHARE NOWAIT/);
+        mockTx.$queryRaw.mockRejectedValueOnce(Object.assign(new Error('could not obtain lock on row'), { code: '55P03' }));
+        expect((await service.getBatch(admin, 'b1')).confirmInProgress).toBe(true);
+        mockTx.$queryRaw.mockRejectedValueOnce(new Error('connection reset'));
+        expect((await service.getBatch(admin, 'b1')).confirmInProgress).toBeNull();
+        // A confirmed batch is never probed.
+        mockPrisma.creditBatch.findFirst.mockResolvedValue({ id: 'b1', status: 'CONFIRMED', rows: [] });
+        const calls = mockTx.$queryRaw.mock.calls.length;
+        expect((await service.getBatch(admin, 'b1')).confirmInProgress).toBeUndefined();
+        expect(mockTx.$queryRaw.mock.calls.length).toBe(calls);
+      } finally {
+        delete (mockPrisma as unknown as { auditLog?: unknown }).auditLog;
+      }
+    });
+
+    it('Resend failed is tenant-scoped, re-queues only certain non-sends via the outbox, and is audited', async () => {
+      mockPrisma.creditBatch.findFirst.mockResolvedValue({ id: 'b1', status: 'CONFIRMED' });
+      const resend = jest.fn().mockResolvedValue(3);
+      (mockOutbox as unknown as { resendDefiniteFailures: jest.Mock }).resendDefiniteFailures = resend;
+      (mockPrisma as unknown as { auditLog?: unknown }).auditLog = { create: jest.fn().mockResolvedValue({}) };
+      try {
+        await expect(service.resendBatchNotifications(admin, 'b1')).resolves.toEqual({ requeued: 3 });
+        expect(resend).toHaveBeenCalledWith('deoleo', 'CREDIT_BATCH', 'b1');
+        expect(mockPrisma.creditBatch.findFirst.mock.calls.at(-1)![0].where).toEqual({ id: 'b1', clientId: 'deoleo' });
+        mockPrisma.creditBatch.findFirst.mockResolvedValue(null);
+        await expect(service.resendBatchNotifications(admin, 'other')).rejects.toBeInstanceOf(NotFoundException);
+      } finally {
+        delete (mockPrisma as unknown as { auditLog?: unknown }).auditLog;
+      }
+    });
+
     it('throws NotFound when outside the tenant', async () => {
       mockPrisma.creditBatch.findFirst.mockResolvedValue(null);
       await expect(service.getBatch(admin, 'b1')).rejects.toBeInstanceOf(NotFoundException);
@@ -1241,7 +1280,7 @@ describe('CreditsService', () => {
         expect(mockOutbox.enqueueMany.mock.calls[0][0]).toBe(mockTx);
         expect(outboxRows[0]).toMatchObject({
           clientId: 'deoleo', sourceType: 'CREDIT_BATCH', sourceId: 'b1', kind: 'POINTS_CREDITED', dedupeKey: 'p1',
-          recipientLabel: 'O1 · Ravi Traders', recipientPhone: '9900000041',
+          recipientLabel: 'O1', recipientPhone: '9900000041',
         });
         await flushOutbox();
 
@@ -1365,7 +1404,7 @@ describe('CreditsService', () => {
         outletCodesByPartner: new Map([['p1', ['O1']]]),
       });
       expect(res).toEqual({ queued: 1, pointsCredited: 0, pointsDeducted: 1 });
-      expect(outboxRows[0]).toMatchObject({ kind: 'POINTS_DEDUCTED', dedupeKey: 'p1', recipientLabel: 'O1 · Ravi' });
+      expect(outboxRows[0]).toMatchObject({ kind: 'POINTS_DEDUCTED', dedupeKey: 'p1', recipientLabel: 'O1' });
       await flushOutbox();
       expect(mockNotifications.notifyUser).toHaveBeenCalledWith({
         userId: 'u1', subject: 'Points deducted', url: '/partner/wallet', event: 'WALLET_POINTS_DEDUCTED',

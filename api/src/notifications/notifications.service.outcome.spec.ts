@@ -3,6 +3,7 @@
 // Run: npx jest src/notifications/notifications.service.outcome.spec.ts
 import { NotificationsService, NotifyUserWithChannelsParams } from './notifications.service';
 import { ResolvedChannelConfig } from '../notification-templates/notification-templates.config';
+import { Msg91SendError } from './msg91.service';
 
 function makeSvc(send: jest.Mock, cfgOver: Partial<ResolvedChannelConfig> = {}, opts: { cfgThrows?: boolean; queueThrows?: boolean } = {}) {
   const queueCreate = jest.fn(async () => {
@@ -49,6 +50,13 @@ describe('NotificationsService.notifyUserWithChannelsOutcome', () => {
     const o = await svc.notifyUserWithChannelsOutcome(params());
     expect(o.whatsapp).toBe('FAILED');
     expect(o.whatsappError).toMatch(/did not respond within 10s/);
+  });
+
+  it('carries the provider failure kind (so the outbox can tell certain non-sends from ambiguous ones)', async () => {
+    const o = await makeSvc(jest.fn().mockRejectedValue(new Msg91SendError('Failed to send WhatsApp template x: down', 'HTTP', 503))).svc.notifyUserWithChannelsOutcome(params());
+    expect(o.whatsappFailure).toEqual({ kind: 'HTTP', status: 503 });
+    const u = await makeSvc(jest.fn().mockRejectedValue(new Error('weird'))).svc.notifyUserWithChannelsOutcome(params());
+    expect(u.whatsappFailure).toEqual({ kind: 'UNKNOWN', status: null });
   });
 
   it('no phone → NOT_SENT "No mobile number on file"; channels off → NOT_SENT "not switched on"', async () => {

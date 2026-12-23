@@ -3,21 +3,26 @@
 /**
  * Outlet-notification progress for a confirmed credit batch (incident 2026-12-23).
  *
- * The confirm no longer sends WhatsApp / SMS inside the request — it queues one message per outlet and returns as soon
- * as the money is committed; Gifsy's background sender delivers them (a few hundred a minute). This panel polls
- * GET /api/admin/credits/batches/:id/notifications and shows sent / failed / skipped / waiting until nothing is left,
- * then a final summary. Failed and skipped outlets are listed with the reason and downloadable (no silent pass-through).
+ * The confirm no longer sends WhatsApp / SMS inside the request — it queues one message per outlet owner and returns as
+ * soon as the money is committed; Gifsy's background sender delivers them (about 150 a minute). This panel polls
+ * GET /api/admin/credits/batches/:id/notifications (counts + the first 20 problems) and shows sent / failed / not sent /
+ * waiting until nothing is left, then a final summary. The full problem list is downloadable (paged endpoint); messages
+ * that certainly did not go out can be resent; ones that may have gone out are labelled and never resent.
  */
-import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle, Download, Loader2, MessageCircle } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AlertTriangle, CheckCircle, Download, Loader2, MessageCircle, RotateCcw } from 'lucide-react';
 import { jsonToSheetSafe } from '@/lib/xlsx-safe';
 import { downloadBlob } from '@/lib/download';
 
 export interface NotificationItem {
+  id?: string;
   kind: string;
+  result?: 'FAILED' | 'NOT_SENT';
   recipient: string | null;
   phoneLast4: string | null;
   reason: string | null;
+  mayHaveBeenSent?: boolean;
+  resendable?: boolean;
 }
 
 interface Counts {
@@ -34,18 +39,15 @@ export interface BatchNotificationsSummary extends Counts {
   status?: string;
   channels: ('WHATSAPP' | 'SMS')[];
   byKind: Record<string, Counts>;
+  resendable: number;
   failures: NotificationItem[];
   skippedItems: NotificationItem[];
+  itemsTruncated: boolean;
   oldestPendingAt: string | null;
 }
 
 /** Poll timing — mutable only so tests can run fast. */
-export const NOTIFY_POLL = { intervalMs: 4000, errorIntervalMs: 8000, slowAfterMs: 5 * 60_000 };
-
-const KIND_LABEL: Record<string, string> = {
-  POINTS_CREDITED: 'Points credited',
-  POINTS_DEDUCTED: 'Points deducted (app notice)',
-};
+export const NOTIFY_POLL = { intervalMs: 4000, errorIntervalMs: 30_000, stallMs: 3 * 60_000 };
 
 /** "WhatsApp messages" / "SMS messages" / "WhatsApp/SMS messages" / "app notifications" — what is actually being sent. */
 export function channelNoun(channels: ('WHATSAPP' | 'SMS')[]): string {
@@ -57,10 +59,18 @@ export function channelNoun(channels: ('WHATSAPP' | 'SMS')[]): string {
   return 'app notifications';
 }
 
-const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString('en-IN')} ${n === 1 ? one : many}`;
+/** What each kind of message is, in the tenant's actual channels. */
+export function kindNoun(kind: string, channels: ('WHATSAPP' | 'SMS')[]): string {
+  if (kind === 'POINTS_DEDUCTED') return 'points-deducted app notices';
+  if (kind === 'POINTS_CREDITED') return channelNoun(channels);
+  return kind;
+}
+
+const n = (x: number) => x.toLocaleString('en-IN');
+const owners = (x: number) => `${n(x)} outlet owner${x === 1 ? '' : 's'}`;
 
 function readSummary(body: unknown): BatchNotificationsSummary | null {
-  const d = (body as { success?: boolean; data?: unknown })?.data as Partial<BatchNotificationsSummary> | undefined;
+  const d = (body as { data?: unknown })?.data as Partial<BatchNotificationsSummary> | undefined;
   if (!d || typeof d.total !== 'number') return null;
   return {
     total: d.total,
@@ -73,11 +83,15 @@ function readSummary(body: unknown): BatchNotificationsSummary | null {
     status: d.status,
     channels: Array.isArray(d.channels) ? d.channels : [],
     byKind: d.byKind && typeof d.byKind === 'object' ? d.byKind : {},
+    resendable: Number(d.resendable ?? 0),
     failures: Array.isArray(d.failures) ? d.failures : [],
     skippedItems: Array.isArray(d.skippedItems) ? d.skippedItems : [],
+    itemsTruncated: !!d.itemsTruncated,
     oldestPendingAt: typeof d.oldestPendingAt === 'string' ? d.oldestPendingAt : null,
   };
 }
+
+const sig = (s: Counts) => `${s.sent}/${s.failed}/${s.skipped}/${s.pending}`;
 
 export function BatchNotificationsProgress({
   batchId,
@@ -91,52 +105,130 @@ export function BatchNotificationsProgress({
 }) {
   const [summary, setSummary] = useState<BatchNotificationsSummary | null>(null);
   const [loadError, setLoadError] = useState(false);
+  /** 401 / 403 / 404 — polling stopped for good. */
+  const [stopped, setStopped] = useState<string | null>(null);
+  const [stalled, setStalled] = useState(false);
+  const [downloadError, setDownloadError] = useState('');
+  const [downloading, setDownloading] = useState(false);
+  const [resendState, setResendState] = useState<{ busy: boolean; text: string; error: boolean }>({ busy: false, text: '', error: false });
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const alive = useRef(true);
+  const lastSig = useRef<{ sig: string; at: number } | null>(null);
+  const finished = useRef(false);
+  const halted = useRef(false);
 
-  useEffect(() => {
-    let alive = true;
+  const load = useCallback(async () => {
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = null;
     const schedule = (ms: number) => {
+      if (!alive.current || finished.current || halted.current) return;
+      // Hidden tab: don't poll — visibilitychange resumes.
+      if (typeof document !== 'undefined' && document.hidden) return;
       timer.current = setTimeout(load, ms);
     };
-    async function load() {
-      try {
-        const res = await fetch(`/api/admin/credits/batches/${encodeURIComponent(batchId)}/notifications`, { cache: 'no-store' });
-        const body = await res.json().catch(() => null);
-        const s = res.ok ? readSummary(body) : null;
-        if (!alive) return;
-        if (!s) throw new Error('bad reply');
-        setSummary(s);
-        setLoadError(false);
-        if (!s.done) schedule(NOTIFY_POLL.intervalMs);
-      } catch {
-        if (!alive) return;
-        // Never silent: say we couldn't read the progress, and keep trying.
-        setLoadError(true);
-        schedule(NOTIFY_POLL.errorIntervalMs);
+    try {
+      const res = await fetch(`/api/admin/credits/batches/${encodeURIComponent(batchId)}/notifications`, { cache: 'no-store' });
+      if (!alive.current) return;
+      if (res.status === 401 || res.status === 403 || res.status === 404) {
+        halted.current = true;
+        setStopped(
+          res.status === 404
+            ? 'This batch was not found, so its message progress can’t be shown.'
+            : res.status === 401
+              ? 'Your session has ended — sign in again to see the message progress.'
+              : 'You don’t have access to this batch’s message progress.',
+        );
+        return;
       }
+      const body = await res.json().catch(() => null);
+      const s = res.ok ? readSummary(body) : null;
+      if (!s) throw new Error('bad reply');
+      setSummary(s);
+      setLoadError(false);
+      const now = Date.now();
+      const cur = sig(s);
+      if (!lastSig.current || lastSig.current.sig !== cur) lastSig.current = { sig: cur, at: now };
+      setStalled(!s.done && now - lastSig.current.at >= NOTIFY_POLL.stallMs);
+      finished.current = s.done;
+      schedule(NOTIFY_POLL.intervalMs);
+    } catch {
+      if (!alive.current) return;
+      // Never silent: say we couldn't read the progress, and keep trying (backed off).
+      setLoadError(true);
+      schedule(NOTIFY_POLL.errorIntervalMs);
     }
-    load();
-    return () => {
-      alive = false;
-      if (timer.current) clearTimeout(timer.current);
-    };
   }, [batchId]);
 
-  function downloadList() {
-    if (!summary) return;
-    const rows = [
-      ...summary.failures.map((f) => ({ Result: 'FAILED', ...itemRow(f) })),
-      ...summary.skippedItems.map((f) => ({ Result: 'NOT SENT', ...itemRow(f) })),
-    ];
-    import('xlsx').then((XLSX) => {
+  useEffect(() => {
+    alive.current = true;
+    finished.current = false;
+    halted.current = false;
+    lastSig.current = null;
+    load();
+    const onVisible = () => {
+      if (!document.hidden && !finished.current && !halted.current && !timer.current) load();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      alive.current = false;
+      document.removeEventListener('visibilitychange', onVisible);
+      if (timer.current) clearTimeout(timer.current);
+    };
+  }, [load]);
+
+  async function downloadList() {
+    setDownloadError('');
+    setDownloading(true);
+    try {
+      const items: NotificationItem[] = [];
+      let cursor: string | null = null;
+      do {
+        const qs: string = cursor ? `?cursor=${encodeURIComponent(cursor)}&take=1000` : '?take=1000';
+        const res = await fetch(`/api/admin/credits/batches/${encodeURIComponent(batchId)}/notifications/items${qs}`, { cache: 'no-store' });
+        const body = (await res.json().catch(() => null)) as { data?: { items?: NotificationItem[]; nextCursor?: string | null } } | null;
+        if (!res.ok || !Array.isArray(body?.data?.items)) throw new Error(`HTTP ${res.status}`);
+        items.push(...body!.data!.items!);
+        cursor = body!.data!.nextCursor ?? null;
+      } while (cursor);
+      const XLSX = await import('xlsx');
       const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, jsonToSheetSafe(rows), 'Messages not delivered');
+      XLSX.utils.book_append_sheet(wb, jsonToSheetSafe(items.map(itemRow)), 'Messages not delivered');
       const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
       downloadBlob(
         new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
         `${batchCode}-messages-not-delivered.xlsx`,
       );
-    });
+    } catch (e) {
+      setDownloadError(`Couldn't build the download (${e instanceof Error ? e.message : String(e)}) — try again.`);
+    } finally {
+      setDownloading(false);
+    }
+  }
+
+  async function resend() {
+    setResendState({ busy: true, text: '', error: false });
+    try {
+      const res = await fetch(`/api/admin/credits/batches/${encodeURIComponent(batchId)}/notifications/resend`, { method: 'POST' });
+      const body = (await res.json().catch(() => null)) as { data?: { requeued?: number }; error?: string } | null;
+      if (!res.ok || typeof body?.data?.requeued !== 'number') {
+        throw new Error(res.status === 403 ? 'you don’t have permission to resend' : (body?.error ?? `HTTP ${res.status}`));
+      }
+      const q = body.data.requeued;
+      setResendState({ busy: false, error: false, text: q > 0 ? `${n(q)} message${q === 1 ? '' : 's'} queued again — they go out within about a minute.` : 'Nothing to resend.' });
+      finished.current = false;
+      halted.current = false;
+      load();
+    } catch (e) {
+      setResendState({ busy: false, error: true, text: `Couldn't resend (${e instanceof Error ? e.message : String(e)}).` });
+    }
+  }
+
+  if (stopped) {
+    return (
+      <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-left" data-testid="batch-notifications" role="alert">
+        <p className="text-xs text-amber-800">{stopped}</p>
+      </div>
+    );
   }
 
   if (!summary) {
@@ -168,25 +260,22 @@ export function BatchNotificationsProgress({
     );
   }
 
-  const credited = summary.byKind.POINTS_CREDITED;
-  const outlets = credited?.total ?? summary.total;
-  const noun = channelNoun(summary.channels);
-  const finished = summary.sent + summary.failed + summary.skipped;
-  const pct = summary.total > 0 ? Math.round((finished / summary.total) * 100) : 100;
-  const slow =
-    !summary.done &&
-    summary.oldestPendingAt !== null &&
-    Date.now() - new Date(summary.oldestPendingAt).getTime() > NOTIFY_POLL.slowAfterMs;
+  const kinds = Object.entries(summary.byKind);
+  const finishedCount = summary.sent + summary.failed + summary.skipped;
+  const pct = summary.total > 0 ? Math.round((finishedCount / summary.total) * 100) : 100;
   const problems = summary.failed + summary.skipped;
-  const tone = summary.done ? (summary.failed > 0 ? 'amber' : 'emerald') : 'blue';
-  const box =
-    tone === 'amber' ? 'border-amber-200 bg-amber-50' : tone === 'emerald' ? 'border-emerald-200 bg-emerald-50' : 'border-blue-200 bg-blue-50';
-
+  const box = summary.done
+    ? summary.failed > 0
+      ? 'border-amber-200 bg-amber-50'
+      : 'border-emerald-200 bg-emerald-50'
+    : 'border-blue-200 bg-blue-50';
+  const lead = justConfirmed ? 'Confirmed — ' : '';
   const headline = summary.done
-    ? `${justConfirmed ? 'Confirmed — ' : ''}${noun} finished: ${plural(summary.sent, 'sent', 'sent')}` +
-      `${summary.failed ? ` · ${plural(summary.failed, 'failed', 'failed')}` : ''}` +
-      `${summary.skipped ? ` · ${plural(summary.skipped, 'not sent', 'not sent')}` : ''}`
-    : `${justConfirmed ? 'Confirmed — s' : 'S'}ending ${noun} to ${plural(outlets, 'outlet')}`;
+    ? `${lead}${kinds.length === 1 ? `${kindNoun(kinds[0][0], summary.channels)} finished` : 'Outlet messages finished'}: ` +
+      `${n(summary.sent)} sent${summary.failed ? ` · ${n(summary.failed)} failed` : ''}${summary.skipped ? ` · ${n(summary.skipped)} not sent` : ''}`
+    : `${lead}${justConfirmed ? 's' : 'S'}ending ` +
+      kinds.map(([k, c]) => `${kindNoun(k, summary.channels)} to ${owners(c.total)}`).join(' and ');
+  const problemList = [...summary.failures, ...summary.skippedItems];
 
   return (
     <div className={`rounded-xl border px-4 py-3 text-left space-y-2 ${box}`} data-testid="batch-notifications">
@@ -204,7 +293,7 @@ export function BatchNotificationsProgress({
           <div
             className="h-2 rounded-full bg-white/70 overflow-hidden"
             role="progressbar"
-            aria-label={`${noun} progress`}
+            aria-label="Outlet message progress"
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={pct}
@@ -212,8 +301,7 @@ export function BatchNotificationsProgress({
             <div className="h-full bg-blue-500 transition-all" style={{ width: `${pct}%` }} />
           </div>
           <p className="text-xs text-gray-700" data-testid="batch-notifications-counts">
-            {plural(summary.sent, 'sent', 'sent')} · {plural(summary.failed, 'failed', 'failed')} ·{' '}
-            {plural(summary.skipped, 'not sent', 'not sent')} · {plural(summary.pending, 'waiting', 'waiting')}
+            {n(summary.sent)} sent · {n(summary.failed)} failed · {n(summary.skipped)} not sent · {n(summary.pending)} waiting
           </p>
           <p className="text-xs text-gray-600">
             The credits are already in the wallets. Messages go out in the background (they start within about a minute) —
@@ -222,22 +310,20 @@ export function BatchNotificationsProgress({
         </>
       )}
 
-      {slow && (
+      {stalled && (
         <p className="text-xs text-amber-800" role="alert">
-          This is taking longer than expected — some messages have been waiting over 5 minutes. If the numbers don&apos;t move,
-          tell Gifsy (batch {batchCode}).
+          No progress for over 3 minutes. If the numbers don&apos;t move soon, tell Gifsy (batch {batchCode}).
         </p>
       )}
 
-      {loadError && (
-        <p className="text-xs text-amber-800">Couldn&apos;t refresh the progress just now — trying again.</p>
-      )}
+      {loadError && <p className="text-xs text-amber-800">Couldn&apos;t refresh the progress just now — trying again.</p>}
 
-      {Object.keys(summary.byKind).length > 1 && (
+      {kinds.length > 1 && (
         <ul className="text-xs text-gray-700 list-disc pl-4">
-          {Object.entries(summary.byKind).map(([k, c]) => (
+          {kinds.map(([k, c]) => (
             <li key={k}>
-              {KIND_LABEL[k] ?? k}: {c.sent} sent · {c.failed} failed · {c.skipped} not sent{c.pending ? ` · ${c.pending} waiting` : ''}
+              {kindNoun(k, summary.channels)}: {n(c.sent)} sent · {n(c.failed)} failed · {n(c.skipped)} not sent
+              {c.pending ? ` · ${n(c.pending)} waiting` : ''}
             </li>
           ))}
         </ul>
@@ -245,35 +331,61 @@ export function BatchNotificationsProgress({
 
       {problems > 0 && (
         <div className="bg-white/80 border border-amber-200 rounded-lg overflow-hidden" data-testid="batch-notifications-problems">
-          <div className="px-3 py-2 border-b border-amber-100 flex items-center justify-between gap-2">
+          <div className="px-3 py-2 border-b border-amber-100 flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs font-semibold text-amber-800">
-              {summary.failed > 0 && `${plural(summary.failed, 'message')} failed`}
+              {summary.failed > 0 && `${n(summary.failed)} message${summary.failed === 1 ? '' : 's'} failed`}
               {summary.failed > 0 && summary.skipped > 0 && ' · '}
-              {summary.skipped > 0 && `${plural(summary.skipped, 'outlet')} not messaged`}
+              {summary.skipped > 0 && `${owners(summary.skipped)} not messaged`}
             </p>
-            <button
-              type="button"
-              onClick={downloadList}
-              className="flex items-center gap-1 text-xs text-amber-800 underline hover:no-underline"
-            >
-              <Download className="w-3.5 h-3.5" /> Download list
-            </button>
+            <div className="flex items-center gap-3">
+              {summary.resendable > 0 && (
+                <button
+                  type="button"
+                  onClick={resend}
+                  disabled={resendState.busy}
+                  className="flex items-center gap-1 text-xs text-amber-800 underline hover:no-underline disabled:opacity-50"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" /> {resendState.busy ? 'Resending…' : `Resend ${n(summary.resendable)} failed`}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={downloadList}
+                disabled={downloading}
+                className="flex items-center gap-1 text-xs text-amber-800 underline hover:no-underline disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5" /> {downloading ? 'Preparing…' : 'Download list'}
+              </button>
+            </div>
           </div>
+          {summary.failed > summary.resendable && (
+            <p className="px-3 py-1.5 text-xs text-gray-600 border-b border-amber-100">
+              Messages marked “may have been sent” are never resent automatically, to avoid a duplicate WhatsApp.
+            </p>
+          )}
+          {resendState.text && (
+            <p className={`px-3 py-1.5 text-xs border-b border-amber-100 ${resendState.error ? 'text-red-700' : 'text-gray-700'}`} role={resendState.error ? 'alert' : 'status'}>
+              {resendState.text}
+            </p>
+          )}
+          {downloadError && (
+            <p className="px-3 py-1.5 text-xs text-red-700 border-b border-amber-100" role="alert">{downloadError}</p>
+          )}
           <ul className="divide-y divide-amber-100 max-h-52 overflow-y-auto">
-            {[...summary.failures.map((f) => ({ f, failed: true })), ...summary.skippedItems.map((f) => ({ f, failed: false }))]
-              .slice(0, 20)
-              .map(({ f, failed }, i) => (
-                <li key={i} className="px-3 py-1.5">
-                  <p className="text-xs font-medium text-gray-800">
-                    {failed ? 'Failed' : 'Not sent'} · {f.recipient ?? 'Unknown outlet'}
-                    {f.phoneLast4 ? ` · ••••${f.phoneLast4}` : ''}
-                  </p>
-                  <p className="text-xs text-amber-700">{f.reason ?? 'No reason recorded'}</p>
-                </li>
-              ))}
+            {problemList.map((f, i) => (
+              <li key={f.id ?? i} className="px-3 py-1.5">
+                <p className="text-xs font-medium text-gray-800">
+                  {statusLabel(f)} · {f.recipient ?? 'Unknown outlet'}
+                  {f.phoneLast4 ? ` · ••••${f.phoneLast4}` : ''}
+                </p>
+                <p className="text-xs text-amber-700">{f.reason ?? 'No reason recorded'}</p>
+              </li>
+            ))}
           </ul>
-          {problems > 20 && (
-            <p className="px-3 py-1.5 text-xs text-amber-700">…and {(problems - 20).toLocaleString('en-IN')} more — use Download list.</p>
+          {(summary.itemsTruncated || problems > problemList.length) && (
+            <p className="px-3 py-1.5 text-xs text-amber-700">
+              Showing the first {n(problemList.length)} of {n(problems)} — use Download list for all of them.
+            </p>
           )}
         </div>
       )}
@@ -281,11 +393,19 @@ export function BatchNotificationsProgress({
   );
 }
 
+function statusLabel(f: NotificationItem): string {
+  if ((f.result ?? 'FAILED') === 'NOT_SENT') return 'Not sent';
+  if (f.mayHaveBeenSent) return 'Failed — may have been sent';
+  return 'Failed';
+}
+
 function itemRow(f: NotificationItem): Record<string, string> {
   return {
-    Message: KIND_LABEL[f.kind] ?? f.kind,
+    Result: statusLabel(f),
+    Message: f.kind === 'POINTS_DEDUCTED' ? 'Points deducted (app notice)' : f.kind === 'POINTS_CREDITED' ? 'Points credited' : f.kind,
     Outlet: f.recipient ?? '',
     'Mobile (last 4)': f.phoneLast4 ?? '',
     Reason: f.reason ?? '',
+    'Can be resent': f.resendable ? 'Yes' : 'No',
   };
 }

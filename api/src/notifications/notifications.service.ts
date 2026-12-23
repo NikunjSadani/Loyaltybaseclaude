@@ -4,7 +4,7 @@ import { ModuleRef } from '@nestjs/core';
 import { randomBytes } from 'node:crypto';
 import { NotificationChannel, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { Msg91Service } from './msg91.service';
+import { Msg91SendError, Msg91Service, type Msg91FailureKind } from './msg91.service';
 import { NotificationTemplatesService } from '../notification-templates/notification-templates.service';
 import { EventKey, VARIABLE_CONTRACTS, defaultConfig } from '../notification-templates/notification-templates.config';
 
@@ -97,6 +97,12 @@ export interface ChannelsOutcome {
   smsError?: string;
   whatsapp: 'SENT' | 'FAILED' | 'NOT_SENT';
   whatsappError?: string;
+  /**
+   * How the WhatsApp leg failed: a Msg91FailureKind from the provider call (+ HTTP status), 'BLOCKED' when it was
+   * deliberately not attempted (invalid template-variable settings / missing value), or 'UNKNOWN' (a non-provider
+   * error after the send was attempted — treated as ambiguous).
+   */
+  whatsappFailure?: { kind: Msg91FailureKind | 'BLOCKED' | 'UNKNOWN'; status: number | null };
   /** Set when the tenant's channel config couldn't be resolved (paid channels not attempted). */
   configError?: string;
   /** Why no paid channel applied (switched off / no phone) — when nothing was sent and nothing failed. */
@@ -377,6 +383,7 @@ export class NotificationsService implements OnModuleInit {
           `blocked — invalid whatsappVariables override: ${cfg.whatsappVariablesError}`,
         );
         outcome.whatsapp = 'FAILED';
+        outcome.whatsappFailure = { kind: 'BLOCKED', status: null };
         outcome.whatsappError = `Not sent — the WhatsApp template's variable settings are invalid (${cfg.whatsappVariablesError})`;
         return outcome;
       }
@@ -395,6 +402,7 @@ export class NotificationsService implements OnModuleInit {
             `skipped — missing value for override variable(s) ${missing.join(', ')}`,
           );
           outcome.whatsapp = 'FAILED';
+          outcome.whatsappFailure = { kind: 'BLOCKED', status: null };
           outcome.whatsappError = `Not sent — no value for template variable(s) ${missing.join(', ')}`;
           return outcome;
         }
@@ -449,6 +457,8 @@ export class NotificationsService implements OnModuleInit {
         if (outcome.whatsapp !== 'SENT') {
           outcome.whatsapp = 'FAILED';
           outcome.whatsappError = reason.slice(0, 500);
+          outcome.whatsappFailure =
+            e instanceof Msg91SendError ? { kind: e.kind, status: e.status } : { kind: 'UNKNOWN', status: null };
         }
       }
     }

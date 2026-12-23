@@ -128,6 +128,8 @@ function makePrisma() {
     },
     messageDeliveryReceipt: { groupBy: jest.fn().mockResolvedValue([]) },
     otpCode: { count: jest.fn().mockResolvedValue(0) },
+    // Notification outbox backlog check (incident 2026-12-23): nothing stuck by default.
+    notificationOutbox: { count: jest.fn().mockResolvedValue(0), findFirst: jest.fn().mockResolvedValue(null), findMany: jest.fn().mockResolvedValue([]) },
     whatsappBroadcastRecipient: { count: jest.fn().mockResolvedValue(0) },
     visibilityCapture: { count: jest.fn().mockResolvedValue(0), findMany: jest.fn().mockResolvedValue([]), groupBy: jest.fn().mockResolvedValue([]) },
     visibilityCaptureSubmission: { count: jest.fn().mockResolvedValue(0) },

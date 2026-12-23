@@ -3082,16 +3082,31 @@ model NotificationOutbox {
   kind           String
   /// The recipient key within the source (the channel-partner id) — makes a repeated enqueue a no-op.
   dedupeKey      String
-  /// Human label for the failure list (outlet code(s) · owner name). Display only.
+  /// Human label for the failure list (the outlet code(s) — no personal name). Display only.
   recipientLabel String?
+  /// Full number while the row may still send; CLEARED once settled SENT / SKIPPED (PII). phoneLast4 stays for display.
   recipientPhone String?
+  phoneLast4     String?
   /// { method: 'notifyUserWithChannels' | 'notifyUser', params } — the exact call to make.
   payload        Json
   status         NotificationOutboxStatus @default(QUEUED)
   attempts       Int                      @default(0)
+  /// A certainly-not-billed failure (connection refused / DNS, MSG91 429 / 5xx, settings unreadable) is re-queued with
+  /// backoff; the drain skips the row until this time.
+  nextAttemptAt  DateTime?
+  /// Set just before the paid send is attempted. The reaper tells "claimed, never sent" (safe to re-queue) from
+  /// "send started, outcome unknown" (closed FAILED, never re-sent) by it.
+  sendStartedAt  DateTime?
+  /// The free leg (bell + push) has run — a re-queued row never repeats it.
+  freeLegDone    Boolean                  @default(false)
   /// Per-channel result of the fan-out ({ whatsapp, sms, ... }).
   outcome        Json?
   failureReason  String?
+  /// For FAILED rows: DEFINITE (certainly not sent — may be resent), AMBIGUOUS (may have been sent — never resent),
+  /// PARTIAL (one paid channel went out — never resent).
+  failureKind    String?
+  /// A settled-SENT note, e.g. "in-app notification sent" when the tenant has no paid channel for the message.
+  note           String?
   claimedAt      DateTime?
   processedAt    DateTime?
   createdAt      DateTime                 @default(now())
