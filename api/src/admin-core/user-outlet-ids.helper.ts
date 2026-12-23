@@ -13,6 +13,10 @@ import { normalizePhoneLast10 } from '../common/partner-group.helper';
  *     (OPERABLE_OUTLET_SELECT — a sibling without an active outlet is not operable).
  * The displayed code is ALWAYS the login's own primary outlet; siblings only feed the "+N" count and
  * the search. Every query is tenant-pinned; everything is batched per page (never per row).
+ *
+ * The Session Report's "Outlet ID" / "Outlet Name" columns (reports.service sessionReport) list the SAME
+ * outlets (resolveTenantLoginOutletLists — one tenant-wide read), assembled by the same `assemble`, so the
+ * users page's "code +N" and the report's comma lists always describe the same set in the same order.
  */
 
 type Db = Pick<Prisma.TransactionClient, 'channelPartner'>;
@@ -98,56 +102,166 @@ export interface LoginOutletIds {
   additionalOutletCount: number;
 }
 
+/** One outlet a login operates: the client's outlet code + the outlet's own name (Outlet.name). */
+export interface LoginOutlet {
+  outletCode: string;
+  name: string;
+}
+
 /**
- * Batched per-page lookup: for each login → its own primary outlet code + how many MORE outlets it
- * can operate (own extra outlets + operable siblings' active outlets). 1 query for own partners,
- * plus 1 for siblings only when a grouped login is on the page. Non-partner logins are absent.
+ * Every outlet a login operates, in ONE stable order: own outlets first (primary first, then oldest, then id),
+ * then each operable sibling partner (oldest partner first, then id) with its active outlets in the same order.
+ * `ownCount` = how many of `outlets` are the login's own (the users page shows own[0] as the Outlet ID).
  */
-export async function resolveLoginOutletIds(
+export interface LoginOutletList {
+  outlets: LoginOutlet[];
+  ownCount: number;
+}
+
+/** Outlet order inside a partner — primary first (the login/eligibility rule), id as a deterministic tie-break. */
+const OUTLET_ORDER: Prisma.OutletOrderByWithRelationInput[] = [...PRIMARY_FIRST, { id: 'asc' }];
+/** Sibling-partner order — oldest first, id tie-break. */
+const PARTNER_ORDER: Prisma.ChannelPartnerOrderByWithRelationInput[] = [{ createdAt: 'asc' }, { id: 'asc' }];
+/** Selected per outlet. clientId + isActive feed the in-memory tenant / active re-check in `assemble`. */
+const OUTLET_FIELDS = { outletCode: true, name: true, clientId: true, isActive: true } as const;
+
+type OutletRow = { outletCode: string; name: string; clientId: string; isActive: boolean };
+type OwnRow = { userId: string | null; groupId: string | null; clientId: string; outlets: OutletRow[] };
+type SiblingRow = { groupId: string | null; phone: string | null; clientId: string; outlets: OutletRow[] };
+
+/**
+ * The ONE place the operable-context rule is applied to fetched rows (both fetch strategies below feed it, so the
+ * users page and the Session Report can never disagree). Defence in depth: rows/outlets of another tenant are
+ * dropped here even if a query ever returned them; sibling outlets must be ACTIVE (own outlets need only be live).
+ */
+function assemble(
+  clientId: string,
+  logins: { id: string; phone: string | null }[],
+  owns: OwnRow[],
+  siblings: SiblingRow[],
+): Map<string, LoginOutletList> {
+  const out = new Map<string, LoginOutletList>();
+  const phoneById = new Map(logins.map((l) => [l.id, l.phone]));
+  const toOutlet = (o: OutletRow): LoginOutlet => ({ outletCode: o.outletCode, name: o.name });
+
+  const siblingsByGroup = new Map<string, SiblingRow[]>();
+  for (const s of siblings) {
+    if (s.clientId !== clientId || !s.groupId || !s.phone) continue;
+    const list = siblingsByGroup.get(s.groupId) ?? [];
+    list.push(s);
+    siblingsByGroup.set(s.groupId, list);
+  }
+
+  for (const o of owns) {
+    if (!o.userId || o.clientId !== clientId || !phoneById.has(o.userId)) continue;
+    const own = o.outlets.filter((x) => x.clientId === clientId).map(toOutlet);
+    const sib: LoginOutlet[] = [];
+    const last10 = normalizePhoneLast10(phoneById.get(o.userId));
+    if (o.groupId && last10) {
+      for (const s of siblingsByGroup.get(o.groupId) ?? []) {
+        if (!s.phone!.endsWith(last10)) continue;
+        for (const x of s.outlets) if (x.clientId === clientId && x.isActive) sib.push(toOutlet(x));
+      }
+    }
+    out.set(o.userId, { outlets: [...own, ...sib], ownCount: own.length });
+  }
+  return out;
+}
+
+/**
+ * Per-PAGE fetch (users page): 1 query for the page's own partners, plus 1 for siblings only when a grouped login
+ * is on the page. Non-partner logins are absent from the map.
+ */
+export async function resolveLoginOutletLists(
   db: Db,
   clientId: string,
-  logins: { id: string; phone: string }[],
-): Promise<Map<string, LoginOutletIds>> {
-  const out = new Map<string, LoginOutletIds>();
-  if (logins.length === 0) return out;
+  logins: { id: string; phone: string | null }[],
+): Promise<Map<string, LoginOutletList>> {
+  if (logins.length === 0) return new Map();
 
   const owns = await db.channelPartner.findMany({
     where: { ...livePartner(clientId), userId: { in: logins.map((l) => l.id) } },
     select: {
       userId: true,
       groupId: true,
-      outlets: { where: { clientId, deletedAt: null }, select: { outletCode: true }, orderBy: PRIMARY_FIRST },
+      clientId: true,
+      outlets: { where: { clientId, deletedAt: null }, select: OUTLET_FIELDS, orderBy: OUTLET_ORDER },
     },
   });
 
+  // Siblings are only operable by a grouped login WITH a phone — skip the second read otherwise.
   const phoneById = new Map(logins.map((l) => [l.id, l.phone]));
-  const grouped: { userId: string; groupId: string; last10: string }[] = [];
-  for (const o of owns) {
-    if (!o.userId) continue;
-    out.set(o.userId, {
-      outletCode: o.outlets[0]?.outletCode ?? null,
-      additionalOutletCount: Math.max(0, o.outlets.length - 1),
-    });
-    const last10 = normalizePhoneLast10(phoneById.get(o.userId));
-    if (o.groupId && last10) grouped.push({ userId: o.userId, groupId: o.groupId, last10 });
-  }
+  const groupIds = [
+    ...new Set(
+      owns
+        .filter((o) => o.groupId && o.userId && normalizePhoneLast10(phoneById.get(o.userId)))
+        .map((o) => o.groupId as string),
+    ),
+  ];
+  const siblings =
+    groupIds.length > 0
+      ? await db.channelPartner.findMany({
+          where: { ...livePartner(clientId), userId: null, groupId: { in: groupIds } },
+          select: {
+            groupId: true,
+            phone: true,
+            clientId: true,
+            outlets: { where: { clientId, isActive: true, deletedAt: null }, select: OUTLET_FIELDS, orderBy: OUTLET_ORDER },
+          },
+          orderBy: PARTNER_ORDER,
+        })
+      : [];
+  return assemble(clientId, logins, owns, siblings);
+}
 
-  if (grouped.length > 0) {
-    const siblings = await db.channelPartner.findMany({
-      where: { ...livePartner(clientId), userId: null, groupId: { in: [...new Set(grouped.map((g) => g.groupId))] } },
-      select: {
-        groupId: true,
-        phone: true,
-        _count: { select: { outlets: { where: { clientId, isActive: true, deletedAt: null } } } },
-      },
+/**
+ * TENANT-WIDE fetch (Session Report — every tenant user at once, ~10k for Bajaj): ONE channelPartner read for the
+ * whole tenant (login partners + login-less grouped siblings), no per-row and no huge `userId IN (...)` list.
+ * Same rule as resolveLoginOutletLists via `assemble`.
+ */
+export async function resolveTenantLoginOutletLists(
+  db: Db,
+  clientId: string,
+  logins: { id: string; phone: string | null }[],
+): Promise<Map<string, LoginOutletList>> {
+  if (!clientId || logins.length === 0) return new Map();
+
+  const rows = await db.channelPartner.findMany({
+    where: {
+      ...livePartner(clientId),
+      OR: [{ userId: { not: null } }, { userId: null, groupId: { not: null } }],
+    },
+    select: {
+      userId: true,
+      groupId: true,
+      phone: true,
+      clientId: true,
+      outlets: { where: { clientId, deletedAt: null }, select: OUTLET_FIELDS, orderBy: OUTLET_ORDER },
+    },
+    orderBy: PARTNER_ORDER,
+  });
+  const owns = rows.filter((r) => r.userId !== null);
+  const siblings = rows.filter((r) => r.userId === null); // active-only is enforced in `assemble`
+  return assemble(clientId, logins, owns, siblings);
+}
+
+/**
+ * Users page "Outlet ID" + "+N": the login's own primary outlet code + how many MORE outlets it can operate
+ * (own extra outlets + operable siblings' active outlets) — derived from resolveLoginOutletLists so it always
+ * agrees with the Session Report's outlet lists.
+ */
+export async function resolveLoginOutletIds(
+  db: Db,
+  clientId: string,
+  logins: { id: string; phone: string | null }[],
+): Promise<Map<string, LoginOutletIds>> {
+  const lists = await resolveLoginOutletLists(db, clientId, logins);
+  const out = new Map<string, LoginOutletIds>();
+  for (const [userId, l] of lists) {
+    out.set(userId, {
+      outletCode: l.ownCount > 0 ? l.outlets[0].outletCode : null,
+      additionalOutletCount: l.outlets.length - (l.ownCount > 0 ? 1 : 0),
     });
-    for (const g of grouped) {
-      const extra = siblings
-        .filter((s) => s.groupId === g.groupId && !!s.phone && s.phone.endsWith(g.last10))
-        .reduce((n, s) => n + (s._count?.outlets ?? 0), 0);
-      const row = out.get(g.userId);
-      if (row && extra > 0) row.additionalOutletCount += extra;
-    }
   }
   return out;
 }
