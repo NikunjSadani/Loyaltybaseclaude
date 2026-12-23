@@ -361,11 +361,6 @@ describe('NotificationDeliveryRetentionWorker (90-day prune)', () => {
       findMany: jest.fn(),
       deleteMany: jest.fn(),
     },
-    // Settled notification-outbox rows are pruned on the same window (incident 2026-12-23 outbox).
-    notificationOutbox: {
-      findMany: jest.fn().mockResolvedValue([]),
-      deleteMany: jest.fn(),
-    },
   };
   let worker: NotificationDeliveryRetentionWorker;
 
@@ -398,21 +393,8 @@ describe('NotificationDeliveryRetentionWorker (90-day prune)', () => {
     process.env.NOTIFICATIONS_RETENTION_ENABLED = 'true';
     mp.messageDeliveryReceipt.findMany.mockResolvedValueOnce([]);
     const res = await worker.prune();
-    expect(res).toEqual({ deleted: 0, outboxDeleted: 0 });
+    expect(res).toEqual({ deleted: 0 });
     expect(mp.messageDeliveryReceipt.findMany).toHaveBeenCalledTimes(1);
-  });
-
-  it('prunes ONLY settled outbox rows (SENT / FAILED / SKIPPED) older than the window — never QUEUED / PROCESSING', async () => {
-    mp.messageDeliveryReceipt.findMany.mockResolvedValueOnce([]);
-    mp.notificationOutbox.findMany.mockResolvedValueOnce([{ id: 'o1' }, { id: 'o2' }]);
-    mp.notificationOutbox.deleteMany.mockResolvedValueOnce({ count: 2 });
-    const res = await worker.runPrune();
-    expect(res).toEqual({ deleted: 0, outboxDeleted: 2 });
-    const where = mp.notificationOutbox.findMany.mock.calls[0][0].where;
-    expect(where.status).toEqual({ in: ['SENT', 'FAILED', 'SKIPPED'] });
-    const ageDays = (Date.now() - where.processedAt.lt.getTime()) / 86_400_000;
-    expect(Math.round(ageDays)).toBe(90);
-    expect(mp.notificationOutbox.deleteMany.mock.calls[0][0].where).toEqual({ id: { in: ['o1', 'o2'] }, status: { in: ['SENT', 'FAILED', 'SKIPPED'] } });
   });
 
   it('deletes ONLY rows older than the 90-day cutoff, in batches', async () => {
@@ -455,6 +437,6 @@ describe('NotificationDeliveryRetentionWorker (90-day prune)', () => {
 
   it('never throws on a DB error (missing table / transient) — swallows + logs', async () => {
     mp.messageDeliveryReceipt.findMany.mockRejectedValueOnce(new Error('no such table'));
-    await expect(worker.runPrune()).resolves.toEqual({ deleted: 0, outboxDeleted: 0 });
+    await expect(worker.runPrune()).resolves.toEqual({ deleted: 0 });
   });
 });

@@ -37,12 +37,22 @@ describe('NotificationsService.notifyUserWithChannelsOutcome', () => {
   it('WhatsApp sent → SENT, with the same template + ordered values as notifyUserWithChannels', async () => {
     const send = jest.fn().mockResolvedValue({ requestId: 'r1' });
     const { svc } = makeSvc(send);
-    await expect(svc.notifyUserWithChannelsOutcome(params())).resolves.toEqual({ free: true, sms: 'NOT_SENT', whatsapp: 'SENT' });
+    await expect(svc.notifyUserWithChannelsOutcome(params())).resolves.toEqual({ free: true, inApp: true, sms: 'NOT_SENT', whatsapp: 'SENT' });
     const viaOutcome = send.mock.calls[0];
     send.mockClear();
     await expect(svc.notifyUserWithChannels(params())).resolves.toBeUndefined();
     expect(send.mock.calls[0]).toEqual(viaOutcome);
     expect(viaOutcome.slice(0, 3)).toEqual(['9990000001', 'bajaj_loyalty_points', ['Asha', '120', '500', 'July 2026', '06 Jul 2026']]);
+  });
+
+  it('reports whether the bell row was actually written (a failed write → inApp false; notifyUser still resolves undefined)', async () => {
+    const { svc } = makeSvc(jest.fn().mockResolvedValue({ requestId: 'r1' }), {}, { queueThrows: true });
+    expect((await svc.notifyUserWithChannelsOutcome(params())).inApp).toBe(false);
+    expect(await svc.notifyUserOutcome({ userId: 'u1', body: 'b' })).toEqual({ inApp: false });
+    await expect(svc.notifyUser({ userId: 'u1', body: 'b' })).resolves.toBeUndefined();
+    expect((await makeSvc(jest.fn()).svc.notifyUserOutcome({ userId: 'u1', body: 'b' })).inApp).toBe(true);
+    // Free leg not attempted → inApp absent.
+    expect((await makeSvc(jest.fn()).svc.notifyUserWithChannelsOutcome(params({ includeFreeChannels: false }))).inApp).toBeUndefined();
   });
 
   it('WhatsApp send throws → FAILED with the reason (never throws)', async () => {

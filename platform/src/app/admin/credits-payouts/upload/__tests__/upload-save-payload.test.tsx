@@ -512,17 +512,19 @@ describe('CUP — credits upload save request', () => {
     expect(await screen.findByTestId('batch-notifications-headline')).toHaveTextContent('WhatsApp messages finished: 1 sent');
   });
 
-  it('CUP9: reply lost, the server says the batch is waiting and NO confirm is running → "not confirmed yet" + Retry (never "NOT credited")', async () => {
+  it('CUP9: reply lost; TWO consecutive "waiting + no confirm running" readings → "not confirmed yet" + Retry (never "NOT credited")', async () => {
     const outlets = makeOutlets(4);
     installFetch(outlets, SAVED, [networkDrop, CONFIRM_OK]);
-    batchGetReplies = [jsonReply({ success: true, data: { id: 'b1', status: 'PENDING_CONFIRM', confirmInProgress: false } })];
+    const idle = jsonReply({ success: true, data: { id: 'b1', status: 'PENDING_CONFIRM', confirmInProgress: false, probeStatus: 'PENDING_CONFIRM' } });
+    // in progress → idle → idle: the in-progress reading resets the count; two idle readings in a row are needed.
+    batchGetReplies = [idle, jsonReply({ success: true, data: { id: 'b1', status: 'PENDING_CONFIRM', confirmInProgress: true, probeStatus: null } }), idle, idle];
     await uploadAndConfirm(makeFile(outlets, TWO_VALUES));
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent(
-      'Batch CB-TEST-001 is not confirmed yet — the server shows it still waiting and no confirm is running. Press Retry confirm below (a batch can never be credited twice). Do not upload this file again.',
+      'Batch CB-TEST-001: not confirmed yet — no confirm is running right now (checked twice). Press Retry confirm below (a batch can never be credited twice). Do not upload this file again.',
     );
     expect(alert).not.toHaveTextContent(/NOT credited|Nothing has been credited/);
-    expect(batchGets).toBe(1);
+    expect(batchGets).toBe(4);
     fireEvent.click(screen.getByRole('button', { name: 'Retry confirm for CB-TEST-001' }));
     expect(await screen.findByText('Credits confirmed successfully')).toBeInTheDocument();
     expect(saveBodies).toHaveLength(1);
@@ -542,6 +544,15 @@ describe('CUP — credits upload save request', () => {
     expect(await screen.findByText('Credits confirmed successfully', {}, { timeout: 5000 })).toBeInTheDocument();
     expect(batchGets).toBe(4);
     expect(confirmUrls).toHaveLength(1);
+  });
+
+  it('CUP12: the status read UNDER the probe wins — row read PENDING but probe read CONFIRMED → success', async () => {
+    const outlets = makeOutlets(4);
+    installFetch(outlets, SAVED, [networkDrop]);
+    batchGetReplies = [jsonReply({ success: true, data: { id: 'b1', status: 'PENDING_CONFIRM', confirmInProgress: false, probeStatus: 'CONFIRMED' } })];
+    await uploadAndConfirm(makeFile(outlets, TWO_VALUES));
+    expect(await screen.findByText('Credits confirmed successfully')).toBeInTheDocument();
+    expect(batchGets).toBe(1);
   });
 
   it.each([

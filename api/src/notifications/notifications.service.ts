@@ -93,6 +93,8 @@ export { scrubSecrets };
 export interface ChannelsOutcome {
   /** Whether the bell + push legs were attempted. */
   free: boolean;
+  /** When attempted: whether the bell (IN_APP) row was actually written (the push row is best-effort). */
+  inApp?: boolean;
   sms: 'QUEUED' | 'FAILED' | 'NOT_SENT';
   smsError?: string;
   whatsapp: 'SENT' | 'FAILED' | 'NOT_SENT';
@@ -221,12 +223,17 @@ export class NotificationsService implements OnModuleInit {
    * caller's domain path. Keeps the PUSH row shape identical to the hand-written sites.
    */
   async notifyUser(params: NotifyUserParams): Promise<void> {
+    await this.notifyUserOutcome(params);
+  }
+
+  /** EXACTLY notifyUser, but reports whether the bell (IN_APP) row was written (for the notification outbox). */
+  async notifyUserOutcome(params: NotifyUserParams): Promise<{ inApp: boolean }> {
     const variables = this.mergeVariables(
       params.event ? { event: params.event, ...(params.variables ?? {}) } : params.variables,
       params.url,
     );
     // (a) IN_APP feed row — SENT immediately.
-    await this.writeInApp({
+    const feed = await this.writeInApp({
       userId: params.userId,
       subject: params.subject,
       body: params.body,
@@ -240,6 +247,7 @@ export class NotificationsService implements OnModuleInit {
       body: params.body,
       variables,
     }).catch((e) => this.logger.warn(`[notifications] notifyUser push enqueue failed for ${params.userId}: ${e}`));
+    return { inApp: !!feed };
   }
 
   /**
@@ -275,14 +283,14 @@ export class NotificationsService implements OnModuleInit {
     // (a) Free channels — IN_APP feed + PUSH (identical to notifyUser). Attempted unless the
     // caller opts out (a paid-channel-only event such as KYC_SUBMITTED).
     if (params.includeFreeChannels !== false) {
-      await this.notifyUser({
+      ({ inApp: outcome.inApp } = await this.notifyUserOutcome({
         userId: params.userId,
         subject: params.subject,
         body: params.body,
         url: params.url,
         event: params.event,
         variables: params.vars ? this.stringifyVars({ ...params.vars, ...(params.maskedVars ?? {}) }) : undefined,
-      });
+      }));
     }
 
     // (b) Resolve the per-tenant paid-channel config. Fail-safe: no resolver / a throw → skip paid.

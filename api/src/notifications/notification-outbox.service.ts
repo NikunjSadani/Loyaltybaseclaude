@@ -21,8 +21,18 @@ export const OUTBOX_PASS_BUDGET_MS = 12_000;
  * this bounds sends per minute across every instance. 5 lanes × 12 s at ~0.4 s a send ≈ 150.
  */
 export const OUTBOX_MAX_CLAIMS_PER_PASS = 150;
-/** Candidate rows read per pass (re-ordered round-robin by tenant before claiming). */
-export const OUTBOX_FETCH = 500;
+/** Eligible candidate rows read PER TENANT per pass (then interleaved tenant by tenant before claiming). */
+export const OUTBOX_PER_TENANT_FETCH = OUTBOX_MAX_CLAIMS_PER_PASS;
+/** Fixed key of the transaction-scoped advisory lock that lets only ONE pass run at a time across all instances. */
+export const OUTBOX_DRAIN_LOCK_KEY = 'notification_outbox_drain';
+/** Settled rows older than this many days are deleted (env NOTIFICATION_OUTBOX_RETENTION_DAYS, default 90, floor 1). */
+export const OUTBOX_RETENTION_DAYS_DEFAULT = 90;
+/** The prune runs from the drain at most once per this interval per instance (in-memory last-run). */
+export const OUTBOX_PRUNE_EVERY_MS = 60 * 60_000;
+/** Rows deleted per prune run at most (bounded — the rest go next hour). */
+export const OUTBOX_PRUNE_MAX_PER_RUN = 5000;
+/** Digest "stuck" threshold: an ELIGIBLE (not in retry backoff) QUEUED row older than this. */
+export const OUTBOX_STUCK_AFTER_MIN = 60;
 /** A row PROCESSING longer than this was interrupted (instance restart / lost settle). */
 export const OUTBOX_STRANDED_MIN = 10;
 /** Consecutive provider-side failures (transport / MSG91 5xx / 429 / 401 / 403) after which a pass stops claiming. */
@@ -82,6 +92,8 @@ export interface OutboxItem {
 
 export interface OutboxSummary extends OutboxCounts {
   done: boolean;
+  /** Of `pending`: rows waiting out a retry backoff (nextAttemptAt in the future) — not "stuck". */
+  retrying: number;
   byKind: Record<string, OutboxCounts>;
   /** FAILED rows that are certainly not sent (what "Resend failed" would send). */
   resendable: number;
@@ -97,6 +109,10 @@ export interface DrainResult {
   reaped: number;
   /** The pass stopped claiming because MSG91 kept failing (rows left QUEUED). */
   breakerOpen: boolean;
+  /** Another instance holds the drain lock — this call did nothing. */
+  skipped?: boolean;
+  /** Settled rows deleted by the hourly prune during this call. */
+  pruned?: number;
 }
 
 /** How one settled attempt ends. */
@@ -176,17 +192,92 @@ export class NotificationOutboxService {
   }
 
   /**
-   * One drain pass — called by the scheduler request only. Gated on PUSH_WORKER_ENABLED; never throws. A call that
-   * arrives while a pass is running on this instance returns THAT pass's result (it keeps the request — and so the
-   * instance's CPU — alive until the pass ends).
+   * One drain pass — called by the scheduler request only. Gated on PUSH_WORKER_ENABLED; never throws.
+   *   - Same instance: a call that arrives while a pass runs returns THAT pass's result (keeps the request — and the
+   *     instance's CPU — alive until it ends).
+   *   - Other instances: a transaction-scoped advisory lock (`pg_try_advisory_xact_lock`, fixed key) lets only one pass
+   *     run at a time platform-wide, so OUTBOX_MAX_CLAIMS_PER_PASS is a true global cap per tick. An instance that can't
+   *     take it returns at once ({ skipped: true }). The xact variant is used (not session pg_try_advisory_lock +
+   *     unlock) because a pooled client can't guarantee the unlock runs on the same connection; the lock is released
+   *     when its transaction ends, even if the instance dies.
+   *   - Hourly (in-memory last-run, per instance): prunes settled rows older than NOTIFICATION_OUTBOX_RETENTION_DAYS.
    */
   drain(opts: { budgetMs?: number; concurrency?: number; maxClaims?: number } = {}): Promise<DrainResult> {
     if (process.env.PUSH_WORKER_ENABLED !== 'true') return Promise.resolve({ processed: 0, reaped: 0, breakerOpen: false });
     if (this.inflight) return this.inflight;
-    this.inflight = this.runPass(opts).finally(() => {
+    this.inflight = this.lockedPass(opts).finally(() => {
       this.inflight = null;
     });
     return this.inflight;
+  }
+
+  private lastPruneAt = 0;
+
+  private async lockedPass(opts: { budgetMs?: number; concurrency?: number; maxClaims?: number }): Promise<DrainResult> {
+    let result: DrainResult = { processed: 0, reaped: 0, breakerOpen: false };
+    try {
+      result = await this.prisma.$transaction(
+        async (tx) => {
+          const got = await tx.$queryRaw<Array<{ ok: boolean }>>`SELECT pg_try_advisory_xact_lock(hashtext(${OUTBOX_DRAIN_LOCK_KEY})) AS ok`;
+          if (!got?.[0]?.ok) return { processed: 0, reaped: 0, breakerOpen: false, skipped: true };
+          return this.runPass(opts);
+        },
+        { timeout: 90_000, maxWait: 5_000 },
+      );
+    } catch (e) {
+      this.logger.warn(`[outbox] drain lock / pass failed: ${e}`);
+    }
+    if (!result.skipped && Date.now() - this.lastPruneAt >= OUTBOX_PRUNE_EVERY_MS) {
+      this.lastPruneAt = Date.now();
+      result.pruned = await this.pruneSettled();
+    }
+    return result;
+  }
+
+  /**
+   * Delete SETTLED rows (SENT / FAILED / SKIPPED) whose processedAt is older than NOTIFICATION_OUTBOX_RETENTION_DAYS
+   * (default 90, floor 1) — never QUEUED / PROCESSING. Bounded (OUTBOX_PRUNE_MAX_PER_RUN); never throws. Independent
+   * of NOTIFICATIONS_RETENTION_ENABLED (that gate is for delivery receipts).
+   */
+  async pruneSettled(nowMs = Date.now()): Promise<number> {
+    const days = Math.max(1, Number(process.env.NOTIFICATION_OUTBOX_RETENTION_DAYS ?? '') || OUTBOX_RETENTION_DAYS_DEFAULT);
+    const cutoff = new Date(nowMs - days * 86_400_000);
+    const settled = { in: ['SENT' as const, 'FAILED' as const, 'SKIPPED' as const] };
+    let deleted = 0;
+    try {
+      while (deleted < OUTBOX_PRUNE_MAX_PER_RUN) {
+        const batch = await this.prisma.notificationOutbox.findMany({
+          where: { status: settled, processedAt: { lt: cutoff } },
+          select: { id: true },
+          take: 1000,
+        });
+        if (batch.length === 0) break;
+        const res = await this.prisma.notificationOutbox.deleteMany({ where: { id: { in: batch.map((b) => b.id) }, status: settled } });
+        deleted += res.count;
+        if (batch.length < 1000) break;
+      }
+      if (deleted > 0) this.logger.log(`[outbox] pruned ${deleted} settled row(s) older than ${days}d`);
+    } catch (e) {
+      this.logger.warn(`[outbox] prune skipped: ${e}`);
+    }
+    return deleted;
+  }
+
+  /**
+   * Eligible rows (QUEUED, not in a retry backoff), the oldest `perTenant` of EACH tenant (ROW_NUMBER per clientId), so a
+   * small tenant is never stuck behind a big batch's backlog; then interleaved tenant by tenant.
+   */
+  private async fetchCandidates(perTenant: number): Promise<Array<{ id: string; clientId: string }>> {
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; clientId: string }>>`
+      SELECT id, "clientId" FROM (
+        SELECT id, "clientId", "createdAt",
+               ROW_NUMBER() OVER (PARTITION BY "clientId" ORDER BY "createdAt", id) AS rn
+        FROM "notification_outbox"
+        WHERE status = 'QUEUED' AND ("nextAttemptAt" IS NULL OR "nextAttemptAt" <= ${new Date()})
+      ) t
+      WHERE rn <= ${perTenant}
+      ORDER BY "createdAt", id`;
+    return roundRobinByClient(rows ?? []);
   }
 
   private async runPass(opts: { budgetMs?: number; concurrency?: number; maxClaims?: number }): Promise<DrainResult> {
@@ -197,14 +288,7 @@ export class NotificationOutboxService {
       reaped = await this.reapStranded();
       const deadline = Date.now() + (opts.budgetMs ?? OUTBOX_PASS_BUDGET_MS);
       const maxClaims = opts.maxClaims ?? OUTBOX_MAX_CLAIMS_PER_PASS;
-      const now = new Date();
-      const candidates = await this.prisma.notificationOutbox.findMany({
-        where: { status: 'QUEUED', OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }] },
-        orderBy: { createdAt: 'asc' },
-        take: OUTBOX_FETCH,
-        select: { id: true, clientId: true },
-      });
-      const order = roundRobinByClient(candidates);
+      const order = await this.fetchCandidates(Math.min(OUTBOX_PER_TENANT_FETCH, maxClaims));
       let next = 0;
       let claims = 0;
       const lane = async () => {
@@ -260,7 +344,11 @@ export class NotificationOutboxService {
     });
     const unknown = await this.prisma.notificationOutbox.updateMany({
       where: { ...stranded, sendStartedAt: { not: null } },
-      data: { status: 'FAILED', failureKind: 'AMBIGUOUS', failureReason: SEND_STARTED_UNKNOWN_REASON, processedAt: new Date() },
+      // Never resent → no reason to keep the number or the payload (PII); last 4 + label stay for the list.
+      data: {
+        status: 'FAILED', failureKind: 'AMBIGUOUS', failureReason: SEND_STARTED_UNKNOWN_REASON, processedAt: new Date(),
+        recipientPhone: null, payload: { scrubbed: true },
+      },
     });
     const n = requeued.count + gaveUp.count + unknown.count;
     if (unknown.count > 0) this.logger.error(`[outbox] ${unknown.count} row(s) started sending but were never settled — closed FAILED (may have been sent)`);
@@ -313,14 +401,19 @@ export class NotificationOutboxService {
         };
         await this.refreshVars(params, p.refresh);
         const o = await this.notifications.notifyUserWithChannelsOutcome(params);
-        if (o.free) freeLegDone = true;
+        // Only a bell row that was actually written counts as done (a failed write is retried with the row).
+        if (o.free && o.inApp) freeLegDone = true;
         outcome = o;
-        decision = decideSettle(o, row.attempts, freeLegDone);
+        decision = decideSettle(o, row.attempts, row.freeLegDone);
       } else if (p?.method === 'notifyUser') {
-        if (!row.freeLegDone) await this.notifications.notifyUser(p.params);
-        freeLegDone = true;
+        const inApp = row.freeLegDone ? true : (await this.notifications.notifyUserOutcome(p.params)).inApp;
+        if (inApp) freeLegDone = true;
         outcome = { free: true };
-        decision = { status: 'SENT', failureReason: null, failureKind: null, note: null, providerFailure: false };
+        decision = inApp
+          ? { status: 'SENT', failureReason: null, failureKind: null, note: null, providerFailure: false }
+          : row.attempts < OUTBOX_MAX_ATTEMPTS
+            ? { status: 'REQUEUE', failureReason: 'The in-app notification could not be saved', failureKind: null, note: null, providerFailure: false }
+            : { status: 'FAILED', failureReason: `Not sent after ${row.attempts} attempts: the in-app notification could not be saved`, failureKind: 'DEFINITE', note: null, providerFailure: false };
       } else {
         decision = { status: 'FAILED', failureReason: 'Unknown notification payload — nothing was sent', failureKind: 'DEFINITE', note: null, providerFailure: false };
       }
@@ -336,7 +429,9 @@ export class NotificationOutboxService {
       };
     }
 
-    const settled = decision.status === 'SENT' || decision.status === 'SKIPPED';
+    // PII: every final state except FAILED DEFINITE (the only one "Resend failed" may send again) drops the full number
+    // and the owner's name; last 4 + the outlet-code label stay for the lists.
+    const scrub = decision.status !== 'REQUEUE' && !(decision.status === 'FAILED' && decision.failureKind === 'DEFINITE');
     const data: Prisma.NotificationOutboxUpdateManyMutationInput =
       decision.status === 'REQUEUE'
         ? {
@@ -357,21 +452,25 @@ export class NotificationOutboxService {
             outcome: outcome ? (JSON.parse(JSON.stringify(outcome)) as Prisma.InputJsonValue) : Prisma.DbNull,
             processedAt: new Date(),
             // PII: a delivered / not-applicable row no longer needs the full number or the owner's name.
-            ...(settled ? { recipientPhone: null, payload: scrubPayload(p) } : {}),
+            ...(scrub ? { recipientPhone: null, payload: scrubPayload(p) } : {}),
           };
 
+    const lost = (why: string) =>
+      this.logger.error(
+        `[outbox] row ${id} finished as ${decision.status}${decision.failureReason ? ` (${decision.failureReason})` : ''}` +
+          `${outcome ? ` outcome=${JSON.stringify(outcome)}` : ''} but the result was NOT recorded: ${why}`,
+      );
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        await this.prisma.notificationOutbox.updateMany({ where: { id, status: 'PROCESSING' }, data });
+        const res = await this.prisma.notificationOutbox.updateMany({ where: { id, status: 'PROCESSING' }, data });
+        // 0 = the row left PROCESSING meanwhile (reaped after a long stall) — its recorded state is not this outcome.
+        if (res.count !== 1) lost(`the row was no longer PROCESSING (updated ${res.count})`);
         break;
       } catch (e) {
-        if (attempt === 2) {
-          // The send FINISHED but its result can't be written; the reaper will close the row "send started, outcome
-          // unknown". Log the real outcome so it can be reconciled by hand.
-          this.logger.error(
-            `[outbox] row ${id} finished as ${decision.status}${decision.failureReason ? ` (${decision.failureReason})` : ''} but the result could not be recorded: ${e}`,
-          );
-        } else await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
+        // The send FINISHED but its result can't be written; the reaper will close the row "send started, outcome
+        // unknown". The real outcome is logged so it can be reconciled by hand.
+        if (attempt === 2) lost(String(e));
+        else await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
       }
     }
     return { claimed: true, providerFailure: decision.providerFailure };
@@ -390,8 +489,8 @@ export class NotificationOutboxService {
   }
 
   /** "Resend failed": certainly-not-sent FAILED rows of one source back to QUEUED. Ambiguous / partial rows never. */
-  async resendDefiniteFailures(clientId: string, sourceType: string, sourceId: string): Promise<number> {
-    const res = await this.prisma.notificationOutbox.updateMany({
+  async resendDefiniteFailures(db: Db, clientId: string, sourceType: string, sourceId: string): Promise<number> {
+    const res = await db.notificationOutbox.updateMany({
       where: { clientId, sourceType, sourceId, status: 'FAILED', failureKind: 'DEFINITE' },
       data: {
         status: 'QUEUED',
@@ -428,7 +527,7 @@ export class NotificationOutboxService {
         c[key] += n;
       }
     }
-    const [failures, skipped, oldest, resendable] = await Promise.all([
+    const [failures, skipped, oldest, resendable, retrying] = await Promise.all([
       all.failed > 0
         ? this.prisma.notificationOutbox.findMany({ where: { ...where, status: 'FAILED' }, select: ITEM_SELECT, orderBy: { id: 'asc' }, take: itemLimit })
         : Promise.resolve([]),
@@ -443,10 +542,14 @@ export class NotificationOutboxService {
           })
         : Promise.resolve(null),
       all.failed > 0 ? this.prisma.notificationOutbox.count({ where: { ...where, status: 'FAILED', failureKind: 'DEFINITE' } }) : Promise.resolve(0),
+      all.pending > 0
+        ? this.prisma.notificationOutbox.count({ where: { ...where, status: 'QUEUED', nextAttemptAt: { gt: new Date() } } })
+        : Promise.resolve(0),
     ]);
     return {
       ...all,
       done: all.pending === 0,
+      retrying,
       byKind,
       resendable,
       failures: failures.map(toItem),
@@ -476,16 +579,20 @@ export class NotificationOutboxService {
     return { items: page.map(toItem), nextCursor: more ? page[page.length - 1].id : null };
   }
 
-  /** Rows still QUEUED / PROCESSING that were created more than `olderThanMin` ago (ops digest, rollback check). */
-  async staleBacklog(olderThanMin = 15): Promise<{ count: number; oldestAt: Date | null; clients: string[] }> {
-    const where = { status: { in: ['QUEUED' as const, 'PROCESSING' as const] }, createdAt: { lt: new Date(Date.now() - olderThanMin * 60_000) } };
-    const [count, oldest, clients] = await Promise.all([
-      this.prisma.notificationOutbox.count({ where }),
-      this.prisma.notificationOutbox.findFirst({ where, orderBy: { createdAt: 'asc' }, select: { createdAt: true } }),
-      this.prisma.notificationOutbox.findMany({ where, distinct: ['clientId'], select: { clientId: true }, take: 50 }),
-    ]);
-    return { count, oldestAt: oldest?.createdAt ?? null, clients: clients.map((c) => c.clientId) };
+  /**
+   * "Stuck" rows for the ops digest / rollback check: QUEUED, ELIGIBLE (not waiting out a retry backoff) and queued more
+   * than OUTBOX_STUCK_AFTER_MIN (60) minutes ago. A healthy drain sends ~150 a minute, so even a 5,000-outlet batch
+   * clears in ~35 min; a row still eligible after an hour means the drain isn't running. Rows in backoff are excluded.
+   */
+  static stuckWhere(nowMs = Date.now()): Prisma.NotificationOutboxWhereInput {
+    const now = new Date(nowMs);
+    return {
+      status: 'QUEUED',
+      createdAt: { lt: new Date(nowMs - OUTBOX_STUCK_AFTER_MIN * 60_000) },
+      OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }],
+    };
   }
+
 }
 
 function last4(phone: string | null | undefined): string | null {
@@ -544,7 +651,10 @@ function classifyWhatsappFailure(o: ChannelsOutcome): FailureClass {
       return { retry: true, ambiguous: false, provider: true };
     case 'HTTP': {
       const s = f.status ?? 0;
-      if (s === 429 || s >= 500) return { retry: true, ambiguous: false, provider: true };
+      // Only 429 (rate limited) and 503 (unavailable) are certain refusals. Any other 5xx — 500, 502, 504, and the
+      // proxy/CDN 520–524 — can come back AFTER MSG91 accepted the message: ambiguous, never retried, never resent.
+      if (s === 429 || s === 503) return { retry: true, ambiguous: false, provider: true };
+      if (s >= 500) return { retry: false, ambiguous: true, provider: true };
       if (s === 401 || s === 403) return { retry: false, ambiguous: false, provider: true };
       return { retry: false, ambiguous: false, provider: false };
     }
@@ -563,12 +673,16 @@ function classifyWhatsappFailure(o: ChannelsOutcome): FailureClass {
  *     bell + push went out, else SKIPPED with the reason;
  *   - one paid channel went out and another failed → FAILED PARTIAL (never resent — it would repeat the one that went);
  *   - any ambiguous failure (timeout, broken connection, unreadable reply) → FAILED AMBIGUOUS (never retried);
- *   - only certain, transient non-sends (refused / DNS, 429, 5xx, settings unreadable, SMS row not written) → REQUEUE
+ *   - only certain, transient non-sends (refused / DNS, 429, 503, settings unreadable, SMS row not written, bell row not
+ *     written) → REQUEUE
  *     while attempts remain, then FAILED DEFINITE;
  *   - other certain non-sends (template blocked, MSG91 rejected, 4xx) → FAILED DEFINITE.
  */
-export function decideSettle(o: ChannelsOutcome, attempts: number, freeDelivered: boolean): SettleDecision {
+export function decideSettle(o: ChannelsOutcome, attempts: number, freeAlreadyDone = false): SettleDecision {
+  // The bell counts as delivered only when its row was actually written (now, or on an earlier attempt).
+  const freeDelivered = freeAlreadyDone || (o.free && o.inApp === true);
   const failures: (FailureClass & { reason: string })[] = [];
+  if (o.free && o.inApp === false) failures.push({ retry: true, ambiguous: false, provider: false, reason: 'The in-app notification could not be saved' });
   if (o.configError) failures.push({ retry: true, ambiguous: false, provider: false, reason: o.configError });
   if (o.whatsapp === 'FAILED') failures.push({ ...classifyWhatsappFailure(o), reason: `WhatsApp failed: ${o.whatsappError ?? 'unknown error'}` });
   if (o.sms === 'FAILED') failures.push({ retry: true, ambiguous: false, provider: false, reason: `SMS could not be queued: ${o.smsError ?? 'unknown error'}` });
@@ -585,6 +699,7 @@ export function decideSettle(o: ChannelsOutcome, attempts: number, freeDelivered
   const reasons = failures.map((f) => f.reason);
   if (paidWent) {
     reasons.unshift(o.whatsapp === 'SENT' ? 'WhatsApp sent' : 'SMS queued');
+    // A paid message went out but the bell didn't: re-running the row would repeat the paid message — PARTIAL.
     return { status: 'FAILED', failureReason: reasons.join('; '), failureKind: 'PARTIAL', note: null, providerFailure: provider };
   }
   if (failures.some((f) => f.ambiguous)) {

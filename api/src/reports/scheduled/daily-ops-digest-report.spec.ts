@@ -1028,13 +1028,13 @@ describe('digest — no fulfiller name', () => {
 });
 
 describe('notification outbox backlog (incident 2026-12-23)', () => {
-  it('a stuck outbox (rows waiting > 15 min) is a Gifsy-wide attention item naming the tenants; 0 → hidden; a failed check is said', () => {
+  it('a stuck outbox (eligible rows queued > 60 min) is a Gifsy-wide attention item naming the tenants; 0 → hidden; a failed check is said', () => {
     const items = gifsyWideItems({
-      notificationOutbox: { ok: true, data: { stale: 1286, oldestAt: '2026-12-23T10:23:29.000Z', clients: ['bajaj'] } },
+      notificationOutbox: { ok: true, data: { stale: 1286, oldestAt: '2026-12-23T10:23:29.000Z', clients: ['Bajaj Consumer Care'] } },
     });
     expect(items).toHaveLength(1);
     expect(items[0].events).toBe(1286);
-    expect(items[0].text).toMatch(/^Outlet messages stuck: 1,286 WhatsApp\/SMS\/app notices still waiting more than 15 minutes after a confirm \(bajaj\), oldest queued .* — check the push-drain scheduler/);
+    expect(items[0].text).toMatch(/^Outlet messages stuck: 1,286 WhatsApp\/SMS\/app notices ready to send but still waiting more than an hour after they were queued \(Bajaj Consumer Care\), oldest queued .* — check the push-drain scheduler/);
     expect(gifsyWideItems({ notificationOutbox: { ok: true, data: { stale: 0, oldestAt: null, clients: [] } } })).toEqual([]);
     expect(gifsyWideItems({ notificationOutbox: { ok: false, error: 'db down' } as never })[0].text).toBe("Couldn't load the outlet-message queue check (db down)");
   });

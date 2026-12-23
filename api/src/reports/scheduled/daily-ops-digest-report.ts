@@ -402,7 +402,7 @@ export function gifsyWideItems(input: Pick<DigestInput, 'voucherDispersal' | 'gi
   else if (nob && nob.ok && nob.data.stale > 0) {
     out.push({
       text:
-        `Outlet messages stuck: ${plural(nob.data.stale, 'WhatsApp/SMS/app notice', 'WhatsApp/SMS/app notices')} still waiting more than 15 minutes after a confirm` +
+        `Outlet messages stuck: ${plural(nob.data.stale, 'WhatsApp/SMS/app notice', 'WhatsApp/SMS/app notices')} ready to send but still waiting more than an hour after they were queued` +
         `${nob.data.clients.length ? ` (${nob.data.clients.join(', ')})` : ''}` +
         `${nob.data.oldestAt ? `, oldest queued ${istStamp(Date.parse(nob.data.oldestAt))}` : ''} — check the push-drain scheduler / PUSH_WORKER_ENABLED (runbook: NOTIFICATION-OUTBOX.md)`,
       events: nob.data.stale,

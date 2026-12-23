@@ -114,6 +114,44 @@ describe('BatchNotificationsProgress', () => {
     await waitFor(() => expect(polls()).toBeGreaterThan(n));
   });
 
+  it('no "no progress" alert when every waiting message is in a retry backoff (counts static, but not stuck)', async () => {
+    NOTIFY_POLL.stallMs = 60;
+    notifyReplies = [() => reply({ ...base, ...counts({ sent: 2, pending: 1 }), retrying: 1 })];
+    render(<BatchNotificationsProgress batchId="b1" batchCode="CB-9" />);
+    expect(await screen.findByTestId('batch-notifications-counts')).toHaveTextContent('(1 retrying shortly after a temporary provider error)');
+    await new Promise((r) => setTimeout(r, 300));
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('only ONE poll loop runs — repeated visibility events while a load is in flight never start a second loop; nothing fires after unmount', async () => {
+    let release!: () => void;
+    let calls = 0;
+    notifyReplies = [() => {
+      calls++;
+      return calls === 1 ? new Promise<Response>((r) => { release = () => r(reply(base) as unknown as Response); }).then((x) => x) : reply(base);
+    }];
+    const { unmount } = render(<BatchNotificationsProgress batchId="b1" batchCode="CB-1" />);
+    await waitFor(() => expect(calls).toBe(1));
+    act(() => {
+      for (let i = 0; i < 5; i++) document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(calls).toBe(1); // still in flight → no parallel loads
+    await act(async () => {
+      release();
+    });
+    NOTIFY_POLL.intervalMs = 60;
+    await waitFor(() => expect(calls).toBeGreaterThanOrEqual(2));
+    await new Promise((r) => setTimeout(r, 30));
+    // One loop: polls arrive roughly once per interval, never in a burst.
+    const before = calls;
+    await new Promise((r) => setTimeout(r, 200));
+    expect(calls - before).toBeLessThanOrEqual(5);
+    unmount();
+    const atUnmount = calls;
+    await new Promise((r) => setTimeout(r, 250));
+    expect(calls).toBe(atUnmount);
+  });
+
   it('the "no progress" alert fires only when the counts stop changing — never just because messages are old', async () => {
     NOTIFY_POLL.stallMs = 150;
     let sentN = 0;
@@ -178,6 +216,6 @@ describe('BatchNotificationsProgress', () => {
   it('a batch confirmed before tracking existed says so', async () => {
     notifyReplies = [() => reply({ ...base, ...counts({ total: 0, pending: 0 }), done: true, tracked: false, byKind: {} })];
     render(<BatchNotificationsProgress batchId="b1" batchCode="CB-1" />);
-    expect(await screen.findByText(/No outlet message tracking for this batch/)).toBeInTheDocument();
+    expect(await screen.findByText(/No outlet message records for this batch .* or its message records were cleared after 90 days\./)).toBeInTheDocument();
   });
 });

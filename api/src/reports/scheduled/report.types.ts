@@ -456,9 +456,9 @@ export interface DigestInput {
   /** Gifsy-wide Voucher Dispersal; hidden when every figure is zero, "couldn't load" when it failed. */
   voucherDispersal?: SectionResult<VoucherDispersalSection>;
   /**
-   * Gifsy-wide notification OUTBOX backlog (incident 2026-12-23): outlet WhatsApp / SMS / app notices still QUEUED or
-   * PROCESSING more than 15 minutes after they were queued — the push-drain scheduler is not draining (e.g. a rollback to
-   * a build without the outbox drain, PUSH_WORKER_ENABLED off, the scheduler job paused). Hidden when 0.
+   * Gifsy-wide notification OUTBOX "stuck" rows (incident 2026-12-23): outlet WhatsApp / SMS / app notices QUEUED, not in
+   * a retry backoff, and queued more than 60 minutes ago — the push-drain scheduler is not draining (a rollback to a build
+   * without the outbox drain, PUSH_WORKER_ENABLED off, the scheduler job paused). `clients` = tenant display names.
    */
   notificationOutbox?: SectionResult<{ stale: number; oldestAt: string | null; clients: string[] }>;
   /**

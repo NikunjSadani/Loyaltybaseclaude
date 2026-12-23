@@ -94,12 +94,50 @@ function fakeDb() {
       return [...m.values()];
     }),
   };
+  (notificationOutbox as any).deleteMany = jest.fn(async (a: { where: any }) => {
+    const keep = rows.filter((r) => !match(r, a.where));
+    const n = rows.length - keep.length;
+    rows.splice(0, rows.length, ...keep);
+    return { count: n };
+  });
   const wallet = {
     findFirst: jest.fn(async (a: { where: { partnerId: string } }) =>
       wallets.has(a.where.partnerId) ? { redeemablePoints: wallets.get(a.where.partnerId) } : null,
     ),
   };
-  return { rows, wallets, prisma: { notificationOutbox, wallet } };
+  // The per-tenant candidate query (ROW_NUMBER() OVER (PARTITION BY "clientId")): eligible rows, oldest `k` per tenant.
+  const $queryRaw = jest.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+    const sql = strings.join('?');
+    expect(sql).toMatch(/ROW_NUMBER\(\) OVER \(PARTITION BY "clientId" ORDER BY "createdAt", id\)/);
+    const [now, k] = values as [Date, number];
+    const eligible = sorted({ status: 'QUEUED', OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }] });
+    const per = new Map<string, number>();
+    return eligible
+      .filter((r) => {
+        const c = (per.get(r.clientId) ?? 0) + 1;
+        per.set(r.clientId, c);
+        return c <= k;
+      })
+      .map((r) => ({ id: r.id, clientId: r.clientId }));
+  });
+  // The drain lock: pg_try_advisory_xact_lock inside a transaction — held for the callback, shared by every instance.
+  const lock = { held: false, attempts: 0 };
+  const $transaction = jest.fn(async (cb: (tx: unknown) => Promise<unknown>) => {
+    lock.attempts++;
+    const ok = !lock.held;
+    const tx = { $queryRaw: jest.fn(async (strings: TemplateStringsArray) => {
+      expect(strings.join('?')).toMatch(/pg_try_advisory_xact_lock\(hashtext\(\?\)\)/);
+      return [{ ok }];
+    }) };
+    if (!ok) return cb(tx);
+    lock.held = true;
+    try {
+      return await cb(tx);
+    } finally {
+      lock.held = false;
+    }
+  });
+  return { rows, wallets, lock, prisma: { notificationOutbox, wallet, $queryRaw, $transaction } };
 }
 
 const phone = (i: number) => `99000000${String(i).padStart(2, '0')}`;
@@ -122,22 +160,26 @@ const row = (i: number, over: Partial<OutboxRowInput> = {}): OutboxRowInput => (
   ...over,
 });
 
-const sent: ChannelsOutcome = { free: true, sms: 'NOT_SENT', whatsapp: 'SENT' };
+const sent: ChannelsOutcome = { free: true, inApp: true, sms: 'NOT_SENT', whatsapp: 'SENT' };
 const waFail = (kind: any, status: number | null = null): ChannelsOutcome => ({
-  free: true, sms: 'NOT_SENT', whatsapp: 'FAILED', whatsappError: `err ${kind} ${status ?? ''}`.trim(), whatsappFailure: { kind, status },
+  free: true, inApp: true, sms: 'NOT_SENT', whatsapp: 'FAILED', whatsappError: `err ${kind} ${status ?? ''}`.trim(), whatsappFailure: { kind, status },
 });
 
 describe('NotificationOutboxService', () => {
   const OLD_ENV = process.env;
   let db: ReturnType<typeof fakeDb>;
-  let notifications: { notifyUserWithChannelsOutcome: jest.Mock; notifyUser: jest.Mock };
+  let notifications: { notifyUserWithChannelsOutcome: jest.Mock; notifyUser: jest.Mock; notifyUserOutcome: jest.Mock };
   let svc: NotificationOutboxService;
   const enqueue = (rows: OutboxRowInput[]) => svc.enqueueMany(db.prisma as never, rows);
 
   beforeEach(() => {
     process.env = { ...OLD_ENV, PUSH_WORKER_ENABLED: 'true' };
     db = fakeDb();
-    notifications = { notifyUserWithChannelsOutcome: jest.fn(async () => sent), notifyUser: jest.fn(async () => undefined) };
+    notifications = {
+      notifyUserWithChannelsOutcome: jest.fn(async () => sent),
+      notifyUser: jest.fn(async () => undefined),
+      notifyUserOutcome: jest.fn(async () => ({ inApp: true })),
+    } as never;
     svc = new NotificationOutboxService(db.prisma as never, notifications as never);
   });
   afterEach(() => {
@@ -162,6 +204,7 @@ describe('NotificationOutboxService', () => {
     await enqueue([row(1)]);
     expect(await svc.drain()).toEqual({ processed: 0, reaped: 0, breakerOpen: false });
     expect(db.rows[0].status).toBe('QUEUED');
+    expect(db.lock.attempts).toBe(0);
   });
 
   it('sends through the SAME fan-out, never more than 5 at once, with the balance re-read at send time', async () => {
@@ -215,11 +258,11 @@ describe('NotificationOutboxService', () => {
     const a = svc.drain();
     const b = svc.drain();
     expect(b).toBe(a);
-    expect(await b).toEqual({ processed: 6, reaped: 0, breakerOpen: false });
+    expect(await b).toMatchObject({ processed: 6, reaped: 0, breakerOpen: false });
     expect(notifications.notifyUserWithChannelsOutcome).toHaveBeenCalledTimes(6);
   });
 
-  it('idempotent: two instances racing send each row exactly once', async () => {
+  it('global cap: two instances racing — only the lock holder runs a pass, the other returns at once; each row sent once', async () => {
     await enqueue(Array.from({ length: 12 }, (_, i) => row(i + 1)));
     const other = new NotificationOutboxService(db.prisma as never, notifications as never);
     notifications.notifyUserWithChannelsOutcome.mockImplementation(async () => {
@@ -228,24 +271,28 @@ describe('NotificationOutboxService', () => {
     });
     const [a, b] = await Promise.all([svc.drain(), other.drain()]);
     expect(a.processed + b.processed).toBe(12);
+    expect([a.skipped, b.skipped].filter(Boolean)).toHaveLength(1);
+    expect(db.lock.held).toBe(false); // released at the end
     expect(new Set(notifications.notifyUserWithChannelsOutcome.mock.calls.map((c) => c[0].recipientPhone)).size).toBe(12);
     expect(notifications.notifyUserWithChannelsOutcome).toHaveBeenCalledTimes(12);
   });
 
-  it('settled SENT / SKIPPED rows drop the full phone + owner name (last 4 kept); FAILED rows keep them for a resend', async () => {
-    await enqueue([row(1), row(2), row(3)]);
+  it('every final state except FAILED DEFINITE drops the full phone + owner name (last 4 kept); DEFINITE keeps them for a resend', async () => {
+    await enqueue([row(1), row(2), row(3), row(4)]);
     notifications.notifyUserWithChannelsOutcome
       .mockResolvedValueOnce(sent)
-      .mockResolvedValueOnce({ free: true, sms: 'NOT_SENT', whatsapp: 'NOT_SENT', notSentReason: 'No mobile number on file' })
+      .mockResolvedValueOnce({ free: true, inApp: true, sms: 'NOT_SENT', whatsapp: 'NOT_SENT', notSentReason: 'No mobile number on file' })
+      .mockResolvedValueOnce(waFail('TIMEOUT'))
       .mockResolvedValueOnce(waFail('PROVIDER'));
     await svc.drain({ concurrency: 1 });
-    for (const r of db.rows.slice(0, 2)) {
+    for (const r of db.rows.slice(0, 3)) {
       expect(r.recipientPhone).toBeNull();
       expect(r.payload.params.recipientPhone).toBeNull();
       expect(r.payload.params.vars.ownerName).toBeUndefined();
       expect(r.phoneLast4).toMatch(/^\d{4}$/);
     }
-    expect(db.rows[2]).toMatchObject({ status: 'FAILED', failureKind: 'DEFINITE', recipientPhone: phone(3) });
+    expect(db.rows[2]).toMatchObject({ status: 'FAILED', failureKind: 'AMBIGUOUS', recipientPhone: null });
+    expect(db.rows[3]).toMatchObject({ status: 'FAILED', failureKind: 'DEFINITE', recipientPhone: phone(4) });
   });
 
   it('outcomes are classified, counted and listed (first 20 only in the poll); ambiguous ones say "may have been sent"', async () => {
@@ -253,11 +300,11 @@ describe('NotificationOutboxService', () => {
     notifications.notifyUserWithChannelsOutcome
       .mockResolvedValueOnce(sent)
       .mockResolvedValueOnce(waFail('TIMEOUT'))
-      .mockResolvedValueOnce({ free: true, sms: 'NOT_SENT', whatsapp: 'NOT_SENT', notSentReason: 'No mobile number on file' })
-      .mockResolvedValueOnce({ free: true, sms: 'NOT_SENT', whatsapp: 'NOT_SENT', notSentReason: 'WhatsApp/SMS are not switched on for this message' });
+      .mockResolvedValueOnce({ free: true, inApp: true, sms: 'NOT_SENT', whatsapp: 'NOT_SENT', notSentReason: 'No mobile number on file' })
+      .mockResolvedValueOnce({ free: true, inApp: true, sms: 'NOT_SENT', whatsapp: 'NOT_SENT', notSentReason: 'WhatsApp/SMS are not switched on for this message' });
     await svc.drain({ concurrency: 1 });
     const s = await svc.summary('bajaj', 'CREDIT_BATCH', 'b1');
-    expect(s).toMatchObject({ total: 4, sent: 2, failed: 1, skipped: 1, pending: 0, done: true, resendable: 0, itemsTruncated: false });
+    expect(s).toMatchObject({ total: 4, sent: 2, failed: 1, skipped: 1, pending: 0, retrying: 0, done: true, resendable: 0, itemsTruncated: false });
     expect(db.rows[3]).toMatchObject({ status: 'SENT', note: IN_APP_ONLY_NOTE });
     expect(s.failures).toEqual([
       expect.objectContaining({ recipient: 'O2', phoneLast4: '0002', result: 'FAILED', mayHaveBeenSent: true, resendable: false }),
@@ -278,6 +325,7 @@ describe('NotificationOutboxService', () => {
     const r2 = db.rows[1];
     expect(r2).toMatchObject({ status: 'QUEUED', attempts: 1, freeLegDone: true });
     expect(+r2.nextAttemptAt - Date.now()).toBeGreaterThan(50_000);
+    expect(await svc.summary('bajaj', 'CREDIT_BATCH', 'b1')).toMatchObject({ pending: 1, retrying: 1 });
     // Not due yet → the next pass does not touch it.
     await svc.drain();
     expect(notifications.notifyUserWithChannelsOutcome).toHaveBeenCalledTimes(2);
@@ -334,26 +382,45 @@ describe('NotificationOutboxService', () => {
     expect(notifications.notifyUserWithChannelsOutcome).toHaveBeenCalledTimes(1);
   });
 
-  it('"Resend failed" re-queues only certain non-sends — never "may have been sent" or partial sends', async () => {
-    await enqueue([row(1), row(2), row(3)]);
+  it('"Resend failed" re-queues only certain non-sends — never "may have been sent" (timeout, 502/504/524) or partial sends', async () => {
+    await enqueue([row(1), row(2), row(3), row(4), row(5), row(6)]);
     notifications.notifyUserWithChannelsOutcome
       .mockResolvedValueOnce(waFail('PROVIDER'))
       .mockResolvedValueOnce(waFail('TIMEOUT'))
-      .mockResolvedValueOnce({ ...waFail('PROVIDER'), sms: 'QUEUED' });
+      .mockResolvedValueOnce({ ...waFail('PROVIDER'), sms: 'QUEUED' })
+      .mockResolvedValueOnce(waFail('HTTP', 502))
+      .mockResolvedValueOnce(waFail('HTTP', 504))
+      .mockResolvedValueOnce(waFail('HTTP', 524));
     await svc.drain({ concurrency: 1 });
-    expect(db.rows.map((r) => r.failureKind)).toEqual(['DEFINITE', 'AMBIGUOUS', 'PARTIAL']);
-    expect(await svc.resendDefiniteFailures('bajaj', 'CREDIT_BATCH', 'b1')).toBe(1);
-    expect(await svc.resendDefiniteFailures('deoleo', 'CREDIT_BATCH', 'b1')).toBe(0); // tenant-scoped
+    expect(db.rows.map((r) => r.failureKind)).toEqual(['DEFINITE', 'AMBIGUOUS', 'PARTIAL', 'AMBIGUOUS', 'AMBIGUOUS', 'AMBIGUOUS']);
+    expect(await svc.resendDefiniteFailures(db.prisma as never, 'bajaj', 'CREDIT_BATCH', 'b1')).toBe(1);
+    expect(await svc.resendDefiniteFailures(db.prisma as never, 'deoleo', 'CREDIT_BATCH', 'b1')).toBe(0); // tenant-scoped
     notifications.notifyUserWithChannelsOutcome.mockResolvedValue(sent);
     await svc.drain();
-    expect(db.rows.map((r) => r.status)).toEqual(['SENT', 'FAILED', 'FAILED']);
+    expect(db.rows.map((r) => r.status)).toEqual(['SENT', 'FAILED', 'FAILED', 'FAILED', 'FAILED', 'FAILED']);
   });
 
   it('a notifyUser (bell + push only) row is SENT after the call', async () => {
     await enqueue([row(1, { kind: 'POINTS_DEDUCTED', recipientPhone: null, payload: { method: 'notifyUser', params: { userId: 'u1', body: 'x' } } })]);
     await svc.drain();
-    expect(notifications.notifyUser).toHaveBeenCalledWith({ userId: 'u1', body: 'x' });
+    expect(notifications.notifyUserOutcome).toHaveBeenCalledWith({ userId: 'u1', body: 'x' });
     expect(db.rows[0]).toMatchObject({ status: 'SENT', freeLegDone: true });
+  });
+
+  it('a bell row that could not be saved is a failure: re-queued (nothing paid went), never "in-app notification sent"', async () => {
+    await enqueue([
+      row(1, { kind: 'POINTS_DEDUCTED', recipientPhone: null, payload: { method: 'notifyUser', params: { userId: 'u1', body: 'x' } } }),
+      row(2),
+    ]);
+    notifications.notifyUserOutcome.mockResolvedValue({ inApp: false });
+    notifications.notifyUserWithChannelsOutcome.mockResolvedValue({
+      free: true, inApp: false, sms: 'NOT_SENT', whatsapp: 'NOT_SENT', notSentReason: 'WhatsApp/SMS are not switched on for this message',
+    });
+    await svc.drain({ concurrency: 1 });
+    for (const r of db.rows) {
+      expect(r).toMatchObject({ status: 'QUEUED', freeLegDone: false, note: null });
+      expect(r.failureReason).toMatch(/in-app notification could not be saved/);
+    }
   });
 
   it('poll items are capped (itemsTruncated); the full list pages with no cap', async () => {
@@ -370,6 +437,15 @@ describe('NotificationOutboxService', () => {
     expect(new Set([...p1.items, ...p2.items, ...p3.items].map((i) => i.id)).size).toBe(25);
   });
 
+  it('fairness: candidates are fetched PER TENANT — a small tenant queued after a big batch is in the very next pass', async () => {
+    await enqueue(Array.from({ length: 40 }, (_, i) => row(i + 1)));
+    await enqueue([row(99, { clientId: 'deoleo' })]);
+    await svc.drain({ concurrency: 1, maxClaims: 4 });
+    const users = notifications.notifyUserWithChannelsOutcome.mock.calls.map((c) => c[0].userId);
+    expect(users).toHaveLength(4);
+    expect(users).toContain('u99');
+  });
+
   it('round-robins tenants within a pass (one big batch cannot starve another)', async () => {
     await enqueue([row(1), row(2), row(3), row(4, { clientId: 'deoleo' }), row(5, { clientId: 'deoleo' })]);
     await svc.drain({ concurrency: 1 });
@@ -377,20 +453,51 @@ describe('NotificationOutboxService', () => {
     expect(roundRobinByClient([{ clientId: 'a' }, { clientId: 'a' }, { clientId: 'b' }]).map((r) => r.clientId)).toEqual(['a', 'b', 'a']);
   });
 
-  it('staleBacklog counts rows waiting more than 15 minutes (digest / rollback check)', async () => {
-    await enqueue([row(1), row(2)]);
-    db.rows[0].createdAt = new Date(Date.now() - 16 * 60_000);
-    expect(await svc.staleBacklog(15)).toEqual({ count: 1, oldestAt: db.rows[0].createdAt, clients: ['bajaj'] });
+  it('"stuck" = QUEUED, eligible (not in a retry backoff) and queued over 60 min ago', async () => {
+    await enqueue([row(1), row(2), row(3), row(4)]);
+    const old = new Date(Date.now() - 61 * 60_000);
+    Object.assign(db.rows[0], { createdAt: old });
+    Object.assign(db.rows[1], { createdAt: old, nextAttemptAt: new Date(Date.now() + 5 * 60_000) }); // retrying — not stuck
+    Object.assign(db.rows[2], { createdAt: new Date(Date.now() - 30 * 60_000) }); // too recent
+    const stuck = await db.prisma.notificationOutbox.count({ where: NotificationOutboxService.stuckWhere() });
+    expect(stuck).toBe(1);
+  });
+
+  it('prune: settled rows older than NOTIFICATION_OUTBOX_RETENTION_DAYS (default 90) go — never QUEUED/PROCESSING; at most hourly from the drain', async () => {
+    await enqueue([row(1), row(2), row(3), row(4)]);
+    const old = new Date(Date.now() - 91 * 86_400_000);
+    Object.assign(db.rows[0], { status: 'SENT', processedAt: old });
+    Object.assign(db.rows[1], { status: 'FAILED', processedAt: old });
+    Object.assign(db.rows[2], { status: 'SENT', processedAt: new Date(Date.now() - 10 * 86_400_000) });
+    Object.assign(db.rows[3], { status: 'PROCESSING', processedAt: old, claimedAt: new Date() });
+    expect((await svc.drain()).pruned).toBe(2);
+    expect(db.rows.map((r) => r.dedupeKey)).toEqual(['p3', 'p4']);
+    // Within the hour: not again.
+    Object.assign(db.rows[0], { processedAt: old });
+    expect((await svc.drain()).pruned).toBeUndefined();
+    process.env.NOTIFICATION_OUTBOX_RETENTION_DAYS = '5';
+    expect(await svc.pruneSettled()).toBe(1);
+  });
+
+  it('a settle that does not land (row no longer PROCESSING) logs the real outcome at error level', async () => {
+    await enqueue([row(1)]);
+    const err = jest.spyOn((svc as unknown as { logger: { error: (m: string) => void } }).logger, 'error').mockImplementation(() => undefined);
+    notifications.notifyUserWithChannelsOutcome.mockImplementation(async () => {
+      db.rows[0].status = 'FAILED'; // reaped meanwhile
+      return sent;
+    });
+    await svc.drain();
+    expect(err).toHaveBeenCalledWith(expect.stringMatching(/row o0001 finished as SENT outcome=\{.*"whatsapp":"SENT".*\} but the result was NOT recorded: the row was no longer PROCESSING/));
   });
 
   it('a drain that hits a DB error never throws', async () => {
     db.prisma.notificationOutbox.updateMany.mockRejectedValueOnce(new Error('relation "notification_outbox" does not exist'));
-    await expect(svc.drain()).resolves.toEqual({ processed: 0, reaped: 0, breakerOpen: false });
+    await expect(svc.drain()).resolves.toMatchObject({ processed: 0, reaped: 0, breakerOpen: false });
   });
 });
 
 describe('decideSettle', () => {
-  const base: ChannelsOutcome = { free: true, sms: 'NOT_SENT', whatsapp: 'NOT_SENT' };
+  const base: ChannelsOutcome = { free: true, inApp: true, sms: 'NOT_SENT', whatsapp: 'NOT_SENT' };
   it.each<[string, ChannelsOutcome, number, Partial<ReturnType<typeof decideSettle>>]>([
     ['WhatsApp sent', sent, 1, { status: 'SENT', providerFailure: false }],
     ['SMS queued', { ...base, sms: 'QUEUED' }, 1, { status: 'SENT' }],
@@ -401,13 +508,26 @@ describe('decideSettle', () => {
     ['unreadable 200', waFail('UNREADABLE'), 1, { status: 'FAILED', failureKind: 'AMBIGUOUS', providerFailure: false }],
     ['refused', waFail('TRANSPORT_REFUSED'), 1, { status: 'REQUEUE', providerFailure: true }],
     ['429', waFail('HTTP', 429), 2, { status: 'REQUEUE', providerFailure: true }],
-    ['502 last attempt', waFail('HTTP', 502), OUTBOX_MAX_ATTEMPTS, { status: 'FAILED', failureKind: 'DEFINITE' }],
+    ['503', waFail('HTTP', 503), 1, { status: 'REQUEUE', providerFailure: true }],
+    ['503 last attempt', waFail('HTTP', 503), OUTBOX_MAX_ATTEMPTS, { status: 'FAILED', failureKind: 'DEFINITE' }],
+    ['500 (may have been accepted)', waFail('HTTP', 500), 1, { status: 'FAILED', failureKind: 'AMBIGUOUS', providerFailure: true }],
+    ['502 (may have been accepted)', waFail('HTTP', 502), 1, { status: 'FAILED', failureKind: 'AMBIGUOUS', providerFailure: true }],
+    ['504 (may have been accepted)', waFail('HTTP', 504), 1, { status: 'FAILED', failureKind: 'AMBIGUOUS', providerFailure: true }],
+    ['524 proxy timeout (may have been accepted)', waFail('HTTP', 524), 1, { status: 'FAILED', failureKind: 'AMBIGUOUS', providerFailure: true }],
+    ['bell not saved, nothing paid', { ...base, inApp: false, notSentReason: 'No mobile number on file' }, 1, { status: 'REQUEUE' }],
+    ['bell not saved, WhatsApp sent', { ...sent, inApp: false }, 1, { status: 'FAILED', failureKind: 'PARTIAL' }],
     ['401', waFail('HTTP', 401), 1, { status: 'FAILED', failureKind: 'DEFINITE', providerFailure: true }],
     ['400', waFail('HTTP', 400), 1, { status: 'FAILED', failureKind: 'DEFINITE', providerFailure: false }],
     ['blocked template', waFail('BLOCKED'), 1, { status: 'FAILED', failureKind: 'DEFINITE' }],
     ['settings unreadable', { ...base, configError: 'Notification settings could not be read' }, 1, { status: 'REQUEUE' }],
     ['WhatsApp sent, SMS row failed', { ...sent, sms: 'FAILED', smsError: 'fk' }, 1, { status: 'FAILED', failureKind: 'PARTIAL' }],
   ])('%s', (_l, o, attempts, want) => {
-    expect(decideSettle(o, attempts, o.free)).toMatchObject(want);
+    expect(decideSettle(o, attempts)).toMatchObject(want);
+  });
+
+  it('5xx other than 503 is never resendable (excluded from "Resend failed")', async () => {
+    for (const st of [500, 502, 504, 520, 521, 522, 523, 524]) {
+      expect(decideSettle(waFail('HTTP', st), 1).failureKind).toBe('AMBIGUOUS');
+    }
   });
 });

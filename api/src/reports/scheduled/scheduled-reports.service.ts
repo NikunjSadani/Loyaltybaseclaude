@@ -1,3 +1,4 @@
+import { NotificationOutboxService } from '../../notifications/notification-outbox.service';
 import { internalSecretConfigured } from '../../common/internal-call';
 import { heldDigestFigures } from '../../wallet/held-opening-balances/held-balance-facts';
 import { invoiceGstFlagsDigest } from './invoice-gst-flags-digest';
@@ -633,18 +634,21 @@ export class ScheduledReportsService {
       internalSecretConfigured: internalSecretConfigured(),
     }));
 
-    // Notification outbox backlog (incident 2026-12-23): rows still waiting > 15 min = the drain is not running.
+    // Notification outbox "stuck" rows (incident 2026-12-23): QUEUED, eligible (not in a retry backoff) and queued over
+    // 60 min ago — the drain is not running (NotificationOutboxService.stuckWhere). Tenants named by display name.
+    const nameOf = new Map(out.map((t) => [t.clientId, t.name]));
     const notificationOutbox = await section('notification-outbox', 'gifsy', async () => {
-      const where = {
-        status: { in: ['QUEUED' as const, 'PROCESSING' as const] },
-        createdAt: { lt: new Date(nowMs - 15 * 60_000) },
-      };
+      const where = NotificationOutboxService.stuckWhere(nowMs);
       const [stale, oldest, clients] = await Promise.all([
         this.prisma.notificationOutbox.count({ where }),
         this.prisma.notificationOutbox.findFirst({ where, orderBy: { createdAt: 'asc' }, select: { createdAt: true } }),
         this.prisma.notificationOutbox.findMany({ where, distinct: ['clientId'], select: { clientId: true }, take: 20 }),
       ]);
-      return { stale, oldestAt: oldest ? oldest.createdAt.toISOString() : null, clients: clients.map((c) => c.clientId) };
+      return {
+        stale,
+        oldestAt: oldest ? oldest.createdAt.toISOString() : null,
+        clients: clients.map((c) => nameOf.get(c.clientId) ?? c.clientId),
+      };
     });
 
     return { window, dateLabel, tenants: out, gifsyOtpFailed, voucherDispersal, authEvents, notificationOutbox, runNotices, sharedFailures };
