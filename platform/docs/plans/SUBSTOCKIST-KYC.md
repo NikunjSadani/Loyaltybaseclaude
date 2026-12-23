@@ -1,6 +1,7 @@
 # Sub-Stockist KYC policy + ASM declaration — API contract
 
-**Status:** API contract (Wave 0) · branch `feat/substockist-kyc` · owner-confirmed rules 2026-12-23.
+**Status:** API built on branch `feat/substockist-kyc`: unmerged, not on staging. Owner-confirmed rules 2026-12-23.
+The frontend screens are pending; a separate agent will build them from this contract.
 **Classification:** ⚠️ PLATFORM-WIDE additive schema (owner-approved 2026-12-23). The behaviour is
 **TENANT + OUTLET-TYPE SCOPED**: it is off by default, so every tenant and outlet type (incl. LIVE Deoleo) behaves
 exactly as today until Gifsy turns the switch on for one (client, outlet type) pair. It is meant for Bajaj `SUB_STOCKIST`.
@@ -172,9 +173,11 @@ all STANDARD and SO_DECLARATION steps) ignores them, so those requests behave ex
    a data change, or the `{date}` rolling over at IST midnight.
 4. OTP: the newest unexpired, unverified `KYC_APPROVER_DECLARATION` OTP for (approver phone, submission). The attempt
    is claimed atomically, with the same messages as consent:
-   - `401 "OTP not found or expired"`;
-   - `401 "Invalid OTP. N attempt(s) remaining."`;
+   - `400 "OTP not found or expired"`;
+   - `400 "Invalid OTP. N attempt(s) remaining."`;
    - `429 "OTP locked due to too many attempts. Request a new OTP."`.
+
+   (This codebase's OTP error is an HTTP 400, the same as for the consent OTP.)
 
    The OTP is marked used inside the approval transaction.
 
@@ -201,7 +204,7 @@ It is written only inside the guarded status transition, so it can be written on
 it later: template edits never change a signed declaration.
 
 ### 5.6 Detail `GET /v1/kyc/:id`: `submission.approverDeclaration`
-- STANDARD: `null`.
+- STANDARD: `null` (the column's own value, so a STANDARD detail has exactly the same keys as before).
 - SS, everyone who can open the KYC:
   ```json
   { "required": true, "signed": false, "requiredAtThisStep": false,
@@ -214,8 +217,9 @@ it later: template edits never change a signed declaration.
 - Everyone else, including the approver who signed, the SO/XSR and the outlet owner: no `ASM_DECLARATION` entry in
   `documents[]` (no view token is ever minted for them) and none of the restricted keys.
 
-The same filter applies to `GET /v1/kyc` (the list's `documents` summary). The re-KYC document carry-forward never
-copies an `ASM_DECLARATION` to a new submission.
+The same filter applies to `GET /v1/kyc`: the list's `documents` summary drops `ASM_DECLARATION` for non-admins. Each
+row's `approverDeclaration` is `{ signed, signedAt }` for a Sub-Stockist KYC and `null` otherwise; the raw snapshot
+never ships in the list. The re-KYC document carry-forward never copies an `ASM_DECLARATION` to a new submission.
 
 ### 5.7 Gifsy final review
 Unchanged flow. The reviewer sees the `ASM_DECLARATION` PDF in the documents and the declaration block (5.6).

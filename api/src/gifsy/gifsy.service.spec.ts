@@ -26,7 +26,7 @@ const mockPrisma = {
   // "Hide the tier" OFF→ON reads the tenant's campaign templates (none by default).
   scratchCampaign: { findMany: jest.fn(async () => []) },
   outletType: { findMany: jest.fn(), findFirst: jest.fn() },
-  outletTypeClientConfig: { findMany: jest.fn(), upsert: jest.fn() },
+  outletTypeClientConfig: { findMany: jest.fn(), upsert: jest.fn(), findUnique: jest.fn() },
   auditLog: { count: jest.fn(), findMany: jest.fn(), create: jest.fn() },
   clientDomain: {
     findFirst: jest.fn(),
@@ -1447,6 +1447,10 @@ describe('GifsyService', () => {
           targetsEnabled: true,
           kycRequired: true,
           salesAssistedRedeemEnabled: false, // RETAILER → preserve-today default (wholesalers only)
+          // Sub-Stockist KYC (SUBSTOCKIST-KYC.md §2): default STANDARD, no template, the placeholder list.
+          kycPolicy: 'STANDARD',
+          approverDeclarationTemplate: null,
+          approverDeclarationPlaceholders: expect.arrayContaining(['approverName', 'pan', 'gstin', 'date']),
         },
       ]);
     });
@@ -1548,6 +1552,83 @@ describe('GifsyService', () => {
       const call = mockPrisma.outletTypeClientConfig.upsert.mock.calls[0][0];
       expect(call.update).toEqual({ salesAssistedRedeemEnabled: true });
       expect(call.create.salesAssistedRedeemEnabled).toBe(true);
+    });
+
+    // ── Sub-Stockist KYC policy + declaration template (SUBSTOCKIST-KYC.md §2) ──
+    describe('Sub-Stockist KYC policy + declaration template', () => {
+      const staff: JwtPayload = { sub: 'st1', role: 'GIFSY_STAFF', clientId: 'gifsy', phone: '', name: '' };
+      const row = (over: Record<string, unknown> = {}) => ({
+        id: 'cfg1', clientId: 'bajaj', outletTypeId: 'ot1', isEnabled: true, displayName: null,
+        loyaltyEnabled: true, schemesEnabled: true, visibilityEnabled: true, payoutsEnabled: true,
+        leaderboardEnabled: true, targetsEnabled: true, kycRequired: true, salesAssistedRedeemEnabled: null,
+        kycPolicy: 'STANDARD', approverDeclarationTemplate: null, ...over,
+      });
+      beforeEach(() => {
+        mockPrisma.outletType.findFirst.mockResolvedValue({ id: 'ot1', code: 'SUB_STOCKIST', name: 'Sub Stockist' });
+        mockPrisma.outletTypeClientConfig.findUnique.mockResolvedValue(null);
+      });
+
+      it('a GIFSY_STAFF cannot change the policy or the template (403), and nothing is written', async () => {
+        await expect(
+          service.updateOutletTypeConfig(staff, 'bajaj', 'SUB_STOCKIST', { kycPolicy: 'SUBSTOCKIST_ASM_DECLARATION' }),
+        ).rejects.toThrow('Only a Gifsy Admin can change the KYC policy or the declaration text.');
+        await expect(
+          service.updateOutletTypeConfig(staff, 'bajaj', 'SUB_STOCKIST', { approverDeclarationTemplate: 'x' }),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+        expect(mockPrisma.outletTypeClientConfig.upsert).not.toHaveBeenCalled();
+      });
+
+      it('refuses an unknown policy value (400)', async () => {
+        await expect(
+          service.updateOutletTypeConfig(gifsy, 'bajaj', 'SUB_STOCKIST', { kycPolicy: 'BOGUS' }),
+        ).rejects.toThrow('kycPolicy must be STANDARD or SUBSTOCKIST_ASM_DECLARATION');
+        expect(mockPrisma.outletTypeClientConfig.upsert).not.toHaveBeenCalled();
+      });
+
+      it('refuses an unknown placeholder and an over-long template (400)', async () => {
+        await expect(
+          service.updateOutletTypeConfig(gifsy, 'bajaj', 'SUB_STOCKIST', { approverDeclarationTemplate: 'I, {approverNam}, declare' }),
+        ).rejects.toThrow('Unknown placeholder(s) in the declaration text: {approverNam}');
+        await expect(
+          service.updateOutletTypeConfig(gifsy, 'bajaj', 'SUB_STOCKIST', { approverDeclarationTemplate: 'x'.repeat(8001) }),
+        ).rejects.toThrow('too long');
+        expect(mockPrisma.outletTypeClientConfig.upsert).not.toHaveBeenCalled();
+      });
+
+      it('a GIFSY_ADMIN sets both; the change is audit-logged old → new', async () => {
+        const tpl = 'I, {approverName} ({approverRole}), verified {outletName} on {date}.';
+        mockPrisma.outletTypeClientConfig.upsert.mockResolvedValue(
+          row({ kycPolicy: 'SUBSTOCKIST_ASM_DECLARATION', approverDeclarationTemplate: tpl }),
+        );
+        const res = await service.updateOutletTypeConfig(gifsy, 'bajaj', 'SUB_STOCKIST', {
+          kycPolicy: 'SUBSTOCKIST_ASM_DECLARATION',
+          approverDeclarationTemplate: tpl,
+        });
+        const call = mockPrisma.outletTypeClientConfig.upsert.mock.calls[0][0];
+        expect(call.update).toEqual({ kycPolicy: 'SUBSTOCKIST_ASM_DECLARATION', approverDeclarationTemplate: tpl });
+        expect(call.create).toMatchObject({ kycPolicy: 'SUBSTOCKIST_ASM_DECLARATION', approverDeclarationTemplate: tpl });
+        expect(res).toMatchObject({ kycPolicy: 'SUBSTOCKIST_ASM_DECLARATION', approverDeclarationTemplate: tpl });
+        expect(mockPrisma.auditLog.create).toHaveBeenCalledWith({
+          data: expect.objectContaining({
+            entityType: 'OUTLET_TYPE_CLIENT_CONFIG',
+            oldValues: { kycPolicy: 'STANDARD', approverDeclarationTemplate: null },
+            newValues: { kycPolicy: 'SUBSTOCKIST_ASM_DECLARATION', approverDeclarationTemplate: tpl },
+          }),
+        });
+      });
+
+      it("a blank template clears it to NULL (not configured); other fields' updates stay byte-identical (no audit)", async () => {
+        mockPrisma.outletTypeClientConfig.findUnique.mockResolvedValue({ kycPolicy: 'STANDARD', approverDeclarationTemplate: 'old' });
+        mockPrisma.outletTypeClientConfig.upsert.mockResolvedValue(row());
+        await service.updateOutletTypeConfig(gifsy, 'bajaj', 'SUB_STOCKIST', { approverDeclarationTemplate: '   ' });
+        expect(mockPrisma.outletTypeClientConfig.upsert.mock.calls[0][0].update).toEqual({ approverDeclarationTemplate: null });
+        jest.clearAllMocks();
+        mockPrisma.outletTypeClientConfig.upsert.mockResolvedValue(row());
+        await service.updateOutletTypeConfig(staff, 'bajaj', 'SUB_STOCKIST', { loyaltyEnabled: false });
+        expect(mockPrisma.outletTypeClientConfig.upsert.mock.calls[0][0].update).toEqual({ loyaltyEnabled: false });
+        expect(mockPrisma.auditLog.create).not.toHaveBeenCalled();
+        expect(mockPrisma.outletTypeClientConfig.findUnique).not.toHaveBeenCalled();
+      });
     });
   });
 

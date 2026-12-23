@@ -342,6 +342,31 @@ export class FirstApproveKycDto {
   @IsOptional()
   @IsString()
   declarationPdfFileKey?: string;
+
+  // ── Sub-Stockist KYC — the ASM-level declaration (platform/docs/plans/SUBSTOCKIST-KYC.md §5.4) ──
+  // Required (service-enforced) ONLY on the manager step that hands a Sub-Stockist-policy KYC to Gifsy; ignored on
+  // every other step. Keys = objects uploaded via POST /v1/kyc/documents (SIGNATURE / ASM_DECLARATION).
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  approverSignatureFileKey?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  approverDeclarationPdfFileKey?: string;
+
+  // SHA-256 hex of the declaration text from GET /v1/kyc/:id/approver-declaration (proves what was signed).
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  declarationTextHash?: string;
+
+  // The OTP sent to the approver's own phone (POST /v1/kyc/:id/approver-declaration/otp).
+  @IsOptional()
+  @IsString()
+  @MaxLength(12)
+  declarationOtp?: string;
 }
 
 // POST /v1/kyc/:id/reject

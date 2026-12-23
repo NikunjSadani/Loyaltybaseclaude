@@ -58,7 +58,7 @@ const mockPrisma = {
   kycDocument: { create: jest.fn(), findUnique: jest.fn(), findMany: jest.fn() },
   kycVerificationItem: { upsert: jest.fn() },
   outlet: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn(), findMany: jest.fn(), count: jest.fn() },
-  outletTypeClientConfig: { findMany: jest.fn(), findUnique: jest.fn() },
+  outletTypeClientConfig: { findMany: jest.fn(), findUnique: jest.fn(), findFirst: jest.fn() },
   salesUser: { findFirst: jest.fn(), findMany: jest.fn() },
   salesUserAssignment: { findFirst: jest.fn(), findMany: jest.fn() },
   $transaction: jest.fn(async (cb: (tx: typeof mockTx) => unknown) => cb(mockTx)),
