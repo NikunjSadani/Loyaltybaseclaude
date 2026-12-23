@@ -492,7 +492,7 @@ describe('ReportsService', () => {
             outlets: [ol('BJ20001', 'Multi Mart Main'), ol('BJ20002', 'Multi Mart Annex', T, false)],
           },
           // login-less siblings of g1: same phone → operable (only ACTIVE outlets); other phone → not
-          { userId: null, groupId: 'g1', phone: '+919830011252', clientId: T, outlets: [ol('BJ20101', 'Multi Mart East'), ol('BJ20102', 'Closed', T, false)] },
+          { userId: null, groupId: 'g1', phone: '+919830011252', clientId: T, outlets: [ol('BJ20101', 'Multi Mart East, Pune'), ol('BJ20102', 'Closed', T, false)] },
           { userId: null, groupId: 'g1', phone: '9111111111', clientId: T, outlets: [ol('BJ20201', 'Someone Else')] },
           // ANOTHER tenant's partner + an outlet of another tenant (must never appear even if returned)
           { userId: 'uSingle', groupId: null, phone: '9000000001', clientId: 'deoleo', outlets: [ol('DE00001', 'Deoleo Store', 'deoleo')] },
@@ -512,13 +512,17 @@ describe('ReportsService', () => {
         expect(byId.get('uSingle')).toMatchObject({ outletIds: 'BJ10023', outletNames: 'Shree Traders' });
       });
 
-      it('multi-outlet login: ALL operable outlets comma-joined, own (primary first) then group siblings, same order in both columns', async () => {
+      it('multi-outlet login: ALL operable outlets "; "-joined, own (primary first) then group siblings, same order in both columns', async () => {
         seed();
         const byId = await jsonOf();
         const r = byId.get('uMulti')!;
-        expect(r.outletIds).toBe('BJ20001, BJ20002, BJ20101');
-        expect(r.outletNames).toBe('Multi Mart Main, Multi Mart Annex, Multi Mart East');
-        expect(r.outletIds.split(', ')).toHaveLength(r.outletNames.split(', ').length);
+        expect(r.outletIds).toBe('BJ20001; BJ20002; BJ20101');
+        // A name containing a comma ("Multi Mart East, Pune") stays ONE entry — the columns stay aligned.
+        expect(r.outletNames).toBe('Multi Mart Main; Multi Mart Annex; Multi Mart East, Pune');
+        const ids = r.outletIds.split('; ');
+        const names = r.outletNames.split('; ');
+        expect(names).toHaveLength(ids.length);
+        expect(names[ids.indexOf('BJ20101')]).toBe('Multi Mart East, Pune');
       });
 
       it('staff / admin logins: both blank', async () => {
@@ -554,7 +558,7 @@ describe('ReportsService', () => {
         const aoa = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets['Session Report'], { header: 1, defval: '' });
         expect((aoa[0] as string[]).slice(0, 7)).toEqual(['S.No', 'Name', 'Mobile', 'Outlet ID', 'Outlet Name', 'Role', 'App Installed']);
         const rowOf = (name: string) => aoa.find((r) => r[1] === name) as unknown[];
-        expect(rowOf('uMulti').slice(3, 5)).toEqual(['BJ20001, BJ20002, BJ20101', 'Multi Mart Main, Multi Mart Annex, Multi Mart East']);
+        expect(rowOf('uMulti').slice(3, 5)).toEqual(['BJ20001; BJ20002; BJ20101', 'Multi Mart Main; Multi Mart Annex; Multi Mart East, Pune']);
         expect(rowOf('uSingle').slice(3, 5)).toEqual(['BJ10023', 'Shree Traders']);
         expect(rowOf('uStaff').slice(3, 5)).toEqual(['', '']);
         const about = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets['About'], { header: 1, defval: '' }) as string[][];

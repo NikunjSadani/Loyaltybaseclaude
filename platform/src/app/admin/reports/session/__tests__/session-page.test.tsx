@@ -5,7 +5,7 @@
  *  - SR1: header order User · Role · Mobile · App Installed · <tenant level> ID × 5 · Last Login · months
  *  - SR2: cells — "Yes — Android, iOS" / "No", ID codes (multi-rep " | " kept whole, full value on hover), admin blank
  *  - SR3: a payload without the new fields (older API) still renders (no ID columns, App Installed "No", outlets "—")
- *  - SR4: Outlet ID / Outlet Name right after Mobile (owner 2026-12-23) — single, multi (comma-joined, full list on hover), staff "—"
+ *  - SR4: Outlet ID / Outlet Name right after Mobile (owner 2026-12-23) — single, multi ("; "-joined, a comma inside a name stays one entry, full list on hover), staff "—"
  */
 
 import React from 'react'
@@ -34,7 +34,7 @@ const PAYLOAD = {
     },
     {
       userId: 'u2', name: 'Ravi Retail', phone: '9000000002', role: 'WHOLESALER',
-      outletIds: 'BJ20001, BJ20002, BJ20101', outletNames: 'Ravi Main, Ravi Annex, Ravi East',
+      outletIds: 'BJ20001; BJ20002; BJ20101', outletNames: 'Ravi Main; Ravi Annex, Pune; Ravi East',
       appInstalled: false, appPlatforms: [],
       levelIds: ['I1 | I2', 'S1 | S2', 'A1 | A1', 'M1 | M1', 'Z1 | Z1'],
       lastLoginAt: null, activeDays: {},
@@ -101,17 +101,22 @@ describe('Session Report page — App Installed + level IDs', () => {
     expect(cells.slice(3, 6)).toEqual(['—', '—', 'No'])
   })
 
-  it('SR4: Outlet ID + Outlet Name sit right after Mobile — multi-outlet comma-joined in one order, staff "—"', async () => {
+  it('SR4: Outlet ID + Outlet Name sit right after Mobile — multi-outlet "; "-joined in one order, staff "—"', async () => {
     stubFetch(PAYLOAD)
     render(<SessionReportPage />)
     const retail = (await screen.findByText('Ravi Retail')).closest('tr')!
     const cells = within(retail).getAllByRole('cell')
     expect(cells.slice(2, 5).map(c => c.textContent)).toEqual([
-      '9000000002', 'BJ20001, BJ20002, BJ20101', 'Ravi Main, Ravi Annex, Ravi East',
+      '9000000002', 'BJ20001; BJ20002; BJ20101', 'Ravi Main; Ravi Annex, Pune; Ravi East',
     ])
+    // The comma inside "Ravi Annex, Pune" does not split it: 3 IDs ↔ 3 names, same positions.
+    const ids = cells[3].textContent!.split('; ')
+    const names = cells[4].textContent!.split('; ')
+    expect(names).toHaveLength(ids.length)
+    expect(names[ids.indexOf('BJ20002')]).toBe('Ravi Annex, Pune')
     // Truncated on screen — the full list is on hover.
-    expect(cells[3].querySelector('div')?.getAttribute('title')).toBe('BJ20001, BJ20002, BJ20101')
-    expect(cells[4].querySelector('div')?.getAttribute('title')).toBe('Ravi Main, Ravi Annex, Ravi East')
+    expect(cells[3].querySelector('div')?.getAttribute('title')).toBe('BJ20001; BJ20002; BJ20101')
+    expect(cells[4].querySelector('div')?.getAttribute('title')).toBe('Ravi Main; Ravi Annex, Pune; Ravi East')
 
     const isr = screen.getByText('Isha Rep').closest('tr')!
     expect(within(isr).getAllByRole('cell').slice(3, 5).map(c => c.textContent)).toEqual(['—', '—'])

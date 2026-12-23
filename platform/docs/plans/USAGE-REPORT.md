@@ -213,7 +213,9 @@ Role · …; screen: User · Role · Mobile · **Outlet ID** · **Outlet Name** 
   sibling partner of the same `groupId` whose phone ends with the login's last-10 digits (oldest partner first) with
   its ACTIVE outlets. Both screens go through one `assemble` function, so they never disagree; the users page's
   "+N" is now derived from the same list.
-- Values = `Outlet.outletCode` and `Outlet.name`, comma-joined in the SAME order in both columns. Blank (Excel) / "—"
+- Values = `Outlet.outletCode` and `Outlet.name`, joined with **"; "** (owner 2026-12-23 — not a comma, because outlet
+  names can contain commas, e.g. "Shree Traders, Pune") in the SAME order in both columns (Nth ID = Nth name) — on
+  screen, in the Excel and in the JSON strings (`SESSION_REPORT_OUTLET_SEPARATOR`). Blank (Excel) / "—"
   (screen) for staff, sales, admin and vendor logins.
 - ONE tenant-wide `channelPartner` read (`resolveTenantLoginOutletLists` — no per-row query, no 10k-id `IN` list);
   tenant re-checked in memory too. The About sheet gains an "Outlet ID / Outlet Name" note. JSON adds per row

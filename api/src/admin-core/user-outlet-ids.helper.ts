@@ -16,7 +16,7 @@ import { normalizePhoneLast10 } from '../common/partner-group.helper';
  *
  * The Session Report's "Outlet ID" / "Outlet Name" columns (reports.service sessionReport) list the SAME
  * outlets (resolveTenantLoginOutletLists — one tenant-wide read), assembled by the same `assemble`, so the
- * users page's "code +N" and the report's comma lists always describe the same set in the same order.
+ * users page's "code +N" and the report's "; "-separated lists always describe the same set in the same order.
  */
 
 type Db = Pick<Prisma.TransactionClient, 'channelPartner'>;

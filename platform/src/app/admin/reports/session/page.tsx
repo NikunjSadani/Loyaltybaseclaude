@@ -8,7 +8,7 @@
  * Features:
  *   • On mount: GET /api/reports/session-report → JSON (users × months active-day matrix).
  *   • Wide, horizontally-scrollable table: leading columns User / Role / Mobile / Outlet ID / Outlet Name
- *     (owner 2026-12-23: every outlet the login operates, comma-joined in one order; "—" for staff) / App Installed /
+ *     (owner 2026-12-23: every outlet the login operates, "; "-joined in one order; "—" for staff) / App Installed /
  *     <level> ID × ≤5 (tenant level names, e.g. Bajaj ISR · SO · ASM · SM · ZH — owner 2026-11-24,
  *     same values as the App Adoption installed-users Excel) / Last Login, followed by one column
  *     per month (oldest → newest) showing active-day counts.
@@ -33,7 +33,7 @@ interface SessionRow {
   userId: string
   name: string
   phone: string
-  /** Outlet codes this login operates, comma-joined (own primary first, then group outlets); '' = staff / sales / admin. */
+  /** Outlet codes this login operates, "; "-joined (own primary first, then group outlets); '' = staff / sales / admin. */
   outletIds?: string
   /** Outlet names in the SAME order as `outletIds`. */
   outletNames?: string
@@ -253,7 +253,7 @@ export default function SessionReportPage() {
                         <td className={`sticky left-0 z-10 px-3 py-1.5 font-medium whitespace-nowrap max-w-[180px] truncate ${ri % 2 === 0 ? 'bg-white' : 'bg-gray-50/40'}`} title={row.name}>{row.name}</td>
                         <td className="px-3 py-1.5 whitespace-nowrap text-gray-600">{roleLabel(row.role)}</td>
                         <td className="px-3 py-1.5 whitespace-nowrap text-gray-500 font-mono">{row.phone || '—'}</td>
-                        {/* Several outlets (multi-outlet login) are comma-joined — cap the width, full list on hover. */}
+                        {/* Several outlets (multi-outlet login) are "; "-joined (names may hold commas) — cap the width, full list on hover. */}
                         <td className="px-2 py-1.5 whitespace-nowrap font-mono text-gray-600">
                           <div className="max-w-[160px] truncate" title={row.outletIds || undefined}>{row.outletIds || '—'}</div>
                         </td>
