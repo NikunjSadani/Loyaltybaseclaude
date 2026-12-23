@@ -1047,3 +1047,9 @@ Bajaj only; every other tenant (LIVE Deoleo) byte-identical.
 - **UI:** `VisibilityCaptureQueue` footer shows "Approve anyway (override rejection)" next to Reject only when the
   detail carries `allowApproveOverride: true` (added by `adminGetCapture` only when ON) and the capture has a rejected
   photo on a Needs re-take / Rejected version → confirm step → approve with the override.
+- **Window must be open (owner 2026-12-23):** an override (approve-all with `overrideRejected`, and — switch ON only — a
+  per-photo approve of a REJECTED photo) is refused with 400 "This window has closed — a rejected photo can no longer be
+  approved by override." once the capture's window has closed. "Closed" = `windowClosedSafe` (`visibility-metrics.ts`,
+  the same rule behind "Not approved — window closed"; a key the current frequency lacks counts as closed). Switch OFF:
+  per-photo unchanged on every tenant; normal approvals never window-checked. UI: "Approve anyway" (and, switch ON, a
+  rejected photo's per-photo Approve) shows disabled with that reason when the detail's `windowClosed` is true.

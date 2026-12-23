@@ -71,6 +71,10 @@ export const PHOTO_REJECTED_APPROVE_MESSAGE =
  */
 export const APPROVE_OVERRIDE_REASON_CODE = 'APPROVE_OVERRIDE';
 
+/** 400 text when an override is attempted after the capture's window has closed (owner 2026-12-23). */
+export const OVERRIDE_WINDOW_CLOSED_MESSAGE =
+  'This window has closed — a rejected photo can no longer be approved by override.';
+
 /** Options of an approve-ALL request (POST /captures/:id/approve body). */
 export interface ApproveCaptureOptions {
   /** Approve even though photo(s) are REJECTED — honoured ONLY when the tenant switch is ON. */
@@ -170,10 +174,21 @@ export class VisibilityReviewService {
    * The tenant's approve-override switch (`visibilityConfig.allowApproveOverride`, strict `=== true`). Read FRESH (cache
    * busted) — it gates a money path, so turning it OFF must take effect at once on every API instance.
    */
-  private async approveOverrideAllowed(clientId: string): Promise<boolean> {
+  private async approveOverrideConfig(clientId: string): Promise<{ allowed: boolean; frequencyPerMonth: number }> {
     this.tenantSettings.invalidate(clientId);
     const cfg = (await this.tenantSettings.getEffectiveSettings(clientId)).visibilityConfig;
-    return cfg?.allowApproveOverride === true;
+    return { allowed: cfg?.allowApproveOverride === true, frequencyPerMonth: cfg?.frequencyPerMonth ?? 1 };
+  }
+
+  /**
+   * Owner 2026-12-23: an override is allowed ONLY while the capture's window is open. "Closed" = the SAME rule the
+   * queue / report / Excel use for "Not approved — window closed" (`windowClosedSafe`, IST, the tenant's frequency; a
+   * key the current frequency does not have counts as closed).
+   */
+  private assertOverrideWindowOpen(windowKey: string, frequencyPerMonth: number): void {
+    if (windowClosedSafe(windowKey, new Date(), frequencyPerMonth)) {
+      throw new BadRequestException(OVERRIDE_WINDOW_CLOSED_MESSAGE);
+    }
   }
 
   /** Load a capture (tenant enforced from the row); 404 on miss. */
@@ -323,12 +338,17 @@ export class VisibilityReviewService {
     }
 
     // Approving a photo that is currently REJECTED is allowed on EVERY tenant (pre-existing behaviour, unchanged). Only
-    // when the tenant's approve-override switch is ON is the event additionally marked as an override. The switch is
-    // read only in this one case, so every other per-photo review does exactly what it did before.
-    const overridesRejection =
-      decision === 'APPROVED' &&
-      readPhotoReviews(capture.photoReviews)[fieldId]?.status === 'REJECTED' &&
-      (await this.approveOverrideAllowed(capture.clientId));
+    // when the tenant's approve-override switch is ON is it treated as an override: refused once the window has closed
+    // (owner 2026-12-23) and marked in the event. The switch is read only in this one case; with it OFF the per-photo
+    // review does exactly what it did before, window open or closed.
+    let overridesRejection = false;
+    if (decision === 'APPROVED' && readPhotoReviews(capture.photoReviews)[fieldId]?.status === 'REJECTED') {
+      const ov = await this.approveOverrideConfig(capture.clientId);
+      if (ov.allowed) {
+        this.assertOverrideWindowOpen(capture.windowKey, ov.frequencyPerMonth);
+        overridesRejection = true;
+      }
+    }
 
     const now = new Date();
     const review: PhotoReview =
@@ -407,7 +427,8 @@ export class VisibilityReviewService {
     if (rejectedPresent.length > 0) {
       // The switch is consulted ONLY when the request explicitly asks for an override — a normal approve (every
       // tenant, Deoleo included) never reads it and is refused with exactly today's text.
-      if (opts.overrideRejected !== true || !(await this.approveOverrideAllowed(capture.clientId))) {
+      const ov = opts.overrideRejected === true ? await this.approveOverrideConfig(capture.clientId) : null;
+      if (!ov?.allowed) {
         throw new BadRequestException(PHOTO_REJECTED_APPROVE_MESSAGE);
       }
       if (capture.status !== 'CHANGES_REQUESTED' && capture.status !== 'REJECTED') {
@@ -419,6 +440,8 @@ export class VisibilityReviewService {
       if (opts.expectedVersion !== capture.currentVersion) {
         throw new ConflictException(CAPTURE_CHANGED_MESSAGE);
       }
+      // Owner 2026-12-23: only while the capture's window is still open (same closed rule as the queue / report).
+      this.assertOverrideWindowOpen(capture.windowKey, ov.frequencyPerMonth);
       overridden = rejectedPresent;
     }
 

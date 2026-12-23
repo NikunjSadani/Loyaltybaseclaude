@@ -1097,6 +1097,10 @@ export const IMPORTED_REVIEW_ACTOR_LABEL = 'Imported — old app approval';
  */
 export const APPROVE_OVERRIDE_REASON_CODE = 'APPROVE_OVERRIDE';
 
+/** Why "Approve anyway" is unavailable once the window closed — the SAME text as the API's 400 (owner 2026-12-23). */
+export const OVERRIDE_WINDOW_CLOSED_TEXT =
+  'This window has closed — a rejected photo can no longer be approved by override.';
+
 /**
  * Plain-words description of a review-history action. A backfilled whole-capture row is a SUMMARY of
  * the capture's outcome rebuilt from earlier records (not a known "approved all photos" click), so it
