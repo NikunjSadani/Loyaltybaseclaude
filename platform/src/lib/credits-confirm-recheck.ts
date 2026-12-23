@@ -7,7 +7,8 @@
  *   status DISCARDED  → it never will;
  *   status PENDING_CONFIRM + confirmInProgress true (or the server couldn't tell) → the confirm transaction is still
  *                     running (it can take up to 180 s) — keep looking every few seconds, up to that ceiling;
- *   status PENDING_CONFIRM + confirmInProgress false → nothing is running and it is not confirmed → Retry is right;
+ *   status PENDING_CONFIRM + confirmInProgress false (twice in a row, ~4 s apart — the probe can't see a confirm that is
+ *                     still in its pre-transaction checks) → nothing is running and it is not confirmed → Retry is right;
  *   unreadable (a few times in a row) → unknown.
  */
 
@@ -28,7 +29,7 @@ export type RecheckResult =
 type Read = RecheckResult | { kind: 'in-progress' };
 
 /** Mutable only so tests can run fast. ceilingMs = the confirm transaction's own timeout. */
-export const CONFIRM_RECHECK = { intervalMs: 4000, ceilingMs: 180_000, unknownTries: 3 };
+export const CONFIRM_RECHECK = { intervalMs: 4000, ceilingMs: 180_000, unknownTries: 3, pendingReadings: 2 };
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -38,7 +39,8 @@ async function readStatus(batchId: string): Promise<Read> {
     if (!res.ok) return { kind: 'unknown' };
     const body = (await res.json().catch(() => null)) as { data?: Record<string, unknown> } | null;
     const d = body?.data;
-    const status = typeof d?.status === 'string' ? d.status : null;
+    // probeStatus = the status read under the confirm-in-progress probe itself (fresher); the row status otherwise.
+    const status = typeof d?.probeStatus === 'string' ? d.probeStatus : typeof d?.status === 'string' ? d.status : null;
     if (status === 'CONFIRMED') {
       return {
         kind: 'confirmed',
@@ -67,6 +69,7 @@ export async function recheckConfirmedBatch(
 ): Promise<RecheckResult> {
   const started = Date.now();
   let unknowns = 0;
+  let pendings = 0;
   for (let first = true; ; first = false) {
     if (!first) await sleep(CONFIRM_RECHECK.intervalMs);
     if (shouldStop?.()) return { kind: 'unknown' };
@@ -76,10 +79,17 @@ export async function recheckConfirmedBatch(
       if (unknowns >= CONFIRM_RECHECK.unknownTries) return r;
     } else if (r.kind === 'in-progress') {
       unknowns = 0;
+      pendings = 0;
       onInProgress?.();
+    } else if (r.kind === 'pending') {
+      unknowns = 0;
+      pendings += 1;
+      if (pendings >= CONFIRM_RECHECK.pendingReadings) return r;
     } else {
       return r;
     }
-    if (Date.now() - started >= CONFIRM_RECHECK.ceilingMs) return { kind: r.kind === 'in-progress' ? 'still-processing' : 'unknown' };
+    if (Date.now() - started >= CONFIRM_RECHECK.ceilingMs) {
+      return { kind: r.kind === 'in-progress' ? 'still-processing' : r.kind === 'pending' ? 'pending' : 'unknown' };
+    }
   }
 }

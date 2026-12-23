@@ -912,12 +912,13 @@ describe('CreditsService', () => {
       mockTx.auditLog.findFirst.mockResolvedValue(null);
       (mockPrisma as unknown as { auditLog?: unknown }).auditLog = { findFirst: jest.fn().mockResolvedValue(null) };
       try {
-        mockTx.$queryRaw.mockResolvedValueOnce([]);
-        expect((await service.getBatch(admin, 'b1')).confirmInProgress).toBe(false);
+        mockTx.$queryRaw.mockResolvedValueOnce([{ status: 'CONFIRMED' }]);
+        // Not running, and the status read UNDER the probe (fresher than the row read before it) is returned too.
+        expect(await service.getBatch(admin, 'b1')).toMatchObject({ status: 'PENDING_CONFIRM', confirmInProgress: false, probeStatus: 'CONFIRMED' });
         const sql = (mockTx.$queryRaw.mock.calls.at(-1)![0] as string[]).join('?');
-        expect(sql).toMatch(/FOR SHARE NOWAIT/);
+        expect(sql).toMatch(/SELECT status::text AS status FROM "credit_batches" WHERE id = \? FOR SHARE NOWAIT/);
         mockTx.$queryRaw.mockRejectedValueOnce(Object.assign(new Error('could not obtain lock on row'), { code: '55P03' }));
-        expect((await service.getBatch(admin, 'b1')).confirmInProgress).toBe(true);
+        expect(await service.getBatch(admin, 'b1')).toMatchObject({ confirmInProgress: true, probeStatus: null });
         mockTx.$queryRaw.mockRejectedValueOnce(new Error('connection reset'));
         expect((await service.getBatch(admin, 'b1')).confirmInProgress).toBeNull();
         // A confirmed batch is never probed.
@@ -930,14 +931,20 @@ describe('CreditsService', () => {
       }
     });
 
-    it('Resend failed is tenant-scoped, re-queues only certain non-sends via the outbox, and is audited', async () => {
+    it('Resend failed is tenant-scoped, re-queues only certain non-sends via the outbox, audited IN THE SAME transaction', async () => {
       mockPrisma.creditBatch.findFirst.mockResolvedValue({ id: 'b1', status: 'CONFIRMED' });
       const resend = jest.fn().mockResolvedValue(3);
       (mockOutbox as unknown as { resendDefiniteFailures: jest.Mock }).resendDefiniteFailures = resend;
       (mockPrisma as unknown as { auditLog?: unknown }).auditLog = { create: jest.fn().mockResolvedValue({}) };
       try {
         await expect(service.resendBatchNotifications(admin, 'b1')).resolves.toEqual({ requeued: 3 });
-        expect(resend).toHaveBeenCalledWith('deoleo', 'CREDIT_BATCH', 'b1');
+        expect(resend).toHaveBeenCalledWith(mockTx, 'deoleo', 'CREDIT_BATCH', 'b1');
+        expect(mockTx.auditLog.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+          entityId: 'b1', metadata: { event: 'CREDIT_BATCH_NOTIFICATIONS_RESENT', clientId: 'deoleo', requeued: 3 },
+        }) });
+        // An audit failure rolls the re-queue back with it (same transaction) — the error surfaces.
+        mockTx.auditLog.create.mockRejectedValueOnce(new Error('audit down'));
+        await expect(service.resendBatchNotifications(admin, 'b1')).rejects.toThrow('audit down');
         expect(mockPrisma.creditBatch.findFirst.mock.calls.at(-1)![0].where).toEqual({ id: 'b1', clientId: 'deoleo' });
         mockPrisma.creditBatch.findFirst.mockResolvedValue(null);
         await expect(service.resendBatchNotifications(admin, 'other')).rejects.toBeInstanceOf(NotFoundException);

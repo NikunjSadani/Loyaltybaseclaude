@@ -14,10 +14,7 @@ const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
  *
  * SAFETY: prunes ONLY MessageDeliveryReceipt rows with `createdAt < now - Nd`, in bounded batches
  * (never one unbounded DELETE). Wrapped in try/catch so a missing table (pre-migration env) or a
- * transient DB error logs and is swallowed — never crashes the scheduler.
- *
- * Also prunes SETTLED `notification_outbox` rows (SENT / FAILED / SKIPPED, processedAt older than the same window) —
- * never a QUEUED / PROCESSING row (incident 2026-12-23 outbox; owner PII rule). Same gate, same batching.
+ * transient DB error logs and is swallowed — never crashes the scheduler. Touches NOTHING else.
  */
 @Injectable()
 export class NotificationDeliveryRetentionWorker {
@@ -30,7 +27,7 @@ export class NotificationDeliveryRetentionWorker {
   constructor(private readonly prisma: PrismaService) {}
 
   @Interval(SIX_HOURS_MS)
-  async prune(): Promise<{ deleted: number; outboxDeleted?: number }> {
+  async prune(): Promise<{ deleted: number }> {
     if (process.env.NOTIFICATIONS_RETENTION_ENABLED !== 'true') return { deleted: 0 };
     // Don't let a slow prune overlap the next tick.
     if (this.running) return { deleted: 0 };
@@ -46,7 +43,7 @@ export class NotificationDeliveryRetentionWorker {
    * The actual prune, callable directly (bypasses the env gate + interval — used by tests and any
    * future manual trigger). Batches the delete of rows older than the retention window.
    */
-  async runPrune(): Promise<{ deleted: number; outboxDeleted?: number }> {
+  async runPrune(): Promise<{ deleted: number }> {
     // Guard against a mis-typed non-positive env (e.g. "-5"), which would otherwise put the cutoff in
     // the FUTURE and prune the ENTIRE table. Floor at 1 day.
     const days = Math.max(
@@ -76,7 +73,7 @@ export class NotificationDeliveryRetentionWorker {
     } catch (e) {
       // Missing table (pre-migration env) / transient DB error — never crash the scheduler.
       this.logger.warn(`[notification-retention] prune skipped: ${e}`);
-      return { deleted, outboxDeleted: await this.pruneOutbox(cutoff) };
+      return { deleted };
     }
 
     if (deleted > 0) {
@@ -84,33 +81,6 @@ export class NotificationDeliveryRetentionWorker {
         `[notification-retention] pruned ${deleted} receipt(s) older than ${days}d`,
       );
     }
-    const outboxDeleted = await this.pruneOutbox(cutoff);
-    if (outboxDeleted > 0) {
-      this.logger.log(`[notification-retention] pruned ${outboxDeleted} settled outbox row(s) older than ${days}d`);
-    }
-    return { deleted, outboxDeleted };
-  }
-
-  /** Settled outbox rows only (never QUEUED / PROCESSING), bounded batches; never throws. */
-  private async pruneOutbox(cutoff: Date): Promise<number> {
-    let deleted = 0;
-    try {
-      for (;;) {
-        const batch = await this.prisma.notificationOutbox.findMany({
-          where: { status: { in: ['SENT', 'FAILED', 'SKIPPED'] }, processedAt: { lt: cutoff } },
-          select: { id: true },
-          take: NotificationDeliveryRetentionWorker.BATCH,
-        });
-        if (batch.length === 0) break;
-        const res = await this.prisma.notificationOutbox.deleteMany({
-          where: { id: { in: batch.map((b) => b.id) }, status: { in: ['SENT', 'FAILED', 'SKIPPED'] } },
-        });
-        deleted += res.count;
-        if (batch.length < NotificationDeliveryRetentionWorker.BATCH) break;
-      }
-    } catch (e) {
-      this.logger.warn(`[notification-retention] outbox prune skipped: ${e}`);
-    }
-    return deleted;
+    return { deleted };
   }
 }

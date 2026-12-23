@@ -35,6 +35,8 @@ interface Counts {
 
 export interface BatchNotificationsSummary extends Counts {
   done: boolean;
+  /** Of `pending`: waiting out a retry backoff after a certain non-send (not "stuck"). */
+  retrying: number;
   tracked: boolean;
   status?: string;
   channels: ('WHATSAPP' | 'SMS')[];
@@ -79,6 +81,7 @@ function readSummary(body: unknown): BatchNotificationsSummary | null {
     skipped: Number(d.skipped ?? 0),
     pending: Number(d.pending ?? 0),
     done: !!d.done,
+    retrying: Number(d.retrying ?? 0),
     tracked: d.tracked ?? d.total > 0,
     status: d.status,
     channels: Array.isArray(d.channels) ? d.channels : [],
@@ -116,21 +119,29 @@ export function BatchNotificationsProgress({
   const lastSig = useRef<{ sig: string; at: number } | null>(null);
   const finished = useRef(false);
   const halted = useRef(false);
+  /** One poll loop only: bumped on mount / batch change; a stale loop's timer or reply is ignored. */
+  const generation = useRef(0);
+  /** A load is in flight — a second call (visibility / resend) only asks for one more right after it. */
+  const inFlight = useRef(false);
+  const again = useRef(false);
 
   const load = useCallback(async () => {
+    if (inFlight.current) {
+      again.current = true;
+      return;
+    }
+    inFlight.current = true;
+    const gen = generation.current;
     if (timer.current) clearTimeout(timer.current);
     timer.current = null;
-    const schedule = (ms: number) => {
-      if (!alive.current || finished.current || halted.current) return;
-      // Hidden tab: don't poll — visibilitychange resumes.
-      if (typeof document !== 'undefined' && document.hidden) return;
-      timer.current = setTimeout(load, ms);
-    };
+    let nextIn: number | null = null;
+    const live = () => alive.current && gen === generation.current;
     try {
       const res = await fetch(`/api/admin/credits/batches/${encodeURIComponent(batchId)}/notifications`, { cache: 'no-store' });
-      if (!alive.current) return;
+      if (!live()) return;
       if (res.status === 401 || res.status === 403 || res.status === 404) {
         halted.current = true;
+        inFlight.current = false;
         setStopped(
           res.status === 404
             ? 'This batch was not found, so its message progress can’t be shown.'
@@ -148,19 +159,41 @@ export function BatchNotificationsProgress({
       const now = Date.now();
       const cur = sig(s);
       if (!lastSig.current || lastSig.current.sig !== cur) lastSig.current = { sig: cur, at: now };
-      setStalled(!s.done && now - lastSig.current.at >= NOTIFY_POLL.stallMs);
+      // Stalled = counts unchanged for stallMs while rows are READY to send (rows waiting out a retry backoff don't count).
+      setStalled(!s.done && s.pending - s.retrying > 0 && now - lastSig.current.at >= NOTIFY_POLL.stallMs);
       finished.current = s.done;
-      schedule(NOTIFY_POLL.intervalMs);
+      nextIn = NOTIFY_POLL.intervalMs;
     } catch {
-      if (!alive.current) return;
+      if (!live()) return;
       // Never silent: say we couldn't read the progress, and keep trying (backed off).
       setLoadError(true);
-      schedule(NOTIFY_POLL.errorIntervalMs);
+      nextIn = NOTIFY_POLL.errorIntervalMs;
+    } finally {
+      inFlight.current = false;
+    }
+    if (!live() || finished.current || halted.current) {
+      again.current = false;
+      return;
+    }
+    if (again.current) {
+      again.current = false;
+      void load();
+      return;
+    }
+    // Hidden tab: don't poll — visibilitychange resumes.
+    if (nextIn !== null && !(typeof document !== 'undefined' && document.hidden)) {
+      timer.current = setTimeout(() => {
+        timer.current = null;
+        if (live()) void load();
+      }, nextIn);
     }
   }, [batchId]);
 
   useEffect(() => {
     alive.current = true;
+    generation.current += 1;
+    inFlight.current = false;
+    again.current = false;
     finished.current = false;
     halted.current = false;
     lastSig.current = null;
@@ -171,8 +204,10 @@ export function BatchNotificationsProgress({
     document.addEventListener('visibilitychange', onVisible);
     return () => {
       alive.current = false;
+      generation.current += 1;
       document.removeEventListener('visibilitychange', onVisible);
       if (timer.current) clearTimeout(timer.current);
+      timer.current = null;
     };
   }, [load]);
 
@@ -254,7 +289,8 @@ export function BatchNotificationsProgress({
     return (
       <div className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 text-left" data-testid="batch-notifications">
         <p className="text-xs text-gray-600">
-          No outlet message tracking for this batch — it was confirmed before message tracking was added (or credited no outlet).
+          No outlet message records for this batch — it was confirmed before message tracking was added, credited no outlet,
+          or its message records were cleared after 90 days.
         </p>
       </div>
     );
@@ -302,6 +338,7 @@ export function BatchNotificationsProgress({
           </div>
           <p className="text-xs text-gray-700" data-testid="batch-notifications-counts">
             {n(summary.sent)} sent · {n(summary.failed)} failed · {n(summary.skipped)} not sent · {n(summary.pending)} waiting
+            {summary.retrying > 0 && ` (${n(summary.retrying)} retrying shortly after a temporary provider error)`}
           </p>
           <p className="text-xs text-gray-600">
             The credits are already in the wallets. Messages go out in the background (they start within about a minute) —

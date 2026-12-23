@@ -1946,18 +1946,21 @@ export class CreditsService {
    */
   async resendBatchNotifications(user: JwtPayload, id: string): Promise<{ requeued: number }> {
     await this.assertBatchOf(user, id);
-    const requeued = await this.requireOutbox().resendDefiniteFailures(user.clientId, CreditsService.CONFIRM_NOTIFY_SOURCE, id);
-    await this.prisma.auditLog
-      .create({
+    const outbox = this.requireOutbox();
+    // The re-queue and its audit row commit together (or neither).
+    const requeued = await this.prisma.$transaction(async (tx) => {
+      const n = await outbox.resendDefiniteFailures(tx, user.clientId, CreditsService.CONFIRM_NOTIFY_SOURCE, id);
+      await tx.auditLog.create({
         data: {
           action: 'UPDATE',
           entityType: 'CREDIT_BATCH',
           entityId: id,
           actorId: user.sub,
-          metadata: { event: 'CREDIT_BATCH_NOTIFICATIONS_RESENT', clientId: user.clientId, requeued },
+          metadata: { event: 'CREDIT_BATCH_NOTIFICATIONS_RESENT', clientId: user.clientId, requeued: n },
         },
-      })
-      .catch((e: unknown) => this.logger.warn(`resend audit failed for ${id}: ${(e as Error)?.message}`));
+      });
+      return n;
+    });
     return { requeued };
   }
 
@@ -2812,8 +2815,9 @@ export class CreditsService {
     const deductionLines = hasNegative ? await this.walletService.uploadDeductionLinesOfBatch(this.prisma, id) : null;
     return {
       ...batch,
-      // A waiting batch whose confirm transaction is running right now (true) / not running (false) / couldn't tell (null).
-      ...(batch.status === 'PENDING_CONFIRM' ? { confirmInProgress: await this.confirmInProgress(id) } : {}),
+      // A waiting batch: is its confirm transaction running right now (true / false / null = couldn't tell), and the
+      // status read under that same probe (fresher than the row above; null when the row was locked).
+      ...(batch.status === 'PENDING_CONFIRM' ? await this.confirmProbe(id) : {}),
       ...(m ? { notApplied: Array.isArray(m.notApplied) ? m.notApplied : [], acknowledged: Array.isArray(m.acknowledged) ? m.acknowledged : [] } : {}),
       // What the confirm actually applied (confirm audit row) — lets the upload screen show a confirmed result after a
       // dropped confirm response (it re-checks the batch instead of showing "couldn't confirm").
@@ -2829,16 +2833,16 @@ export class CreditsService {
    * (same technique as discardBatch). true = in progress · false = no confirm transaction running · null = couldn't tell.
    * Note: a confirm still in its pre-transaction checks (held balances, wallet readiness) is not yet visible here.
    */
-  private async confirmInProgress(id: string): Promise<boolean | null> {
+  private async confirmProbe(id: string): Promise<{ confirmInProgress: boolean | null; probeStatus: string | null }> {
     try {
-      await this.prisma.$transaction(async (tx) => {
-        await tx.$queryRaw`SELECT id FROM "credit_batches" WHERE id = ${id} FOR SHARE NOWAIT`;
-      });
-      return false;
+      const rows = await this.prisma.$transaction(async (tx) =>
+        tx.$queryRaw<Array<{ status: string }>>`SELECT status::text AS status FROM "credit_batches" WHERE id = ${id} FOR SHARE NOWAIT`,
+      );
+      return { confirmInProgress: false, probeStatus: rows?.[0]?.status ?? null };
     } catch (e) {
-      if (isLockNotAvailable(e)) return true;
+      if (isLockNotAvailable(e)) return { confirmInProgress: true, probeStatus: null };
       this.logger.warn(`confirm-in-progress probe failed for ${id}: ${(e as Error)?.message}`);
-      return null;
+      return { confirmInProgress: null, probeStatus: null };
     }
   }
 

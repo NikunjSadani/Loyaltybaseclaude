@@ -827,7 +827,7 @@ export default function CreditsPayoutsUploadPage() {
     } else if (r.kind === 'pending') {
       // The server says no confirm is running and the batch is still waiting.
       showConfirmError(
-        `Batch ${batch.batchCode} is not confirmed yet — the server shows it still waiting and no confirm is running. ` +
+        `Batch ${batch.batchCode}: not confirmed yet — no confirm is running right now (checked twice). ` +
         'Press Retry confirm below (a batch can never be credited twice). Do not upload this file again.',
       );
     } else if (r.kind === 'still-processing') {

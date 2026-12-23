@@ -105,8 +105,10 @@ export class PushController {
    * @Public (Cloud Scheduler carries no JWT) but gated by a shared secret in the
    * `x-drain-secret` header matched against PUSH_DRAIN_SECRET. FAIL-CLOSED: if the
    * env secret is unset the endpoint refuses, so it is never an open trigger. The
-   * worst case of a leaked secret is an early drain (identical to the timer firing),
-   * never data exposure — the body has no user input and reads only QUEUED rows.
+   * worst case of a leaked secret is extra drain passes — never data exposure (the body
+   * has no user input and reads only QUEUED rows) and never a send burst or a double
+   * send: the notification-outbox pass is serialised platform-wide by an advisory lock
+   * with a fixed per-pass claim cap, and every row is claimed exactly once.
    */
   @Public()
   @Post('drain')
