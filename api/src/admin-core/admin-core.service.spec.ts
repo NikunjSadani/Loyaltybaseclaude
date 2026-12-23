@@ -1205,17 +1205,21 @@ describe('AdminCoreService', () => {
       expect(mockPrisma.userSession.updateMany).not.toHaveBeenCalled();
     });
 
-    it.each([['CLIENT_ADMIN', CA], ['VENDOR', VENDOR]])('staff (even holding users:delete) CANNOT soft-delete a %s', async (_l, target) => {
-      mockPrisma.user.findFirst.mockResolvedValueOnce(target);
-      await expect(service.deleteUser(staffAssumed, target.id)).rejects.toBeInstanceOf(ForbiddenException);
-      expect(mockPrisma.user.updateMany).not.toHaveBeenCalled();
-    });
+    it.each([['CLIENT_ADMIN', CA], ['VENDOR', VENDOR], ['MIS_USER', MIS], ['a sales user', SALES], ['an outlet login', OUTLET]])(
+      'staff (even holding users:delete) CANNOT soft-delete %s — 403 status-only, before any read or write',
+      async (_l, target) => {
+        await expect(service.deleteUser(staffAssumed, target.id)).rejects.toThrow(new ForbiddenException(STATUS_ONLY));
+        expect(mockPrisma.user.findFirst).not.toHaveBeenCalled();
+        expect(mockPrisma.user.updateMany).not.toHaveBeenCalled();
+        expect(mockPrisma.userSession.updateMany).not.toHaveBeenCalled();
+      },
+    );
 
-    it('TOCTOU on delete: staff soft-delete is role-pinned; count 0 → 409', async () => {
+    it('GIFSY_ADMIN can still soft-delete (unchanged, no staff pin on the write)', async () => {
       mockPrisma.user.findFirst.mockResolvedValueOnce(MIS);
-      mockPrisma.user.updateMany.mockResolvedValueOnce({ count: 0 });
-      await expect(service.deleteUser(staffAssumed, 'mis9')).rejects.toThrow(new ConflictException(CHANGED));
-      expect(mockPrisma.user.updateMany.mock.calls[0][0].where).toEqual({ id: 'mis9', clientId: 'deoleo', ...STAFF_PIN });
+      mockPrisma.user.updateMany.mockResolvedValueOnce({ count: 1 });
+      await expect(service.deleteUser(gifsy, 'mis9')).resolves.toEqual({ message: 'User deleted successfully' });
+      expect(mockPrisma.user.updateMany.mock.calls[0][0].where).toEqual({ id: 'mis9', clientId: 'deoleo' });
     });
 
     it('staff CANNOT create a user (any role) — 403 before any read', async () => {

@@ -809,6 +809,11 @@ export class AdminCoreService {
   async deleteUser(user: JwtPayload, id: string) {
     const clientId = user.clientId;
 
+    // Owner decision 2026-12-23: a GIFSY_STAFF may only deactivate / reactivate — soft-delete is refused outright,
+    // even for a staff role granted the reserved users:delete (Lock 1 lets the owner grant it; this surface still
+    // refuses it). Before any read. The guards below stay as defense-in-depth.
+    if (user.role === 'GIFSY_STAFF') throw new ForbiddenException(AdminCoreService.STAFF_STATUS_ONLY_MSG);
+
     if (id === user.sub) throw new BadRequestException('Cannot delete your own account');
 
     const target = await this.prisma.user.findFirst({ where: { id, clientId } });
