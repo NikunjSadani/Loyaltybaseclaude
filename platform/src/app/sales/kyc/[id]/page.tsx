@@ -31,6 +31,7 @@ import {
 } from '@/lib/rekyc-fields';
 import { SignaturePad, SignatureClearButton, type SignaturePadHandle } from '@/components/signature-pad';
 import { SoDeclarationView } from '@/components/so-declaration-view';
+import { ApproverDeclarationPanel } from '@/components/kyc/approver-declaration-panel';
 import { renderSoDeclarationPdf, type SoDeclarationData } from '@/lib/so-declaration';
 import { getStoredUser } from '@/lib/auth-client';
 import { pctBg, pctBarColor, getPrimaryParam } from '@/lib/targets';
@@ -138,6 +139,32 @@ interface KYCDetail {
   canAct?: boolean;
   // Government Registration Document summary — present ONLY for a kycGovRegistrationDoc tenant (null → not rendered).
   govRegistration?: GovRegistrationView | null;
+  // Sub-Stockist KYC (SUBSTOCKIST-KYC.md §5.6): the public declaration state — null for STANDARD (key unchanged).
+  // Sales users never get the text / signature / PDF (server-filtered); this page shows only the signed status.
+  approverDeclaration?: SalesApproverDeclaration | null;
+}
+
+/** §5.6 keys every viewer of a Sub-Stockist KYC gets. */
+interface SalesApproverDeclaration {
+  required: boolean;
+  signed: boolean;
+  requiredAtThisStep: boolean;
+  signedAt: string | null;
+  approverName: string | null;
+  approverLevelName: string | null;
+}
+
+function parseSalesApproverDeclaration(v: unknown): SalesApproverDeclaration | null {
+  if (!v || typeof v !== 'object') return null;
+  const o = v as Record<string, unknown>;
+  return {
+    required: o.required === true,
+    signed: o.signed === true,
+    requiredAtThisStep: o.requiredAtThisStep === true,
+    signedAt: typeof o.signedAt === 'string' ? o.signedAt : null,
+    approverName: typeof o.approverName === 'string' ? o.approverName : null,
+    approverLevelName: typeof o.approverLevelName === 'string' ? o.approverLevelName : null,
+  };
 }
 
 /** The declaration snapshot persisted at submission (SO_DECLARATION only). */
@@ -1426,6 +1453,9 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
   const asmSigRef = useRef<SignaturePadHandle>(null);
   const [asmHasSigned, setAsmHasSigned] = useState(false);
   const [asmConfirmed, setAsmConfirmed] = useState(false);
+  // Sub-Stockist KYC: the approver-declaration GET said no declaration at this step after all → normal Approve card.
+  const [declNotRequired, setDeclNotRequired] = useState(false);
+  const onDeclNotRequired = useCallback(() => setDeclNotRequired(true), []);
   const [role,              setRoleState]         = useState<string>('SO');
   const [detailsOpen,       setDetailsOpen]       = useState(false);
   // SO Declaration collapse (approved outlets only — it becomes reference material, tucked
@@ -1534,7 +1564,11 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
           // R10: the rail approval removes → value-free notice (shown even when values are hidden).
           removedRail:     asPayoutRail(s.removedRail),
           outletPendingKyc: asPendingKyc(s.outletPendingKyc),
-          documents:       (s.documents ?? []).map(mapDoc),
+          // The ASM declaration PDF is Gifsy / CLIENT_ADMIN only (the server never sends it to sales); dropped here too so
+          // this page can never show a link a sales user can't open.
+          documents:       (s.documents ?? [])
+            .filter((d: { documentType: string }) => d.documentType !== 'ASM_DECLARATION')
+            .map(mapDoc),
           // Store/owner photos are rendered as images; everything else lists as a doc row.
           photos:          (s.documents ?? [])
             .filter((d: { documentType: string; viewUrl?: string | null }) =>
@@ -1558,6 +1592,7 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
           noActiveApproverMessage: s.noActiveApprover === true ? (s.awaitingMessage || NO_ACTIVE_APPROVER_TEXT) : null,
           // Government Registration Document (flag-ON tenants only; absent key → null → today's rendering).
           govRegistration: parseGovRegistration(s.govRegistration),
+          approverDeclaration: parseSalesApproverDeclaration(s.approverDeclaration),
         });
       }
     } catch {
@@ -1609,6 +1644,8 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
   // check the approve / reject endpoints apply — so an escalated approver at ANY level (incl. an NSM / SALES_HO) gets
   // the buttons and a non-live manager never does. No role-vs-status guess on the client.
   const canApprove = kyc.canAct === true;
+  // Sub-Stockist KYC: THIS caller's step needs the read-sign-OTP declaration (server verdict, §5.6).
+  const needsApproverDecl = canApprove && kyc.approverDeclaration?.requiredAtThisStep === true && !declNotRequired;
 
   const handleApprove = async () => {
     setApproving(true);
@@ -1973,7 +2010,18 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
       )}
 
       {/* Approve / Reject actions for SO and ASM */}
-      {canApprove && !isSoDecl && (
+      {/* Sub-Stockist KYC: the ASM-level read + sign + OTP + approve (replaces the plain card at this step only). */}
+      {needsApproverDecl && (
+        <ApproverDeclarationPanel
+          kycId={id}
+          onApproved={loadKyc}
+          onReject={() => setShowRejectModal(true)}
+          onNotRequired={onDeclNotRequired}
+          parentBusy={approving}
+        />
+      )}
+
+      {canApprove && !isSoDecl && !needsApproverDecl && (
         <Card className="border-amber-200 bg-amber-50">
           <CardContent className="pt-4 pb-4">
             <p className="text-xs text-amber-700 font-medium mb-3">
@@ -2068,6 +2116,18 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
 
       {/* Live hierarchy (2026-12-22): nobody live is left above the submitting rep — said LOUDLY (nobody in the field
           can approve this; Gifsy/admin action needed). */}
+      {/* Sub-Stockist KYC, signed: the status only (who / when) — the text, signature and PDF stay Gifsy / admin only. */}
+      {kyc.approverDeclaration?.signed && (
+        <div data-testid="sales-approver-decl-signed" className="bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-3 flex items-start gap-2">
+          <CheckCircle className="h-4 w-4 text-emerald-600 shrink-0 mt-0.5" />
+          <p className="text-sm text-emerald-800">
+            Approver declaration signed{kyc.approverDeclaration.approverName ? ` by ${kyc.approverDeclaration.approverName}` : ''}
+            {kyc.approverDeclaration.approverLevelName ? ` (${kyc.approverDeclaration.approverLevelName})` : ''}
+            {kyc.approverDeclaration.signedAt ? ` on ${new Date(kyc.approverDeclaration.signedAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' })}` : ''}.
+          </p>
+        </div>
+      )}
+
       {kyc.noActiveApproverMessage && (
         <div role="status" data-testid="kyc-no-active-approver" className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 flex items-start gap-2">
           <AlertTriangle className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />

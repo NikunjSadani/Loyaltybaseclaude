@@ -1,4 +1,5 @@
 'use client';
+import { noActiveApproverText } from '@/lib/kyc-live-approver';
 import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
 
 import React, { useState, useEffect, Suspense } from 'react';
@@ -56,6 +57,9 @@ interface KYCEntry {
   outletType?: string;
   /** Live hierarchy (2026-12-22): the server says THIS caller is the live approver — drives "Approval Pending". */
   canAct?: boolean;
+  /** Sub-Stockist KYC waiting for an ASM (no active ASM or above): the server's line, shown on the row. Null otherwise —
+   *  STANDARD rows render exactly as before. */
+  waitingForApproverText?: string | null;
 }
 
 interface TeamMember {
@@ -211,6 +215,9 @@ function KYCListContent() {
       reviewerNotes?: string | null;
       filingBranchKeys?: string[];
       canAct?: boolean;
+      noActiveApprover?: boolean;
+      awaitingMessage?: string | null;
+      approverDeclaration?: { signed?: boolean; signedAt?: string | null } | null;
       user: { id: string; name: string; phone: string };
       partner?: {
         id: string;
@@ -255,6 +262,9 @@ function KYCListContent() {
           programCategory: s.partner?.outlets?.[0]?.programCategory ?? '',
           outletType:      s.partner?.outlets?.[0]?.outletType?.code ?? '',
           canAct:          s.canAct === true,
+          // Sub-Stockist KYC only (approverDeclaration non-null on its rows): "Waiting for an ASM …" said on the row.
+          waitingForApproverText:
+            s.noActiveApprover === true && s.approverDeclaration != null ? noActiveApproverText(s) : null,
         }));
       })
       .catch(() => [] as KYCEntry[]);
@@ -596,6 +606,9 @@ function KYCListContent() {
                       </div>
                       {entry.rejectionReason && (
                         <p className="text-xs text-red-600 mt-0.5 truncate">Reason: {entry.rejectionReason}</p>
+                      )}
+                      {entry.waitingForApproverText && (
+                        <p data-testid="kyc-row-waiting-asm" className="text-xs font-semibold text-red-700 mt-0.5">{entry.waitingForApproverText}</p>
                       )}
                       <p className="text-xs text-gray-400 mt-0.5">
                         {entry.isNotInterested

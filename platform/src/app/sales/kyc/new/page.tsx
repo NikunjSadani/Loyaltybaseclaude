@@ -55,6 +55,9 @@ import {
   GovRegistrationPicker, govRegistrationChecklist, govRegistrationFirstError, govRegistrationPayload,
 } from '@/components/kyc/gov-registration-picker';
 import { PendingKycPanel, PendingKycUnavailableWarning, asPendingKyc, type PendingKyc } from '@/components/kyc/pending-kyc-panel';
+import {
+  isSubstockistPolicy, substockistDocRequirement, SS_PAN_REGEX, SS_PAN_FORMAT_MESSAGE, type KycPolicyResponse,
+} from '@/lib/substockist-kyc';
 
 import type { GeoCapture } from '@/types';
 
@@ -276,7 +279,9 @@ async function compressFile(file: File): Promise<{ dataUrl: string; size: number
 
 /* ─── KYC document type mapping ──────────────────────────────────────────────── */
 
-type DocKey = 'businessDoc' | 'ownerPhoto' | 'shopAddressDoc' | 'storeBoardPhoto' | 'cheque' | 'selfDeclaration';
+// `panCard` = the Sub-Stockist KYC PAN card upload (SUBSTOCKIST-KYC.md §4 S8). Rendered + sent ONLY for an outlet whose
+// type uses SUBSTOCKIST_ASM_DECLARATION; every other outlet never shows or sends it (request unchanged).
+type DocKey = 'businessDoc' | 'ownerPhoto' | 'shopAddressDoc' | 'storeBoardPhoto' | 'cheque' | 'selfDeclaration' | 'panCard';
 
 const DOC_TYPE_MAP: Record<DocKey, string> = {
   businessDoc:     'GST_CERTIFICATE',
@@ -285,6 +290,7 @@ const DOC_TYPE_MAP: Record<DocKey, string> = {
   storeBoardPhoto: 'STORE_BOARD_PHOTO',
   cheque:          'CANCELLED_CHEQUE',
   selfDeclaration: 'SELF_DECLARATION',
+  panCard:         'PAN_CARD',
 };
 
 /** documentType → form slot key — reverse of DOC_TYPE_MAP, used to re-fill the
@@ -561,14 +567,16 @@ export default function NewKYCPage() {
     storeBoardPhoto:  UploadedFile | null;
     cheque:           UploadedFile | null;
     selfDeclaration:  UploadedFile | null;
+    panCard:          UploadedFile | null;
   };
-  const [docs, setDocs] = useState<DocsState>({ businessDoc: null, ownerPhoto: null, shopAddressDoc: null, storeBoardPhoto: null, cheque: null, selfDeclaration: null });
+  const [docs, setDocs] = useState<DocsState>({ businessDoc: null, ownerPhoto: null, shopAddressDoc: null, storeBoardPhoto: null, cheque: null, selfDeclaration: null, panCard: null });
 
   /* File refs */
   const businessDocRef       = useRef<HTMLInputElement>(null);
   const shopAddressDocRef    = useRef<HTMLInputElement>(null);
   const chequeRef            = useRef<HTMLInputElement>(null);
   const selfDeclarationRef   = useRef<HTMLInputElement>(null);
+  const panCardRef           = useRef<HTMLInputElement>(null);
 
   /* Camera */
   const [cameraDocKey, setCameraDocKey] = useState<'ownerPhoto' | 'storeBoardPhoto' | null>(null);
@@ -690,7 +698,56 @@ export default function NewKYCPage() {
    * step (SO signs). STANDARD + every flag-off tenant never see any of this. */
   // Only a Sales Officer may file an SO Declaration (owner rule 2026-10-15); an ISR always uses the
   // normal document flow and never sees the chooser. Mirrors the server-side gate in KycService.create.
-  const soFlag = features.soDeclarationKyc && getStoredUser()?.role === 'SALES_SO';
+  /* ── Sub-Stockist KYC policy (SUBSTOCKIST-KYC.md §3) ──
+   * GET /v1/kyc/policy?outletId= for the selected outlet. STANDARD (every tenant/outlet type unless Gifsy turned the
+   * switch on, incl. Deoleo) → nothing below changes the form. SUBSTOCKIST_ASM_DECLARATION → no SO Declaration, PAN
+   * required, GSTIN optional, GST certificate when a GSTIN is given else a PAN card; XSR/SO only. The SERVER enforces
+   * every rule; a failed read shows a note and the form stays as for STANDARD (the server then refuses loudly). */
+  // State is written ONLY when the answer changes what renders (a Sub-Stockist policy, or a failed read). A STANDARD
+  // answer causes NO re-render (React bails out on the unchanged value) — so every STANDARD outlet (incl. Deoleo)
+  // renders exactly as before this feature: no extra paint, no remount of the inline document cards mid-interaction.
+  const [kycPolicyRead, setKycPolicyRead] = useState<
+    { outletId: string; state: 'ok' | 'failed'; data: KycPolicyResponse | null } | null
+  >(null);
+  const [kycPolicyRetry, setKycPolicyRetry] = useState(0);
+  useEffect(() => {
+    const oid = selectedOutlet?.outletId;
+    if (!oid) return;
+    let cancelled = false;
+    const clearForOutlet = () => setKycPolicyRead((prev) => (prev && prev.outletId === oid ? null : prev));
+    (async () => {
+      try {
+        const r = await fetch(`/api/kyc/policy?outletId=${encodeURIComponent(oid)}`, { cache: 'no-store' });
+        const body = r && r.ok ? await r.json().catch(() => null) : null;
+        // The envelope may be { success, data } or the bare object — accept both.
+        const data = (body && typeof body === 'object' && 'data' in body ? body.data : body) as KycPolicyResponse | null;
+        if (cancelled) return;
+        if (!r?.ok || !data || typeof data !== 'object') {
+          setKycPolicyRead({ outletId: oid, state: 'failed', data: null });
+        } else if (isSubstockistPolicy(data.kycPolicy)) {
+          setKycPolicyRead({ outletId: oid, state: 'ok', data });
+        } else {
+          clearForOutlet(); // STANDARD → nothing to show (no-op unless a failed read for this outlet was showing)
+        }
+      } catch {
+        if (!cancelled) setKycPolicyRead({ outletId: oid, state: 'failed', data: null });
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [selectedOutlet?.outletId, kycPolicyRetry]);
+  const kycPolicyForOutlet =
+    kycPolicyRead && kycPolicyRead.outletId === selectedOutlet?.outletId ? kycPolicyRead : null;
+  /** The selected outlet's type uses the Sub-Stockist KYC policy. */
+  const isSS = kycPolicyForOutlet?.state === 'ok' && isSubstockistPolicy(kycPolicyForOutlet.data?.kycPolicy);
+  /** Server-told "you can't submit this one" (S1: not an XSR / SO) — the start button is replaced by this reason. */
+  const ssCannotSubmitReason: string | null =
+    isSS && kycPolicyForOutlet?.data?.canSubmit === false
+      ? (kycPolicyForOutlet.data.cannotSubmitReason || 'Only an XSR or SO can submit a Sub-Stockist KYC.')
+      : null;
+  const kycPolicyReadFailed = kycPolicyForOutlet?.state === 'failed';
+
+  // Sub-Stockist KYC: the SO Declaration flow is not available (S2) → no chooser, never the variant.
+  const soFlag = features.soDeclarationKyc && getStoredUser()?.role === 'SALES_SO' && !isSS;
 
   /* ── Location gate ("no location, no use" — features.requireLocation; docs/plans/LOCATION-GATE.md) ──
    * DEFAULT ON for every tenant (owner 2026-11-21; `features.requireLocation` is normalised by `isLocationRequired`).
@@ -726,6 +783,11 @@ export default function NewKYCPage() {
   }, [locationGate.blocking]);
   const [flowVariant, setFlowVariant] = useState<FlowVariant | null>(null);
   const isSoVariant = soFlag && flowVariant === 'SO_DECLARATION';
+  // Sub-Stockist KYC: the policy can arrive after the rep reached the flow chooser (e.g. the re-KYC deep-link jump) —
+  // the SO Declaration is not available, so move straight on to the details.
+  useEffect(() => {
+    if (isSS && step === 'choose') setStep('basic');
+  }, [isSS, step]);
 
   /* New SO-declaration fields */
   const [soFatherName, setSoFatherName]   = useState('');
@@ -1028,7 +1090,7 @@ export default function NewKYCPage() {
   // GST Certificate is picked (STANDARD). Flag OFF → today's expression, untouched.
   const gstinRequired = govRegOn
     ? govRegType === 'GST_CERTIFICATE' && !isSoVariant
-    : getGifsySettings().kycGstinRequired !== false && !isSoVariant;
+    : getGifsySettings().kycGstinRequired !== false && !isSoVariant && !isSS; // Sub-Stockist: GSTIN optional (S6)
   /* ── Payout rail: allowed rails, lock + default (lib/payout-rail — mirrors the backend) ──
    *   permitted = the rails the tenant UPI gate + the outlet MANDATE allow (allowedPaymentModes;
    *               the tenant gate wins — a UPI outlet on upiEnabled=false → bank only).
@@ -1203,6 +1265,30 @@ export default function NewKYCPage() {
     normUpper(form.ifscCode) === normUpper(pf?.ifscCode) &&
     !docs.cheque;
 
+  /* ── Sub-Stockist KYC: PAN + document rule (SUBSTOCKIST-KYC.md §4 S3–S8; the server is authoritative) ──
+   *   PAN required when editable (a locked PAN is never demanded) + format; GSTIN optional but valid when given;
+   *   GSTIN given → GST certificate required (PAN card optional); no GSTIN → PAN card required. A carried-forward
+   *   document counts: the group GST certificate (gstCertInherited) / a LOCKED slot whose document is on file (re-KYC).
+   *   isSS false (STANDARD, incl. Deoleo) → every value below is inert. */
+  const ssGstin = govRegNonGst ? '' : form.gstNumber;
+  const ssDocReq = substockistDocRequirement(ssGstin);
+  const ssPanValue = (groupPan ?? form.panNumber).trim().toUpperCase();
+  const ssPanMissing = isSS && !isFieldLocked('panNumber') && !groupPanLocked && ssPanValue === '';
+  const ssPanInvalid = isSS && !isFieldLocked('panNumber') && ssPanValue !== '' && !SS_PAN_REGEX.test(ssPanValue);
+  const ssGstinInvalid =
+    isSS && !govRegNonGst && !isFieldLocked('gstNumber') && form.gstNumber.trim() !== '' && !isValidGstin(form.gstNumber);
+  const ssPanCardOnFile = (reKycOnFile?.docTypes ?? []).includes('PAN_CARD');
+  // A field-flagged re-KYC LOCKS the PAN card slot (no re-KYC flag governs PAN_CARD — the server drops an upload there
+  // and carries the one on file), exactly like the server's allowed-document set.
+  const ssPanCardLocked = isFieldLocked('panCard');
+  const ssPanCardSatisfied = !!docs.panCard || (ssPanCardLocked && ssPanCardOnFile);
+  /** Required, locked, and NOTHING on file: this re-KYC can't satisfy the rule — said loudly, never a dead slot. */
+  const ssPanCardBlocked =
+    isSS && ssDocReq.panCard === 'required' && !docs.panCard && ssPanCardLocked && !ssPanCardOnFile && !isSubmitted;
+  /** The GST certificate slot shows (and travels) — always, except a Sub-Stockist KYC with no GSTIN (non-registration
+   *  tenants; with the registration-document flag ON the picker's own rules govern the slot, unchanged). */
+  const ssShowGstCertSlot = !isSS || govRegOn || ssDocReq.gstCertificate === 'required';
+
   /* Keep the PAN FORM value pinned to the group PAN whenever locked, so submit always
    * sends the group's canonical PAN — even on a re-entry whose existingKyc PAN differs,
    * or after the parent PAN resolves. The input also forces the display value below.
@@ -1303,7 +1389,7 @@ export default function NewKYCPage() {
     const oid = selectedOutlet?.outletId ?? null;
     if (lastOutletIdRef.current === oid) return; // same outlet → keep the rep's edits
     lastOutletIdRef.current = oid;
-    setDocs({ businessDoc: null, ownerPhoto: null, shopAddressDoc: null, storeBoardPhoto: null, cheque: null, selfDeclaration: null });
+    setDocs({ businessDoc: null, ownerPhoto: null, shopAddressDoc: null, storeBoardPhoto: null, cheque: null, selfDeclaration: null, panCard: null });
     setBoardPhotoGeo(null); setBoardPhotoGeoError(''); setBoardPhotoGeoLoading(false); boardPhotoGeoLoadingRef.current = false; setBoardPhotoLockMs(null); setBoardPhotoGeoPrecise(false);
     setPaymentGeo(null); setPaymentGeoError(''); setPaymentGeoLoading(false); paymentGeoLoadingRef.current = false;
     setPendingSignature(null); setSignatureCarriedOver(false); setSigNoteSlot(false); setHasSigned(false);
@@ -2039,6 +2125,11 @@ export default function NewKYCPage() {
       setSubmitError(SETTINGS_UNAVAILABLE_MSG);
       return;
     }
+    // Sub-Stockist KYC: the server already told us this caller can't submit it (S1) — say so, send nothing.
+    if (ssCannotSubmitReason) {
+      setSubmitError(ssCannotSubmitReason);
+      return;
+    }
     if (govRegOn && govRegSubmitError) {
       setSubmitError(`${govRegSubmitError} Fix it in the Basic details step before submitting.`);
       return;
@@ -2122,13 +2213,16 @@ export default function NewKYCPage() {
         };
       };
       const documents: DocPayload[] = [];
-      if (docs.businessDoc)    documents.push(buildDocPayload('businessDoc',    docs.businessDoc));
+      // Sub-Stockist KYC with no GSTIN: the (hidden) GST certificate slot never travels.
+      if (docs.businessDoc && ssShowGstCertSlot) documents.push(buildDocPayload('businessDoc', docs.businessDoc));
       if (docs.ownerPhoto)     documents.push(buildDocPayload('ownerPhoto',     docs.ownerPhoto));
       if (docs.shopAddressDoc) documents.push(buildDocPayload('shopAddressDoc', docs.shopAddressDoc));
       if (docs.storeBoardPhoto)documents.push(buildDocPayload('storeBoardPhoto',docs.storeBoardPhoto));
       // A cancelled cheque verifies a BANK account — never sent with a UPI submission (the server drops it too).
       if (docs.cheque && paymentMode === 'bank') documents.push(buildDocPayload('cheque', docs.cheque));
       if (docs.selfDeclaration)documents.push(buildDocPayload('selfDeclaration',docs.selfDeclaration));
+      // Sub-Stockist KYC only: the PAN card (required without a GSTIN, optional with one). Never sent otherwise.
+      if (isSS && docs.panCard) documents.push(buildDocPayload('panCard', docs.panCard));
 
       // Capture the owner signature: the live pad when it is mounted (Bank step), composited over opaque white so the PNG
       // is self-visible on any background (lib/signature-canvas.ts); otherwise — the SO Declaration flow submits from
@@ -2899,7 +2993,7 @@ export default function NewKYCPage() {
   const basicBusy: string | null =
     (mobileCheck === 'checking' || (form.mobile.length === 10 && mobileCheck === 'idle'))
       ? 'Checking mobile number…'
-      : (isDocUploading(docs.businessDoc) || isDocUploading(docs.ownerPhoto))
+      : (isDocUploading(docs.businessDoc) || isDocUploading(docs.ownerPhoto) || (isSS && isDocUploading(docs.panCard)))
         ? 'Waiting for upload to finish…'
         : null;
   const basicMissing: string[] = [];
@@ -2909,7 +3003,7 @@ export default function NewKYCPage() {
     basicMissing.push('A different, available mobile number');
   // GST Certificate is OPTIONAL in the SO-Declaration variant (owner won't share documents).
   if (!govRegOn) {
-    if (!docSatisfied('businessDoc') && !gstCertInherited && !isSoVariant) basicMissing.push('GST Certificate');
+    if (!docSatisfied('businessDoc') && !gstCertInherited && !isSoVariant && ssShowGstCertSlot) basicMissing.push('GST Certificate');
   } else {
     // Government Registration Document (flag ON): the upload is compulsory in STANDARD unless the slot is locked on
     // this re-KYC (the server carries the previous one forward) or the group's GST certificate is inherited.
@@ -2923,6 +3017,16 @@ export default function NewKYCPage() {
     // SO variant: its own "A valid PAN (or leave it blank)" item below already covers a typed, invalid PAN.
     else if (panInvalidNonGst && !isSoVariant) basicMissing.push('A valid PAN');
     if (panGstMismatchMsg && gstDerivedPan) basicMissing.push(`PAN matching the GSTIN (${gstDerivedPan})`);
+  }
+  // Sub-Stockist KYC (S3–S8): PAN required + valid, GSTIN valid when given, PAN card when there is no GSTIN.
+  if (isSS) {
+    if (ssPanMissing) { if (!basicMissing.includes('PAN')) basicMissing.push('PAN'); }
+    else if (ssPanInvalid && !basicMissing.includes('A valid PAN')) basicMissing.push('A valid PAN');
+    if (ssGstinInvalid) basicMissing.push('A valid 15-character GSTIN (or leave it blank)');
+    if (ssDocReq.panCard === 'required') {
+      if (ssPanCardBlocked) basicMissing.push('PAN card (none on file, and it can’t be added in this re-KYC — ask your admin)');
+      else if (!ssPanCardSatisfied) basicMissing.push('PAN card');
+    }
   }
   // Settings unreadable: hold the Details step (never a silent fallback to the flag-OFF form).
   if (featuresUnavailableBlocks) basicMissing.push(onFileReadFailed ? 'Documents on file (tap Retry above)' : 'KYC settings (tap Retry above)');
@@ -3389,6 +3493,21 @@ export default function NewKYCPage() {
             </div>
             </div>{/* /dropRef wrapper — only covers the dropdown trigger + popup */}
 
+            {kycPolicyReadFailed && (
+              <div data-testid="kyc-policy-read-failed" className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 flex items-start gap-2">
+                <AlertCircle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                <p className="text-xs text-amber-800 flex-1">
+                  Couldn&apos;t check this outlet&apos;s KYC rules. You can continue — if a rule applies, it is checked when you submit.
+                </p>
+                <button type="button" onClick={() => setKycPolicyRetry((n) => n + 1)}
+                  className="text-xs font-semibold text-amber-800 underline shrink-0">Retry</button>
+              </div>
+            )}
+            {ssCannotSubmitReason ? (
+              <div data-testid="ss-cannot-submit" role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5">
+                <p className="text-xs font-medium text-red-700">{ssCannotSubmitReason}</p>
+              </div>
+            ) : (
             <Button
               variant="primary"
               className="w-full font-bold"
@@ -3397,6 +3516,7 @@ export default function NewKYCPage() {
             >
               {selectedOutlet?.kycStatus === 'RE_KYC_REQUIRED' ? 'Begin Re-KYC →' : 'Continue →'}
             </Button>
+            )}
 
             {/* ── Not Interested button — hidden for Re-KYC outlets; DISABLED with the reason when the
                  outlet's KYC is approved / under review (G1 — the server refuses those too) ── */}
@@ -3633,7 +3753,7 @@ export default function NewKYCPage() {
             {!isSoVariant && (<>
             {!govRegNonGst && (
             <div>
-              <label className={labelCls}>GST Number{gstinRequired && !isFieldLocked('gstNumber') && <span className="text-red-500"> *</span>}<FlagBadge field="gstNumber" /></label>
+              <label className={labelCls}>GST Number{gstinRequired && !isFieldLocked('gstNumber') && <span className="text-red-500"> *</span>}{isSS && <span className="text-[10px] text-gray-400 font-normal"> (optional)</span>}<FlagBadge field="gstNumber" /></label>
               <input
                 className={`${inputCls} ${flagCls('gstNumber')} ${
                   form.gstNumber.length === 0
@@ -3666,7 +3786,7 @@ export default function NewKYCPage() {
             {/* PAN */}
             <div>
               <label className={labelCls}>
-                PAN Number{panRequiredNonGst && <span className="text-red-500" aria-hidden="true"> *</span>}
+                PAN Number{(panRequiredNonGst || (isSS && !isFieldLocked('panNumber') && !groupPanLocked)) && <span className="text-red-500" aria-hidden="true"> *</span>}
                 {/* Group-PAN lock wins the hint: when pinned to the parent group PAN we don't
                     claim it was auto-filled from GST (the group PAN is authoritative). */}
                 {!govRegNonGst && form.gstNumber.length >= 12 && !groupPanLocked && <span className="ml-1.5 text-[11px] text-emerald-600 font-normal">● Auto-filled from GST</span>}
@@ -3692,15 +3812,22 @@ export default function NewKYCPage() {
                     : ''
               } ${flagCls('panNumber')}`}
                 placeholder="AAPFU0939F" value={groupPan ?? form.panNumber}
-                onChange={panTypedGovReg
-                  // Typed PAN (non-GST document / legacy GST with a locked, blank GSTIN): upper-cased, 10 characters.
+                onChange={panTypedGovReg || isSS
+                  // Typed PAN (non-GST document / legacy GST with a locked, blank GSTIN / Sub-Stockist): upper-cased, 10 characters.
                   ? (e) => setForm((f) => ({ ...f, panNumber: e.target.value.toUpperCase().slice(0, 10) }))
                   : set('panNumber')}
                 {...(panTypedGovReg ? { 'aria-required': panRequiredNonGst, 'aria-invalid': panInvalidNonGst && form.panNumber.length >= 10 } : {})}
+                {...(isSS && !panTypedGovReg ? { 'aria-required': !isFieldLocked('panNumber') && !groupPanLocked, 'aria-invalid': ssPanInvalid && ssPanValue.length >= 10, 'data-testid': 'ss-pan' } : {})}
                 disabled={isFieldLocked('panNumber') || groupPanLocked}
                 readOnly={isFieldLocked('panNumber') || (!govRegNonGst && form.gstNumber.length >= 12) || groupPanLocked} />
               {panTypedGovReg && panInvalidNonGst && form.panNumber.length >= 10 && (
                 <p role="alert" className="text-[11px] text-red-600 mt-1 flex items-center gap-1"><AlertCircle className="h-3 w-3 shrink-0" /> {PAN_FORMAT_MSG}</p>
+              )}
+              {isSS && !panTypedGovReg && ssPanInvalid && ssPanValue.length >= 10 && (
+                <p role="alert" data-testid="ss-pan-format-error" className="text-[11px] text-red-600 mt-1 flex items-center gap-1"><AlertCircle className="h-3 w-3 shrink-0" /> {SS_PAN_FORMAT_MESSAGE}</p>
+              )}
+              {isSS && ssPanMissing && (
+                <p className="text-[11px] text-gray-500 mt-1">PAN is required for a Sub-Stockist KYC.</p>
               )}
               {panGstMismatchMsg && (
                 <p role="alert" className="text-[11px] text-red-600 mt-1 flex items-center gap-1"><AlertCircle className="h-3 w-3 shrink-0" /> {panGstMismatchMsg}</p>
@@ -3747,6 +3874,7 @@ export default function NewKYCPage() {
                 <FileText className="h-3.5 w-3.5 text-[var(--brand-primary)]" /> KYC Documents
               </p>
               {/* Wrap flagged / nothing-on-file docs in an amber outline (docSlotFrame) */}
+              {ssShowGstCertSlot && (
               <div>
                 {docSlotFrame('businessDoc', <>
                 <FileUploadCard docKey="businessDoc"
@@ -3758,6 +3886,40 @@ export default function NewKYCPage() {
                     inherited state is now shown ONCE, on the FileUploadCard panel. */}
                 </>)}
               </div>
+              )}
+              {/* Sub-Stockist KYC: PAN card — required without a GSTIN, optional with one (updates live as the GSTIN
+                  is typed / cleared). Locked on a field-flagged re-KYC → the one on file is kept (server carry-forward). */}
+              {isSS && (
+                <div data-testid="ss-pan-card-slot" data-required={ssDocReq.panCard === 'required' ? 'true' : 'false'}>
+                  {ssPanCardBlocked ? (
+                    <div>
+                      <label className={labelCls}>PAN Card <span className="text-[var(--brand-primary)]">*</span></label>
+                      <div role="alert" data-testid="ss-pan-card-blocked" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5">
+                        <p className="text-xs text-red-700">
+                          A PAN card is needed when there is no GSTIN, but none is on file and it can&apos;t be added in this re-KYC.
+                          Ask your admin to reopen this KYC (or enter the GSTIN if the outlet has one).
+                        </p>
+                      </div>
+                    </div>
+                  ) : ssPanCardLocked && !docs.panCard && ssPanCardOnFile ? (
+                    <div>
+                      <label className={labelCls}>PAN Card</label>
+                      <div data-testid="kept-on-file-panCard" className="w-full border border-gray-200 bg-gray-50 rounded-xl p-4 flex items-center gap-3 text-left">
+                        <Lock className="h-5 w-5 text-gray-500" aria-hidden="true" />
+                        <p className="text-xs font-semibold text-gray-700">On file (kept)</p>
+                      </div>
+                    </div>
+                  ) : (
+                    <FileUploadCard docKey="panCard"
+                      label={ssDocReq.panCard === 'required' ? 'PAN Card' : 'PAN Card (optional)'}
+                      required={ssDocReq.panCard === 'required'}
+                      hint={ssDocReq.panCard === 'required'
+                        ? 'Required when there is no GSTIN · PDF or image · Max 5 MB'
+                        : 'Optional · PDF or image · Max 5 MB'}
+                      inputRef={panCardRef} />
+                  )}
+                </div>
+              )}
               <div>
                 {docSlotFrame('ownerPhoto',
                   <CameraCard docKey="ownerPhoto" label="Owner Photo" required

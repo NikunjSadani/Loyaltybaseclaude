@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { ChevronDown, ChevronUp, Settings2, Loader2, AlertCircle } from 'lucide-react';
 import {
   MASTER_OUTLET_TYPES,
@@ -10,6 +10,8 @@ import {
   type OutletTypeClientConfig,
   type OutletTypeFeatureFlag,
 } from '@/lib/platform/outlet-types';
+import { useIsGifsyAdmin } from '@/lib/use-is-gifsy-admin';
+import { OutletKycPolicyEditor, type KycPolicyState } from './outlet-kyc-policy-editor';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -45,6 +47,10 @@ export function OutletTypeConfigSection({ clientId, initialConfigs = [] }: Props
   const [loadError,    setLoadError]      = useState<string | null>(null);
   const [savingCode,   setSavingCode]     = useState<string | null>(null);
   const [saveError,    setSaveError]      = useState<string | null>(null);
+  // Sub-Stockist KYC (SUBSTOCKIST-KYC.md §2) — kept beside the boolean flags (not in OutletTypeClientConfig,
+  // whose keys double as the feature-flag type). Absent until the API answers → the editor is not shown.
+  const [kycByCode,    setKycByCode]      = useState<Record<string, KycPolicyState>>({});
+  const isOwner = useIsGifsyAdmin();
 
   // ── Load from API on mount ──────────────────────────────────────────────────
 
@@ -77,6 +83,15 @@ export function OutletTypeConfigSection({ clientId, initialConfigs = [] }: Props
               salesAssistedRedeemEnabled: item.salesAssistedRedeemEnabled,
             })),
           );
+          const kyc: Record<string, KycPolicyState> = {};
+          for (const item of data as any[]) {
+            kyc[item.outletTypeCode] = {
+              kycPolicy: item.kycPolicy === 'SUBSTOCKIST_ASM_DECLARATION' ? 'SUBSTOCKIST_ASM_DECLARATION' : 'STANDARD',
+              approverDeclarationTemplate: typeof item.approverDeclarationTemplate === 'string' ? item.approverDeclarationTemplate : null,
+              placeholders: Array.isArray(item.approverDeclarationPlaceholders) ? item.approverDeclarationPlaceholders : undefined,
+            };
+          }
+          setKycByCode(kyc);
         }
       } catch (e: any) {
         if (!cancelled) setLoadError(e.message ?? 'Network error');
@@ -180,6 +195,15 @@ export function OutletTypeConfigSection({ clientId, initialConfigs = [] }: Props
             onToggleEnabled={() => saveFlag(type.code, 'isEnabled', !cfg.isEnabled)}
             onToggleFlag={(flag, value) => saveFlag(type.code, flag, value)}
             onChangeDisplayName={(name) => saveDisplayName(type.code, name)}
+            kycSlot={kycByCode[type.code] ? (
+              <OutletKycPolicyEditor
+                clientId={clientId}
+                outletTypeCode={type.code}
+                value={kycByCode[type.code]}
+                isOwner={isOwner}
+                onSaved={(next) => setKycByCode((prev) => ({ ...prev, [type.code]: next }))}
+              />
+            ) : null}
           />
         );
       })}
@@ -206,11 +230,13 @@ interface CardProps {
   onToggleEnabled: () => void;
   onToggleFlag: (flag: OutletTypeFeatureFlag, value: boolean) => void;
   onChangeDisplayName: (name: string) => void;
+  /** Sub-Stockist KYC policy editor (rendered at the bottom of the expanded body). */
+  kycSlot?: React.ReactNode;
 }
 
 function OutletTypeCard({
   type, config, expanded, saving,
-  onToggleExpand, onToggleEnabled, onToggleFlag, onChangeDisplayName,
+  onToggleExpand, onToggleEnabled, onToggleFlag, onChangeDisplayName, kycSlot,
 }: CardProps) {
   // Local state for the display name input so we don't save on every keystroke
   const [draftName, setDraftName] = useState(config.displayName ?? '');
@@ -344,6 +370,8 @@ function OutletTypeCard({
               })}
             </div>
           </div>
+
+          {kycSlot && <div className="border-t border-white/5 pt-4">{kycSlot}</div>}
         </div>
       )}
     </div>
