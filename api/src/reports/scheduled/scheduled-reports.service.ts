@@ -633,7 +633,21 @@ export class ScheduledReportsService {
       internalSecretConfigured: internalSecretConfigured(),
     }));
 
-    return { window, dateLabel, tenants: out, gifsyOtpFailed, voucherDispersal, authEvents, runNotices, sharedFailures };
+    // Notification outbox backlog (incident 2026-12-23): rows still waiting > 15 min = the drain is not running.
+    const notificationOutbox = await section('notification-outbox', 'gifsy', async () => {
+      const where = {
+        status: { in: ['QUEUED' as const, 'PROCESSING' as const] },
+        createdAt: { lt: new Date(nowMs - 15 * 60_000) },
+      };
+      const [stale, oldest, clients] = await Promise.all([
+        this.prisma.notificationOutbox.count({ where }),
+        this.prisma.notificationOutbox.findFirst({ where, orderBy: { createdAt: 'asc' }, select: { createdAt: true } }),
+        this.prisma.notificationOutbox.findMany({ where, distinct: ['clientId'], select: { clientId: true }, take: 20 }),
+      ]);
+      return { stale, oldestAt: oldest ? oldest.createdAt.toISOString() : null, clients: clients.map((c) => c.clientId) };
+    });
+
+    return { window, dateLabel, tenants: out, gifsyOtpFailed, voucherDispersal, authEvents, notificationOutbox, runNotices, sharedFailures };
   }
 
   /**

@@ -347,7 +347,8 @@ function world(opts: WorldOpts = {}) {
   });
   const wallet = new WalletService(prisma, tenantSettings);
   const credits = new CreditsService(prisma, {} as any, {} as any, wallet, tenantSettings, {} as any, {} as any);
-  Object.assign(credits as any, { notify: async () => undefined, notifyPointsCredited: async () => undefined });
+  // The confirm's outlet notifications go to the notification outbox (its own spec) — stubbed here like the team email.
+  Object.assign(credits as any, { notify: async () => undefined, enqueueConfirmNotifications: async () => ({ queued: 0, pointsCredited: 0, pointsDeducted: 0 }) });
 
   const admin: JwtPayload = { sub: 'client-admin', role: 'CLIENT_ADMIN', clientId: TENANT, phone: '', name: '' } as JwtPayload;
   const gifsy: JwtPayload = { sub: 'gifsy-admin', role: 'GIFSY_ADMIN', clientId: TENANT, phone: '', name: '' } as JwtPayload;

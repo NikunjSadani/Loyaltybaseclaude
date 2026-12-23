@@ -3055,6 +3055,69 @@ model MessageDeliveryReceipt {
   @@map("message_delivery_receipts")
 }
 
+/// Lifecycle of one deferred notification fan-out (NotificationOutbox row).
+/// QUEUED → PROCESSING (claimed by exactly one drain) → SENT | FAILED | SKIPPED. Never re-queued automatically:
+/// a row interrupted mid-send is closed FAILED ("may or may not have gone out"), never re-sent (no duplicate message).
+enum NotificationOutboxStatus {
+  QUEUED
+  PROCESSING
+  SENT
+  FAILED
+  SKIPPED
+}
+
+/// Durable OUTBOX for per-recipient notification fan-outs that must not run inside a request (incident 2026-12-23:
+/// a 1,300-outlet credit-batch confirm sent WhatsApp sequentially in the request → Cloudflare 524). The domain writes
+/// one row per recipient INSIDE its money transaction (atomic with the credit); the existing push-drain scheduler
+/// (POST /v1/push/drain, every minute) + the 30s interval drain them with bounded concurrency, through the SAME
+/// NotificationsService fan-out the request used to call inline (identical messages). One row per
+/// (sourceType, sourceId, kind, dedupeKey) — a repeated enqueue is a no-op.
+model NotificationOutbox {
+  id             String                   @id @default(cuid())
+  clientId       String
+  /// The domain object that produced the fan-out, e.g. 'CREDIT_BATCH' + the batch id (progress is counted per source).
+  sourceType     String
+  sourceId       String
+  /// What is being sent, e.g. 'POINTS_CREDITED' / 'POINTS_DEDUCTED'.
+  kind           String
+  /// The recipient key within the source (the channel-partner id) — makes a repeated enqueue a no-op.
+  dedupeKey      String
+  /// Human label for the failure list (the outlet code(s) — no personal name). Display only.
+  recipientLabel String?
+  /// Full number while the row may still send; CLEARED once settled SENT / SKIPPED (PII). phoneLast4 stays for display.
+  recipientPhone String?
+  phoneLast4     String?
+  /// { method: 'notifyUserWithChannels' | 'notifyUser', params } — the exact call to make.
+  payload        Json
+  status         NotificationOutboxStatus @default(QUEUED)
+  attempts       Int                      @default(0)
+  /// A certainly-not-billed failure (connection refused / DNS, MSG91 429 / 5xx, settings unreadable) is re-queued with
+  /// backoff; the drain skips the row until this time.
+  nextAttemptAt  DateTime?
+  /// Set just before the paid send is attempted. The reaper tells "claimed, never sent" (safe to re-queue) from
+  /// "send started, outcome unknown" (closed FAILED, never re-sent) by it.
+  sendStartedAt  DateTime?
+  /// The free leg (bell + push) has run — a re-queued row never repeats it.
+  freeLegDone    Boolean                  @default(false)
+  /// Per-channel result of the fan-out ({ whatsapp, sms, ... }).
+  outcome        Json?
+  failureReason  String?
+  /// For FAILED rows: DEFINITE (certainly not sent — may be resent), AMBIGUOUS (may have been sent — never resent),
+  /// PARTIAL (one paid channel went out — never resent).
+  failureKind    String?
+  /// A settled-SENT note, e.g. "in-app notification sent" when the tenant has no paid channel for the message.
+  note           String?
+  claimedAt      DateTime?
+  processedAt    DateTime?
+  createdAt      DateTime                 @default(now())
+  updatedAt      DateTime                 @updatedAt
+
+  @@unique([sourceType, sourceId, kind, dedupeKey])
+  @@index([status, createdAt])
+  @@index([clientId, sourceType, sourceId, status])
+  @@map("notification_outbox")
+}
+
 /// Web Push (PWA) subscription — one row per browser/device endpoint a user has
 /// granted notification permission on. The push sender (push-sender.service.ts)
 /// loads a user's subscriptions by `userId` (already tenant-bound) and posts

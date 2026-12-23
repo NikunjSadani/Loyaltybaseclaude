@@ -4,7 +4,7 @@ import { ModuleRef } from '@nestjs/core';
 import { randomBytes } from 'node:crypto';
 import { NotificationChannel, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { Msg91Service } from './msg91.service';
+import { Msg91SendError, Msg91Service, type Msg91FailureKind } from './msg91.service';
 import { NotificationTemplatesService } from '../notification-templates/notification-templates.service';
 import { EventKey, VARIABLE_CONTRACTS, defaultConfig } from '../notification-templates/notification-templates.config';
 
@@ -88,6 +88,26 @@ export interface NotifyUserWithChannelsParams {
 }
 
 export { scrubSecrets };
+
+/** What each leg of notifyUserWithChannelsOutcome did (the paid legs; free channels are best-effort DB writes). */
+export interface ChannelsOutcome {
+  /** Whether the bell + push legs were attempted. */
+  free: boolean;
+  sms: 'QUEUED' | 'FAILED' | 'NOT_SENT';
+  smsError?: string;
+  whatsapp: 'SENT' | 'FAILED' | 'NOT_SENT';
+  whatsappError?: string;
+  /**
+   * How the WhatsApp leg failed: a Msg91FailureKind from the provider call (+ HTTP status), 'BLOCKED' when it was
+   * deliberately not attempted (invalid template-variable settings / missing value), or 'UNKNOWN' (a non-provider
+   * error after the send was attempted — treated as ambiguous).
+   */
+  whatsappFailure?: { kind: Msg91FailureKind | 'BLOCKED' | 'UNKNOWN'; status: number | null };
+  /** Set when the tenant's channel config couldn't be resolved (paid channels not attempted). */
+  configError?: string;
+  /** Why no paid channel applied (switched off / no phone) — when nothing was sent and nothing failed. */
+  notSentReason?: string;
+}
 
 /** One item in the bell feed. */
 export interface FeedItem {
@@ -242,6 +262,16 @@ export class NotificationsService implements OnModuleInit {
    * supplies values by name and the ordering/contract lives in one place.
    */
   async notifyUserWithChannels(params: NotifyUserWithChannelsParams): Promise<void> {
+    await this.notifyUserWithChannelsOutcome(params);
+  }
+
+  /**
+   * EXACTLY notifyUserWithChannels (same legs, same gates, same sends, same never-throws) — but returns what each paid
+   * leg did, so a deferred caller (the notification outbox drain) can record and COUNT the result instead of logging
+   * it only (owner rule: no silent pass-through). notifyUserWithChannels delegates here and discards the result.
+   */
+  async notifyUserWithChannelsOutcome(params: NotifyUserWithChannelsParams): Promise<ChannelsOutcome> {
+    const outcome: ChannelsOutcome = { free: params.includeFreeChannels !== false, sms: 'NOT_SENT', whatsapp: 'NOT_SENT' };
     // (a) Free channels — IN_APP feed + PUSH (identical to notifyUser). Attempted unless the
     // caller opts out (a paid-channel-only event such as KYC_SUBMITTED).
     if (params.includeFreeChannels !== false) {
@@ -279,7 +309,8 @@ export class NotificationsService implements OnModuleInit {
       } catch {
         // Observability must never break the domain path.
       }
-      return;
+      outcome.configError = 'Notification settings service unavailable — WhatsApp/SMS not attempted';
+      return outcome;
     }
     let cfg;
     try {
@@ -288,11 +319,20 @@ export class NotificationsService implements OnModuleInit {
       this.logger.warn(
         `[notifications] getChannelConfig(${params.clientId}, ${params.eventKey}) failed; paid channels skipped: ${e}`,
       );
-      return;
+      outcome.configError = `Notification settings could not be read — WhatsApp/SMS not attempted (${String(e).slice(0, 200)})`;
+      return outcome;
     }
 
     const phone = params.recipientPhone?.trim();
     const contract = VARIABLE_CONTRACTS[params.eventKey];
+    const smsOn = !!(cfg.masterSms && (cfg.mode === 'SMS' || cfg.mode === 'BOTH') && cfg.smsTemplateId);
+    const waOn = !!(
+      (cfg.masterWhatsapp || params.eventKey === 'VOUCHER_ISSUED') &&
+      (cfg.mode === 'WHATSAPP' || cfg.mode === 'BOTH') &&
+      cfg.whatsappTemplate
+    );
+    if (!smsOn && !waOn) outcome.notSentReason = 'WhatsApp/SMS are not switched on for this message';
+    else if (!phone) outcome.notSentReason = 'No mobile number on file';
 
     // (c) SMS leg — enqueue a QUEUED row for the drainer. Gated on master + mode + template + phone.
     if (cfg.masterSms && (cfg.mode === 'SMS' || cfg.mode === 'BOTH') && cfg.smsTemplateId && phone) {
@@ -308,8 +348,15 @@ export class NotificationsService implements OnModuleInit {
         recipientPhone: phone,
         templateId: cfg.smsTemplateId,
         variables: smsVariables,
-      }).catch((e) =>
-        this.logger.warn(`[notifications] SMS enqueue failed for ${params.userId} (${params.eventKey}): ${e}`),
+      }).then(
+        () => {
+          outcome.sms = 'QUEUED';
+        },
+        (e) => {
+          outcome.sms = 'FAILED';
+          outcome.smsError = String(e).slice(0, 500);
+          this.logger.warn(`[notifications] SMS enqueue failed for ${params.userId} (${params.eventKey}): ${e}`);
+        },
       );
     }
 
@@ -335,7 +382,10 @@ export class NotificationsService implements OnModuleInit {
           cfg.whatsappTemplate,
           `blocked — invalid whatsappVariables override: ${cfg.whatsappVariablesError}`,
         );
-        return;
+        outcome.whatsapp = 'FAILED';
+        outcome.whatsappFailure = { kind: 'BLOCKED', status: null };
+        outcome.whatsappError = `Not sent — the WhatsApp template's variable settings are invalid (${cfg.whatsappVariablesError})`;
+        return outcome;
       }
       const override = cfg.whatsappVariables?.length ? cfg.whatsappVariables : null;
       const waNames = override ?? contract?.whatsapp ?? [];
@@ -351,7 +401,10 @@ export class NotificationsService implements OnModuleInit {
             cfg.whatsappTemplate,
             `skipped — missing value for override variable(s) ${missing.join(', ')}`,
           );
-          return;
+          outcome.whatsapp = 'FAILED';
+          outcome.whatsappFailure = { kind: 'BLOCKED', status: null };
+          outcome.whatsappError = `Not sent — no value for template variable(s) ${missing.join(', ')}`;
+          return outcome;
         }
       }
       const secrets = (params.secretValues ?? []).filter(
@@ -386,6 +439,7 @@ export class NotificationsService implements OnModuleInit {
               })
             : await this.msg91.sendWhatsappTemplate(phone, cfg.whatsappTemplate, orderedWhatsapp);
         const requestId = (sendRes ?? {}).requestId ?? null;
+        outcome.whatsapp = 'SENT';
         // Send SUCCEEDED (billed). Flip QUEUED→SENT (best-effort, guarded, never throws) so a billed
         // message's receipt can never be downgraded to FAILED by the catch below.
         await this.markWhatsappReceiptSent(receipt, requestId);
@@ -399,7 +453,32 @@ export class NotificationsService implements OnModuleInit {
         // Guarded (QUEUED-only): only an UNBILLED send (the send itself threw, receipt still QUEUED)
         // flips to FAILED. A billed send is already SENT → no-op → never downgraded.
         await this.markWhatsappReceiptFailed(receipt, reason);
+        // Only an UNBILLED send reaches here as FAILED (a throw after a successful send keeps 'SENT').
+        if (outcome.whatsapp !== 'SENT') {
+          outcome.whatsapp = 'FAILED';
+          outcome.whatsappError = reason.slice(0, 500);
+          outcome.whatsappFailure =
+            e instanceof Msg91SendError ? { kind: e.kind, status: e.status } : { kind: 'UNKNOWN', status: null };
+        }
       }
+    }
+    return outcome;
+  }
+
+  /**
+   * Which PAID channels a tenant's config would use for an event right now (no phone check) — for an honest
+   * "sending WhatsApp messages…" label. Never throws: an unreadable config → [] with `error`.
+   */
+  async paidChannelsFor(clientId: string, eventKey: EventKey): Promise<{ channels: ('WHATSAPP' | 'SMS')[]; error?: string }> {
+    if (!this.templates) return { channels: [], error: 'Notification settings service unavailable' };
+    try {
+      const cfg = await this.templates.getChannelConfig(clientId, eventKey);
+      const channels: ('WHATSAPP' | 'SMS')[] = [];
+      if ((cfg.masterWhatsapp || eventKey === 'VOUCHER_ISSUED') && (cfg.mode === 'WHATSAPP' || cfg.mode === 'BOTH') && cfg.whatsappTemplate) channels.push('WHATSAPP');
+      if (cfg.masterSms && (cfg.mode === 'SMS' || cfg.mode === 'BOTH') && cfg.smsTemplateId) channels.push('SMS');
+      return { channels };
+    } catch (e) {
+      return { channels: [], error: String(e).slice(0, 200) };
     }
   }
 

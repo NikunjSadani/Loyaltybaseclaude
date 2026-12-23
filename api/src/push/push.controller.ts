@@ -20,6 +20,7 @@ import { PwaAdoptionService, AdoptionReport } from './pwa-adoption.service';
 import { SubscribeDto, UnsubscribeDto, ReportInstallDto, InstalledUsersQueryDto } from './dto/push.dto';
 import { ExportsService } from '../exports/exports.service';
 import { ScratchOnlyAllowed } from '../scratch/scratch-only/scratch-only-allowed.decorator';
+import { NotificationOutboxService } from '../notifications/notification-outbox.service';
 
 /**
  * Web Push (PWA) API — re-homed onto /v1/push. Auth (JWT) + tenant scope come from
@@ -37,6 +38,8 @@ export class PushController {
     private readonly worker: PushDeliveryWorker,
     private readonly adoption: PwaAdoptionService,
     private readonly exports: ExportsService,
+    // The deferred per-recipient fan-outs (credit-batch confirm) ride THIS existing every-minute scheduler — no new job.
+    private readonly outbox?: NotificationOutboxService,
   ) {}
 
   /**
@@ -116,7 +119,9 @@ export class PushController {
     if (got.length !== want.length || !timingSafeEqual(got, want)) {
       throw new ForbiddenException('Invalid drain secret');
     }
-    await this.worker.drain();
+    // Both drains in parallel within the one request (the scheduler's attempt deadline is 30s; the outbox pass stops
+    // claiming new rows after its own budget). Each is gated on PUSH_WORKER_ENABLED and never throws.
+    await Promise.all([this.worker.drain(), this.outbox?.drain()]);
     return { ok: true };
   }
 

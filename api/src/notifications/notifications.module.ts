@@ -8,6 +8,7 @@ import { MessageDeliveryStatusService } from './message-delivery-status.service'
 import { NotificationDeliveryReportController } from './notification-delivery-report.controller';
 import { NotificationDeliveryReportService } from './notification-delivery-report.service';
 import { NotificationDeliveryRetentionWorker } from './notification-delivery-retention.worker';
+import { NotificationOutboxService } from './notification-outbox.service';
 
 /**
  * Global so any domain (rewards, kyc, payouts) can inject NotificationsService to enqueue.
@@ -36,12 +37,15 @@ import { NotificationDeliveryRetentionWorker } from './notification-delivery-ret
     MessageDeliveryStatusService,
     NotificationDeliveryReportService,
     NotificationDeliveryRetentionWorker,
+    // Durable outbox for deferred per-recipient fan-outs (credit-batch confirm) — drained by the push-drain path.
+    NotificationOutboxService,
   ],
   exports: [
     NotificationsService,
     SalesNotificationsService,
     Msg91Service,
     MessageDeliveryStatusService,
+    NotificationOutboxService,
   ],
 })
 export class NotificationsModule {}
