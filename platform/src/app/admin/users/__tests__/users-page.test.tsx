@@ -461,12 +461,27 @@ describe('Admin User Accounts page — GIFSY_STAFF row actions', () => {
     return screen.findByText(name).then((el) => el.closest('tr')!);
   }
 
-  it('ST1: staff WITH users:write sees Edit, Revoke sessions and Deactivate on a client user row — and no Create button', async () => {
+  // USERS + an ACTIVE MIS_USER (Meera), so a non-client-admin row can show "Deactivate".
+  const MEERA = { id: 'u3', name: 'Meera Rao', email: null, phone: '9900000042', role: 'MIS_USER', status: 'ACTIVE', createdAt: '2026-06-03T00:00:00.000Z' };
+  function withMeera(extra?: (url: string, init?: RequestInit) => unknown) {
+    return (url: string, init?: RequestInit) => {
+      const custom = extra?.(url, init);
+      if (custom !== undefined) return custom;
+      return url.startsWith('/api/admin/users?') && (!init || !init.method)
+        ? jsonRes(true, 200, {
+            success: true,
+            data: { users: [...USERS, MEERA], pagination: { page: 1, limit: 20, total: 3, pages: 1, hasNextPage: false, hasPrevPage: false } },
+          })
+        : undefined;
+    };
+  }
+
+  it('ST1: staff WITH users:write sees Edit, Revoke sessions and Deactivate on a (non-client-admin) client user row — and no Create button', async () => {
     asStaff(['users:read', 'users:write']);
-    installFetch();
+    installFetch(withMeera());
     render(<AdminUsersPage />);
-    const row = await rowOf('Priya Sharma'); // CLIENT_ADMIN, ACTIVE
-    expect(within(row).getByRole('button', { name: /edit priya sharma/i })).toBeInTheDocument();
+    const row = await rowOf('Meera Rao'); // MIS_USER, ACTIVE
+    expect(within(row).getByRole('button', { name: /edit meera rao/i })).toBeInTheDocument();
     expect(within(row).getByRole('button', { name: /revoke sessions/i })).toBeInTheDocument();
     expect(within(row).getByRole('button', { name: /^deactivate$/i })).toBeInTheDocument();
     const inactiveRow = await rowOf('Ravi Kumar'); // MIS_USER, INACTIVE
@@ -474,32 +489,39 @@ describe('Admin User Accounts page — GIFSY_STAFF row actions', () => {
     expect(screen.queryByRole('button', { name: /create user/i })).not.toBeInTheDocument();
   });
 
+  it('ST1b: a CLIENT_ADMIN row shows staff NO actions (the server refuses every change — owner 2026-12-23)', async () => {
+    asStaff(['users:read', 'users:write', 'sales_org:manage_hierarchy']);
+    installFetch(withMeera());
+    render(<AdminUsersPage />);
+    const row = await rowOf('Priya Sharma'); // CLIENT_ADMIN, ACTIVE
+    expect(within(row).queryByRole('button')).not.toBeInTheDocument();
+    // …while the MIS_USER rows in the same table keep theirs.
+    expect(within(await rowOf('Meera Rao')).getByRole('button', { name: /^deactivate$/i })).toBeInTheDocument();
+  });
+
   it('ST2: staff WITHOUT users:write sees no row actions and no Create button', async () => {
     asStaff(['users:read']);
-    installFetch();
+    installFetch(withMeera());
     render(<AdminUsersPage />);
-    const row = await rowOf('Priya Sharma');
-    expect(within(row).queryByRole('button')).not.toBeInTheDocument();
+    expect(within(await rowOf('Meera Rao')).queryByRole('button')).not.toBeInTheDocument();
     expect(within(await rowOf('Ravi Kumar')).queryByRole('button')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /create user/i })).not.toBeInTheDocument();
   });
 
   it('ST3: nothing renders in the actions cell while the staff permissions are still loading (no flash)', async () => {
     asStaff(['users:read', 'users:write'], /* ready */ false);
-    installFetch();
+    installFetch(withMeera());
     render(<AdminUsersPage />);
-    const row = await rowOf('Priya Sharma');
-    expect(within(row).queryByRole('button')).not.toBeInTheDocument();
+    expect(within(await rowOf('Meera Rao')).queryByRole('button')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /create user/i })).not.toBeInTheDocument();
   });
 
   it('ST4: fails closed if the permission source does not agree the caller is staff', async () => {
     asStaff(['users:write']);
     mockPerms.role = null; // stored user not hydrated / inconsistent
-    installFetch();
+    installFetch(withMeera());
     render(<AdminUsersPage />);
-    const row = await rowOf('Priya Sharma');
-    expect(within(row).queryByRole('button')).not.toBeInTheDocument();
+    expect(within(await rowOf('Meera Rao')).queryByRole('button')).not.toBeInTheDocument();
   });
 
   it('ST5: the staff Edit modal offers only MIS_USER (+ the user current role) — never CLIENT_ADMIN/GIFSY_ADMIN/GIFSY_STAFF', async () => {
@@ -518,16 +540,16 @@ describe('Admin User Accounts page — GIFSY_STAFF row actions', () => {
 
   it('ST6: staff Deactivate PATCHes /api/admin/users/:id with status INACTIVE', async () => {
     asStaff(['users:read', 'users:write']);
-    const { calls } = installFetch((url, init) => {
-      if (/\/api\/admin\/users\/u1$/.test(url) && init?.method === 'PATCH') {
-        return jsonRes(true, 200, { success: true, data: { user: { id: 'u1' } } });
+    const { calls } = installFetch(withMeera((url, init) => {
+      if (/\/api\/admin\/users\/u3$/.test(url) && init?.method === 'PATCH') {
+        return jsonRes(true, 200, { success: true, data: { user: { id: 'u3' } } });
       }
       return undefined;
-    });
+    }));
     render(<AdminUsersPage />);
-    await userEvent.click(within(await rowOf('Priya Sharma')).getByRole('button', { name: /^deactivate$/i }));
+    await userEvent.click(within(await rowOf('Meera Rao')).getByRole('button', { name: /^deactivate$/i }));
     await waitFor(() => {
-      const patch = calls.find((c) => /\/api\/admin\/users\/u1$/.test(c.url) && c.init?.method === 'PATCH');
+      const patch = calls.find((c) => /\/api\/admin\/users\/u3$/.test(c.url) && c.init?.method === 'PATCH');
       expect(patch).toBeTruthy();
       expect(JSON.parse(String(patch!.init!.body))).toEqual({ status: 'INACTIVE' });
     });

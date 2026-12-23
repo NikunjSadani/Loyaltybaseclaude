@@ -523,6 +523,34 @@ describe('AdminCoreService.updateEmployee', () => {
     ).rejects.toBeInstanceOf(ForbiddenException);
     expect(mockPrisma.$transaction).not.toHaveBeenCalled();
   });
+
+  // ── Owner rule 2026-12-23: a staff caller may not change a CLIENT_ADMIN login (defense-in-depth here) ──
+  const staffAssumed = { ...gifsyStaff, clientId: 'deoleo' } as JwtPayload;
+
+  it('a GIFSY_STAFF cannot edit a position whose linked login is a CLIENT_ADMIN', async () => {
+    mockPrisma.salesUser.findFirst.mockResolvedValueOnce({
+      id: 'su1', clientId: 'deoleo', hierarchyLevelId: 'lvl-so', employeeCode: 'E1',
+      user: { id: 'ca9', role: 'CLIENT_ADMIN', phone: '9830011252', email: null, status: 'ACTIVE' },
+    });
+    await expect(service.updateEmployee(staffAssumed, 'su1', { phone: '9999999999' })).rejects.toThrow(
+      'Client admin accounts can only be changed by the Gifsy owner.',
+    );
+    expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('a GIFSY_STAFF cannot retry-sign-out a CLIENT_ADMIN login linked to a position', async () => {
+    mockPrisma.salesUser.findFirst.mockResolvedValueOnce({ id: 'su1', userId: 'ca9', employeeCode: 'E1' });
+    mockPrisma.user.findFirst.mockResolvedValueOnce({ id: 'ca9', role: 'CLIENT_ADMIN', phone: '9830011252' });
+    await expect(service.retryEmployeeSignOut(staffAssumed, 'su1', 'ca9')).rejects.toBeInstanceOf(ForbiddenException);
+    expect(mockPrisma.userSession.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('a GIFSY_STAFF CAN still retry-sign-out a sales login of the position', async () => {
+    mockPrisma.salesUser.findFirst.mockResolvedValueOnce({ id: 'su1', userId: 'u1', employeeCode: 'E1' });
+    mockPrisma.user.findFirst.mockResolvedValueOnce({ id: 'u1', role: 'SALES_SO', phone: '9800000001' });
+    mockPrisma.userSession.updateMany.mockResolvedValue({ count: 1 });
+    await expect(service.retryEmployeeSignOut(staffAssumed, 'su1', 'u1')).resolves.toEqual({ revoked: 1 });
+  });
 });
 
 describe('UpdateEmployeeDto validation (blank allowed for vacate)', () => {

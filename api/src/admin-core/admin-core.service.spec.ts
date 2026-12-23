@@ -1064,6 +1064,122 @@ describe('AdminCoreService', () => {
     });
   });
 
+  // ── Owner rule 2026-12-23 (⚠️ platform-wide, approved): a GIFSY_STAFF may not change a CLIENT_ADMIN ──
+  describe('staff vs client-admin logins (assertStaffMayNotTouchClientAdmin)', () => {
+    // A staff member ASSUMED into a tenant (clientId = the tenant) — the only way staff reach client users.
+    const staffAssumed: JwtPayload = { sub: 'st1', role: 'GIFSY_STAFF' as never, clientId: 'deoleo', phone: '', name: '', gifsyRoleId: 'role1' } as JwtPayload;
+    const CA = { id: 'ca9', role: 'CLIENT_ADMIN', phone: '9830011252', email: null, status: 'ACTIVE' };
+    const MIS = { id: 'mis9', role: 'MIS_USER', phone: '9900000041', email: null, status: 'ACTIVE' };
+    const SALES = { id: 'sr9', role: 'SALES_ISR', phone: '9900000051', email: null, status: 'ACTIVE' };
+    const MSG = 'Client admin accounts can only be changed by the Gifsy owner.';
+
+    it.each([
+      ['phone', { phone: '9999999999' }],
+      ['role (demote)', { role: 'MIS_USER' }],
+      ['status INACTIVE (deactivate)', { status: 'INACTIVE' }],
+      ['status SUSPENDED', { status: 'SUSPENDED' }],
+      ['name', { name: 'Renamed' }],
+      ['email', { email: 'x@deoleo.com' }],
+    ])('staff CANNOT change a client admin\'s %s — 403 before any write', async (_label, dto) => {
+      mockPrisma.user.findFirst.mockResolvedValueOnce(CA);
+      await expect(service.updateUser(staffAssumed, 'ca9', dto as never)).rejects.toThrow(new ForbiddenException(MSG));
+      expect(mockPrisma.user.updateMany).not.toHaveBeenCalled();
+      expect(mockPrisma.userSession.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('staff CANNOT reactivate an inactive client admin either (no edits at all)', async () => {
+      mockPrisma.user.findFirst.mockResolvedValueOnce({ ...CA, status: 'INACTIVE' });
+      await expect(service.updateUser(staffAssumed, 'ca9', { status: 'ACTIVE' } as never)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(mockPrisma.user.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('staff CANNOT revoke a client admin\'s sessions', async () => {
+      mockPrisma.user.findFirst.mockResolvedValueOnce({ id: 'ca9', role: 'CLIENT_ADMIN' });
+      await expect(service.revokeUserSessions(staffAssumed, 'ca9')).rejects.toThrow(new ForbiddenException(MSG));
+      expect(mockPrisma.userSession.updateMany).not.toHaveBeenCalled();
+      expect(mockPrisma.user.update).not.toHaveBeenCalled();
+    });
+
+    it('staff (even holding users:delete) CANNOT soft-delete a client admin', async () => {
+      mockPrisma.user.findFirst.mockResolvedValueOnce(CA);
+      await expect(service.deleteUser(staffAssumed, 'ca9')).rejects.toBeInstanceOf(ForbiddenException);
+      expect(mockPrisma.user.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('staff bulk-resign that includes a client-admin-linked position is refused whole (names the code)', async () => {
+      mockPrisma.salesUser.findMany.mockResolvedValueOnce([
+        { id: 's1', userId: 'u1', employeeCode: 'E1', user: { role: 'SALES_ISR' } },
+        { id: 's2', userId: 'ca9', employeeCode: 'E2', user: { role: 'CLIENT_ADMIN' } },
+      ]);
+      await expect(
+        service.bulkEditUsers(staffAssumed, { action: 'resign', employeeCodes: ['E1', 'E2'] }),
+      ).rejects.toThrow(/Client admin accounts can only be changed by the Gifsy owner\. Remove E2/);
+      expect(mockTx.user.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('staff hierarchy upload touching a client-admin-linked Employee ID is refused before any write', async () => {
+      mockPrisma.salesUser.findMany.mockResolvedValueOnce([{ employeeCode: 'E2' }]);
+      await expect(
+        service.saveHierarchyConfig(staffAssumed, { employees: [{ id: 'E2', name: 'X', mobile: '9999999999' }] } as never),
+      ).rejects.toThrow(/Employee ID\(s\) E2 belong to a client admin login/);
+      expect(mockPrisma.salesUser.findMany.mock.calls[0][0].where).toEqual({
+        clientId: 'deoleo', employeeCode: { in: ['E2'] }, user: { role: 'CLIENT_ADMIN' },
+      });
+      expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['MIS_USER', MIS],
+      ['a sales user', SALES],
+    ])('staff CAN change phone + deactivate on %s', async (_label, target) => {
+      mockPrisma.user.findFirst
+        .mockResolvedValueOnce(target)  // target
+        .mockResolvedValueOnce(null)    // phone clash check
+        .mockResolvedValueOnce({ ...target, phone: '9999999998', status: 'INACTIVE' }); // re-fetch
+      mockPrisma.user.updateMany.mockResolvedValue({ count: 1 });
+      await expect(
+        service.updateUser(staffAssumed, target.id, { phone: '9999999998', status: 'INACTIVE' } as never),
+      ).resolves.toBeDefined();
+      expect(mockPrisma.user.updateMany).toHaveBeenCalled();
+    });
+
+    it('staff CAN change an MIS_USER role within the tenant set and revoke a sales user\'s sessions', async () => {
+      mockPrisma.user.findFirst
+        .mockResolvedValueOnce(MIS)
+        .mockResolvedValueOnce({ ...MIS, role: 'SALES_SO' });
+      mockPrisma.user.updateMany.mockResolvedValue({ count: 1 });
+      await expect(service.updateUser(staffAssumed, 'mis9', { role: 'SALES_SO' } as never)).resolves.toBeDefined();
+
+      mockPrisma.user.findFirst.mockResolvedValueOnce({ id: 'sr9', role: 'SALES_ISR' });
+      mockPrisma.userSession.updateMany.mockResolvedValue({ count: 1 });
+      await expect(service.revokeUserSessions(staffAssumed, 'sr9')).resolves.toEqual({ revoked: 1 });
+    });
+
+    it('CLIENT_ADMIN caller is unchanged — may still edit a fellow client admin\'s phone and revoke its sessions', async () => {
+      mockPrisma.user.findFirst
+        .mockResolvedValueOnce(CA)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ ...CA, phone: '9999999997' });
+      mockPrisma.user.updateMany.mockResolvedValue({ count: 1 });
+      await expect(service.updateUser(clientAdmin, 'ca9', { phone: '9999999997' })).resolves.toBeDefined();
+
+      mockPrisma.user.findFirst.mockResolvedValueOnce({ id: 'ca9', role: 'CLIENT_ADMIN' });
+      await expect(service.revokeUserSessions(clientAdmin, 'ca9')).resolves.toBeDefined();
+    });
+
+    it('GIFSY_ADMIN is unrestricted — may demote and deactivate a client admin', async () => {
+      mockPrisma.user.findFirst
+        .mockResolvedValueOnce(CA)
+        .mockResolvedValueOnce({ ...CA, role: 'MIS_USER', status: 'INACTIVE' });
+      mockPrisma.user.count.mockResolvedValueOnce(2); // not the last active admin
+      mockPrisma.user.updateMany.mockResolvedValue({ count: 1 });
+      await expect(
+        service.updateUser(gifsy, 'ca9', { role: 'MIS_USER', status: 'INACTIVE' } as never),
+      ).resolves.toBeDefined();
+      expect(mockPrisma.user.updateMany).toHaveBeenCalled();
+    });
+  });
+
   describe('forceLogoutAll', () => {
     it('revokes EVERY session globally (no userId/clientId filter) and audits with entityId ALL', async () => {
       mockPrisma.userSession.updateMany.mockResolvedValue({ count: 7 });

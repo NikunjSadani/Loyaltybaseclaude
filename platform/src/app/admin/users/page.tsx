@@ -317,6 +317,10 @@ export default function AdminUsersPage() {
   // sales_org:manage_hierarchy (not users:write). Hide Edit on employee rows for a staff caller
   // without it rather than offer a form whose save would 403. Non-staff: has() is always true.
   const canEditEmployees = !isStaff || (perms.ready && perms.has('sales_org:manage_hierarchy'));
+  // Owner rule 2026-12-23: a staff caller may not change a CLIENT_ADMIN login at all (no edit, revoke,
+  // deactivate or reactivate — the server 403s every one, admin-core.service assertStaffMayNotTouchClientAdmin),
+  // so a client-admin row shows staff no actions.
+  const canManageRow = (u: AdminUser) => canManageRows && !(isStaff && u.role === 'CLIENT_ADMIN');
 
   const loadUsers = useCallback(() => {
     setLoading(true);
@@ -558,7 +562,7 @@ export default function AdminUsersPage() {
                         For the signed-in user's own row, show a muted dash instead. */}
                     {session.userId && u.id === session.userId ? (
                       <span className="text-xs text-gray-300">—</span>
-                    ) : canManageRows ? (
+                    ) : canManageRow(u) ? (
                       <div className="flex items-center justify-end gap-3">
                         {/* A former employee's closed login (no position any more) is history, not editable.
                             An employee row's Edit also needs the hierarchy permission (see canEditEmployees). */}
@@ -634,7 +638,7 @@ export default function AdminUsersPage() {
         />
       )}
 
-      {editTarget && canManageRows && (
+      {editTarget && canManageRow(editTarget) && (
         <EditUserModal
           user={editTarget}
           roles={editRoles}

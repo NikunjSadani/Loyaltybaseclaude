@@ -283,6 +283,28 @@ export class AdminCoreService {
     }
   }
 
+  /** 403 copy for a GIFSY_STAFF acting on a CLIENT_ADMIN login (owner 2026-12-23). */
+  static readonly STAFF_CLIENT_ADMIN_MSG = 'Client admin accounts can only be changed by the Gifsy owner.';
+
+  /**
+   * Owner rule 2026-12-23 (⚠️ platform-wide, approved): a GIFSY_STAFF (any non-owner operator) may not
+   * change a tenant's CLIENT_ADMIN login AT ALL — no phone / role / status / name / email edit, no
+   * deactivate / suspend / reactivate, no soft-delete, no forced sign-out. Without this a staff granted
+   * users:write could swap a client admin's phone to their own and OTP-login as that CLIENT_ADMIN,
+   * picking up client-admin powers outside their GifsyRole (or demote / lock out the client admin).
+   * Blocking every field (not only phone/role/status) is deliberate: it is the simplest rule to reason
+   * about and matches the UI, which shows staff no actions on a client-admin row.
+   * CLIENT_ADMIN callers keep today's behaviour; GIFSY_ADMIN is unrestricted. Staff keep full access to
+   * every other client login (MIS_USER, sales, partner/outlet roles). Operator rows are handled by
+   * assertCanManageTarget.
+   */
+  private assertStaffMayNotTouchClientAdmin(caller: JwtPayload, target: { role: UserRole | string | null }): void {
+    if (caller.role !== 'GIFSY_STAFF') return;
+    if (target.role === 'CLIENT_ADMIN') {
+      throw new ForbiddenException(AdminCoreService.STAFF_CLIENT_ADMIN_MSG);
+    }
+  }
+
   /**
    * ZTMSE (owner 2026-12-10): the ZONAL_ADMIN role belongs to a zonal POSITION (Employee hierarchy page → zonal panel)
    * and moves only with it. The generic User Accounts surface may neither mint it nor change a zonal admin's login to
@@ -395,6 +417,8 @@ export class AdminCoreService {
     // A non-owner (e.g. a GIFSY_STAFF with users:write) must not be able to force-logout a
     // platform-operator account through this surface (Finding A family).
     this.assertCanManageTarget(caller, target);
+    // …nor disrupt a tenant's client admin (owner 2026-12-23).
+    this.assertStaffMayNotTouchClientAdmin(caller, target);
 
     const revoked = await this.revokeAllSessionsForUser(targetUserId);
 
@@ -587,6 +611,9 @@ export class AdminCoreService {
     // Operator-row guard — a non-owner (e.g. a GIFSY_STAFF with users:write) must never
     // mutate a platform-operator account via this surface (Finding A — owner takeover).
     this.assertCanManageTarget(user, target);
+    // A staff caller may not change a CLIENT_ADMIN login at all (owner 2026-12-23 — blocks the
+    // phone-swap takeover, demotion and lock-out). Any field, before any write.
+    this.assertStaffMayNotTouchClientAdmin(user, target);
 
     // Deactivation guards — fire when the status is set to anything other than
     // ACTIVE (INACTIVE / SUSPENDED / PENDING_VERIFICATION), so a SUSPEND can't
@@ -742,6 +769,9 @@ export class AdminCoreService {
     // DELETE already requires the reserved users:delete, but defense-in-depth: a granted
     // reserved key must still not let a staff soft-delete the owner / a fellow operator.
     this.assertCanManageTarget(user, target);
+    // users:delete is reserved but grantable (Lock 1 only) — a staff holding it still may not
+    // soft-delete (= deactivate) a client admin (owner 2026-12-23).
+    this.assertStaffMayNotTouchClientAdmin(user, target);
 
     // Soft delete — scoped to tenant for defense-in-depth.
     const { count: deleteCount } = await this.prisma.user.updateMany({
@@ -800,11 +830,24 @@ export class AdminCoreService {
 
       const salesUsers = await this.prisma.salesUser.findMany({
         where: { employeeCode: { in: employeeCodes }, deletedAt: null, user: { clientId } },
-        select: { id: true, userId: true, employeeCode: true },
+        select: { id: true, userId: true, employeeCode: true, user: { select: { role: true } } },
       });
 
       if (salesUsers.length === 0) {
         throw new BadRequestException('No active employees found for the given codes');
+      }
+
+      // Resign sets the linked logins INACTIVE. A staff caller may not deactivate a client admin
+      // (owner 2026-12-23) — refuse the WHOLE request (never a silent partial) naming the codes.
+      if (user.role === 'GIFSY_STAFF') {
+        const clientAdminCodes = salesUsers
+          .filter((s) => (s as { user?: { role?: string } | null }).user?.role === 'CLIENT_ADMIN')
+          .map((s) => s.employeeCode);
+        if (clientAdminCodes.length > 0) {
+          throw new ForbiddenException(
+            `${AdminCoreService.STAFF_CLIENT_ADMIN_MSG} Remove ${clientAdminCodes.join(', ')} from the list and try again.`,
+          );
+        }
       }
 
       const salesUserIds = salesUsers.map((s) => s.id);
@@ -995,6 +1038,9 @@ export class AdminCoreService {
     // Operator-row guard — a non-owner (e.g. a GIFSY_STAFF with the hierarchy permission)
     // must never mutate a platform-operator login through this surface (Finding A family).
     this.assertCanManageTarget(caller, target);
+    // Defense-in-depth: an employee login is normally a sales role, but a CLIENT_ADMIN linked to a
+    // position (an owner role change) must still be out of a staff caller's reach (owner 2026-12-23).
+    this.assertStaffMayNotTouchClientAdmin(caller, target);
 
     // ── Vacate / fill a position (owner rule 2026-11-24) ──────────────────────
     // Clearing BOTH name and phone marks the position VACANT (the employee left) — the exact
@@ -1340,6 +1386,7 @@ export class AdminCoreService {
       (target.id === salesUser.userId || target.phone === syntheticPlaceholderPhone(salesUser.employeeCode));
     if (!target || !belongs) throw new NotFoundException('Login not found for this position');
     this.assertCanManageTarget(caller, target);
+    this.assertStaffMayNotTouchClientAdmin(caller, target);
     const revoked = await this.revokeAllSessionsForUser(target.id);
     await this.prisma.auditLog.create({
       data: {
@@ -2783,6 +2830,27 @@ export class AdminCoreService {
     // clean 400 rather than letting a null/primitive/array element throw a 500 deep in persistHierarchy.
     if (employees.some((e) => e === null || typeof e !== 'object' || Array.isArray(e))) {
       throw new BadRequestException('Each employee must be a JSON object');
+    }
+
+    // The upload rewrites each listed position's login (phone / name / role / status). A staff caller may not
+    // change a CLIENT_ADMIN login (owner 2026-12-23): refuse the whole upload if any listed Employee ID's
+    // current login is a client admin. (A client admin WITHOUT a position is already protected: §0b in
+    // persistHierarchy rejects any phone held by a non-sales account.)
+    if (user.role === 'GIFSY_STAFF') {
+      const codes = employees
+        .map((e) => String((e as { id?: unknown }).id ?? '').trim())
+        .filter((c) => c !== '');
+      if (codes.length > 0) {
+        const clientAdminPositions = await this.prisma.salesUser.findMany({
+          where: { clientId, employeeCode: { in: codes }, user: { role: 'CLIENT_ADMIN' } },
+          select: { employeeCode: true },
+        });
+        if (clientAdminPositions.length > 0) {
+          throw new ForbiddenException(
+            `${AdminCoreService.STAFF_CLIENT_ADMIN_MSG} Employee ID(s) ${clientAdminPositions.map((p) => p.employeeCode).join(', ')} belong to a client admin login.`,
+          );
+        }
+      }
     }
 
     // 1. Keep the denormalized JSON snapshot for the admin UI (GET) AND
