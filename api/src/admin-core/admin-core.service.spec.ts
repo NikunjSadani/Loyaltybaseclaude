@@ -207,20 +207,22 @@ describe('AdminCoreService', () => {
         { id: 'nooutlet', name: 'N', phone: '9000000004', email: null, role: 'SSS', status: 'ACTIVE', salesUser: null },
       ]);
       mockPrisma.user.count.mockResolvedValue(5);
+      const ol = (code: string) => ({ outletCode: code, name: `N-${code}`, clientId: 'deoleo', isActive: true });
+      const ols = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => ol(`${prefix}${i}`));
       mockPrisma.channelPartner.findMany
         // own partners (outlets already primary-first — the DB applies the asserted orderBy)
         .mockResolvedValueOnce([
-          { userId: 'sss', groupId: null, outlets: [{ outletCode: 'BJ10023' }] },
-          { userId: 'multi', groupId: null, outlets: [{ outletCode: 'BJ20001' }, { outletCode: 'BJ20002' }, { outletCode: 'BJ20003' }] },
-          { userId: 'grouped', groupId: 'g1', outlets: [{ outletCode: 'BJ30001' }] },
-          { userId: 'nooutlet', groupId: null, outlets: [] },
+          { userId: 'sss', groupId: null, clientId: 'deoleo', outlets: [ol('BJ10023')] },
+          { userId: 'multi', groupId: null, clientId: 'deoleo', outlets: [ol('BJ20001'), ol('BJ20002'), ol('BJ20003')] },
+          { userId: 'grouped', groupId: 'g1', clientId: 'deoleo', outlets: [ol('BJ30001')] },
+          { userId: 'nooutlet', groupId: null, clientId: 'deoleo', outlets: [] },
         ])
-        // login-less siblings of g1
+        // login-less siblings of g1 (outlets already active-only — the DB applies the asserted where)
         .mockResolvedValueOnce([
-          { groupId: 'g1', phone: '919830011252', _count: { outlets: 1 } },  // same phone → operable
-          { groupId: 'g1', phone: '9830011252', _count: { outlets: 2 } },    // same phone → operable
-          { groupId: 'g1', phone: '9111111111', _count: { outlets: 5 } },    // other phone → NOT operable
-          { groupId: 'g1', phone: '9830011252', _count: { outlets: 0 } },    // no active outlet → adds 0
+          { groupId: 'g1', phone: '919830011252', clientId: 'deoleo', outlets: ols('S1-', 1) },  // same phone → operable
+          { groupId: 'g1', phone: '9830011252', clientId: 'deoleo', outlets: ols('S2-', 2) },    // same phone → operable
+          { groupId: 'g1', phone: '9111111111', clientId: 'deoleo', outlets: ols('S3-', 5) },    // other phone → NOT operable
+          { groupId: 'g1', phone: '9830011252', clientId: 'deoleo', outlets: [] },               // no active outlet → adds 0
         ]);
 
       const res = await service.listUsers(clientAdmin, {});
@@ -233,12 +235,14 @@ describe('AdminCoreService', () => {
       });
       expect(ownArgs.select.outlets).toEqual({
         where: { clientId: 'deoleo', deletedAt: null },
-        select: { outletCode: true }, // only the client's outlet code — never the row id / CP- partnerCode
-        orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }],
+        // the client's outlet code + outlet name (+ tenant/active for the in-memory re-check) — never the row id / CP- partnerCode
+        select: { outletCode: true, name: true, clientId: true, isActive: true },
+        orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
       });
       const sibArgs = mockPrisma.channelPartner.findMany.mock.calls[1][0];
       expect(sibArgs.where).toEqual({ clientId: 'deoleo', deletedAt: null, isParent: false, userId: null, groupId: { in: ['g1'] } });
-      expect(sibArgs.select._count).toEqual({ select: { outlets: { where: { clientId: 'deoleo', isActive: true, deletedAt: null } } } });
+      expect(sibArgs.select.outlets.where).toEqual({ clientId: 'deoleo', isActive: true, deletedAt: null });
+      expect(sibArgs.orderBy).toEqual([{ createdAt: 'asc' }, { id: 'asc' }]);
 
       const byId = Object.fromEntries(res.users.map((u) => [u.id, u]));
       expect(byId.admin).toMatchObject({ outletCode: null, additionalOutletCount: 0 });
@@ -255,7 +259,9 @@ describe('AdminCoreService', () => {
         { id: 'p1', name: 'P', phone: '9000000005', email: null, role: 'SSS', status: 'ACTIVE', salesUser: null },
       ]);
       mockPrisma.user.count.mockResolvedValue(1);
-      mockPrisma.channelPartner.findMany.mockResolvedValueOnce([{ userId: 'p1', groupId: null, outlets: [{ outletCode: 'X1' }] }]);
+      mockPrisma.channelPartner.findMany.mockResolvedValueOnce([
+        { userId: 'p1', groupId: null, clientId: 'deoleo', outlets: [{ outletCode: 'X1', name: 'X', clientId: 'deoleo', isActive: true }] },
+      ]);
       await service.listUsers(clientAdmin, {});
       expect(mockPrisma.channelPartner.findMany).toHaveBeenCalledTimes(1);
 
@@ -274,7 +280,9 @@ describe('AdminCoreService', () => {
       ]);
       mockPrisma.user.count.mockResolvedValue(1);
       mockPrisma.channelPartner.findMany
-        .mockResolvedValueOnce([{ userId: 'p1', groupId: 'g1', outlets: [{ outletCode: 'B1' }] }])
+        .mockResolvedValueOnce([
+          { userId: 'p1', groupId: 'g1', clientId: 'bajaj', outlets: [{ outletCode: 'B1', name: 'B', clientId: 'bajaj', isActive: true }] },
+        ])
         .mockResolvedValueOnce([]);
       await service.listUsers(assumedBajaj, {});
       expect(mockPrisma.user.findMany.mock.calls[0][0].where.clientId).toBe('bajaj');
@@ -282,7 +290,7 @@ describe('AdminCoreService', () => {
         expect(args.where.clientId).toBe('bajaj');
       }
       expect(mockPrisma.channelPartner.findMany.mock.calls[0][0].select.outlets.where.clientId).toBe('bajaj');
-      expect(mockPrisma.channelPartner.findMany.mock.calls[1][0].select._count.select.outlets.where.clientId).toBe('bajaj');
+      expect(mockPrisma.channelPartner.findMany.mock.calls[1][0].select.outlets.where.clientId).toBe('bajaj');
     });
 
     it('makes employees searchable by their hierarchy employeeCode', async () => {
