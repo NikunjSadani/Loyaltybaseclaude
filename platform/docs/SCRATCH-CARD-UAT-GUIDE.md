@@ -227,7 +227,7 @@ On **Allocate**, head office and Gifsy see a card **Bulk allocate with Excel** (
 
 ## 10. HO — the outlet list (Outlet list)
 
-Head office menu **Outlet list** — the same screen Gifsy has under Setup → outlets. Pick the campaign, **download the template**, fill it, upload, check the preview, confirm. Nothing is saved before confirm. Below it: **Upload history** and the list of outlets (search by outlet ID, name or mobile).
+Head office menu **Outlet list** — the same screen Gifsy has under Setup → outlets. Pick the campaign, **download the template**, fill it, upload, check the preview, confirm. Nothing is saved before confirm. **Confirm sits at the top of the preview**; below it each group of rows is one closed line with its count — not applied (red), rows to check and new mobiles (amber), updates, new outlets. Click a line to open it; Download sits on the red and amber lines (2026-12-23). Below it: **Upload history** (also a closed line) and the list of outlets (search by outlet ID, name or mobile).
 
 ---
 

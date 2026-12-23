@@ -95,6 +95,7 @@ describe('Outlet list — CLIENT_ADMIN', () => {
       ],
     });
     render(withMe({ status: 'ready', me: meOf([campaign('c1', 'Diwali', 'DIW')]), retry: vi.fn() }, <ClientOutletsPage />));
+    fireEvent.click(await screen.findByRole('button', { name: /Upload history.*2 confirmed uploads/ }));
     await screen.findByTestId('upload-history');
     expect(screen.getAllByTestId('upload-by').map((e) => e.textContent)).toEqual(['Meera (Head office)', 'Ops (Gifsy)']);
     expect(api.uploads).toHaveBeenCalledWith('c1');
@@ -126,7 +127,10 @@ describe('Outlet list — CLIENT_ADMIN', () => {
     fireEvent.change(screen.getByLabelText(/outlet list file/i), { target: { files: [new File(['x'], 'o.xlsx')] } });
     fireEvent.click(screen.getByRole('button', { name: /preview/i }));
     const box = await screen.findByTestId('preview-mobile-changes');
-    expect(box).toHaveTextContent('2 outlets get a new mobile — the OTP for their next redemption goes to the new number.');
+    // both visible while closed
+    expect(box).toHaveTextContent('2 outlets get a new mobile');
+    expect(box).toHaveTextContent('The OTP for their next redemption goes to the new number.');
+    fireEvent.click(screen.getByRole('button', { name: /2 outlets get a new mobile/ }));
     expect(box).toHaveTextContent('9111111111');
     expect(box).toHaveTextContent('9222222222');
     expect(box).toHaveTextContent('none');

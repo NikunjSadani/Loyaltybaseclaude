@@ -11,6 +11,9 @@
  * row shown with its reason; warnings shown) → Confirm (the same file + previewId) → result incl. "not applied" rows
  * (downloadable, formula-injection-safe .xlsx). On screen each not-applied / warnings table shows at most
  * ON_SCREEN_ROW_CAP rows with a loud "showing N of M — use Download" note; the Download always has every row. A stale preview (a newer file previewed elsewhere) → preview again.
+ * Layout (owner 2026-12-23): Confirm sits at the top of the preview; below it every group of rows is ONE closed line with
+ * its count (problems first, in red / amber) that opens on click; long tables scroll in their own box. Upload history and
+ * possible duplicates are closed lines too. A failed read is always shown, open or closed.
  * Built from components/ui (D24 restyle via the shell's `.scratch-theme`).
  * List: the search is debounced and only the answer to the LATEST request is shown (an older, slower answer for a
  * previous search / campaign is dropped); switching campaign clears the old campaign's rows at once.
@@ -49,20 +52,29 @@ import {
   outletListLabel,
 } from '@/lib/scratch/outlets';
 import { isIdentityChanged } from '@/lib/page-identity';
+import { CollapsibleSection, ScrollBox } from './collapsible-section';
 
 type NotApplied = { rowNumber: number; outletCode: string; kind?: string; reasons: string[] };
 
 export const SEARCH_DEBOUNCE_MS = 300;
 
-function downloadNotApplied(
-rows: NotApplied[], name: string) {
-  const buf = buildNotAppliedWorkbook(rows);
+function saveXlsx(buf: ArrayBuffer, name: string) {
   const url = URL.createObjectURL(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
   const a = document.createElement('a');
   a.href = url;
   a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function downloadNotApplied(rows: NotApplied[], name: string) {
+  saveXlsx(buildNotAppliedWorkbook(rows), name);
+}
+
+function downloadSheet(sheet: string, rows: (string | number)[][], name: string) {
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, aoaToSheetSafe(rows), sheet);
+  saveXlsx(XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer, name);
 }
 
 function ErrorBox({ children }: { children: React.ReactNode }) {
@@ -74,18 +86,57 @@ function ErrorBox({ children }: { children: React.ReactNode }) {
   );
 }
 
-function Count({ label, value, tone, testId }: { label: string; value: number; tone?: 'danger' | 'warning' | 'success'; testId: string }) {
-  const color = tone === 'danger' && value ? 'text-red-700' : tone === 'warning' && value ? 'text-amber-700' : tone === 'success' ? 'text-green-700' : 'text-gray-900';
+function DownloadButton({ what, onClick }: { what: string; onClick: () => void }) {
   return (
-    <div className="rounded-lg border border-gray-200 bg-white px-3 py-2">
-      <p className="text-xs text-gray-500">{label}</p>
-      <p className={`text-lg font-semibold ${color}`} data-testid={testId}>{value}</p>
-    </div>
+    <Button size="sm" variant="outline" className="min-h-[44px] shrink-0" aria-label={`Download ${what}`} onClick={onClick}>
+      Download
+    </Button>
+  );
+}
+
+/** Rows not applied — one red line whose count shows even while closed (owner rule: no silent pass-through). */
+function NotAppliedSection({ rows, title, fileName }: { rows: NotApplied[]; title: string; fileName: string }) {
+  if (!rows.length) return null;
+  const conflicts = rows.filter((r) => r.kind === 'CONFLICT').length;
+  return (
+    <CollapsibleSection
+      tone="danger"
+      testId="not-applied"
+      title={title}
+      hint={`${rows.length - conflicts} rejected · ${conflicts} conflict${conflicts === 1 ? '' : 's'}`}
+      action={<DownloadButton what="rows not applied" onClick={() => downloadNotApplied(rows, fileName)} />}
+    >
+      <NotAppliedTable rows={rows} />
+    </CollapsibleSection>
+  );
+}
+
+/**
+ * Rows to check. The API lists rows with a real warning AND rows that only carry the routine "already redeemed — mobile
+ * kept" note; both are counted apart and real warnings come first, so a few never drown among thousands of notes.
+ */
+function WarningsSection({ rows, fileName, testId, mapping }: { rows: ScratchOutletPreviewRow[]; fileName: string; testId: string; mapping?: boolean }) {
+  if (!rows.length) return null;
+  const real = rows.filter((r) => r.warnings.length > 0);
+  const noteOnly = rows.filter((r) => r.warnings.length === 0);
+  const sorted = [...real, ...noteOnly];
+  return (
+    <CollapsibleSection
+      tone="warning"
+      testId={testId}
+      title={`${rows.length} row${rows.length === 1 ? '' : 's'} to check`}
+      hint={`${real.length} with a warning${noteOnly.length ? ` · ${noteOnly.length} already redeemed, mobile kept` : ''}`}
+      action={<DownloadButton what="rows to check" onClick={() => downloadWarnings(sorted, fileName)} />}
+    >
+      <RowsTable rows={sorted} label="Rows to check" capWhat="rows to check" mapping={mapping} />
+    </CollapsibleSection>
   );
 }
 
 /** Rows drawn on screen per table — a 10k-row bad file must not render 10k rows; the Download has them all. */
 const ON_SCREEN_ROW_CAP = 200;
+/** The API returns at most this many uploads — at the cap the total is unknown, so never state it as the count. */
+const UPLOADS_API_CAP = 50;
 
 function CapNote({ shown, total, what }: { shown: number; total: number; what: string }) {
   if (total <= shown) return null;
@@ -100,130 +151,138 @@ function CapNote({ shown, total, what }: { shown: number; total: number; what: s
 function MobileChangesTable({ rows: all }: { rows: ScratchOutletMobileChange[] }) {
   const rows = all.slice(0, ON_SCREEN_ROW_CAP);
   return (
-    <div className="overflow-x-auto space-y-1">
+    <div className="space-y-1">
       <CapNote shown={rows.length} total={all.length} what="mobile changes" />
-      <table className="w-full text-sm">
-        <thead>
-          <tr className="text-left text-xs text-gray-500 border-b">
-            <th className="py-1.5 pr-3">Row</th>
-            <th className="py-1.5 pr-3">Outlet ID</th>
-            <th className="py-1.5 pr-3">Name</th>
-            <th className="py-1.5 pr-3">Old mobile</th>
-            <th className="py-1.5">New mobile</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((r) => (
-            <tr key={r.rowNumber} className="border-b last:border-0">
-              <td className="py-1.5 pr-3 tabular-nums">{r.rowNumber}</td>
-              <td className="py-1.5 pr-3 font-mono">{r.outletCode}</td>
-              <td className="py-1.5 pr-3">{r.name ?? <span className="text-gray-400">—</span>}</td>
-              <td className="py-1.5 pr-3 tabular-nums">{r.from ?? <span className="text-gray-400">none</span>}</td>
-              <td className="py-1.5 tabular-nums font-medium">{r.to}</td>
+      <ScrollBox label="Outlets with a new mobile">
+        <table className="w-full text-sm">
+          <thead className="sticky top-0 bg-white shadow-[inset_0_-1px_0_#e5e7eb]">
+            <tr className="text-left text-xs text-gray-500 border-b">
+              <th className="py-1.5 pr-3">Row</th>
+              <th className="py-1.5 pr-3">Outlet ID</th>
+              <th className="py-1.5 pr-3">Name</th>
+              <th className="py-1.5 pr-3">Old mobile</th>
+              <th className="py-1.5">New mobile</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.rowNumber} className="border-b last:border-0">
+                <td className="py-1.5 pr-3 tabular-nums">{r.rowNumber}</td>
+                <td className="py-1.5 pr-3 font-mono">{r.outletCode}</td>
+                <td className="py-1.5 pr-3">{r.name ?? <span className="text-gray-400">—</span>}</td>
+                <td className="py-1.5 pr-3 tabular-nums">{r.from ?? <span className="text-gray-400">none</span>}</td>
+                <td className="py-1.5 tabular-nums font-medium">{r.to}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </ScrollBox>
     </div>
   );
 }
 
-function MobileChangesNotice({ rows, testId }: { rows: ScratchOutletMobileChange[]; testId: string }) {
+function MobileChangesNotice({ rows, testId, fileName }: { rows: ScratchOutletMobileChange[]; testId: string; fileName: string }) {
   if (!rows.length) return null;
+  const one = rows.length === 1;
   return (
-    <section className="space-y-2" data-testid={testId}>
-      <h3 role="status" className="text-sm font-semibold text-amber-800">
-        {rows.length} outlet{rows.length === 1 ? ' gets' : 's get'} a new mobile — the OTP for {rows.length === 1 ? 'its' : 'their'} next
-        redemption goes to the new number.
-      </h3>
+    <CollapsibleSection
+      testId={testId}
+      tone="warning"
+      title={`${rows.length} outlet${one ? ' gets' : 's get'} a new mobile`}
+      hint={`The OTP for ${one ? 'its' : 'their'} next redemption goes to the new number.`}
+      action={
+        <DownloadButton
+          what="new mobiles"
+          onClick={() =>
+            downloadSheet('New mobiles', [['Row in file', 'Outlet ID', 'Name', 'Old mobile', 'New mobile'], ...rows.map((r) => [r.rowNumber, r.outletCode, r.name ?? '', r.from ?? '', r.to])], fileName)
+          }
+        />
+      }
+    >
       <MobileChangesTable rows={rows} />
-    </section>
+    </CollapsibleSection>
   );
 }
 
 function downloadWarnings(rows: ScratchOutletPreviewRow[], name: string) {
-  const wb = XLSX.utils.book_new();
-  const ws = aoaToSheetSafe([
-    ['Row in file', 'Outlet ID', 'Name', 'Warning'],
-    ...rows.map((r) => [r.rowNumber, r.outletCode, r.name ?? '', [...r.kept, ...r.warnings].join(' · ')]),
-  ]);
-  XLSX.utils.book_append_sheet(wb, ws, 'Warnings');
-  const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
-  const url = URL.createObjectURL(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadSheet(
+    'Warnings',
+    [['Row in file', 'Outlet ID', 'Name', 'Warning'], ...rows.map((r) => [r.rowNumber, r.outletCode, r.name ?? '', [...r.kept, ...r.warnings].join(' · ')])],
+    name,
+  );
 }
 
 function NotAppliedTable({ rows: all }: { rows: NotApplied[] }) {
   const rows = all.slice(0, ON_SCREEN_ROW_CAP);
   return (
-    <div className="overflow-x-auto space-y-1">
+    <div className="space-y-1">
       <CapNote shown={rows.length} total={all.length} what="rows not applied" />
-      <table className="w-full text-sm">
-        <thead>
-          <tr className="text-left text-xs text-gray-500 border-b">
-            <th className="py-1.5 pr-3">Row</th>
-            <th className="py-1.5 pr-3">Outlet ID</th>
-            <th className="py-1.5 pr-3">Type</th>
-            <th className="py-1.5">Reason</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((r) => (
-            <tr key={`${r.kind}-${r.rowNumber}`} className="border-b last:border-0 align-top">
-              <td className="py-1.5 pr-3 tabular-nums">{r.rowNumber}</td>
-              <td className="py-1.5 pr-3 font-mono">{r.outletCode || '—'}</td>
-              <td className="py-1.5 pr-3">
-                <Badge variant={r.kind === 'CONFLICT' ? 'warning' : 'danger'}>{r.kind === 'CONFLICT' ? 'Conflict' : 'Rejected'}</Badge>
-              </td>
-              <td className="py-1.5 text-gray-800">{r.reasons.join(' · ')}</td>
+      <ScrollBox label="Rows not applied">
+        <table className="w-full text-sm">
+          <thead className="sticky top-0 bg-white shadow-[inset_0_-1px_0_#e5e7eb]">
+            <tr className="text-left text-xs text-gray-500 border-b">
+              <th className="py-1.5 pr-3">Row</th>
+              <th className="py-1.5 pr-3">Outlet ID</th>
+              <th className="py-1.5 pr-3">Type</th>
+              <th className="py-1.5">Reason</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={`${r.kind}-${r.rowNumber}`} className="border-b last:border-0 align-top">
+                <td className="py-1.5 pr-3 tabular-nums">{r.rowNumber}</td>
+                <td className="py-1.5 pr-3 font-mono">{r.outletCode || '—'}</td>
+                <td className="py-1.5 pr-3">
+                  <Badge variant={r.kind === 'CONFLICT' ? 'warning' : 'danger'}>{r.kind === 'CONFLICT' ? 'Conflict' : 'Rejected'}</Badge>
+                </td>
+                <td className="py-1.5 text-gray-800">{r.reasons.join(' · ')}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </ScrollBox>
     </div>
   );
 }
 
-function RowsTable({ rows: all, showChanges, capWhat, mapping }: { rows: ScratchOutletPreviewRow[]; showChanges?: boolean; capWhat?: string; mapping?: boolean }) {
+function RowsTable({ rows: all, label, showChanges, capWhat, mapping }: { rows: ScratchOutletPreviewRow[]; label: string; showChanges?: boolean; capWhat?: string; mapping?: boolean }) {
   const rows = capWhat ? all.slice(0, ON_SCREEN_ROW_CAP) : all;
   return (
-    <div className="overflow-x-auto space-y-1">
+    <div className="space-y-1">
       {capWhat && <CapNote shown={rows.length} total={all.length} what={capWhat} />}
-      <table className="w-full text-sm">
-        <thead>
-          <tr className="text-left text-xs text-gray-500 border-b">
-            <th className="py-1.5 pr-3">Row</th>
-            <th className="py-1.5 pr-3">Outlet ID</th>
-            <th className="py-1.5 pr-3">Name</th>
-            <th className="py-1.5 pr-3">Mobile</th>
-            <th className="py-1.5 pr-3">KYC link</th>
-            {mapping && <th className="py-1.5 pr-3">Beat</th>}
-            {mapping && <th className="py-1.5 pr-3">ISR</th>}
-            <th className="py-1.5">{showChanges ? 'Changes / notes' : 'Notes'}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((r) => (
-            <tr key={r.rowNumber} className="border-b last:border-0 align-top">
-              <td className="py-1.5 pr-3 tabular-nums">{r.rowNumber}</td>
-              <td className="py-1.5 pr-3 font-mono">{r.outletCode}</td>
-              <td className="py-1.5 pr-3">{r.name ?? <span className="text-gray-400">—</span>}</td>
-              {/* Full mobile, like the outlet list below (owner 2026-11-30: staff see outlet mobiles in full); masked only as a fallback for an older API. */}
-              <td className="py-1.5 pr-3 tabular-nums">{r.mobile ?? r.mobileMasked ?? <span className="text-gray-400">—</span>}</td>
-              <td className="py-1.5 pr-3">{r.kycLinkedTo ?? <span className="text-gray-400">—</span>}</td>
-              {mapping && <td className="py-1.5 pr-3">{[r.beatId, r.beatName].filter(Boolean).join(' · ') || <span className="text-gray-400">—</span>}</td>}
-              {mapping && <td className="py-1.5 pr-3">{r.isr ?? <span className="text-gray-500">Unmapped (anyone)</span>}</td>}
-              <td className="py-1.5 text-gray-700">
-                {[...(showChanges ? r.changes : []), ...r.kept, ...r.warnings].join(' · ') || <span className="text-gray-400">—</span>}
-              </td>
+      <ScrollBox label={label}>
+        <table className="w-full text-sm">
+          <thead className="sticky top-0 bg-white shadow-[inset_0_-1px_0_#e5e7eb]">
+            <tr className="text-left text-xs text-gray-500 border-b">
+              <th className="py-1.5 pr-3">Row</th>
+              <th className="py-1.5 pr-3">Outlet ID</th>
+              <th className="py-1.5 pr-3">Name</th>
+              <th className="py-1.5 pr-3">Mobile</th>
+              <th className="py-1.5 pr-3">KYC link</th>
+              {mapping && <th className="py-1.5 pr-3">Beat</th>}
+              {mapping && <th className="py-1.5 pr-3">ISR</th>}
+              <th className="py-1.5">{showChanges ? 'Changes / notes' : 'Notes'}</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.rowNumber} className="border-b last:border-0 align-top">
+                <td className="py-1.5 pr-3 tabular-nums">{r.rowNumber}</td>
+                <td className="py-1.5 pr-3 font-mono">{r.outletCode}</td>
+                <td className="py-1.5 pr-3">{r.name ?? <span className="text-gray-400">—</span>}</td>
+                {/* Full mobile, like the outlet list below (owner 2026-11-30: staff see outlet mobiles in full); masked only as a fallback for an older API. */}
+                <td className="py-1.5 pr-3 tabular-nums">{r.mobile ?? r.mobileMasked ?? <span className="text-gray-400">—</span>}</td>
+                <td className="py-1.5 pr-3">{r.kycLinkedTo ?? <span className="text-gray-400">—</span>}</td>
+                {mapping && <td className="py-1.5 pr-3">{[r.beatId, r.beatName].filter(Boolean).join(' · ') || <span className="text-gray-400">—</span>}</td>}
+                {mapping && <td className="py-1.5 pr-3">{r.isr ?? <span className="text-gray-500">Unmapped (anyone)</span>}</td>}
+                <td className="py-1.5 text-gray-700">
+                  {[...(showChanges ? r.changes : []), ...r.kept, ...r.warnings].join(' · ') || <span className="text-gray-400">—</span>}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </ScrollBox>
     </div>
   );
 }
@@ -233,9 +292,22 @@ const rupees = (paise: string) => `₹${(Number(paise) / 100).toLocaleString('en
 /** Mapping switch: 194R register rows that moved with each no-ID outlet given its ID (owner 2026-12-08). */
 function TdsCarriedOverNotice({ rows }: { rows: ScratchTdsCarriedOver[] }) {
   if (!rows.length) return null;
+  // Every problem inside is counted on the closed line — nothing here may be missed because the line is closed.
+  const noPanLinked = rows.filter((r) => r.pan === 'AMBIGUOUS').length;
+  const payeeDiffers = rows.filter((r) => (r.payeeDiffers?.length ?? 0) > 0).length;
+  const workedOut = rows.filter((r) => (r.alreadyWorkedOut?.rows ?? 0) > 0).length;
+  const problems = [
+    noPanLinked && `${noPanLinked} with NO PAN linked`,
+    payeeDiffers && `${payeeDiffers} with different payee details`,
+    workedOut && `${workedOut} with TDS already worked out`,
+  ].filter(Boolean);
   return (
-    <section className="space-y-1" data-testid="tds-carried-over">
-      <h3 className="text-sm font-semibold text-gray-900">194R rows moved to the new Outlet IDs</h3>
+    <CollapsibleSection
+      testId="tds-carried-over"
+      tone={noPanLinked ? 'danger' : problems.length ? 'warning' : 'plain'}
+      title={`194R rows moved to the new Outlet IDs — ${rows.length} outlet${rows.length === 1 ? '' : 's'}`}
+      hint={problems.length ? `Check: ${problems.join(' · ')}` : 'Nothing to check.'}
+    >
       <ul className="text-sm text-gray-800 space-y-1">
         {rows.map((r) => (
           <li key={r.outletCode}>
@@ -261,7 +333,7 @@ function TdsCarriedOverNotice({ rows }: { rows: ScratchTdsCarriedOver[] }) {
           </li>
         ))}
       </ul>
-    </section>
+    </CollapsibleSection>
   );
 }
 
@@ -285,18 +357,28 @@ function PossibleDuplicates({ campaignId }: { campaignId: string }) {
     if (r.ok) setData(r.data);
     else setError(r.message);
   };
+  const hint = busy
+    ? 'Checking…'
+    : error
+      ? 'The check failed.'
+      : data
+        ? [
+            `${data.pairs.length} possible duplicate${data.pairs.length === 1 ? '' : 's'}${data.truncated ? ' shown — there are more' : ''}`,
+            data.beatsNotChecked.length > 0 && `${data.beatsNotChecked.length} beat${data.beatsNotChecked.length === 1 ? '' : 's'} not fully compared`,
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        : 'Outlets that may have been added twice — not checked yet.';
   const who = (o: ScratchOutletDuplicates['pairs'][number]['a']) => o.outletCode ? `${o.name ?? '—'} (${o.outletCode})` : outletListLabel(o.name, null, `ref ${o.newOutletRef}`);
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Possible duplicate outlets</CardTitle>
-        <CardDescription>Outlets of the same beat with the same or similar names — for example a shop a rep added again as a new outlet. Nothing is blocked; check these by hand.</CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-2">
+    <div className="space-y-2">
+    {error && <ErrorBox>Couldn&apos;t check for duplicates: {error}</ErrorBox>}
+    <CollapsibleSection title="Possible duplicate outlets" hint={hint}>
+      <div className="space-y-2">
+        <p className="text-sm text-gray-600">Outlets of the same beat with the same or similar names — for example a shop a rep added again as a new outlet. Nothing is blocked; check these by hand.</p>
         <Button size="sm" variant="outline" onClick={() => void check()} loading={busy} disabled={busy}>
           {data ? 'Check again' : 'Check now'}
         </Button>
-        {error && <ErrorBox>{error}</ErrorBox>}
         {data && data.pairs.length === 0 && <p className="text-sm text-gray-600">No possible duplicates among {data.checkedOutlets} outlets with a beat.</p>}
         {data && data.pairs.length > 0 && (
           <ul className="divide-y text-sm" data-testid="possible-duplicates">
@@ -319,8 +401,9 @@ function PossibleDuplicates({ campaignId }: { campaignId: string }) {
             {data.outletsWithoutBeat} outlet{data.outletsWithoutBeat === 1 ? ' has' : 's have'} no beat — compared by exact name across all beats.
           </p>
         )}
-      </CardContent>
-    </Card>
+      </div>
+    </CollapsibleSection>
+    </div>
   );
 }
 
@@ -643,8 +726,17 @@ export default function ScratchOutletsPage() {
         </CardContent>
       </Card>
 
+      {/* Always mounted so a screen reader hears each new outcome; sighted users read the lines below. */}
+      <p role="status" className="sr-only" data-testid="upload-announcement">
+        {preview
+          ? `Preview ready: ${toApply} to apply, ${previewNotApplied.length} not applied, ${preview.warnings.length} to check, ${preview.mobileChanges?.length ?? 0} with a new mobile.`
+          : result
+            ? `Upload saved. ${resultNotApplied.length} not applied, ${result.warnings.length} to check.`
+            : ''}
+      </p>
+
       {preview && (
-        <Card>
+        <Card key={preview.previewId}>
           <CardHeader>
             <CardTitle>Preview — {preview.fileName}</CardTitle>
             <CardDescription>
@@ -652,65 +744,7 @@ export default function ScratchOutletsPage() {
               {preview.formatHint ? ` Outlet-ID format: ${preview.formatHint}.` : ' No outlet-ID format set for this campaign.'}
             </CardDescription>
           </CardHeader>
-          <CardContent className="space-y-5">
-            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
-              <Count label="New" value={preview.counts.new} tone="success" testId="count-new" />
-              <Count label="Updated" value={preview.counts.update} testId="count-update" />
-              <Count label="Unchanged" value={preview.counts.unchanged} testId="count-unchanged" />
-              <Count label="Rejected" value={preview.counts.rejected} tone="danger" testId="count-rejected" />
-              <Count label="Conflicts" value={preview.counts.conflict} tone="danger" testId="count-conflict" />
-              <Count label="With warnings" value={preview.counts.warnings} tone="warning" testId="count-warnings" />
-              <Count label="KYC-linked" value={preview.counts.kycLinked} testId="count-kyc" />
-            </div>
-
-            <MobileChangesNotice rows={preview.mobileChanges ?? []} testId="preview-mobile-changes" />
-
-            {previewNotApplied.length > 0 && (
-              <section className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold text-red-800">
-                    {previewNotApplied.length} row{previewNotApplied.length === 1 ? '' : 's'} will NOT be applied
-                  </h3>
-                  <Button size="sm" variant="outline" onClick={() => downloadNotApplied(previewNotApplied, `not-applied-${preview.campaign.code}.xlsx`)}>
-                    Download
-                  </Button>
-                </div>
-                <NotAppliedTable rows={previewNotApplied} />
-              </section>
-            )}
-
-            {preview.warnings.length > 0 && (
-              <section className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold text-amber-800">Applied, but check these ({preview.warnings.length})</h3>
-                  {preview.warnings.length > ON_SCREEN_ROW_CAP && (
-                    <Button size="sm" variant="outline" onClick={() => downloadWarnings(preview.warnings, `warnings-${preview.campaign.code}.xlsx`)}>
-                      Download
-                    </Button>
-                  )}
-                </div>
-                <RowsTable rows={preview.warnings} capWhat="rows with warnings" mapping={preview.mappingEnabled} />
-              </section>
-            )}
-
-            {preview.updateRows.total > 0 && (
-              <section className="space-y-2">
-                <h3 className="text-sm font-semibold text-gray-900">
-                  Updates ({preview.updateRows.total}){preview.updateRows.truncated ? ` — first ${preview.updateRows.rows.length} shown` : ''}
-                </h3>
-                <RowsTable rows={preview.updateRows.rows} showChanges mapping={preview.mappingEnabled} />
-              </section>
-            )}
-
-            {preview.newRows.total > 0 && (
-              <section className="space-y-2">
-                <h3 className="text-sm font-semibold text-gray-900">
-                  New outlets ({preview.newRows.total}){preview.newRows.truncated ? ` — first ${preview.newRows.rows.length} shown` : ''}
-                </h3>
-                <RowsTable rows={preview.newRows.rows} mapping={preview.mappingEnabled} />
-              </section>
-            )}
-
+          <CardContent className="space-y-3">
             <div className="flex flex-wrap gap-2 items-center">
               <Button variant="primary" onClick={() => void doConfirm()} disabled={busy !== null || toApply === 0} loading={busy === 'confirm'}>
                 <Upload className="w-4 h-4 mr-1.5" aria-hidden="true" />
@@ -719,8 +753,43 @@ export default function ScratchOutletsPage() {
               <Button variant="ghost" onClick={resetUpload} disabled={busy !== null}>
                 Cancel
               </Button>
-              {toApply === 0 && <span className="text-sm text-gray-600">Nothing to add or change.</span>}
+              <span className="text-sm text-gray-600" data-testid="preview-other-counts">
+                {toApply === 0 ? 'Nothing to add or change. ' : ''}
+                {previewNotApplied.length === 0 ? '0 rows not applied · ' : ''}
+                {preview.counts.unchanged} unchanged · {preview.counts.kycLinked} KYC-linked
+              </span>
             </div>
+            <p className="text-xs text-gray-600">Click a line to see its rows.</p>
+
+            <NotAppliedSection
+              rows={previewNotApplied}
+              title={`${previewNotApplied.length} row${previewNotApplied.length === 1 ? '' : 's'} will NOT be applied`}
+              fileName={`not-applied-${preview.campaign.code}.xlsx`}
+            />
+
+            <WarningsSection rows={preview.warnings} testId="preview-warnings" mapping={preview.mappingEnabled} fileName={`warnings-${preview.campaign.code}.xlsx`} />
+
+            <MobileChangesNotice rows={preview.mobileChanges ?? []} testId="preview-mobile-changes" fileName={`new-mobiles-${preview.campaign.code}.xlsx`} />
+
+            {preview.updateRows.total > 0 && (
+              <CollapsibleSection
+                testId="preview-updates"
+                title={`${preview.updateRows.total} update${preview.updateRows.total === 1 ? '' : 's'}`}
+                hint={preview.updateRows.truncated ? `First ${preview.updateRows.rows.length} shown` : undefined}
+              >
+                <RowsTable rows={preview.updateRows.rows} label="Updates" showChanges mapping={preview.mappingEnabled} />
+              </CollapsibleSection>
+            )}
+
+            {preview.newRows.total > 0 && (
+              <CollapsibleSection
+                testId="preview-new"
+                title={`${preview.newRows.total} new outlet${preview.newRows.total === 1 ? '' : 's'}`}
+                hint={preview.newRows.truncated ? `First ${preview.newRows.rows.length} shown` : undefined}
+              >
+                <RowsTable rows={preview.newRows.rows} label="New outlets" mapping={preview.mappingEnabled} />
+              </CollapsibleSection>
+            )}
           </CardContent>
         </Card>
       )}
@@ -733,70 +802,58 @@ export default function ScratchOutletsPage() {
               {result.repeat ? 'This file was already confirmed: ' : 'Saved: '}
               {result.created} added, {result.updated} updated{result.unchanged != null ? `, ${result.unchanged} unchanged` : ''}.
             </p>
-            <MobileChangesNotice rows={result.mobileChanges ?? []} testId="result-mobile-changes" />
+            <NotAppliedSection
+              rows={resultNotApplied}
+              title={`${resultNotApplied.length} row${resultNotApplied.length === 1 ? ' was' : 's were'} not applied`}
+              fileName="not-applied.xlsx"
+            />
             <TdsCarriedOverNotice rows={result.tdsCarriedOver ?? []} />
-            {resultNotApplied.length > 0 && (
-              <section className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold text-red-800">
-                    {resultNotApplied.length} row{resultNotApplied.length === 1 ? ' was' : 's were'} not applied
-                  </h3>
-                  <Button size="sm" variant="outline" onClick={() => downloadNotApplied(resultNotApplied, 'not-applied.xlsx')}>
-                    Download
-                  </Button>
-                </div>
-                <NotAppliedTable rows={resultNotApplied} />
-              </section>
-            )}
-            {result.warnings.length > 0 && (
-              <section className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold text-amber-800">Applied with warnings ({result.warnings.length})</h3>
-                  {result.warnings.length > ON_SCREEN_ROW_CAP && (
-                    <Button size="sm" variant="outline" onClick={() => downloadWarnings(result.warnings, 'warnings.xlsx')}>
-                      Download
-                    </Button>
-                  )}
-                </div>
-                <RowsTable rows={result.warnings} capWhat="rows with warnings" />
-              </section>
-            )}
+            <WarningsSection rows={result.warnings} testId="result-warnings" fileName="warnings.xlsx" />
+            <MobileChangesNotice rows={result.mobileChanges ?? []} testId="result-mobile-changes" fileName="new-mobiles.xlsx" />
           </CardContent>
         </Card>
       )}
 
+      {campaign && uploadsError && <ErrorBox>Couldn&apos;t load the upload history: {uploadsError}</ErrorBox>}
       {campaign && (
-        <Card>
-          <CardHeader>
-            <CardTitle>Upload history</CardTitle>
-            <CardDescription>Confirmed uploads of {campaign.name}, newest first.</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-2">
-            {uploadsError && <ErrorBox>Couldn&apos;t load the upload history: {uploadsError}</ErrorBox>}
-            {!uploads && !uploadsError && <p className="text-sm text-gray-500">Loading…</p>}
-            {uploads && uploads.length === 0 && <p className="text-sm text-gray-500">No uploads confirmed yet.</p>}
-            {uploads && uploads.length > 0 && (
-              <ul className="divide-y text-sm" data-testid="upload-history">
-                {uploads.map((u) => (
-                  <li key={u.id} className="py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
-                    <div>
-                      <p className="font-medium text-gray-900">{u.fileName}</p>
-                      <p className="text-xs text-gray-500">
-                        {u.confirmedAt ? new Date(u.confirmedAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '—'} · by{' '}
-                        <span data-testid="upload-by">
-                          {u.uploadedBy ? `${u.uploadedBy.name} (${u.uploadedBy.label})` : 'a user who no longer exists'}
-                        </span>
-                      </p>
-                    </div>
-                    <p className="text-xs text-gray-700 tabular-nums">
-                      {u.createdCount} added · {u.updatedCount} updated · {u.rejectedCount} not applied
+        <CollapsibleSection
+          key={`uploads-${campaign.id}`}
+          testId="upload-history-section"
+          title="Upload history"
+          hint={
+            uploads
+              ? uploads.length === 0
+                ? 'No uploads confirmed yet.'
+                : uploads.length >= UPLOADS_API_CAP
+                  ? `Latest ${uploads.length} confirmed uploads`
+                  : `${uploads.length} confirmed upload${uploads.length === 1 ? '' : 's'}, newest first`
+              : uploadsError
+                ? "Couldn't be loaded."
+                : 'Loading…'
+          }
+        >
+          {(!uploads || uploads.length === 0) && <p className="text-sm text-gray-500">{uploads ? 'No uploads confirmed yet.' : uploadsError ? "The history couldn't be loaded." : 'Loading…'}</p>}
+          {uploads && uploads.length > 0 && (
+            <ul className="divide-y text-sm" data-testid="upload-history">
+              {uploads.map((u) => (
+                <li key={u.id} className="py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                  <div>
+                    <p className="font-medium text-gray-900">{u.fileName}</p>
+                    <p className="text-xs text-gray-500">
+                      {u.confirmedAt ? new Date(u.confirmedAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '—'} · by{' '}
+                      <span data-testid="upload-by">
+                        {u.uploadedBy ? `${u.uploadedBy.name} (${u.uploadedBy.label})` : 'a user who no longer exists'}
+                      </span>
                     </p>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </CardContent>
-        </Card>
+                  </div>
+                  <p className="text-xs text-gray-700 tabular-nums">
+                    {u.createdCount} added · {u.updatedCount} updated · {u.rejectedCount} not applied
+                  </p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </CollapsibleSection>
       )}
 
       {campaign && (
