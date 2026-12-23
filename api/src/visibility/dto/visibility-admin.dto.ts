@@ -85,6 +85,14 @@ export class SetVisibilityConfigDto {
   @IsArray()
   @IsString({ each: true })
   salesPhotoViewLevels?: string[];
+
+  /**
+   * Approve-override (TENANT-SCOPED): let reviewers approve a capture whose photo(s) were rejected. OPTIONAL — an ABSENT
+   * key carries over the stored value (a stale editor never flips it); stored only when `true`.
+   */
+  @IsOptional()
+  @IsBoolean()
+  allowApproveOverride?: boolean;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

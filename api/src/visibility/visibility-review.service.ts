@@ -60,6 +60,25 @@ import type { GuideResolution } from './visibility-guide.types';
 /** 409 text when a review lost a race with another change to the same capture (L2). */
 export const CAPTURE_CHANGED_MESSAGE = 'This visit was just changed by someone else — reload';
 
+/** approve-ALL's refusal while a present photo is REJECTED — unchanged text (every tenant without the override). */
+export const PHOTO_REJECTED_APPROVE_MESSAGE =
+  'A photo is rejected and must be re-captured before the capture can be approved.';
+
+/**
+ * Review-event marker for an approval that OVERRODE an earlier rejection (tenant switch
+ * `visibilityConfig.allowApproveOverride`). Stored in the event's free `reasonCode` column of the EXISTING actions
+ * (CAPTURE_APPROVED_ALL / PHOTO_APPROVED) — no new enum value, so no schema change. Never one of the reject-reason codes.
+ */
+export const APPROVE_OVERRIDE_REASON_CODE = 'APPROVE_OVERRIDE';
+
+/** Options of an approve-ALL request (POST /captures/:id/approve body). */
+export interface ApproveCaptureOptions {
+  /** Approve even though photo(s) are REJECTED — honoured ONLY when the tenant switch is ON. */
+  overrideRejected?: boolean;
+  /** The capture version the reviewer was looking at — REQUIRED with overrideRejected (stale-page guard). */
+  expectedVersion?: number;
+}
+
 /**
  * The controlled reject-reason vocabulary for the Visibility review queue (D12).
  * Re-exported from the DTO's single source of truth so callers can import it from the
@@ -145,6 +164,16 @@ export class VisibilityReviewService {
     if (!(await this.tenant.resolveVisibilityEnabled(clientId))) {
       throw new ForbiddenException('Visibility is not enabled for this tenant.');
     }
+  }
+
+  /**
+   * The tenant's approve-override switch (`visibilityConfig.allowApproveOverride`, strict `=== true`). Read FRESH (cache
+   * busted) — it gates a money path, so turning it OFF must take effect at once on every API instance.
+   */
+  private async approveOverrideAllowed(clientId: string): Promise<boolean> {
+    this.tenantSettings.invalidate(clientId);
+    const cfg = (await this.tenantSettings.getEffectiveSettings(clientId)).visibilityConfig;
+    return cfg?.allowApproveOverride === true;
   }
 
   /** Load a capture (tenant enforced from the row); 404 on miss. */
@@ -293,6 +322,14 @@ export class VisibilityReviewService {
       return { capture };
     }
 
+    // Approving a photo that is currently REJECTED is allowed on EVERY tenant (pre-existing behaviour, unchanged). Only
+    // when the tenant's approve-override switch is ON is the event additionally marked as an override. The switch is
+    // read only in this one case, so every other per-photo review does exactly what it did before.
+    const overridesRejection =
+      decision === 'APPROVED' &&
+      readPhotoReviews(capture.photoReviews)[fieldId]?.status === 'REJECTED' &&
+      (await this.approveOverrideAllowed(capture.clientId));
+
     const now = new Date();
     const review: PhotoReview =
       decision === 'APPROVED'
@@ -325,8 +362,13 @@ export class VisibilityReviewService {
         statusAfter: derived,
         fieldId,
         fieldLabel: field.label ?? null,
-        reasonCode: decision === 'REJECTED' ? reasonCode : null,
-        reason: decision === 'REJECTED' ? reason ?? null : null,
+        reasonCode: decision === 'REJECTED' ? reasonCode : overridesRejection ? APPROVE_OVERRIDE_REASON_CODE : null,
+        reason:
+          decision === 'REJECTED'
+            ? reason ?? null
+            : overridesRejection
+              ? `Approved over an earlier rejection of: ${field.label ?? fieldId}`
+              : null,
       },
     ];
     // The capture just moved INTO Needs re-take → record the result explicitly.
@@ -341,8 +383,15 @@ export class VisibilityReviewService {
    * Approve-ALL (D12): approve every submitted photo and set the capture APPROVED (satisfies
    * the window, D7). REFUSED while any present photo is REJECTED (it must be re-captured
    * first). For a single-photo capture this is byte-identical to the pre-per-photo approve.
+   *
+   * APPROVE-OVERRIDE (tenant-scoped, `visibilityConfig.allowApproveOverride`): when the tenant switch is ON and the
+   * request explicitly carries `overrideRejected: true` (+ the `expectedVersion` the reviewer saw), a CHANGES_REQUESTED
+   * or REJECTED capture whose photo(s) are REJECTED is approved anyway — every present photo becomes APPROVED and the
+   * status is derived exactly as a normal approve (same write, same row, so every downstream reads it identically). The
+   * history event is the normal CAPTURE_APPROVED_ALL marked with APPROVE_OVERRIDE_REASON_CODE + the overridden photos.
+   * Switch OFF or flag absent → exactly today's refusal (same text).
    */
-  async approve(user: JwtPayload, captureId: string) {
+  async approve(user: JwtPayload, captureId: string, opts: ApproveCaptureOptions = {}) {
     this.assertGifsy(user);
     const capture = await this.loadCapture(user, captureId);
     await this.assertEnabled(capture.clientId);
@@ -353,10 +402,24 @@ export class VisibilityReviewService {
     const { schema, merged } = await this.resolveReviewContext(capture);
     const present = presentCameraFieldIds(schema, merged);
     const reviews = readPhotoReviews(capture.photoReviews);
-    if (present.some((id) => reviews[id]?.status === 'REJECTED')) {
-      throw new BadRequestException(
-        'A photo is rejected and must be re-captured before the capture can be approved.',
-      );
+    const rejectedPresent = present.filter((id) => reviews[id]?.status === 'REJECTED');
+    let overridden: string[] = [];
+    if (rejectedPresent.length > 0) {
+      // The switch is consulted ONLY when the request explicitly asks for an override — a normal approve (every
+      // tenant, Deoleo included) never reads it and is refused with exactly today's text.
+      if (opts.overrideRejected !== true || !(await this.approveOverrideAllowed(capture.clientId))) {
+        throw new BadRequestException(PHOTO_REJECTED_APPROVE_MESSAGE);
+      }
+      if (capture.status !== 'CHANGES_REQUESTED' && capture.status !== 'REJECTED') {
+        // SUBMITTED (the rep re-took photos since) or any other state: nothing to override on this version.
+        throw new ConflictException(CAPTURE_CHANGED_MESSAGE);
+      }
+      // Stale-page guard: the override applies ONLY to the version the reviewer was looking at. A missing / different
+      // version (the rep resubmitted, then it was reviewed again) → 409 "reload", nothing written.
+      if (opts.expectedVersion !== capture.currentVersion) {
+        throw new ConflictException(CAPTURE_CHANGED_MESSAGE);
+      }
+      overridden = rejectedPresent;
     }
 
     const now = new Date();
@@ -380,7 +443,19 @@ export class VisibilityReviewService {
       photoReviews: Object.keys(next).length
         ? (next as unknown as Prisma.InputJsonValue)
         : Prisma.JsonNull,
-    }, [{ ...this.eventBase(capture, user, now), action: 'CAPTURE_APPROVED_ALL', statusAfter: derived }]);
+    }, [
+      overridden.length > 0
+        ? {
+            ...this.eventBase(capture, user, now),
+            action: 'CAPTURE_APPROVED_ALL',
+            statusAfter: derived,
+            reasonCode: APPROVE_OVERRIDE_REASON_CODE,
+            reason: `Approved over an earlier rejection of: ${overridden
+              .map((id) => (schema?.fields ?? []).find((f) => f.id === id)?.label || id)
+              .join(', ')}`,
+          }
+        : { ...this.eventBase(capture, user, now), action: 'CAPTURE_APPROVED_ALL', statusAfter: derived },
+    ]);
     return { capture: updated };
   }
 
@@ -613,6 +688,10 @@ export class VisibilityReviewService {
         photoHistory,
         ...(guide ? { guide } : {}),
         ...(guideError ? { guideError: true } : {}),
+        // Additive, tenant-scoped: present ONLY when the tenant's approve-override switch is ON (the review dialog then
+        // offers "Approve anyway"); absent for every other tenant → byte-identical detail. Display only — approve()
+        // re-checks the switch fresh.
+        ...(config?.allowApproveOverride === true ? { allowApproveOverride: true } : {}),
       },
     };
   }

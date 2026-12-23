@@ -1474,6 +1474,20 @@ describe('AdminCoreService', () => {
         expect(written().salesPhotoViewLevels).toEqual([]);
       });
 
+      it('allowApproveOverride: an ABSENT key carries a stored true; a present value is kept as sent; nothing stored → untouched', async () => {
+        mockPrisma.programSetting.findUnique.mockResolvedValueOnce({ settingValue: { ...base, allowApproveOverride: true } });
+        await service.upsertSetting(gifsy, { key: 'visibilityConfig', value: { ...base, frequencyPerMonth: 2 } });
+        expect(written()).toEqual({ ...base, frequencyPerMonth: 2, allowApproveOverride: true });
+        mockPrisma.programSetting.upsert.mockClear();
+        mockPrisma.programSetting.findUnique.mockResolvedValueOnce({ settingValue: { ...base, allowApproveOverride: true } });
+        await service.upsertSetting(gifsy, { key: 'visibilityConfig', value: { ...base, allowApproveOverride: false } });
+        expect(written().allowApproveOverride).toBe(false);
+        mockPrisma.programSetting.upsert.mockClear();
+        mockPrisma.programSetting.findUnique.mockResolvedValueOnce({ settingValue: base });
+        await service.upsertSetting(gifsy, { key: 'visibilityConfig', value: base });
+        expect(written()).toBe(base); // Deoleo-style: same object, untouched
+      });
+
       it('salesPhotoViewLevels: a present list is checked against the tenant levels (case-insensitive); unknown → 400', async () => {
         mockPrisma.salesHierarchyLevel.findMany.mockResolvedValue([
           { code: 'XSR', name: 'ISR', level: 1 }, { code: 'SO', name: 'SO', level: 2 },

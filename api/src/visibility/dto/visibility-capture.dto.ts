@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer';
-import { IsIn, IsInt, IsNumber, IsObject, IsOptional, IsString, Max, Min, MinLength } from 'class-validator';
+import { IsBoolean, IsIn, IsInt, IsNumber, IsObject, IsOptional, IsString, Max, Min, MinLength } from 'class-validator';
 
 /**
  * visibility-capture.dto.ts — Stream-B DTOs for the Visibility (POSM) feature:
@@ -168,6 +168,23 @@ export class PhotoReviewDto {
 }
 
 /** POST /v1/visibility/captures/:id/reject (GIFSY_ADMIN). */
+/**
+ * POST /captures/:id/approve — optional body. Empty (today's `{}`) = a normal approve-all. `overrideRejected: true`
+ * asks to approve over a rejection — honoured ONLY when the tenant's `visibilityConfig.allowApproveOverride` is ON, and
+ * only with the `expectedVersion` the reviewer was looking at (stale-page guard).
+ */
+export class ApproveCaptureDto {
+  @IsOptional()
+  @IsBoolean()
+  overrideRejected?: boolean;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  expectedVersion?: number;
+}
+
 export class RejectCaptureDto {
   /** Controlled reject reason code — must be one of VISIBILITY_REJECT_REASON_CODES. */
   @IsString()

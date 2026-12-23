@@ -5,6 +5,7 @@ import { Roles } from '../common/decorators/roles.decorator';
 import { RequirePermission } from '../common/decorators/require-permission.decorator';
 import {
   AdminListCapturesQueryDto,
+  ApproveCaptureDto,
   PhotoReviewDto,
   RejectCaptureDto,
 } from './dto/visibility-capture.dto';
@@ -42,8 +43,12 @@ export class VisibilityReviewController {
   // ── Approve ────────────────────────────────────────────────────────────────
   @Post('captures/:id/approve')
   @RequirePermission('visibility:write')
-  approve(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
-    return this.review.approve(user, id);
+  approve(@CurrentUser() user: JwtPayload, @Param('id') id: string, @Body() dto?: ApproveCaptureDto) {
+    // An empty body (today's `{}`) is a normal approve-all; the override fields are honoured only per-tenant.
+    return this.review.approve(user, id, {
+      overrideRejected: dto?.overrideRejected,
+      expectedVersion: dto?.expectedVersion,
+    });
   }
 
   // ── Reject with a controlled reason (re-opens the window) ──────────────────

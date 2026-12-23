@@ -83,6 +83,14 @@ describe('visibilityApi method → URL/verb map', () => {
       'POST /api/visibility/captures/cap-1/reject',
     ]);
     expect(calls[3].body).toEqual({ reasonCode: 'BLURRY', reason: 'too dark' });
+    // A normal approve still sends today's empty body.
+    expect(calls[2].body).toEqual({});
+  });
+
+  it('approve with an override sends overrideRejected + the expected version', () => {
+    visibilityApi.approveCapture('cap-1', { expectedVersion: 3 });
+    expect(calls.map((c) => `${c.verb} ${c.url}`)).toEqual(['POST /api/visibility/captures/cap-1/approve']);
+    expect(calls[0].body).toEqual({ overrideRejected: true, expectedVersion: 3 });
   });
 
   it('export url (window scoping)', () => {

@@ -162,6 +162,33 @@ describe('VisibilityAdminService', () => {
         expect(stored()).not.toHaveProperty('salesPhotoViewLevels');
       });
     });
+
+    describe('allowApproveOverride (approve-override, tenant-scoped)', () => {
+      const stored = () => mockPrisma.programSetting.upsert.mock.calls[0][0].update.settingValue;
+      beforeEach(() => mockPrisma.programSetting.upsert.mockResolvedValue({ id: 'ps1' }));
+
+      it('true is stored; false / absent-with-nothing-stored stores NO key (byte-identical JSON)', async () => {
+        await service.setConfig(user, { ...defaultConfig, allowApproveOverride: true } as never);
+        expect(stored().allowApproveOverride).toBe(true);
+        mockPrisma.programSetting.upsert.mockClear();
+        await service.setConfig(user, { ...defaultConfig, allowApproveOverride: false } as never);
+        expect(stored()).not.toHaveProperty('allowApproveOverride');
+        mockPrisma.programSetting.upsert.mockClear();
+        await service.setConfig(user, defaultConfig as never);
+        expect(stored()).not.toHaveProperty('allowApproveOverride');
+      });
+
+      it('an ABSENT key carries a stored true (a stale editor never flips it); an explicit false turns it OFF', async () => {
+        mockSettings.getEffectiveSettings.mockResolvedValue({
+          visibilityConfig: { ...defaultConfig, allowApproveOverride: true },
+        });
+        await service.setConfig(user, defaultConfig as never);
+        expect(stored().allowApproveOverride).toBe(true);
+        mockPrisma.programSetting.upsert.mockClear();
+        await service.setConfig(user, { ...defaultConfig, allowApproveOverride: false } as never);
+        expect(stored()).not.toHaveProperty('allowApproveOverride');
+      });
+    });
   });
 
   // ── Versioned form ───────────────────────────────────────────────────────────

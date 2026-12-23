@@ -13,6 +13,8 @@
  *     Outlet.programName / programCategory; empty = every program / sub-program (D12).
  *   - salesPhotoViewLevels (optional, tenant-scoped): which levels see their team's photos in the
  *     sales app; none ticked = OFF.
+ *   - allowApproveOverride (optional, tenant-scoped, default OFF): reviewers may approve a capture whose photo
+ *     was rejected ("Approve anyway"), recorded as an override.
  *
  * The WHOLE block is saved via `visibilityApi.setConfig` (REPLACE-WHOLE PUT /config).
  * Cloned-and-adapted from the Scheme admin UX; it does NOT import the scheme feature.
@@ -20,7 +22,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Save, AlertCircle, CheckCircle, Loader2, MapPin, Layers, CalendarClock, Users, Camera,
+  Save, AlertCircle, CheckCircle, Loader2, MapPin, Layers, CalendarClock, Users, Camera, ShieldCheck,
 } from 'lucide-react';
 import { visibilityApi } from '@/lib/visibility';
 import { formCapturesLocation, type VisibilityConfig } from '@/lib/visibility-types';
@@ -92,6 +94,7 @@ export function VisibilityConfigEditor() {
         programs: strList(d?.programs),
         subPrograms: strList(d?.subPrograms),
         salesPhotoViewLevels: strList(d?.salesPhotoViewLevels),
+        allowApproveOverride: d?.allowApproveOverride === true,
       });
     } else {
       setLoadError(res.error);
@@ -187,6 +190,8 @@ export function VisibilityConfigEditor() {
       subPrograms,
       // Sales photo view: an empty list = OFF (the backend then stores no key at all).
       salesPhotoViewLevels: photoLevels,
+      // Approve-override: sent explicitly (this screen loaded it); OFF stores no key at all.
+      allowApproveOverride: config.allowApproveOverride === true,
     });
     setSaving(false);
     if (res.success) setMsg({ kind: 'ok', text: 'Visibility configuration saved.' });
@@ -385,6 +390,26 @@ export function VisibilityConfigEditor() {
             </p>
           </div>
         )}
+      </div>
+
+      {/* Review: approve-override (tenant-scoped; OFF by default) */}
+      <div className="bg-white border border-gray-200 rounded-xl p-4 space-y-3" data-testid="visibility-approve-override">
+        <div className="flex items-center gap-2">
+          <ShieldCheck className="w-4 h-4 text-[var(--brand-primary)]" />
+          <p className="text-sm font-semibold text-gray-800">Review</p>
+        </div>
+        <label className="flex items-start gap-3 cursor-pointer">
+          <button type="button" aria-pressed={config.allowApproveOverride === true}
+            aria-label="Allow reviewers to approve a rejected photo (override)"
+            onClick={() => setConfig((c) => ({ ...c, allowApproveOverride: !(c.allowApproveOverride === true) }))}
+            className={`w-9 h-5 rounded-full transition-colors flex-shrink-0 mt-0.5 relative ${config.allowApproveOverride ? 'bg-[var(--brand-primary)]' : 'bg-gray-200'}`}>
+            <div className={`w-4 h-4 bg-white rounded-full absolute top-0.5 shadow transition-all ${config.allowApproveOverride ? 'left-4' : 'left-0.5'}`} />
+          </button>
+          <div>
+            <p className="text-xs font-medium text-gray-800">Allow reviewers to approve a rejected photo (override)</p>
+            <p className="text-[11px] text-gray-500">The review screen shows &quot;Approve anyway&quot; on a capture with a rejected photo; approving it counts the visibility (payout follows as normal) and is recorded in the review history as an override.</p>
+          </div>
+        </label>
       </div>
 
       {msg && (

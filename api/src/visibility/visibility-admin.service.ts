@@ -110,6 +110,13 @@ export class VisibilityAdminService {
         ? [...(current.visibilityConfig.salesPhotoViewLevels ?? [])]
         : await resolveSalesPhotoViewLevels(this.prisma, clientId, dto.salesPhotoViewLevels);
 
+    // Approve-override (tenant-scoped): ABSENT → carry the stored value (a stale editor never flips it); present →
+    // as sent. Stored ONLY when true, so a tenant that never turns it on keeps exactly today's JSON.
+    const allowApproveOverride =
+      dto.allowApproveOverride === undefined || dto.allowApproveOverride === null
+        ? current.visibilityConfig.allowApproveOverride === true
+        : dto.allowApproveOverride === true;
+
     const value: Prisma.InputJsonValue = {
       outletScope: dto.outletScope,
       frequencyPerMonth: dto.frequencyPerMonth,
@@ -118,6 +125,7 @@ export class VisibilityAdminService {
       ...(lists.programs.length ? { programs: lists.programs } : {}),
       ...(lists.subPrograms.length ? { subPrograms: lists.subPrograms } : {}),
       ...(photoLevels.length ? { salesPhotoViewLevels: photoLevels } : {}),
+      ...(allowApproveOverride ? { allowApproveOverride: true } : {}),
     };
 
     const setting = await this.prisma.programSetting.upsert({

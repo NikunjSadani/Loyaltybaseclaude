@@ -137,6 +137,34 @@ describe('VISCFG — VisibilityConfigEditor', () => {
     expect(setConfig.mock.calls[0][0].salesPhotoViewLevels).toEqual([]);
   });
 
+  it('VISCFG9: approve-override toggle hydrates OFF by default, flips, and is saved explicitly', async () => {
+    getConfig.mockResolvedValue({
+      success: true,
+      data: { outletScope: ['SSS'], frequencyPerMonth: 1, allowedSalesLevels: ['SO'], geoFence: { enabled: false, radiusMeters: 50 } },
+    });
+    render(<VisibilityConfigEditor />);
+    const toggle = await screen.findByRole('button', { name: 'Allow reviewers to approve a rejected photo (override)' });
+    expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(screen.getByRole('button', { name: /save configuration/i }));
+    await waitFor(() => expect(setConfig).toHaveBeenCalledTimes(1));
+    expect(setConfig.mock.calls[0][0].allowApproveOverride).toBe(false);
+    setConfig.mockClear();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(screen.getByRole('button', { name: /save configuration/i }));
+    await waitFor(() => expect(setConfig).toHaveBeenCalledTimes(1));
+    expect(setConfig.mock.calls[0][0].allowApproveOverride).toBe(true);
+  });
+
+  it('VISCFG10: a stored ON switch hydrates as ON', async () => {
+    getConfig.mockResolvedValue({
+      success: true,
+      data: { outletScope: ['SSS'], frequencyPerMonth: 1, allowedSalesLevels: ['SO'], geoFence: { enabled: false, radiusMeters: 50 }, allowApproveOverride: true },
+    });
+    render(<VisibilityConfigEditor />);
+    expect(await screen.findByRole('button', { name: 'Allow reviewers to approve a rejected photo (override)' })).toHaveAttribute('aria-pressed', 'true');
+  });
+
   it('VISCFG8: only the client REAL levels are offered; a stored code that is no longer a level shows flagged', async () => {
     getSalesLevels.mockResolvedValue({ success: true, data: { levels: [{ code: 'XSR', name: 'ISR' }, { code: 'SO', name: 'SO' }] } });
     getConfig.mockResolvedValue({
