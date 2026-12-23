@@ -215,8 +215,10 @@ Role · …; screen: User · Role · Mobile · **Outlet ID** · **Outlet Name** 
   "+N" is now derived from the same list.
 - Values = `Outlet.outletCode` and `Outlet.name`, joined with **"; "** (owner 2026-12-23 — not a comma, because outlet
   names can contain commas, e.g. "Shree Traders, Pune") in the SAME order in both columns (Nth ID = Nth name) — on
-  screen, in the Excel and in the JSON strings (`SESSION_REPORT_OUTLET_SEPARATOR`). Blank (Excel) / "—"
-  (screen) for staff, sales, admin and vendor logins.
+  screen, in the Excel and in the JSON strings (`SESSION_REPORT_OUTLET_SEPARATOR`). A ";" inside an outlet NAME is
+  shown as "," (`sessionReportOutletNameEntry`, audit B F7) so the split always lines up. Blank (Excel) / "—"
+  (screen) for staff, sales, admin and vendor logins, and for parent (group-owner) logins (parents are excluded
+  from the read). The on-screen info note carries one line about these columns.
 - ONE tenant-wide `channelPartner` read (`resolveTenantLoginOutletLists` — no per-row query, no 10k-id `IN` list);
   tenant re-checked in memory too. The About sheet gains an "Outlet ID / Outlet Name" note. JSON adds per row
   `outletIds` + `outletNames` (strings, '' when none).

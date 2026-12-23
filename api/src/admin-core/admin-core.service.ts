@@ -285,24 +285,40 @@ export class AdminCoreService {
 
   /** 403 copy for a GIFSY_STAFF acting on a CLIENT_ADMIN login (owner 2026-12-23). */
   static readonly STAFF_CLIENT_ADMIN_MSG = 'Client admin accounts can only be changed by the Gifsy owner.';
+  /** 403 copy for a GIFSY_STAFF acting on a VENDOR login — vendor lifecycle is owner-only (vendor-admin.service). */
+  static readonly STAFF_VENDOR_MSG = 'Vendor accounts can only be changed by the Gifsy owner.';
+  /** 403 copy for a GIFSY_STAFF PATCH carrying anything but `status` (owner 2026-12-23, after two audits). */
+  static readonly STAFF_STATUS_ONLY_MSG = 'Gifsy staff can only deactivate or reactivate users.';
+  /** 403 copy for a GIFSY_STAFF create — creating users stays owner / client-admin only. */
+  static readonly STAFF_NO_CREATE_MSG = 'Gifsy staff cannot create users — ask the Gifsy owner or the client admin.';
+  /** 409 copy when a staff write's role-pinned WHERE matched nothing after the target was found (TOCTOU, audit F2). */
+  static readonly STAFF_TARGET_CHANGED_MSG = 'This user changed while you were saving — reload and try again.';
 
   /**
-   * Owner rule 2026-12-23 (⚠️ platform-wide, approved): a GIFSY_STAFF (any non-owner operator) may not
-   * change a tenant's CLIENT_ADMIN login AT ALL — no phone / role / status / name / email edit, no
-   * deactivate / suspend / reactivate, no soft-delete, no forced sign-out. Without this a staff granted
-   * users:write could swap a client admin's phone to their own and OTP-login as that CLIENT_ADMIN,
-   * picking up client-admin powers outside their GifsyRole (or demote / lock out the client admin).
-   * Blocking every field (not only phone/role/status) is deliberate: it is the simplest rule to reason
-   * about and matches the UI, which shows staff no actions on a client-admin row.
-   * CLIENT_ADMIN callers keep today's behaviour; GIFSY_ADMIN is unrestricted. Staff keep full access to
-   * every other client login (MIS_USER, sales, partner/outlet roles). Operator rows are handled by
-   * assertCanManageTarget.
+   * Target roles a GIFSY_STAFF may never act on through the generic users surface. Used both by the pre-check
+   * (assertStaffMayManageTarget) and as a role condition on the WRITE itself (staffWriteGuard), so a role
+   * change between the read and the write can't slip through (audit F2).
    */
-  private assertStaffMayNotTouchClientAdmin(caller: JwtPayload, target: { role: UserRole | string | null }): void {
+  private static readonly STAFF_PROTECTED_TARGET_ROLES: UserRole[] = ['CLIENT_ADMIN', 'VENDOR', 'GIFSY_ADMIN', 'GIFSY_STAFF'];
+
+  /**
+   * Owner rule 2026-12-23 (⚠️ platform-wide, approved after two independent audits): a GIFSY_STAFF may only
+   * DEACTIVATE / REACTIVATE a client user and REVOKE its sessions — never edit it (see updateUser), and never act
+   * on a tenant's CLIENT_ADMIN (no forced sign-out / lock-out / demotion of the client admin) or on a VENDOR login
+   * (vendor lifecycle is owner-only by design, vendor-admin.service assertOwner). Operator rows are handled by
+   * assertCanManageTarget. CLIENT_ADMIN callers keep today's behaviour; GIFSY_ADMIN is unrestricted.
+   */
+  private assertStaffMayManageTarget(caller: JwtPayload, target: { role: UserRole | string | null }): void {
     if (caller.role !== 'GIFSY_STAFF') return;
-    if (target.role === 'CLIENT_ADMIN') {
-      throw new ForbiddenException(AdminCoreService.STAFF_CLIENT_ADMIN_MSG);
-    }
+    if (target.role === 'CLIENT_ADMIN') throw new ForbiddenException(AdminCoreService.STAFF_CLIENT_ADMIN_MSG);
+    if (target.role === 'VENDOR') throw new ForbiddenException(AdminCoreService.STAFF_VENDOR_MSG);
+  }
+
+  /** Extra WHERE for a staff caller's user write: the target must STILL not be a protected role (audit F2). */
+  private staffWriteGuard(caller: JwtPayload): Prisma.UserWhereInput {
+    return caller.role === 'GIFSY_STAFF'
+      ? { role: { notIn: AdminCoreService.STAFF_PROTECTED_TARGET_ROLES } }
+      : {};
   }
 
   /**
@@ -355,18 +371,30 @@ export class AdminCoreService {
     return failures;
   }
 
-  /** Revoke all non-revoked sessions for a single user. Returns the count. */
-  private async revokeAllSessionsForUser(userId: string): Promise<number> {
+  /**
+   * Revoke all non-revoked sessions for a single user. Returns the count.
+   * `guard` (staff callers only — staffWriteGuard): the stamp is written with that extra WHERE, so a target whose
+   * role changed into a protected one since the caller's read is NOT touched → 409 (audit F2 TOCTOU).
+   */
+  private async revokeAllSessionsForUser(userId: string, guard?: Prisma.UserWhereInput): Promise<number> {
     const now = new Date();
     // AUTHORITATIVE (1b): STAMP BEFORE REVOKE (see auth.service.logoutAllSessions). This
     // shared helper backs admin per-user "log out of all devices" AND the phone-change
     // force-logout in updateUser. Stamping sessionsInvalidBefore FIRST guarantees a sweep
     // that misses a just-minted successor is preceded by a committed stamp that the
     // refresh's post-mint re-read observes (predecessor.createdAt < stamp → drops it).
-    await this.prisma.user.update({
-      where: { id: userId },
-      data: { sessionsInvalidBefore: now },
-    });
+    if (guard && Object.keys(guard).length > 0) {
+      const { count } = await this.prisma.user.updateMany({
+        where: { id: userId, ...guard },
+        data: { sessionsInvalidBefore: now },
+      });
+      if (count === 0) throw new ConflictException(AdminCoreService.STAFF_TARGET_CHANGED_MSG);
+    } else {
+      await this.prisma.user.update({
+        where: { id: userId },
+        data: { sessionsInvalidBefore: now },
+      });
+    }
     const result = await this.prisma.userSession.updateMany({
       where: { userId, revokedAt: null },
       data: { revokedAt: now },
@@ -417,10 +445,11 @@ export class AdminCoreService {
     // A non-owner (e.g. a GIFSY_STAFF with users:write) must not be able to force-logout a
     // platform-operator account through this surface (Finding A family).
     this.assertCanManageTarget(caller, target);
-    // …nor disrupt a tenant's client admin (owner 2026-12-23).
-    this.assertStaffMayNotTouchClientAdmin(caller, target);
+    // …nor disrupt a tenant's client admin or a vendor login (owner 2026-12-23).
+    this.assertStaffMayManageTarget(caller, target);
 
-    const revoked = await this.revokeAllSessionsForUser(targetUserId);
+    // Staff: the stamp is role-pinned, so a target that became protected since the read → 409, untouched.
+    const revoked = await this.revokeAllSessionsForUser(targetUserId, this.staffWriteGuard(caller));
 
     await this.prisma.auditLog.create({
       data: {
@@ -537,6 +566,10 @@ export class AdminCoreService {
   async createUser(user: JwtPayload, dto: CreateUserDto) {
     const clientId = user.clientId;
 
+    // Owner rule 2026-12-23: creating users stays owner / client-admin only — a GIFSY_STAFF (even with
+    // users:write) is refused here, before any read (the UI hides Create for them too).
+    if (user.role === 'GIFSY_STAFF') throw new ForbiddenException(AdminCoreService.STAFF_NO_CREATE_MSG);
+
     // Only an ACTIVE user reserves a phone (partial unique index users_clientId_phone_active_key).
     // A deactivated/suspended/pending row frees the number, so it must not block a new user here.
     const existing = await this.prisma.user.findFirst({
@@ -605,15 +638,25 @@ export class AdminCoreService {
   async updateUser(user: JwtPayload, id: string, dto: UpdateUserDto) {
     const clientId = user.clientId;
 
+    // Owner rule 2026-12-23 (after two independent audits): a GIFSY_STAFF may ONLY deactivate / reactivate —
+    // the body may carry `status` (ACTIVE or INACTIVE) and nothing else. Any phone / role / name / email (or
+    // other) field is refused before any read: a phone edit on ANY login (outlet, MIS, sales, vendor) would let
+    // the staff member OTP-login as that user (e.g. redeem an outlet's points). Empty / non-status bodies too.
+    if (user.role === 'GIFSY_STAFF') {
+      const otherFields = Object.entries(dto ?? {}).filter(([k, v]) => k !== 'status' && v !== undefined);
+      if (otherFields.length > 0 || (dto?.status !== 'ACTIVE' && dto?.status !== 'INACTIVE')) {
+        throw new ForbiddenException(AdminCoreService.STAFF_STATUS_ONLY_MSG);
+      }
+    }
+
     const target = await this.prisma.user.findFirst({ where: { id, clientId } });
     if (!target) throw new NotFoundException('User not found');
 
     // Operator-row guard — a non-owner (e.g. a GIFSY_STAFF with users:write) must never
     // mutate a platform-operator account via this surface (Finding A — owner takeover).
     this.assertCanManageTarget(user, target);
-    // A staff caller may not change a CLIENT_ADMIN login at all (owner 2026-12-23 — blocks the
-    // phone-swap takeover, demotion and lock-out). Any field, before any write.
-    this.assertStaffMayNotTouchClientAdmin(user, target);
+    // A staff caller may not deactivate / reactivate a CLIENT_ADMIN or a VENDOR login (owner 2026-12-23).
+    this.assertStaffMayManageTarget(user, target);
 
     // Deactivation guards — fire when the status is set to anything other than
     // ACTIVE (INACTIVE / SUSPENDED / PENDING_VERIFICATION), so a SUSPEND can't
@@ -706,10 +749,14 @@ export class AdminCoreService {
     // Belt-and-suspenders: the partial unique index users_clientId_phone_active_key is the real
     // guard — if two reactivations race past the pre-check above, one hits P2002. Map it to the
     // same clean English error instead of leaking a Prisma 500.
+    // Staff (audit F2 TOCTOU): the write is ALSO pinned to "target is still not a protected role", so a role
+    // change between the read above and this write can't let a staff status change land on a client admin /
+    // vendor / operator — count 0 → 409 below. Non-staff: no extra condition (unchanged).
+    const staffGuard = this.staffWriteGuard(user);
     let count: number;
     try {
       ({ count } = await this.prisma.user.updateMany({
-        where: { id, clientId },
+        where: { id, clientId, ...staffGuard },
         data: updateData,
       }));
     } catch (e) {
@@ -725,6 +772,8 @@ export class AdminCoreService {
       throw e;
     }
     if (count === 0) {
+      // Staff: the target was found a moment ago, so a miss means it changed under us (role / removal) → 409.
+      if (user.role === 'GIFSY_STAFF') throw new ConflictException(AdminCoreService.STAFF_TARGET_CHANGED_MSG);
       // Row vanished between the gate and the write (race), or clientId mismatch.
       throw new NotFoundException('User not found');
     }
@@ -770,15 +819,16 @@ export class AdminCoreService {
     // reserved key must still not let a staff soft-delete the owner / a fellow operator.
     this.assertCanManageTarget(user, target);
     // users:delete is reserved but grantable (Lock 1 only) — a staff holding it still may not
-    // soft-delete (= deactivate) a client admin (owner 2026-12-23).
-    this.assertStaffMayNotTouchClientAdmin(user, target);
+    // soft-delete (= deactivate) a client admin or a vendor login (owner 2026-12-23).
+    this.assertStaffMayManageTarget(user, target);
 
-    // Soft delete — scoped to tenant for defense-in-depth.
+    // Soft delete — scoped to tenant for defense-in-depth; for staff ALSO role-pinned (audit F2 TOCTOU).
     const { count: deleteCount } = await this.prisma.user.updateMany({
-      where: { id, clientId },
+      where: { id, clientId, ...this.staffWriteGuard(user) },
       data: { status: 'INACTIVE', deletedAt: new Date() },
     });
     if (deleteCount === 0) {
+      if (user.role === 'GIFSY_STAFF') throw new ConflictException(AdminCoreService.STAFF_TARGET_CHANGED_MSG);
       throw new NotFoundException('User not found');
     }
 
@@ -837,18 +887,23 @@ export class AdminCoreService {
         throw new BadRequestException('No active employees found for the given codes');
       }
 
-      // Resign sets the linked logins INACTIVE. A staff caller may not deactivate a client admin
-      // (owner 2026-12-23) — refuse the WHOLE request (never a silent partial) naming the codes.
+      // Resign sets the linked logins INACTIVE (a deactivation — staff may do it). A staff caller may not
+      // deactivate a client admin or a vendor login (owner 2026-12-23) — refuse the WHOLE request (never a
+      // silent partial) naming the codes. The write below is also role-pinned for staff (audit F2 TOCTOU).
       if (user.role === 'GIFSY_STAFF') {
-        const clientAdminCodes = salesUsers
-          .filter((s) => (s as { user?: { role?: string } | null }).user?.role === 'CLIENT_ADMIN')
+        const protectedCodes = salesUsers
+          .filter((s) => {
+            const r = (s as { user?: { role?: string } | null }).user?.role;
+            return r === 'CLIENT_ADMIN' || r === 'VENDOR';
+          })
           .map((s) => s.employeeCode);
-        if (clientAdminCodes.length > 0) {
+        if (protectedCodes.length > 0) {
           throw new ForbiddenException(
-            `${AdminCoreService.STAFF_CLIENT_ADMIN_MSG} Remove ${clientAdminCodes.join(', ')} from the list and try again.`,
+            `Client admin and vendor accounts can only be changed by the Gifsy owner. Remove ${protectedCodes.join(', ')} from the list and try again.`,
           );
         }
       }
+      const staffGuard = this.staffWriteGuard(user);
 
       const salesUserIds = salesUsers.map((s) => s.id);
       const userIds = salesUsers.map((s) => s.userId);
@@ -863,10 +918,15 @@ export class AdminCoreService {
         });
         if (resyncZonal) await resyncZonalReporting(tx, clientId);
 
-        await tx.user.updateMany({
-          where: { id: { in: userIds } },
+        const deactivated = await tx.user.updateMany({
+          where: { id: { in: userIds }, ...staffGuard },
           data: { status: 'INACTIVE' },
         });
+        // Staff: a login that became protected since the read was skipped by the pinned WHERE → roll the whole
+        // resign back (409) rather than resign some and silently leave others.
+        if (user.role === 'GIFSY_STAFF' && deactivated?.count !== new Set(userIds.filter(Boolean)).size) {
+          throw new ConflictException(AdminCoreService.STAFF_TARGET_CHANGED_MSG);
+        }
 
         await tx.salesUserAssignment.updateMany({
           where: { salesUserId: { in: salesUserIds }, unassignedAt: null },
@@ -1040,7 +1100,7 @@ export class AdminCoreService {
     this.assertCanManageTarget(caller, target);
     // Defense-in-depth: an employee login is normally a sales role, but a CLIENT_ADMIN linked to a
     // position (an owner role change) must still be out of a staff caller's reach (owner 2026-12-23).
-    this.assertStaffMayNotTouchClientAdmin(caller, target);
+    this.assertStaffMayManageTarget(caller, target);
 
     // ── Vacate / fill a position (owner rule 2026-11-24) ──────────────────────
     // Clearing BOTH name and phone marks the position VACANT (the employee left) — the exact
@@ -1386,7 +1446,7 @@ export class AdminCoreService {
       (target.id === salesUser.userId || target.phone === syntheticPlaceholderPhone(salesUser.employeeCode));
     if (!target || !belongs) throw new NotFoundException('Login not found for this position');
     this.assertCanManageTarget(caller, target);
-    this.assertStaffMayNotTouchClientAdmin(caller, target);
+    this.assertStaffMayManageTarget(caller, target);
     const revoked = await this.revokeAllSessionsForUser(target.id);
     await this.prisma.auditLog.create({
       data: {
@@ -2833,29 +2893,32 @@ export class AdminCoreService {
     }
 
     // The upload rewrites each listed position's login (phone / name / role / status). A staff caller may not
-    // change a CLIENT_ADMIN login (owner 2026-12-23): refuse the whole upload if any listed Employee ID's
-    // current login is a client admin. (A client admin WITHOUT a position is already protected: §0b in
-    // persistHierarchy rejects any phone held by a non-sales account.)
-    if (user.role === 'GIFSY_STAFF') {
-      const codes = employees
-        .map((e) => String((e as { id?: unknown }).id ?? '').trim())
-        .filter((c) => c !== '');
-      if (codes.length > 0) {
-        const clientAdminPositions = await this.prisma.salesUser.findMany({
-          where: { clientId, employeeCode: { in: codes }, user: { role: 'CLIENT_ADMIN' } },
-          select: { employeeCode: true },
-        });
-        if (clientAdminPositions.length > 0) {
-          throw new ForbiddenException(
-            `${AdminCoreService.STAFF_CLIENT_ADMIN_MSG} Employee ID(s) ${clientAdminPositions.map((p) => p.employeeCode).join(', ')} belong to a client admin login.`,
-          );
-        }
-      }
-    }
+    // change a CLIENT_ADMIN or VENDOR login (owner 2026-12-23): refuse the whole upload if any listed Employee ID's
+    // current login is one. (A client admin WITHOUT a position is already protected: §0b in persistHierarchy
+    // rejects any phone held by a non-sales account.)
+    // Audit F3: the check uses EXACTLY the key the save writes with — persistHierarchy upserts on the raw
+    // `emp.id` (clientId_employeeCode) — computed once here, so a padded " E2" can never be checked as "E2" and
+    // saved as something else (or vice versa). The save's own normalisation is deliberately not changed here.
+    const saveCodes = [
+      ...new Set(employees.map((e) => (e as { id?: unknown }).id).filter((c): c is string => typeof c === 'string' && c !== '')),
+    ];
 
     // 1. Keep the denormalized JSON snapshot for the admin UI (GET) AND
     // 2. Persist the authoritative relational tree — both in one transaction.
     const result = await this.prisma.$transaction(async (tx) => {
+      // Staff check INSIDE the transaction, before any write (audit F3: no gap between the check and the save).
+      if (user.role === 'GIFSY_STAFF' && saveCodes.length > 0) {
+        const protectedPositions = await tx.salesUser.findMany({
+          where: { clientId, employeeCode: { in: saveCodes }, user: { role: { in: ['CLIENT_ADMIN', 'VENDOR'] } } },
+          select: { employeeCode: true },
+        });
+        if (protectedPositions.length > 0) {
+          throw new ForbiddenException(
+            `Client admin and vendor accounts can only be changed by the Gifsy owner. Employee ID(s) ${protectedPositions.map((p) => p.employeeCode).join(', ')} belong to such a login.`,
+          );
+        }
+      }
+
       await tx.programSetting.upsert({
         where: { clientId_settingKey: { clientId, settingKey: AdminCoreService.HIERARCHY_KEY } },
         update: { settingValue: employees as Prisma.InputJsonValue, updatedById: user.sub },

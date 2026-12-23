@@ -38,6 +38,15 @@ export const SESSION_REPORT_OUTLET_NAME_HEADER = 'Outlet Name';
  * outlet names can contain commas ("Shree Traders, Pune"), which would make the two columns look misaligned.
  */
 export const SESSION_REPORT_OUTLET_SEPARATOR = '; ';
+
+/**
+ * One outlet NAME as a list entry: any ";" inside the name becomes "," (audit B F7), so splitting the joined
+ * Outlet Name cell on "; " always yields exactly as many entries as the Outlet ID cell — the Nth ID is the Nth name.
+ * (Outlet CODES never contain ";"; names are free text, e.g. "Shree Traders; Pune".)
+ */
+export function sessionReportOutletNameEntry(name: string | null | undefined): string {
+  return String(name ?? '').replace(/\s*;\s*/g, ', ');
+}
 /** Session Report fixed headers (Excel). The App Installed + level-ID columns sit between Role and Last Login. */
 export const SESSION_REPORT_LEAD_HEADERS = [
   'S.No',
@@ -54,7 +63,9 @@ export const SESSION_REPORT_LAST_LOGIN_HEADER = 'Last Login';
 export const SESSION_REPORT_OUTLET_NOTE =
   'The outlet(s) this login operates — its own outlets (primary first) then any linked outlets of its multi-outlet ' +
   'group, the same outlets the User Accounts page counts as "Outlet ID +N more". Several outlets are separated by "; " ' +
-  '(semicolon — outlet names may contain commas), in the same order in both columns: the Nth ID is the Nth name. Blank for staff / sales / admin logins (no outlet).';
+  '(semicolon — outlet names may contain commas; a semicolon inside an outlet name is shown as a comma), in the same ' +
+  'order in both columns: the Nth ID is the Nth name. Blank for staff / sales / admin logins (no outlet) and for ' +
+  'parent (group-owner) logins, which operate no outlet themselves.';
 
 /** "Yes — Android, iOS" / "No" — the Session Report's App Installed cell (screen + Excel). */
 export function appInstalledCell(platforms: readonly string[]): string {
@@ -396,7 +407,8 @@ export class ReportsService {
         // "; "-joined in ONE order (own primary first, then group outlets) — index i of both is the same outlet.
         // '' = no outlet (staff / sales / admin login).
         outletIds: outlets.map((o) => o.outletCode).join(SESSION_REPORT_OUTLET_SEPARATOR),
-        outletNames: outlets.map((o) => o.name).join(SESSION_REPORT_OUTLET_SEPARATOR),
+        // A ";" inside a name is shown as "," so the Nth name always lines up with the Nth ID (audit B F7).
+        outletNames: outlets.map((o) => sessionReportOutletNameEntry(o.name)).join(SESSION_REPORT_OUTLET_SEPARATOR),
         role: u.role,
         appInstalled: appPlatforms.length > 0,
         appPlatforms,

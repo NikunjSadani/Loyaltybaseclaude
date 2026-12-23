@@ -121,4 +121,13 @@ describe('Session Report page — App Installed + level IDs', () => {
     const isr = screen.getByText('Isha Rep').closest('tr')!
     expect(within(isr).getAllByRole('cell').slice(3, 5).map(c => c.textContent)).toEqual(['—', '—'])
   })
+
+  it('SR5: the on-screen info note explains the outlet columns (order, separator, who is blank — incl. parent logins)', async () => {
+    stubFetch(PAYLOAD)
+    render(<SessionReportPage />)
+    await screen.findByText('Isha Rep')
+    const note = screen.getByText(/Outlet ID \/ Outlet Name list every outlet the login operates/)
+    expect(note).toHaveTextContent(/the Nth ID is the Nth name/)
+    expect(note).toHaveTextContent(/parent \(group-owner\) logins/)
+  })
 })

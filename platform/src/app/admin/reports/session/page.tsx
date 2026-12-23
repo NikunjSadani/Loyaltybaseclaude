@@ -167,6 +167,8 @@ export default function SessionReportPage() {
           ships, so months before launch read 0 (there is no historical backfill). &quot;App
           Installed&quot; = opened as a home-screen app (same users as App Adoption). ID columns show
           employee codes up the sales hierarchy — see the Excel&apos;s About sheet for how to read them.
+          {' '}Outlet ID / Outlet Name list every outlet the login operates, separated by &quot;;&quot; in the same
+          order (the Nth ID is the Nth name); blank for staff, sales, admin and parent (group-owner) logins.
         </p>
       </div>
 

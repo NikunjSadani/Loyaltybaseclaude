@@ -79,7 +79,7 @@ describe('User Accounts — vacant / former logins', () => {
     const calls = installFetch();
     render(<AdminUsersPage />);
     const row = (await screen.findByText('Vacant position Pune101')).closest('tr') as HTMLElement;
-    await userEvent.click(within(row).getByRole('button', { name: 'Reactivate' }));
+    await userEvent.click(within(row).getByRole('button', { name: 'Reactivate Vacant position Pune101' }));
     expect(await screen.findByRole('alert')).toHaveTextContent(/Fill vacant position.*Employee Hierarchy/);
     expect(calls.some((c) => c.init?.method === 'PATCH')).toBe(false);
   });

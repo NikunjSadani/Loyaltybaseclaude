@@ -532,6 +532,81 @@ describe('ReportsService', () => {
         expect(byId.get('uAdmin')).toMatchObject({ outletIds: '', outletNames: '' });
       });
 
+      // ── audit B F7 / F8 ──────────────────────────────────────────────────────────────────────────────────────
+      /** A focused fixture: the given users + the channelPartner rows the (tenant-pinned) DB read returns. */
+      const seedWith = (users: ReturnType<typeof usr>[], partners: unknown[]) => {
+        mockPrisma.user.findMany.mockResolvedValue(users);
+        mockPrisma.userActivityDay.findMany.mockResolvedValue([]);
+        mockPrisma.channelPartner.findMany.mockResolvedValue(partners);
+      };
+
+      it('a ";" inside an outlet NAME is shown as "," — the Nth name still lines up with the Nth ID', async () => {
+        seedWith(
+          [usr('uSemi', 'WHOLESALER', '9822222222')],
+          [{
+            userId: 'uSemi', groupId: null, phone: '9822222222', clientId: T,
+            outlets: [ol('BJ30001', 'Shree Traders; Pune'), ol('BJ30002', 'Annex ;Kothrud ; West'), ol('BJ30003', 'Plain')],
+          }],
+        );
+        const r = (await jsonOf()).get('uSemi')!;
+        expect(r.outletIds).toBe('BJ30001; BJ30002; BJ30003');
+        expect(r.outletNames).toBe('Shree Traders, Pune; Annex, Kothrud, West; Plain');
+        expect(r.outletNames.split('; ')).toHaveLength(r.outletIds.split('; ').length);
+        expect(r.outletNames.split('; ')[1]).toBe('Annex, Kothrud, West');
+      });
+
+      it('an INACTIVE sibling outlet is excluded (own inactive outlets still count while live)', async () => {
+        seedWith(
+          [usr('uG', 'SSS', '9833333333')],
+          [
+            { userId: 'uG', groupId: 'g7', phone: '9833333333', clientId: T, outlets: [ol('BJ40001', 'Own Active'), ol('BJ40002', 'Own Inactive', T, false)] },
+            { userId: null, groupId: 'g7', phone: '9833333333', clientId: T, outlets: [ol('BJ40101', 'Sib Active'), ol('BJ40102', 'Sib Inactive', T, false)] },
+          ],
+        );
+        const r = (await jsonOf()).get('uG')!;
+        expect(r.outletIds).toBe('BJ40001; BJ40002; BJ40101');
+        expect(r.outletIds).not.toMatch(/BJ40102/);
+        expect(r.outletNames).not.toMatch(/Sib Inactive/);
+      });
+
+      it('a login with operable siblings but NO own outlet lists the siblings\' active outlets', async () => {
+        seedWith(
+          [usr('uNoOwn', 'SSS', '9844444444')],
+          [
+            { userId: 'uNoOwn', groupId: 'g8', phone: '9844444444', clientId: T, outlets: [] },
+            { userId: null, groupId: 'g8', phone: '+919844444444', clientId: T, outlets: [ol('BJ50101', 'Sibling One')] },
+            { userId: null, groupId: 'g8', phone: '9844444444', clientId: T, outlets: [ol('BJ50201', 'Sibling Two')] },
+          ],
+        );
+        expect((await jsonOf()).get('uNoOwn')).toMatchObject({ outletIds: 'BJ50101; BJ50201', outletNames: 'Sibling One; Sibling Two' });
+      });
+
+      it('a PARENT (group-owner) login is blank — parents are excluded by the read (isParent: false), never listed', async () => {
+        // The DB read excludes isParent partners, so a parent's row never comes back → its login has no outlets.
+        seedWith([usr('uParent', 'WHOLESALER', '9855555555'), usr('uChild', 'SSS', '9855555555')], [
+          { userId: 'uChild', groupId: 'g9', phone: '9855555555', clientId: T, outlets: [ol('BJ60001', 'Child Store')] },
+        ]);
+        const byId = await jsonOf();
+        expect(mockPrisma.channelPartner.findMany.mock.calls[0][0].where).toMatchObject({ isParent: false, deletedAt: null });
+        expect(byId.get('uParent')).toMatchObject({ outletIds: '', outletNames: '' });
+        expect(byId.get('uChild')).toMatchObject({ outletIds: 'BJ60001' });
+      });
+
+      it('a SOFT-DELETED user\'s partner is ignored — the user is not in the report and its outlets never leak onto another row', async () => {
+        // The users read is deletedAt:null, so 'uGone' is absent; its partner row may still come back from the
+        // tenant-wide partner read and must be dropped (no row for it, nothing attached to anyone else).
+        seedWith([usr('uLive', 'SSS', '9866666666')], [
+          { userId: 'uLive', groupId: null, phone: '9866666666', clientId: T, outlets: [ol('BJ70001', 'Live Store')] },
+          { userId: 'uGone', groupId: null, phone: '9877777777', clientId: T, outlets: [ol('BJ79999', 'Gone Store')] },
+        ]);
+        const byId = await jsonOf();
+        expect(mockPrisma.user.findMany.mock.calls[0][0].where).toMatchObject({ clientId: T, deletedAt: null });
+        expect(byId.has('uGone')).toBe(false);
+        expect(byId.get('uLive')).toMatchObject({ outletIds: 'BJ70001', outletNames: 'Live Store' });
+        const all = [...byId.values()].map((r) => `${r.outletIds} ${r.outletNames}`).join(' ');
+        expect(all).not.toMatch(/BJ79999|Gone Store/);
+      });
+
       it('tenant isolation: ONE tenant-pinned read; another tenant\'s partner / outlet never appears', async () => {
         seed();
         const byId = await jsonOf();
