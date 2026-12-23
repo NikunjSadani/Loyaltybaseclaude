@@ -48,6 +48,8 @@ export class VisibilityReviewController {
     return this.review.approve(user, id, {
       overrideRejected: dto?.overrideRejected,
       expectedVersion: dto?.expectedVersion,
+      expectedUpdatedAt: dto?.expectedUpdatedAt,
+      expectedRejectedFieldIds: dto?.expectedRejectedFieldIds,
     });
   }
 
@@ -70,6 +72,10 @@ export class VisibilityReviewController {
     @Param('id') id: string,
     @Body() dto: PhotoReviewDto,
   ) {
-    return this.review.reviewPhoto(user, id, dto.fieldId, dto.decision, dto.reasonCode, dto.reason);
+    return this.review.reviewPhoto(user, id, dto.fieldId, dto.decision, dto.reasonCode, dto.reason, {
+      expectedVersion: dto.expectedVersion,
+      expectedUpdatedAt: dto.expectedUpdatedAt,
+      expectedRejectedFieldIds: dto.expectedRejectedFieldIds,
+    });
   }
 }

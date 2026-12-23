@@ -39,6 +39,7 @@ import {
 } from './dto/visibility-capture.dto';
 import { isGifsyOperator } from '../common/tenant-scope';
 import {
+  APPROVE_OVERRIDE_REASON_CODE,
   appendReviewEvents,
   compareEventsNewestFirst,
   IMPORTED_REVIEW_ACTOR_LABEL,
@@ -64,23 +65,41 @@ export const CAPTURE_CHANGED_MESSAGE = 'This visit was just changed by someone e
 export const PHOTO_REJECTED_APPROVE_MESSAGE =
   'A photo is rejected and must be re-captured before the capture can be approved.';
 
-/**
- * Review-event marker for an approval that OVERRODE an earlier rejection (tenant switch
- * `visibilityConfig.allowApproveOverride`). Stored in the event's free `reasonCode` column of the EXISTING actions
- * (CAPTURE_APPROVED_ALL / PHOTO_APPROVED) — no new enum value, so no schema change. Never one of the reject-reason codes.
- */
-export const APPROVE_OVERRIDE_REASON_CODE = 'APPROVE_OVERRIDE';
+/** Re-exported (single source: visibility-review-events.ts, also read by the Excel export). */
+export { APPROVE_OVERRIDE_REASON_CODE };
 
 /** 400 text when an override is attempted after the capture's window has closed (owner 2026-12-23). */
 export const OVERRIDE_WINDOW_CLOSED_MESSAGE =
   'This window has closed — a rejected photo can no longer be approved by override.';
 
+/** 409 text when an override request does not match the capture as it is now (audit #2 — stale / unseen change). */
+export const OVERRIDE_STALE_MESSAGE = 'This capture changed — reload and review again';
+
+/** 400 text when an override would NOT make the capture APPROVED (a required photo was never captured — audit #3). */
+export const OVERRIDE_MISSING_PHOTO_MESSAGE =
+  'A required photo is missing — the rep must add it before this can be approved.';
+
+/** 400 text: per-photo approve of a REJECTED photo while the tenant's override switch is OFF (owner 2026-12-23). */
+export const PHOTO_REJECTED_NO_OVERRIDE_MESSAGE =
+  'This photo was rejected — the rep must re-take it before it can be approved.';
+
+/** What the reviewer saw — REQUIRED for any override (approve-all or per-photo); any mismatch → 409. */
+export interface OverrideViewOptions {
+  expectedVersion?: number;
+  expectedUpdatedAt?: string;
+  expectedRejectedFieldIds?: string[];
+}
+
 /** Options of an approve-ALL request (POST /captures/:id/approve body). */
-export interface ApproveCaptureOptions {
+export interface ApproveCaptureOptions extends OverrideViewOptions {
   /** Approve even though photo(s) are REJECTED — honoured ONLY when the tenant switch is ON. */
   overrideRejected?: boolean;
   /** The capture version the reviewer was looking at — REQUIRED with overrideRejected (stale-page guard). */
   expectedVersion?: number;
+  /** The capture's updatedAt as shown (ISO) — REQUIRED with overrideRejected (any review since → 409). */
+  expectedUpdatedAt?: string;
+  /** The photo field ids the reviewer saw as REJECTED — REQUIRED with overrideRejected (exact set match). */
+  expectedRejectedFieldIds?: string[];
 }
 
 /**
@@ -188,6 +207,41 @@ export class VisibilityReviewService {
   private assertOverrideWindowOpen(windowKey: string, frequencyPerMonth: number): void {
     if (windowClosedSafe(windowKey, new Date(), frequencyPerMonth)) {
       throw new BadRequestException(OVERRIDE_WINDOW_CLOSED_MESSAGE);
+    }
+  }
+
+  /**
+   * Stale-view guard for every override (audit #2): it applies ONLY to exactly what the reviewer was looking at — the
+   * same version, the same row (`updatedAt`: any review since — e.g. another reviewer rejecting photo B, or the whole
+   * capture as a duplicate — moves it without a new version) AND the same set of rejected photos. Any mismatch or a
+   * missing value → 409, nothing written. The rejected photos are compared as the review screen lists them: every
+   * CAMERA field holding a photo whose review is REJECTED (the screen does not evaluate visibility rules, so neither
+   * does this comparison).
+   */
+  private assertOverrideViewCurrent(
+    capture: { currentVersion: number; updatedAt?: Date | string | null },
+    schema: VisibilityFormSchema | null,
+    merged: Record<string, unknown>,
+    reviews: PhotoReviews,
+    view: OverrideViewOptions,
+  ): void {
+    if (view.expectedVersion !== capture.currentVersion) {
+      throw new ConflictException(OVERRIDE_STALE_MESSAGE);
+    }
+    const seenAt = view.expectedUpdatedAt ? Date.parse(view.expectedUpdatedAt) : NaN;
+    const rowAt = capture.updatedAt ? new Date(capture.updatedAt).getTime() : NaN;
+    if (!Number.isFinite(seenAt) || !Number.isFinite(rowAt) || seenAt !== rowAt) {
+      throw new ConflictException(OVERRIDE_STALE_MESSAGE);
+    }
+    const rejectedShown = (schema?.fields ?? [])
+      .filter((f) => f.type === 'CAMERA' && readMediaValue(merged[f.id]).key && reviews[f.id]?.status === 'REJECTED')
+      .map((f) => f.id);
+    const sent = Array.isArray(view.expectedRejectedFieldIds) ? view.expectedRejectedFieldIds : null;
+    const norm = (a: string[]) => [...new Set(a)].sort();
+    const a = sent ? norm(sent) : null;
+    const b = norm(rejectedShown);
+    if (!a || a.length !== b.length || a.some((x, i) => x !== b[i])) {
+      throw new ConflictException(OVERRIDE_STALE_MESSAGE);
     }
   }
 
@@ -308,6 +362,8 @@ export class VisibilityReviewService {
     decision: PhotoReview['status'],
     reasonCode?: string,
     reason?: string,
+    /** Approve-over-rejection only (switch ON): the view the reviewer saw — see ApproveCaptureOptions. */
+    view: OverrideViewOptions = {},
   ) {
     this.assertGifsy(user);
     if (decision !== 'APPROVED' && decision !== 'REJECTED') {
@@ -337,17 +393,19 @@ export class VisibilityReviewService {
       return { capture };
     }
 
-    // Approving a photo that is currently REJECTED is allowed on EVERY tenant (pre-existing behaviour, unchanged). Only
-    // when the tenant's approve-override switch is ON is it treated as an override: refused once the window has closed
-    // (owner 2026-12-23) and marked in the event. The switch is read only in this one case; with it OFF the per-photo
-    // review does exactly what it did before, window open or closed.
+    // Approving a photo that is currently REJECTED (owner decision 2026-12-23, ⚠️ PLATFORM-WIDE, approved): with the
+    // tenant's approve-override switch OFF it is REFUSED on every tenant (the rep must re-take it). With the switch ON it
+    // is an override: only for exactly the view the reviewer saw (stale-view guard → 409), only while the window is
+    // open, and marked in the event. Approving a pending photo and rejecting a photo never reach this branch.
     let overridesRejection = false;
     if (decision === 'APPROVED' && readPhotoReviews(capture.photoReviews)[fieldId]?.status === 'REJECTED') {
       const ov = await this.approveOverrideConfig(capture.clientId);
-      if (ov.allowed) {
-        this.assertOverrideWindowOpen(capture.windowKey, ov.frequencyPerMonth);
-        overridesRejection = true;
+      if (!ov.allowed) {
+        throw new BadRequestException(PHOTO_REJECTED_NO_OVERRIDE_MESSAGE);
       }
+      this.assertOverrideViewCurrent(capture, schema, merged, readPhotoReviews(capture.photoReviews), view);
+      this.assertOverrideWindowOpen(capture.windowKey, ov.frequencyPerMonth);
+      overridesRejection = true;
     }
 
     const now = new Date();
@@ -433,13 +491,9 @@ export class VisibilityReviewService {
       }
       if (capture.status !== 'CHANGES_REQUESTED' && capture.status !== 'REJECTED') {
         // SUBMITTED (the rep re-took photos since) or any other state: nothing to override on this version.
-        throw new ConflictException(CAPTURE_CHANGED_MESSAGE);
+        throw new ConflictException(OVERRIDE_STALE_MESSAGE);
       }
-      // Stale-page guard: the override applies ONLY to the version the reviewer was looking at. A missing / different
-      // version (the rep resubmitted, then it was reviewed again) → 409 "reload", nothing written.
-      if (opts.expectedVersion !== capture.currentVersion) {
-        throw new ConflictException(CAPTURE_CHANGED_MESSAGE);
-      }
+      this.assertOverrideViewCurrent(capture, schema, merged, reviews, opts);
       // Owner 2026-12-23: only while the capture's window is still open (same closed rule as the queue / report).
       this.assertOverrideWindowOpen(capture.windowKey, ov.frequencyPerMonth);
       overridden = rejectedPresent;
@@ -457,6 +511,11 @@ export class VisibilityReviewService {
     // instead of satisfying the window without it. For a complete capture this derives APPROVED, so
     // a single-photo / fully-present capture behaves exactly as the old approve-ALL.
     const derived = deriveCaptureStatus(gatingCameraFieldIds(schema, merged), next);
+    // Audit #3: an override must actually APPROVE the capture. If it would not (a required photo was never captured),
+    // refuse and write NOTHING — no photo decisions flipped, no event, no approver change.
+    if (overridden.length > 0 && derived !== 'APPROVED') {
+      throw new BadRequestException(OVERRIDE_MISSING_PHOTO_MESSAGE);
+    }
     const updated = await this.persistReview(capture, {
       status: derived,
       reviewedAt: now,

@@ -33,6 +33,7 @@ import { WINDOW_STARTS } from '@/lib/visibility-window';
 import { ScopeMultiSelect } from '@/components/admin/scope-multi-select';
 import { MatchingOutletCount, ScopeOptionsStatus } from '@/components/admin/applies-to-fields';
 import { useScopeOptions, valueOptions } from '@/lib/kpi-scope';
+import { useIsGifsyAdmin } from '@/lib/use-is-gifsy-admin';
 
 const SALES_LEVELS: SalesRole[] = ['XSR', 'SO', 'ASM', 'RSM', 'ZNM', 'NSM'];
 
@@ -72,6 +73,11 @@ export function VisibilityConfigEditor() {
   // null = not yet known / no form authored. Used to warn+block when geo-fence is on but
   // the form captures no GPS (which would silently defeat the fence).
   const [formHasLocation, setFormHasLocation] = useState<boolean | null>(null);
+  // Approve-override (audit #4/#5): owner-only (GIFSY_ADMIN — the API enforces; this only disables the toggle), and sent
+  // ONLY when changed in this session — otherwise the key is omitted and the server keeps the stored value, so a stale
+  // tab saving other settings can never flip it back.
+  const isOwner = useIsGifsyAdmin();
+  const [loadedOverride, setLoadedOverride] = useState(false);
 
   const hydrate = useCallback(async () => {
     setLoading(true);
@@ -96,6 +102,7 @@ export function VisibilityConfigEditor() {
         salesPhotoViewLevels: strList(d?.salesPhotoViewLevels),
         allowApproveOverride: d?.allowApproveOverride === true,
       });
+      setLoadedOverride(d?.allowApproveOverride === true);
     } else {
       setLoadError(res.error);
     }
@@ -190,11 +197,17 @@ export function VisibilityConfigEditor() {
       subPrograms,
       // Sales photo view: an empty list = OFF (the backend then stores no key at all).
       salesPhotoViewLevels: photoLevels,
-      // Approve-override: sent explicitly (this screen loaded it); OFF stores no key at all.
-      allowApproveOverride: config.allowApproveOverride === true,
+      // Approve-override: sent ONLY when changed here (absent → the server keeps the stored value).
+      ...((config.allowApproveOverride === true) !== loadedOverride
+        ? { allowApproveOverride: config.allowApproveOverride === true }
+        : {}),
     });
     setSaving(false);
-    if (res.success) setMsg({ kind: 'ok', text: 'Visibility configuration saved.' });
+    if (res.success) {
+      // The saved value is now the baseline (a second save without touching the toggle omits it again).
+      setLoadedOverride(config.allowApproveOverride === true);
+      setMsg({ kind: 'ok', text: 'Visibility configuration saved.' });
+    }
     else setMsg({ kind: 'err', text: res.error });
   };
 
@@ -398,16 +411,23 @@ export function VisibilityConfigEditor() {
           <ShieldCheck className="w-4 h-4 text-[var(--brand-primary)]" />
           <p className="text-sm font-semibold text-gray-800">Review</p>
         </div>
-        <label className="flex items-start gap-3 cursor-pointer">
+        <label className={`flex items-start gap-3 ${isOwner ? 'cursor-pointer' : 'cursor-not-allowed'}`}>
           <button type="button" aria-pressed={config.allowApproveOverride === true}
             aria-label="Allow reviewers to approve a rejected photo (override)"
+            disabled={!isOwner}
+            aria-describedby={!isOwner ? 'approve-override-owner-only' : undefined}
             onClick={() => setConfig((c) => ({ ...c, allowApproveOverride: !(c.allowApproveOverride === true) }))}
-            className={`w-9 h-5 rounded-full transition-colors flex-shrink-0 mt-0.5 relative ${config.allowApproveOverride ? 'bg-[var(--brand-primary)]' : 'bg-gray-200'}`}>
+            className={`w-9 h-5 rounded-full transition-colors flex-shrink-0 mt-0.5 relative disabled:opacity-60 ${config.allowApproveOverride ? 'bg-[var(--brand-primary)]' : 'bg-gray-200'}`}>
             <div className={`w-4 h-4 bg-white rounded-full absolute top-0.5 shadow transition-all ${config.allowApproveOverride ? 'left-4' : 'left-0.5'}`} />
           </button>
           <div>
             <p className="text-xs font-medium text-gray-800">Allow reviewers to approve a rejected photo (override)</p>
             <p className="text-[11px] text-gray-500">The review screen shows &quot;Approve anyway&quot; on a capture with a rejected photo; approving it counts the visibility (payout follows as normal) and is recorded in the review history as an override.</p>
+            {!isOwner && (
+              <p id="approve-override-owner-only" className="text-[11px] text-gray-600 mt-0.5" data-testid="approve-override-owner-only">
+                Only a Gifsy Admin can turn this on or off. Saving this page keeps the current setting.
+              </p>
+            )}
           </div>
         </label>
       </div>

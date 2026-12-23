@@ -1053,3 +1053,24 @@ Bajaj only; every other tenant (LIVE Deoleo) byte-identical.
   the same rule behind "Not approved — window closed"; a key the current frequency lacks counts as closed). Switch OFF:
   per-photo unchanged on every tenant; normal approvals never window-checked. UI: "Approve anyway" (and, switch ON, a
   rejected photo's per-photo Approve) shows disabled with that reason when the detail's `windowClosed` is true.
+- **Audit fixes (2026-12-23):**
+  - **Stale view → 409** "This capture changed — reload and review again": every override (approve-all AND per-photo)
+    must carry `expectedVersion` + `expectedUpdatedAt` + `expectedRejectedFieldIds` (the CAMERA fields holding a photo whose
+    review is REJECTED, as the screen lists them); any mismatch / missing value → 409, nothing written. The UI then
+    closes the confirm, reloads the detail and shows the message.
+  - **Override must approve:** if the derived status after an approve-all override is not APPROVED (a required photo was
+    never captured) → 400 "A required photo is missing — the rep must add it before this can be approved.", nothing written.
+  - **Owner-only switch:** `PUT /visibility/config` refuses a CHANGE to `allowApproveOverride` from anyone but GIFSY_ADMIN
+    (403; unchanged / absent passes) and writes a dedicated audit row (`visibilityConfig.allowApproveOverride`, before →
+    after, actor). The generic `PUT /admin/settings` refuses any change to it (403). The Config toggle is disabled for a
+    non-owner with "Only a Gifsy Admin can turn this on or off."; the editor sends the key ONLY when changed in-session.
+  - **Strict booleans:** `overrideRejected` accepts only boolean `true`; `allowApproveOverride` only a real boolean (raw
+    value — the global implicit conversion would turn the string "false" into true).
+  - **Excel:** "Approved by override" (Yes / blank) after "Overall remark" — ONLY when the tenant switch is ON (Deoleo's
+    workbook unchanged); one batched `visibility_review_events` read per page (override-marked approvals of the current
+    version).
+- **⚠️ PLATFORM-WIDE (owner-approved 2026-12-23, relayed by the coordinator): a REJECTED photo can no longer be approved
+  with the switch OFF.** `reviewPhoto` APPROVED on a photo whose review is REJECTED → 400 "This photo was rejected — the rep
+  must re-take it before it can be approved." on every tenant without the switch (incl. Deoleo); the per-photo Approve is
+  hidden on rejected photos. With the switch ON it is an override (stale-view guard, window open, marked, behind the same
+  confirm as "Approve anyway"). Approving a pending photo and rejecting are unchanged.

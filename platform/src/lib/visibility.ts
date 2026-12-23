@@ -144,11 +144,21 @@ export interface RejectCaptureInput {
  * A REJECTED decision carries a controlled reason code + optional detail; the backend
  * recomputes the derived capture status after each decision.
  */
-export interface PhotoReviewInput {
+export interface PhotoReviewInput extends Partial<OverrideView> {
   fieldId: string;
   decision: VisibilityPhotoDecision;
   reasonCode?: VisibilityRejectReasonCode;
   reason?: string;
+}
+
+/**
+ * Approve-override: exactly what the reviewer was looking at — the server refuses (409 "This capture changed — reload
+ * and review again") when the capture moved since (another review, a re-take). Sent only with an override.
+ */
+export interface OverrideView {
+  expectedVersion: number;
+  expectedUpdatedAt: string;
+  expectedRejectedFieldIds: string[];
 }
 
 /* ─── Response payload shapes (§6) ───────────────────────────────────────────── */
@@ -298,10 +308,10 @@ export const visibilityApi = {
    * is approved over its rejected photo(s); `expectedVersion` = the version on screen (stale-page guard). Without it the
    * body is today's `{}`.
    */
-  approveCapture(captureId: string, override?: { expectedVersion: number }) {
+  approveCapture(captureId: string, override?: OverrideView) {
     return api.post<{ capture: VisibilityCapture }>(
       `${BASE}/captures/${captureId}/approve`,
-      override ? { overrideRejected: true, expectedVersion: override.expectedVersion } : {},
+      override ? { overrideRejected: true, ...override } : {},
     );
   },
   rejectCapture(captureId: string, input: RejectCaptureInput) {

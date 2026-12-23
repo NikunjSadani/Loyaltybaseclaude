@@ -476,13 +476,24 @@ function OrphanAttempts({ histories }: { histories: VisibilityPhotoAttemptHistor
   );
 }
 
+/**
+ * A REJECTED photo's per-photo Approve (owner 2026-12-23): `hidden` = switch OFF (every tenant by default — the rep must
+ * re-take it); `confirm` = switch ON + window open (opens the override confirm step); `blocked` = switch ON + window
+ * closed (shown disabled with the reason).
+ */
+type RejectedApprove =
+  | { mode: 'hidden' }
+  | { mode: 'confirm'; onRequest: (fieldId: string) => void }
+  | { mode: 'blocked'; reason: string };
+const HIDDEN_REJECTED_APPROVE: RejectedApprove = { mode: 'hidden' };
+
 function PhotoCard({
   media: m, outletName, single, tight, showReview, reviewable, busy, disabled, onReview, captureRejected = false,
-  guide = null, guideExtraPx = 0, history = null, approveRejectedBlockedReason = null,
+  guide = null, guideExtraPx = 0, history = null, rejectedApprove = HIDDEN_REJECTED_APPROVE,
 }: {
   media: VisibilityMediaRef;
-  /** Approve-override (switch ON, window closed): a REJECTED photo's Approve is disabled with this reason. null = unchanged. */
-  approveRejectedBlockedReason?: string | null;
+  /** How a REJECTED photo's per-photo Approve behaves (owner 2026-12-23) — see RejectedApprove. */
+  rejectedApprove?: RejectedApprove;
   /** Previous attempts (owner 2026-12-22): this field's photo history (earlier photos shown under the current one). */
   history?: VisibilityPhotoAttemptHistory | null;
   /** Visibility Guide (guide clients only): this photo's own "Expected" line, matched by fieldId. */
@@ -576,7 +587,7 @@ function PhotoCard({
           disabled={disabled}
           onReview={onReview}
           captureRejected={captureRejected}
-          approveRejectedBlockedReason={approveRejectedBlockedReason}
+          rejectedApprove={rejectedApprove}
         />
       )}
     </figure>
@@ -589,11 +600,11 @@ function PhotoCard({
  * controls — each calling the per-photo endpoint.
  */
 function PhotoReviewControls({
-  fieldId, review, reviewable, busy, disabled, onReview, captureRejected = false, approveRejectedBlockedReason = null,
+  fieldId, review, reviewable, busy, disabled, onReview, captureRejected = false, rejectedApprove = HIDDEN_REJECTED_APPROVE,
 }: {
   fieldId: string;
   captureRejected?: boolean;
-  approveRejectedBlockedReason?: string | null;
+  rejectedApprove?: RejectedApprove;
   review: VisibilityMediaRef['review'];
   reviewable: boolean;
   busy: boolean;
@@ -611,9 +622,14 @@ function PhotoReviewControls({
 
   const status = review?.status ?? null;
   const spin = busy;
-  // Approve-override, switch ON + window closed: approving THIS rejected photo would be an override → blocked (reason
-  // shown). Never set otherwise, so every other tenant / photo keeps today's controls.
-  const approveBlocked = status === 'REJECTED' && !!approveRejectedBlockedReason;
+  // A REJECTED photo's Approve (owner 2026-12-23): switch OFF → no Approve at all (the rep must re-take it); switch ON →
+  // it opens the override confirm step, or shows disabled with the reason once the window has closed. A pending photo's
+  // Approve and every Reject are unchanged.
+  const isRejected = status === 'REJECTED';
+  const approveHidden = isRejected && rejectedApprove.mode === 'hidden';
+  const approveBlocked = isRejected && rejectedApprove.mode === 'blocked';
+  const approveViaConfirm = isRejected && rejectedApprove.mode === 'confirm';
+  const blockedReason = rejectedApprove.mode === 'blocked' ? rejectedApprove.reason : null;
 
   // Closing the reject form (Cancel / Escape) returns focus to its Reject trigger.
   const rejectBtnRef = useRef<HTMLButtonElement>(null);
@@ -679,18 +695,22 @@ function PhotoReviewControls({
         </div>
       ) : (
         <div className="flex gap-2">
-          {status !== 'APPROVED' && (
+          {status !== 'APPROVED' && !approveHidden && (
             <button
-              onClick={() => onReview(fieldId, 'APPROVED')}
+              onClick={() => {
+                if (approveViaConfirm && rejectedApprove.mode === 'confirm') rejectedApprove.onRequest(fieldId);
+                else onReview(fieldId, 'APPROVED');
+              }}
               disabled={spin || disabled || approveBlocked}
-              title={approveBlocked ? approveRejectedBlockedReason ?? undefined : undefined}
+              title={approveBlocked ? blockedReason ?? undefined : undefined}
+              data-testid={approveViaConfirm ? `photo-approve-override-${fieldId}` : undefined}
               className="flex items-center gap-1 px-2 py-1 text-[11px] font-medium bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-60">
-              {spin ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />} Approve
+              {spin ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />} {approveViaConfirm || approveBlocked ? 'Approve anyway' : 'Approve'}
             </button>
           )}
           {approveBlocked && (
             <span className="text-[10px] text-gray-600 self-center" data-testid={`photo-override-closed-${fieldId}`}>
-              {approveRejectedBlockedReason}
+              {blockedReason}
             </span>
           )}
           {status !== 'REJECTED' && (
@@ -923,9 +943,12 @@ function CaptureReview({
     else setActionError(res.error);
   };
 
-  // Approve-override (tenant switch ON only): a confirm step, then approve-all with overrideRejected + the version on
-  // screen. A ref guards against a double submit before `busy` re-renders.
-  const [overrideOpen, setOverrideOpen] = useState(false);
+  // Approve-override (tenant switch ON only): a confirm step, then the approve WITH exactly the view on screen (version,
+  // updatedAt, rejected photo ids — the server refuses with 409 if anything changed since). Target = the whole capture
+  // ("Approve anyway" in the footer) or ONE rejected photo (its per-photo "Approve anyway"). A ref guards against a
+  // double submit before `busy` re-renders.
+  const [overrideTarget, setOverrideTarget] = useState<{ kind: 'all' } | { kind: 'photo'; fieldId: string } | null>(null);
+  const overrideOpen = overrideTarget != null;
   const overrideInFlight = useRef(false);
   const overrideBtnRef = useRef<HTMLButtonElement>(null);
   const overrideWasOpen = useRef(false);
@@ -934,14 +957,34 @@ function CaptureReview({
     overrideWasOpen.current = overrideOpen;
   }, [overrideOpen]);
   const confirmOverride = async () => {
-    if (!detail || overrideInFlight.current) return;
+    if (!detail || !overrideTarget || overrideInFlight.current) return;
     overrideInFlight.current = true;
     setBusy(true);
     setActionError(null);
+    const view = {
+      expectedVersion: detail.currentVersion,
+      expectedUpdatedAt: detail.updatedAt ?? '',
+      expectedRejectedFieldIds: (detail.media ?? []).filter((m) => m.review?.status === 'REJECTED').map((m) => m.fieldId),
+    };
     try {
-      const res = await visibilityApi.approveCapture(captureId, { expectedVersion: detail.currentVersion });
-      if (res.success) { setOverrideOpen(false); await load(); onChanged(); setDecided(true); }
-      else setActionError(res.error);
+      const res =
+        overrideTarget.kind === 'all'
+          ? await visibilityApi.approveCapture(captureId, view)
+          : await visibilityApi.reviewPhoto(captureId, { fieldId: overrideTarget.fieldId, decision: 'APPROVED', ...view });
+      if (res.success) {
+        const wasAll = overrideTarget.kind === 'all';
+        setOverrideTarget(null);
+        const fresh = await load();
+        onChanged();
+        if (wasAll || (fresh && fresh.media.length > 0 && fresh.media.every((m) => m.review?.status === 'APPROVED'))) setDecided(true);
+      } else if (res.status === 409 && !('identityChanged' in res && res.identityChanged)) {
+        // The capture changed under the reviewer: close the confirm, show what is there NOW, and say why.
+        setOverrideTarget(null);
+        await load();
+        setActionError(res.error);
+      } else {
+        setActionError(res.error);
+      }
     } finally {
       overrideInFlight.current = false;
       setBusy(false);
@@ -979,6 +1022,24 @@ function CaptureReview({
   // Owner 2026-12-23: the override is allowed ONLY while the window is open — `windowClosed` is the API's own flag
   // (the same rule as "Not approved — window closed"). Closed → the button shows disabled with the reason.
   const overrideWindowClosed = canOverride && detail?.windowClosed === true;
+  // Per-photo Approve of a REJECTED photo (owner 2026-12-23): switch OFF → hidden; ON → behind the confirm step (or
+  // disabled with the reason once the window closed).
+  const rejectedApprove: RejectedApprove =
+    detail?.allowApproveOverride !== true
+      ? HIDDEN_REJECTED_APPROVE
+      : detail.windowClosed === true
+        ? { mode: 'blocked', reason: OVERRIDE_WINDOW_CLOSED_TEXT }
+        : { mode: 'confirm', onRequest: (fieldId: string) => { setActionError(null); setOverrideTarget({ kind: 'photo', fieldId }); } };
+  // The confirm copy names what is being overridden: one photo → its label; a whole capture → the rejected photos.
+  const rejectedMedia = (detail?.media ?? []).filter((m) => m.review?.status === 'REJECTED');
+  const overrideTargetLabels =
+    overrideTarget?.kind === 'photo'
+      ? (detail?.media ?? []).filter((m) => m.fieldId === overrideTarget.fieldId).map((m) => m.label)
+      : rejectedMedia.map((m) => m.label);
+  const overrideConfirmText =
+    overrideTargetLabels.length > 1
+      ? `${overrideTargetLabels.length} photos were rejected (${overrideTargetLabels.join(', ')}). Approving now overrides those rejections and counts the visibility (payout follows as normal). Continue?`
+      : `${overrideTargetLabels[0] ? `"${overrideTargetLabels[0]}"` : 'This photo'} was rejected. Approving it now overrides that rejection and counts the visibility (payout follows as normal). Continue?`;
   // Extra rows above the photos → shorter photos so the decision bar still fits (item: 1366×768).
   // Per-photo re-take remarks (Needs re-take): every photo the reviewer sent back, with its reason.
   const retakePhotos = detail?.status === 'CHANGES_REQUESTED'
@@ -1201,10 +1262,8 @@ function CaptureReview({
                   disabled={busy || (photoBusy != null && photoBusy !== m.fieldId)}
                   onReview={reviewPhoto}
                   captureRejected={detail.status === 'REJECTED'}
-                  // Switch ON + window closed only: a rejected photo can no longer be approved (it would be an override).
-                  approveRejectedBlockedReason={
-                    detail.allowApproveOverride === true && detail.windowClosed === true ? OVERRIDE_WINDOW_CLOSED_TEXT : null
-                  }
+                  // A rejected photo's Approve: hidden (switch OFF) / confirm step (ON) / disabled with reason (ON, closed).
+                  rejectedApprove={rejectedApprove}
                   guide={guide}
                   guideExtraPx={photoExtraPx}
                   history={detail.photoHistory?.find((h) => h.fieldId === m.fieldId) ?? null}
@@ -1378,13 +1437,13 @@ function CaptureReview({
               <div className="space-y-2 w-full sm:max-w-xl sm:ml-auto" role="alertdialog" aria-labelledby="override-confirm-text"
                 data-testid="capture-override-confirm"
                 // Escape closes only the confirm step.
-                onKeyDown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); setOverrideOpen(false); setActionError(null); } }}>
+                onKeyDown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); setOverrideTarget(null); setActionError(null); } }}>
                 <p id="override-confirm-text" className="text-xs text-gray-800 flex items-start gap-1.5">
                   <AlertCircle className="w-3.5 h-3.5 text-orange-600 shrink-0 mt-0.5" />
-                  This photo was rejected. Approving it now overrides that rejection and counts the visibility (payout follows as normal). Continue?
+                  {overrideConfirmText}
                 </p>
                 <div className="flex gap-2 justify-end">
-                  <button onClick={() => { setOverrideOpen(false); setActionError(null); }} disabled={busy}
+                  <button onClick={() => { setOverrideTarget(null); setActionError(null); }} disabled={busy}
                     className="px-3 py-1.5 text-xs border border-gray-200 rounded-lg text-gray-600 hover:bg-gray-50 disabled:opacity-60">Cancel</button>
                   <button onClick={confirmOverride} disabled={busy || photoBusy != null} autoFocus
                     className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-60">
@@ -1420,7 +1479,7 @@ function CaptureReview({
                     <XCircle className="w-4 h-4" /> {multiPhoto ? 'Reject all' : 'Reject'}
                   </button>
                   {canOverride && (
-                    <button ref={overrideBtnRef} onClick={() => { setActionError(null); setOverrideOpen(true); }}
+                    <button ref={overrideBtnRef} onClick={() => { setActionError(null); setOverrideTarget({ kind: 'all' }); }}
                       disabled={busy || photoBusy != null || overrideWindowClosed} data-testid="capture-approve-override"
                       title={overrideWindowClosed ? OVERRIDE_WINDOW_CLOSED_TEXT : undefined}
                       aria-describedby={overrideWindowClosed ? 'override-window-closed' : undefined}

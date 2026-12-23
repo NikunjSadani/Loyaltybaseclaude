@@ -18,6 +18,9 @@ import {
   PHOTO_REJECTED_APPROVE_MESSAGE,
   APPROVE_OVERRIDE_REASON_CODE,
   OVERRIDE_WINDOW_CLOSED_MESSAGE,
+  OVERRIDE_STALE_MESSAGE,
+  OVERRIDE_MISSING_PHOTO_MESSAGE,
+  PHOTO_REJECTED_NO_OVERRIDE_MESSAGE,
 } from './visibility-review.service';
 import { IMPORTED_REVIEW_ACTOR_LABEL } from './visibility-review-events';
 import { PrismaService } from '../prisma/prisma.service';
@@ -791,13 +794,20 @@ describe('VisibilityReviewService', () => {
     // IST month) and a window ~40 days ago (always a closed earlier month).
     const OPEN_WINDOW = currentWindowKey(new Date(), 1);
     const CLOSED_WINDOW = windowKeyForDate(new Date(Date.now() - 40 * 24 * 3600 * 1000), 1);
+    const UPDATED_AT = new Date('2026-01-05T10:00:00.000Z');
     const cap = (status: string, photoReviews: unknown, currentVersion = 2, windowKey = OPEN_WINDOW) => ({
       id: 'cap1', clientId: 't1', outletId: 'o1', windowKey, status, formVersion: 1, currentVersion,
+      updatedAt: UPDATED_AT,
       formValues: { photo: 'visibility-media/t1/p.jpg' },
       photoReviews,
       rejectionReason: status === 'REJECTED' ? 'dark' : null,
       rejectionReasonCode: status === 'REJECTED' ? 'BLURRY' : null,
     });
+    // What the review screen saw for a single-photo capture with `photo` rejected.
+    const view = (over: Record<string, unknown> = {}) => ({
+      expectedVersion: 2, expectedUpdatedAt: UPDATED_AT.toISOString(), expectedRejectedFieldIds: ['photo'], ...over,
+    });
+    const ov = (over: Record<string, unknown> = {}) => ({ overrideRejected: true, ...view(over) });
     const events = () => mockPrisma.visibilityReviewEvent.createMany.mock.calls.flatMap((c) => c[0].data);
     const setSwitch = (on: boolean | undefined) =>
       mockSettings.getEffectiveSettings.mockResolvedValue({
@@ -810,7 +820,7 @@ describe('VisibilityReviewService', () => {
     it('switch OFF + override flag → refused with exactly today\'s message, nothing written', async () => {
       setSwitch(false);
       mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap('CHANGES_REQUESTED', { photo: rejectedReview }));
-      const err = await service.approve(gifsy, 'cap1', { overrideRejected: true, expectedVersion: 2 }).catch((e) => e);
+      const err = await service.approve(gifsy, 'cap1', ov()).catch((e) => e);
       expect(err).toBeInstanceOf(BadRequestException);
       expect(err.message).toBe('A photo is rejected and must be re-captured before the capture can be approved.');
       expect(err.message).toBe(PHOTO_REJECTED_APPROVE_MESSAGE);
@@ -821,9 +831,9 @@ describe('VisibilityReviewService', () => {
     it('switch ABSENT (default / Deoleo) + override flag → refused; a non-boolean truthy value is not ON', async () => {
       setSwitch(undefined);
       mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap('REJECTED', { photo: rejectedReview }));
-      await expect(service.approve(gifsy, 'cap1', { overrideRejected: true, expectedVersion: 2 })).rejects.toThrow(PHOTO_REJECTED_APPROVE_MESSAGE);
+      await expect(service.approve(gifsy, 'cap1', ov())).rejects.toThrow(PHOTO_REJECTED_APPROVE_MESSAGE);
       mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: { geoFence: { enabled: true, radiusMeters: 50 }, allowApproveOverride: 'true' } });
-      await expect(service.approve(gifsy, 'cap1', { overrideRejected: true, expectedVersion: 2 })).rejects.toThrow(PHOTO_REJECTED_APPROVE_MESSAGE);
+      await expect(service.approve(gifsy, 'cap1', ov())).rejects.toThrow(PHOTO_REJECTED_APPROVE_MESSAGE);
       expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
     });
 
@@ -831,7 +841,7 @@ describe('VisibilityReviewService', () => {
       setSwitch(true);
       mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap('CHANGES_REQUESTED', { photo: rejectedReview }));
       await expect(service.approve(gifsy, 'cap1')).rejects.toThrow(PHOTO_REJECTED_APPROVE_MESSAGE);
-      await expect(service.approve(gifsy, 'cap1', { expectedVersion: 2 })).rejects.toThrow(PHOTO_REJECTED_APPROVE_MESSAGE);
+      await expect(service.approve(gifsy, 'cap1', view())).rejects.toThrow(PHOTO_REJECTED_APPROVE_MESSAGE);
       expect(mockSettings.invalidate).not.toHaveBeenCalled();
       expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
     });
@@ -839,10 +849,10 @@ describe('VisibilityReviewService', () => {
     it.each(['CHANGES_REQUESTED', 'REJECTED'])('switch ON + flag on a %s capture → APPROVED + override event', async (status) => {
       setSwitch(true);
       mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap(status, { photo: rejectedReview }));
-      const res = await service.approve(gifsy, 'cap1', { overrideRejected: true, expectedVersion: 2 });
+      const res = await service.approve(gifsy, 'cap1', ov());
       const call = mockPrisma.visibilityCapture.update.mock.calls[0][0];
       expect(res.capture.status).toBe('APPROVED');
-      expect(call.where).toEqual({ id: 'cap1', status, currentVersion: 2 });
+      expect(call.where).toEqual({ id: 'cap1', status, currentVersion: 2, updatedAt: UPDATED_AT });
       expect(call.data).toMatchObject({
         status: 'APPROVED', approvedByUserId: 'admin1', rejectionReason: null, rejectionReasonCode: null,
       });
@@ -860,26 +870,49 @@ describe('VisibilityReviewService', () => {
     it('an APPROVED capture is still refused (even with switch ON + flag)', async () => {
       setSwitch(true);
       mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap('APPROVED', { photo: { status: 'APPROVED', reviewedAt: 'x', reviewedByUserId: 'a' } }));
-      await expect(service.approve(gifsy, 'cap1', { overrideRejected: true, expectedVersion: 2 })).rejects.toThrow('This capture is already approved.');
+      await expect(service.approve(gifsy, 'cap1', ov())).rejects.toThrow('This capture is already approved.');
       expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
     });
 
-    it('stale page: a different / missing expectedVersion → 409 reload, nothing written', async () => {
+    // ── Audit #2: stale / unseen changes → 409 ─────────────────────────────────────────────────────────────────
+    it.each([
+      ['a different version', { expectedVersion: 1 }],
+      ['a missing version', { expectedVersion: undefined }],
+      ['a different updatedAt (another review since)', { expectedUpdatedAt: '2026-01-05T10:00:01.000Z' }],
+      ['a missing updatedAt', { expectedUpdatedAt: undefined }],
+      ['missing rejected ids', { expectedRejectedFieldIds: undefined }],
+      ['different rejected ids', { expectedRejectedFieldIds: ['other'] }],
+      ['no rejected ids', { expectedRejectedFieldIds: [] }],
+    ])('stale view: %s → 409 "This capture changed — reload and review again", nothing written', async (_n, over) => {
       setSwitch(true);
-      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap('CHANGES_REQUESTED', { photo: rejectedReview }, 3));
-      for (const opts of [{ overrideRejected: true, expectedVersion: 2 }, { overrideRejected: true }]) {
-        const err = await service.approve(gifsy, 'cap1', opts).catch((e) => e);
-        expect(err).toBeInstanceOf(ConflictException);
-        expect(err.message).toBe(CAPTURE_CHANGED_MESSAGE);
-      }
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap('CHANGES_REQUESTED', { photo: rejectedReview }));
+      const err = await service.approve(gifsy, 'cap1', ov(over)).catch((e) => e);
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(err.message).toBe('This capture changed — reload and review again');
+      expect(err.message).toBe(OVERRIDE_STALE_MESSAGE);
       expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
       expect(mockPrisma.visibilityReviewEvent.createMany).not.toHaveBeenCalled();
     });
 
-    it('a SUBMITTED capture still holding a rejected photo is not overridable (409 reload)', async () => {
+    it('another reviewer rejected photo B (same version) after I loaded → 409 (never overrides an unseen rejection)', async () => {
+      setSwitch(true);
+      mockPrisma.visibilityFormVersion.findUnique.mockResolvedValue({ formSchema: { fields: [
+        { id: 'front', type: 'CAMERA', label: 'Storefront', required: true, order: 1 },
+        { id: 'shelf', type: 'CAMERA', label: 'Shelf', required: true, order: 2 },
+      ] } });
+      // I saw only `shelf` rejected; meanwhile `front` was rejected too (same version — no resubmit).
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue({
+        ...cap('CHANGES_REQUESTED', { shelf: rejectedReview, front: rejectedReview }),
+        formValues: { front: 'visibility-media/t1/f.jpg', shelf: 'visibility-media/t1/s.jpg' },
+      });
+      await expect(service.approve(gifsy, 'cap1', ov({ expectedRejectedFieldIds: ['shelf'] }))).rejects.toThrow(OVERRIDE_STALE_MESSAGE);
+      expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+    });
+
+    it('a SUBMITTED capture still holding a rejected photo is not overridable (409)', async () => {
       setSwitch(true);
       mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap('SUBMITTED', { photo: rejectedReview }));
-      await expect(service.approve(gifsy, 'cap1', { overrideRejected: true, expectedVersion: 2 })).rejects.toThrow(ConflictException);
+      await expect(service.approve(gifsy, 'cap1', ov())).rejects.toThrow(OVERRIDE_STALE_MESSAGE);
     });
 
     it('override that lost a race with a resubmit (row changed under the lock) → 409, no event', async () => {
@@ -888,7 +921,7 @@ describe('VisibilityReviewService', () => {
       mockPrisma.visibilityCapture.update.mockRejectedValue(
         new Prisma.PrismaClientKnownRequestError('No record was found for an update.', { code: 'P2025', clientVersion: 'x' }),
       );
-      await expect(service.approve(gifsy, 'cap1', { overrideRejected: true, expectedVersion: 2 })).rejects.toThrow(CAPTURE_CHANGED_MESSAGE);
+      await expect(service.approve(gifsy, 'cap1', ov())).rejects.toThrow(CAPTURE_CHANGED_MESSAGE);
       expect(mockPrisma.visibilityReviewEvent.createMany).not.toHaveBeenCalled();
     });
 
@@ -902,7 +935,7 @@ describe('VisibilityReviewService', () => {
       mockPrisma.visibilityCapture.update.mockClear();
       setSwitch(true);
       mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap('REJECTED', { photo: rejectedReview }));
-      await service.approve(gifsy, 'cap1', { overrideRejected: true, expectedVersion: 2 });
+      await service.approve(gifsy, 'cap1', ov());
       const override = mockPrisma.visibilityCapture.update.mock.calls[0][0].data;
       const strip = (d: Record<string, unknown>) => {
         const pr = d.photoReviews as Record<string, Record<string, unknown>>;
@@ -923,7 +956,7 @@ describe('VisibilityReviewService', () => {
       });
     });
 
-    it('a required-but-missing photo still blocks APPROVED on an override (derives SUBMITTED, as a normal approve)', async () => {
+    it('audit #3: an override that would NOT approve (a required photo is missing) → 400, NOTHING written', async () => {
       setSwitch(true);
       mockPrisma.visibilityFormVersion.findUnique.mockResolvedValue({
         formSchema: { fields: [
@@ -932,68 +965,100 @@ describe('VisibilityReviewService', () => {
         ] },
       });
       mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap('CHANGES_REQUESTED', { photo: rejectedReview }));
-      const res = await service.approve(gifsy, 'cap1', { overrideRejected: true, expectedVersion: 2 });
-      expect(res.capture.status).toBe('SUBMITTED');
-      expect(mockPrisma.visibilityCapture.update.mock.calls[0][0].data.approvedByUserId).toBeUndefined();
+      const err = await service.approve(gifsy, 'cap1', ov()).catch((e) => e);
+      expect(err).toBeInstanceOf(BadRequestException);
+      expect(err.message).toBe('A required photo is missing — the rep must add it before this can be approved.');
+      expect(err.message).toBe(OVERRIDE_MISSING_PHOTO_MESSAGE);
+      expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+      expect(mockPrisma.visibilityCaptureSubmission.updateMany).not.toHaveBeenCalled();
+      expect(mockPrisma.visibilityReviewEvent.createMany).not.toHaveBeenCalled();
     });
 
-    it('reviewPhoto: approving a rejected photo works on EVERY tenant (unchanged); only switch ON marks the event', async () => {
+    // ── Finding 1 (owner 2026-12-23, ⚠️ platform-wide, approved): per-photo approve of a REJECTED photo ─────────────
+    describe('per-photo approve of a rejected photo', () => {
       const twoPhotoForm = { fields: [
         { id: 'front', type: 'CAMERA', label: 'Storefront', required: true, order: 1 },
         { id: 'shelf', type: 'CAMERA', label: 'Shelf', required: true, order: 2 },
       ] };
-      mockPrisma.visibilityFormVersion.findUnique.mockResolvedValue({ formSchema: twoPhotoForm });
-      const twoCap = {
-        ...cap('CHANGES_REQUESTED', { shelf: rejectedReview }),
-        formValues: { front: 'visibility-media/t1/f.jpg', shelf: 'visibility-media/t1/s.jpg' },
-      };
-      // Switch OFF (Deoleo): allowed exactly as today, plain PHOTO_APPROVED with no reason.
-      setSwitch(undefined);
-      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(twoCap);
-      await service.reviewPhoto(gifsy, 'cap1', 'shelf', 'APPROVED');
-      expect(events()).toEqual([expect.objectContaining({ action: 'PHOTO_APPROVED', fieldId: 'shelf', reasonCode: null, reason: null })]);
-      // Switch ON: same write, the event carries the override marker.
-      mockPrisma.visibilityReviewEvent.createMany.mockClear();
-      setSwitch(true);
-      await service.reviewPhoto(gifsy, 'cap1', 'shelf', 'APPROVED');
-      expect(events()).toEqual([
-        expect.objectContaining({
-          action: 'PHOTO_APPROVED', fieldId: 'shelf', reasonCode: APPROVE_OVERRIDE_REASON_CODE,
-          reason: 'Approved over an earlier rejection of: Shelf',
-        }),
-      ]);
-    });
-
-    it('reviewPhoto: approving a PENDING photo never reads the switch (no override marker)', async () => {
-      setSwitch(true);
-      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap('SUBMITTED', null));
-      await service.reviewPhoto(gifsy, 'cap1', 'photo', 'APPROVED');
-      expect(mockSettings.invalidate).not.toHaveBeenCalled();
-      expect(events()).toEqual([expect.objectContaining({ action: 'PHOTO_APPROVED', reasonCode: null })]);
-    });
-
-    // ── Owner 2026-12-23: override ONLY while the capture's window is open ───────────────────────────────────────
-    describe('window must be open', () => {
-      const twoPhotoForm = { fields: [
-        { id: 'front', type: 'CAMERA', label: 'Storefront', required: true, order: 1 },
-        { id: 'shelf', type: 'CAMERA', label: 'Shelf', required: true, order: 2 },
-      ] };
-      const twoCap = (windowKey: string) => ({
+      const twoCap = (windowKey = OPEN_WINDOW) => ({
         ...cap('CHANGES_REQUESTED', { shelf: rejectedReview }, 2, windowKey),
         formValues: { front: 'visibility-media/t1/f.jpg', shelf: 'visibility-media/t1/s.jpg' },
       });
+      const shelfView = (over: Record<string, unknown> = {}) => view({ expectedRejectedFieldIds: ['shelf'], ...over });
+      beforeEach(() => mockPrisma.visibilityFormVersion.findUnique.mockResolvedValue({ formSchema: twoPhotoForm }));
 
-      it('approve-all override: open window → APPROVED', async () => {
+      it.each([undefined, false])('switch OFF (%s — Deoleo-like default tenant) → 400, nothing written (open or closed window)', async (sw) => {
+        setSwitch(sw);
+        for (const w of [OPEN_WINDOW, CLOSED_WINDOW]) {
+          mockPrisma.visibilityCapture.findFirst.mockResolvedValue(twoCap(w));
+          const err = await service.reviewPhoto(gifsy, 'cap1', 'shelf', 'APPROVED', undefined, undefined, shelfView()).catch((e) => e);
+          expect(err).toBeInstanceOf(BadRequestException);
+          expect(err.message).toBe('This photo was rejected — the rep must re-take it before it can be approved.');
+          expect(err.message).toBe(PHOTO_REJECTED_NO_OVERRIDE_MESSAGE);
+        }
+        expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+        expect(mockPrisma.visibilityReviewEvent.createMany).not.toHaveBeenCalled();
+      });
+
+      it('switch ON, open window, current view → allowed + PHOTO_APPROVED marked as an override', async () => {
+        setSwitch(true);
+        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(twoCap());
+        await service.reviewPhoto(gifsy, 'cap1', 'shelf', 'APPROVED', undefined, undefined, shelfView());
+        expect(mockPrisma.visibilityCapture.update.mock.calls[0][0].data.photoReviews.shelf.status).toBe('APPROVED');
+        expect(events()).toEqual([
+          expect.objectContaining({
+            action: 'PHOTO_APPROVED', fieldId: 'shelf', reasonCode: APPROVE_OVERRIDE_REASON_CODE,
+            reason: 'Approved over an earlier rejection of: Shelf',
+          }),
+        ]);
+      });
+
+      it.each([
+        ['no view at all', null],
+        ['a different version', { expectedVersion: 3 }],
+        ['a different updatedAt', { expectedUpdatedAt: '2026-01-05T09:00:00.000Z' }],
+        ['different rejected ids', { expectedRejectedFieldIds: ['front', 'shelf'] }],
+      ])('switch ON, stale view (%s) → 409, nothing written', async (_n, over) => {
+        setSwitch(true);
+        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(twoCap());
+        const v = over === null ? undefined : shelfView(over);
+        await expect(service.reviewPhoto(gifsy, 'cap1', 'shelf', 'APPROVED', undefined, undefined, v)).rejects.toThrow(OVERRIDE_STALE_MESSAGE);
+        expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+        expect(mockPrisma.visibilityReviewEvent.createMany).not.toHaveBeenCalled();
+      });
+
+      it('switch ON, CLOSED window → 400 window closed, nothing written', async () => {
+        setSwitch(true);
+        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(twoCap(CLOSED_WINDOW));
+        await expect(service.reviewPhoto(gifsy, 'cap1', 'shelf', 'APPROVED', undefined, undefined, shelfView())).rejects.toThrow(OVERRIDE_WINDOW_CLOSED_MESSAGE);
+        expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+      });
+
+      it('unchanged everywhere: approving a PENDING photo and rejecting a photo (switch OFF, no view, closed window)', async () => {
+        setSwitch(undefined);
+        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(twoCap(CLOSED_WINDOW));
+        await service.reviewPhoto(gifsy, 'cap1', 'front', 'APPROVED');
+        await service.reviewPhoto(gifsy, 'cap1', 'front', 'REJECTED', 'BLURRY');
+        expect(mockPrisma.visibilityCapture.update).toHaveBeenCalledTimes(2);
+        expect(events().map((e: { reasonCode: string | null }) => e.reasonCode)).toEqual([null, 'BLURRY']);
+        // Approving a pending photo never reads the switch.
+        expect(mockSettings.invalidate).not.toHaveBeenCalled();
+      });
+    });
+
+    // ── Owner 2026-12-23: approve-all override ONLY while the capture's window is open ────────────────────────────
+    describe('window must be open (approve-all)', () => {
+      it('open window → APPROVED', async () => {
         setSwitch(true);
         mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap('REJECTED', { photo: rejectedReview }, 2, OPEN_WINDOW));
-        const res = await service.approve(gifsy, 'cap1', { overrideRejected: true, expectedVersion: 2 });
+        const res = await service.approve(gifsy, 'cap1', ov());
         expect(res.capture.status).toBe('APPROVED');
       });
 
-      it.each(['CHANGES_REQUESTED', 'REJECTED'])('approve-all override on a %s capture: CLOSED window → 400, nothing written', async (status) => {
+      it.each(['CHANGES_REQUESTED', 'REJECTED'])('%s capture: CLOSED window → 400, nothing written', async (status) => {
         setSwitch(true);
         mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap(status, { photo: rejectedReview }, 2, CLOSED_WINDOW));
-        const err = await service.approve(gifsy, 'cap1', { overrideRejected: true, expectedVersion: 2 }).catch((e) => e);
+        const err = await service.approve(gifsy, 'cap1', ov()).catch((e) => e);
         expect(err).toBeInstanceOf(BadRequestException);
         expect(err.message).toBe('This window has closed — a rejected photo can no longer be approved by override.');
         expect(err.message).toBe(OVERRIDE_WINDOW_CLOSED_MESSAGE);
@@ -1003,10 +1068,9 @@ describe('VisibilityReviewService', () => {
 
       it('a key the tenant frequency does not have counts as closed (same rule as "Not approved — window closed")', async () => {
         setSwitch(true);
-        // Frequency 1 has only P1 → a P3 key of THIS month is not a window of the current frequency → closed.
         const p3 = `${OPEN_WINDOW.slice(0, 7)}-P3`;
         mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap('CHANGES_REQUESTED', { photo: rejectedReview }, 2, p3));
-        await expect(service.approve(gifsy, 'cap1', { overrideRejected: true, expectedVersion: 2 })).rejects.toThrow(OVERRIDE_WINDOW_CLOSED_MESSAGE);
+        await expect(service.approve(gifsy, 'cap1', ov())).rejects.toThrow(OVERRIDE_WINDOW_CLOSED_MESSAGE);
       });
 
       it('a NORMAL approve of a closed-window capture is unchanged (still allowed, no window check)', async () => {
@@ -1014,40 +1078,6 @@ describe('VisibilityReviewService', () => {
         mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap('SUBMITTED', null, 2, CLOSED_WINDOW));
         const res = await service.approve(gifsy, 'cap1');
         expect(res.capture.status).toBe('APPROVED');
-      });
-
-      it('per-photo approve-over-rejection, switch ON: open window → allowed + marked; CLOSED → 400, nothing written', async () => {
-        mockPrisma.visibilityFormVersion.findUnique.mockResolvedValue({ formSchema: twoPhotoForm });
-        setSwitch(true);
-        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(twoCap(OPEN_WINDOW));
-        await service.reviewPhoto(gifsy, 'cap1', 'shelf', 'APPROVED');
-        expect(events()).toEqual([expect.objectContaining({ action: 'PHOTO_APPROVED', reasonCode: APPROVE_OVERRIDE_REASON_CODE })]);
-        mockPrisma.visibilityCapture.update.mockClear();
-        mockPrisma.visibilityReviewEvent.createMany.mockClear();
-        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(twoCap(CLOSED_WINDOW));
-        await expect(service.reviewPhoto(gifsy, 'cap1', 'shelf', 'APPROVED')).rejects.toThrow(OVERRIDE_WINDOW_CLOSED_MESSAGE);
-        expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
-        expect(mockPrisma.visibilityReviewEvent.createMany).not.toHaveBeenCalled();
-      });
-
-      it('per-photo approve-over-rejection, switch OFF: still allowed after the window closed (unchanged, every tenant)', async () => {
-        mockPrisma.visibilityFormVersion.findUnique.mockResolvedValue({ formSchema: twoPhotoForm });
-        for (const sw of [undefined, false]) {
-          mockPrisma.visibilityReviewEvent.createMany.mockClear();
-          setSwitch(sw);
-          mockPrisma.visibilityCapture.findFirst.mockResolvedValue(twoCap(CLOSED_WINDOW));
-          await service.reviewPhoto(gifsy, 'cap1', 'shelf', 'APPROVED');
-          expect(events()).toEqual([expect.objectContaining({ action: 'PHOTO_APPROVED', fieldId: 'shelf', reasonCode: null, reason: null })]);
-        }
-      });
-
-      it('per-photo REJECT and approving a pending photo are never window-checked (switch ON, closed window)', async () => {
-        mockPrisma.visibilityFormVersion.findUnique.mockResolvedValue({ formSchema: twoPhotoForm });
-        setSwitch(true);
-        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(twoCap(CLOSED_WINDOW));
-        await service.reviewPhoto(gifsy, 'cap1', 'front', 'APPROVED');
-        await service.reviewPhoto(gifsy, 'cap1', 'front', 'REJECTED', 'BLURRY');
-        expect(mockPrisma.visibilityCapture.update).toHaveBeenCalledTimes(2);
       });
     });
 

@@ -178,6 +178,33 @@ describe('VisibilityAdminService', () => {
         expect(stored()).not.toHaveProperty('allowApproveOverride');
       });
 
+      it('audit #4: a non-owner (GIFSY_STAFF) changing it → 403, nothing written; sending it UNCHANGED is fine', async () => {
+        const staff = { ...user, role: 'GIFSY_STAFF' } as never;
+        await expect(service.setConfig(staff, { ...defaultConfig, allowApproveOverride: true } as never))
+          .rejects.toThrow('Only a Gifsy Admin can turn');
+        expect(mockPrisma.programSetting.upsert).not.toHaveBeenCalled();
+        await service.setConfig(staff, { ...defaultConfig, allowApproveOverride: false } as never);
+        expect(stored()).not.toHaveProperty('allowApproveOverride');
+        mockPrisma.programSetting.upsert.mockClear();
+        await service.setConfig(staff, defaultConfig as never); // absent → kept
+        expect(mockPrisma.programSetting.upsert).toHaveBeenCalled();
+      });
+
+      it('audit #4: a change writes a DEDICATED audit row (before → after, who); no change → no extra row', async () => {
+        await service.setConfig(user, { ...defaultConfig, allowApproveOverride: true } as never);
+        const rows = mockPrisma.auditLog.create.mock.calls.map((c: [{ data: { metadata: Record<string, unknown>; actorId: string } }]) => c[0].data);
+        expect(rows).toEqual(expect.arrayContaining([
+          expect.objectContaining({
+            actorId: user.sub,
+            metadata: expect.objectContaining({ key: 'visibilityConfig.allowApproveOverride', before: false, after: true }),
+          }),
+        ]));
+        mockPrisma.auditLog.create.mockClear();
+        mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: { ...defaultConfig, allowApproveOverride: true } });
+        await service.setConfig(user, defaultConfig as never);
+        expect(mockPrisma.auditLog.create).toHaveBeenCalledTimes(1); // only the generic config row
+      });
+
       it('an ABSENT key carries a stored true (a stale editor never flips it); an explicit false turns it OFF', async () => {
         mockSettings.getEffectiveSettings.mockResolvedValue({
           visibilityConfig: { ...defaultConfig, allowApproveOverride: true },

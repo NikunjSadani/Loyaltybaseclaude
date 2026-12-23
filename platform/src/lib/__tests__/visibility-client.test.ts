@@ -88,9 +88,11 @@ describe('visibilityApi method → URL/verb map', () => {
   });
 
   it('approve with an override sends overrideRejected + the expected version', () => {
-    visibilityApi.approveCapture('cap-1', { expectedVersion: 3 });
+    visibilityApi.approveCapture('cap-1', { expectedVersion: 3, expectedUpdatedAt: '2026-01-01T00:00:00.000Z', expectedRejectedFieldIds: ['p'] });
     expect(calls.map((c) => `${c.verb} ${c.url}`)).toEqual(['POST /api/visibility/captures/cap-1/approve']);
-    expect(calls[0].body).toEqual({ overrideRejected: true, expectedVersion: 3 });
+    expect(calls[0].body).toEqual({
+      overrideRejected: true, expectedVersion: 3, expectedUpdatedAt: '2026-01-01T00:00:00.000Z', expectedRejectedFieldIds: ['p'],
+    });
   });
 
   it('export url (window scoping)', () => {

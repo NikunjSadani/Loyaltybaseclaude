@@ -30,6 +30,10 @@ vi.mock('@/lib/visibility', () => ({
   rewriteMediaViewPath: (p: string) => p.replace(/^\/v1\//, '/api/'),
 }));
 
+// Owner gate for the approve-override toggle (the API enforces; the UI only disables). Default: the owner.
+let isOwner = true;
+vi.mock('@/lib/use-is-gifsy-admin', () => ({ useIsGifsyAdmin: () => isOwner }));
+
 const apiGet = vi.fn();
 vi.mock('@/lib/api-client', () => ({ api: { get: (...a: unknown[]) => apiGet(...a) } }));
 
@@ -46,6 +50,7 @@ import { BAJAJ_OVERRIDES, resetOutletTypeOverrides, setOutletTypeOverrides } fro
 import { VisibilityConfigEditor, describeWindows } from '../VisibilityConfigEditor';
 
 beforeEach(() => {
+  isOwner = true;
   resetOutletTypeOverrides();
   apiGet.mockReset();
   apiGet.mockImplementation(async (url: string) => {
@@ -137,7 +142,7 @@ describe('VISCFG — VisibilityConfigEditor', () => {
     expect(setConfig.mock.calls[0][0].salesPhotoViewLevels).toEqual([]);
   });
 
-  it('VISCFG9: approve-override toggle hydrates OFF by default, flips, and is saved explicitly', async () => {
+  it('VISCFG9: approve-override hydrates OFF; untouched → the key is OMITTED (stale tab never flips it); flipped → sent', async () => {
     getConfig.mockResolvedValue({
       success: true,
       data: { outletScope: ['SSS'], frequencyPerMonth: 1, allowedSalesLevels: ['SO'], geoFence: { enabled: false, radiusMeters: 50 } },
@@ -147,13 +152,54 @@ describe('VISCFG — VisibilityConfigEditor', () => {
     expect(toggle).toHaveAttribute('aria-pressed', 'false');
     fireEvent.click(screen.getByRole('button', { name: /save configuration/i }));
     await waitFor(() => expect(setConfig).toHaveBeenCalledTimes(1));
-    expect(setConfig.mock.calls[0][0].allowApproveOverride).toBe(false);
+    expect(setConfig.mock.calls[0][0]).not.toHaveProperty('allowApproveOverride');
     setConfig.mockClear();
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute('aria-pressed', 'true');
     fireEvent.click(screen.getByRole('button', { name: /save configuration/i }));
     await waitFor(() => expect(setConfig).toHaveBeenCalledTimes(1));
     expect(setConfig.mock.calls[0][0].allowApproveOverride).toBe(true);
+    // After a successful save the saved value is the baseline → the next untouched save omits it again.
+    setConfig.mockClear();
+    await screen.findByText('Visibility configuration saved.');
+    fireEvent.click(screen.getByRole('button', { name: /save configuration/i }));
+    await waitFor(() => expect(setConfig).toHaveBeenCalledTimes(1));
+    expect(setConfig.mock.calls[0][0]).not.toHaveProperty('allowApproveOverride');
+  });
+
+  it('VISCFG11: a stored ON switch, untouched, is omitted on save (never sent back stale); turning it OFF sends false', async () => {
+    getConfig.mockResolvedValue({
+      success: true,
+      data: { outletScope: ['SSS'], frequencyPerMonth: 1, allowedSalesLevels: ['SO'], geoFence: { enabled: false, radiusMeters: 50 }, allowApproveOverride: true },
+    });
+    render(<VisibilityConfigEditor />);
+    const toggle = await screen.findByRole('button', { name: 'Allow reviewers to approve a rejected photo (override)' });
+    fireEvent.click(screen.getByRole('button', { name: /save configuration/i }));
+    await waitFor(() => expect(setConfig).toHaveBeenCalledTimes(1));
+    expect(setConfig.mock.calls[0][0]).not.toHaveProperty('allowApproveOverride');
+    setConfig.mockClear();
+    fireEvent.click(toggle);
+    fireEvent.click(screen.getByRole('button', { name: /save configuration/i }));
+    await waitFor(() => expect(setConfig).toHaveBeenCalledTimes(1));
+    expect(setConfig.mock.calls[0][0].allowApproveOverride).toBe(false);
+  });
+
+  it('VISCFG12: a non-owner sees the toggle DISABLED with the explanation; their save omits the key', async () => {
+    isOwner = false;
+    getConfig.mockResolvedValue({
+      success: true,
+      data: { outletScope: ['SSS'], frequencyPerMonth: 1, allowedSalesLevels: ['SO'], geoFence: { enabled: false, radiusMeters: 50 }, allowApproveOverride: true },
+    });
+    render(<VisibilityConfigEditor />);
+    const toggle = await screen.findByRole('button', { name: 'Allow reviewers to approve a rejected photo (override)' });
+    expect(toggle).toBeDisabled();
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('approve-override-owner-only')).toHaveTextContent('Only a Gifsy Admin can turn this on or off.');
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(screen.getByRole('button', { name: /save configuration/i }));
+    await waitFor(() => expect(setConfig).toHaveBeenCalledTimes(1));
+    expect(setConfig.mock.calls[0][0]).not.toHaveProperty('allowApproveOverride');
   });
 
   it('VISCFG10: a stored ON switch hydrates as ON', async () => {

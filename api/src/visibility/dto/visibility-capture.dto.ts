@@ -1,5 +1,5 @@
-import { Type } from 'class-transformer';
-import { IsBoolean, IsIn, IsInt, IsNumber, IsObject, IsOptional, IsString, Max, Min, MinLength } from 'class-validator';
+import { Transform, Type } from 'class-transformer';
+import { IsArray, IsIn, IsInt, IsNumber, IsObject, IsOptional, IsString, Max, Min, MinLength } from 'class-validator';
 
 /**
  * visibility-capture.dto.ts — Stream-B DTOs for the Visibility (POSM) feature:
@@ -144,6 +144,25 @@ export class AdminListCapturesQueryDto {
  * field. A REJECTED decision requires a controlled reasonCode (same vocabulary as reject-ALL).
  */
 export class PhotoReviewDto {
+  /**
+   * Approve-over-rejection only (tenant override switch ON): the view the reviewer saw — version, updatedAt (ISO) and
+   * the rejected photo field ids shown. Required for that case (else 409); ignored for every other decision.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  expectedVersion?: number;
+
+  @IsOptional()
+  @IsString()
+  expectedUpdatedAt?: string;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  expectedRejectedFieldIds?: string[];
+
   /** The CAMERA form-field id being reviewed. */
   @IsString()
   @MinLength(1)
@@ -167,15 +186,18 @@ export class PhotoReviewDto {
   reason?: string;
 }
 
-/** POST /v1/visibility/captures/:id/reject (GIFSY_ADMIN). */
 /**
  * POST /captures/:id/approve — optional body. Empty (today's `{}`) = a normal approve-all. `overrideRejected: true`
  * asks to approve over a rejection — honoured ONLY when the tenant's `visibilityConfig.allowApproveOverride` is ON, and
- * only with the `expectedVersion` the reviewer was looking at (stale-page guard).
+ * only for exactly what the reviewer was looking at: `expectedVersion` + `expectedUpdatedAt` + the rejected photo field
+ * ids shown (stale-page guard — another reviewer's rejection never gets overridden unseen).
  */
 export class ApproveCaptureDto {
+  // Strict: the RAW value (bypasses the global implicit conversion, which would turn the string "false" into true);
+  // only the boolean `true` is accepted.
   @IsOptional()
-  @IsBoolean()
+  @Transform(({ obj }) => (obj as Record<string, unknown>).overrideRejected)
+  @IsIn([true], { message: 'overrideRejected must be the boolean true when sent.' })
   overrideRejected?: boolean;
 
   @IsOptional()
@@ -183,8 +205,20 @@ export class ApproveCaptureDto {
   @IsInt()
   @Min(1)
   expectedVersion?: number;
+
+  /** The capture's `updatedAt` as shown (ISO). Required with overrideRejected. */
+  @IsOptional()
+  @IsString()
+  expectedUpdatedAt?: string;
+
+  /** The CAMERA field ids the reviewer saw as REJECTED. Required with overrideRejected. */
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  expectedRejectedFieldIds?: string[];
 }
 
+/** POST /v1/visibility/captures/:id/reject (GIFSY_ADMIN). */
 export class RejectCaptureDto {
   /** Controlled reject reason code — must be one of VISIBILITY_REJECT_REASON_CODES. */
   @IsString()
