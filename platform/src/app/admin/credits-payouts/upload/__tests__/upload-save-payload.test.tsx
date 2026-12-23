@@ -126,6 +126,11 @@ const SAVED = jsonReply({
 });
 
 let saveBodies: string[] = [];
+/** GET /credits/batches/b1 (the auto re-check after a lost confirm reply) — null = unmocked (404). */
+let batchGet: Reply | null = null;
+let batchGets = 0;
+/** GET …/notifications replies, consumed in order (the last one repeats); empty = unmocked (404). */
+let notifyReplies: Reply[] = [];
 let confirmUrls: string[] = [];
 let discardCalls: [string, string][] = [];
 
@@ -169,6 +174,13 @@ function installFetch(outlets: TemplateOutlet[], save: Reply, confirms: Reply[] 
     if (url.endsWith('/discard')) {
       discardCalls.push([url, String(init?.body)]);
       return respond(jsonReply({ success: true, data: { id: 'b1', status: 'DISCARDED' } }));
+    }
+    if (url.endsWith('/notifications') && notifyReplies.length > 0) {
+      return respond(notifyReplies.length > 1 ? notifyReplies.shift()! : notifyReplies[0]);
+    }
+    if (url.endsWith('/credits/batches/b1') && !init?.method && batchGet) {
+      batchGets++;
+      return respond(batchGet);
     }
     if (url.endsWith('/confirm')) {
       confirmUrls.push(url);
@@ -216,7 +228,12 @@ const CONFIRM_UNKNOWN =
   "Batch CB-TEST-001 was saved but we couldn't confirm whether it was credited. Check Payout Status: if it shows Confirmed, you're done; if it shows Pending Approval, use Retry confirm below. Do not upload this file again.";
 
 describe('CUP — credits upload save request', () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    batchGet = null;
+    batchGets = 0;
+    notifyReplies = [];
+  });
 
   it('CUP1: 6,517 outlets × 7 fields with 2 values → posts only the 2 OK rows, unchanged, with identical totals', async () => {
     const outlets = makeOutlets(6517);
@@ -428,5 +445,88 @@ describe('CUP — credits upload save request', () => {
     await uploadFile(container, makeFile(outlets, { 2: { 0: 75 } }));
     expect(screen.queryByRole('button', { name: /Retry confirm/ })).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+  // ── Incident 2026-12-23: the confirm returns at commit; outlet WhatsApp goes out in the background ──
+  const notifySummary = (over: Record<string, unknown>) => jsonReply({ success: true, data: {
+    total: 1, sent: 0, failed: 0, skipped: 0, pending: 1, done: false, tracked: true, channels: ['WHATSAPP'],
+    byKind: { POINTS_CREDITED: { total: 1, sent: 0, failed: 0, skipped: 0, pending: 1 } },
+    failures: [], skippedItems: [], oldestPendingAt: new Date().toISOString(), ...over,
+  } });
+
+  it('CUP7: confirm answers with notifications queued → "Confirmed — sending WhatsApp messages to 1 outlet", then the final summary', async () => {
+    const { NOTIFY_POLL } = await import('../../_components/batch-notifications-progress');
+    const saved = { ...NOTIFY_POLL };
+    // Slow enough that the first (sending) state is observable under full-suite load.
+    Object.assign(NOTIFY_POLL, { intervalMs: 400, errorIntervalMs: 400 });
+    try {
+      const outlets = makeOutlets(4);
+      installFetch(outlets, SAVED, [jsonReply({
+        success: true,
+        data: { pointsCredited: 1, pointsCreditedTotal: 150, payoutEntriesCreated: 1, skipped: [], notifications: { queued: 1, pointsCredited: 1, pointsDeducted: 0 } },
+      })]);
+      notifyReplies = [
+        notifySummary({}),
+        notifySummary({
+          sent: 0, failed: 1, pending: 0, done: true,
+          byKind: { POINTS_CREDITED: { total: 1, sent: 0, failed: 1, skipped: 0, pending: 0 } },
+          failures: [{ kind: 'POINTS_CREDITED', recipient: 'BJ100000 · Shree Ganesh', phoneLast4: '0041', reason: 'WhatsApp failed: MSG91 did not respond within 10s' }],
+          oldestPendingAt: null,
+        }),
+      ];
+      await uploadAndConfirm(makeFile(outlets, TWO_VALUES));
+      expect(await screen.findByText('Credits confirmed successfully')).toBeInTheDocument();
+      expect(await screen.findByTestId('batch-notifications-headline')).toHaveTextContent('Confirmed — sending WhatsApp messages to 1 outlet');
+      expect(screen.getByTestId('batch-notifications-counts')).toHaveTextContent('0 sent · 0 failed · 0 not sent · 1 waiting');
+      expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '0');
+      // Polls until done → the final summary with the failure listed (never silent) + downloadable.
+      await waitFor(() => expect(screen.getByTestId('batch-notifications-headline')).toHaveTextContent('Confirmed — WhatsApp messages finished: 0 sent · 1 failed'), { timeout: 5000 });
+      const problems = screen.getByTestId('batch-notifications-problems');
+      expect(problems).toHaveTextContent('1 message failed');
+      expect(problems).toHaveTextContent('Failed · BJ100000 · Shree Ganesh · ••••0041');
+      expect(problems).toHaveTextContent('WhatsApp failed: MSG91 did not respond within 10s');
+      expect(screen.getByRole('button', { name: /Download list/ })).toBeInTheDocument();
+    } finally {
+      Object.assign(NOTIFY_POLL, saved);
+    }
+  });
+
+  it.each([
+    ['a proxy timeout (non-JSON 524)', textReply(524, 'A timeout occurred')],
+    ['a network drop', networkDrop],
+  ])('CUP8: confirm reply lost (%s) but the batch IS confirmed → auto-check shows success, never the scary message', async (_l, lost) => {
+    const outlets = makeOutlets(4);
+    installFetch(outlets, SAVED, [lost]);
+    batchGet = jsonReply({ success: true, data: { id: 'b1', status: 'CONFIRMED', pointsCreditedTotal: 150, notApplied: [], acknowledged: [] } });
+    notifyReplies = [notifySummary({ sent: 1, pending: 0, done: true, oldestPendingAt: null,
+      byKind: { POINTS_CREDITED: { total: 1, sent: 1, failed: 0, skipped: 0, pending: 0 } } })];
+    await uploadAndConfirm(makeFile(outlets, TWO_VALUES));
+    expect(await screen.findByText('Credits confirmed successfully')).toBeInTheDocument();
+    expect(screen.getByTestId('confirm-recovered')).toHaveTextContent(/checked the batch: it is Confirmed · 150 pts credited/);
+    expect(screen.queryByText(/couldn't confirm whether it was credited/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /Retry confirm/ })).toBeNull();
+    expect(batchGets).toBe(1);
+    expect(confirmUrls).toHaveLength(1);
+    expect(await screen.findByTestId('batch-notifications-headline')).toHaveTextContent('WhatsApp messages finished: 1 sent');
+  });
+
+  it('CUP9: confirm reply lost and the batch is still waiting after the re-checks → "NOT credited", Retry confirm offered', async () => {
+    const { CONFIRM_RECHECK } = await import('@/lib/credits-confirm-recheck');
+    const saved = { ...CONFIRM_RECHECK };
+    Object.assign(CONFIRM_RECHECK, { tries: 3, delayMs: 5 });
+    try {
+      const outlets = makeOutlets(4);
+      installFetch(outlets, SAVED, [networkDrop, CONFIRM_OK]);
+      batchGet = jsonReply({ success: true, data: { id: 'b1', status: 'PENDING_CONFIRM' } });
+      await uploadAndConfirm(makeFile(outlets, TWO_VALUES));
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'Batch CB-TEST-001 is saved but NOT credited — the server still shows it waiting. Press Retry confirm below (a batch can never be credited twice). Do not upload this file again.',
+      );
+      expect(batchGets).toBe(3);
+      fireEvent.click(screen.getByRole('button', { name: 'Retry confirm for CB-TEST-001' }));
+      expect(await screen.findByText('Credits confirmed successfully')).toBeInTheDocument();
+      expect(saveBodies).toHaveLength(1);
+    } finally {
+      Object.assign(CONFIRM_RECHECK, saved);
+    }
   });
 });

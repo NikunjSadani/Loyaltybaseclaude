@@ -23,6 +23,7 @@ import CancelPayoutsFileSection from './_components/CancelPayoutsFileSection';
 import { formatInrPaise } from '@/lib/money-format';
 import { ENTRY_STATUS_TEXT } from '@/lib/payout-reversal-copy';
 import { DiscardBatchButton } from '../_components/discard-batch-button';
+import { BatchNotificationsProgress } from '../_components/batch-notifications-progress';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -761,6 +762,13 @@ export default function PayoutStatusPage() {
 
                     {/* Payout status breakdown, row drill-down, cancellations (confirmed uploads only — an
                         unconfirmed upload has no payout rows yet). */}
+                    {/* Outlet WhatsApp / SMS sent in the background after confirm — progress + failures (incident 2026-12-23). */}
+                    {isConfirmed && (
+                      <div className="px-5 py-3 border-b border-gray-100">
+                        <BatchNotificationsProgress batchId={batch.id} batchCode={batch.batchCode} />
+                      </div>
+                    )}
+
                     {isConfirmed && (
                       <BatchPayoutPanel
                         batchId={batch.id}

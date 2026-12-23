@@ -165,6 +165,18 @@ export class CreditsController {
     return this.credits.getBatch(user, id);
   }
 
+  /**
+   * GET /v1/admin/credits/batches/:id/notifications — progress of the outlet notifications a confirm queued (sent /
+   * failed / skipped / pending + failed & skipped recipients with reasons). Polled by the upload screen after confirm
+   * and shown on Payout Status. Same read access as the batch itself.
+   */
+  @Get('batches/:id/notifications')
+  @Roles('CLIENT_ADMIN', 'GIFSY_ADMIN')
+  @RequirePermission('credits:read')
+  batchNotifications(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
+    return this.credits.batchNotifications(user, id);
+  }
+
   @Post('batches/:id/confirm')
   @Roles('CLIENT_ADMIN', 'GIFSY_ADMIN')
   @RequirePermission('credits:confirm_payout')

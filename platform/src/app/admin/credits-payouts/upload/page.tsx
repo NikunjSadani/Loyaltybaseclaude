@@ -46,6 +46,8 @@ import type { CreditField, CreditParseResult } from '@/types';
 import type { TemplateOutlet } from '@/lib/credits-payouts-template';
 import { uploadReportRows } from '@/lib/credits-upload-report';
 import { DiscardBatchButton } from '../_components/discard-batch-button';
+import { BatchNotificationsProgress } from '../_components/batch-notifications-progress';
+import { recheckConfirmedBatch } from '@/lib/credits-confirm-recheck';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -241,6 +243,13 @@ interface SavedBatch {
   acceptedLabels: string[];
   /** §14-3: visibility invoices raised at confirm WITHOUT GST (or not raised) because the group GSTIN couldn't be used. */
   invoiceGstFlags: InvoiceGstFlag[];
+  /** Outlet notifications the confirm queued for the background sender (null = unknown, e.g. a recovered confirm). */
+  notificationsQueued: number | null;
+  /**
+   * The confirm's reply was lost (network / 5xx / proxy timeout) and the page re-checked the batch: it IS confirmed.
+   * Per-row counts are then unknown — the totals come from the confirm record.
+   */
+  recovered?: boolean;
 }
 
 /** Human-readable explanation for a server-side skip reason. */
@@ -329,6 +338,8 @@ export default function CreditsPayoutsUploadPage() {
   const [saved,       setSaved]       = useState(false);
   const [savedBatch,  setSavedBatch]  = useState<SavedBatch | null>(null);
   const [confirmError, setConfirmError] = useState('');
+  /** Set while the page re-checks a batch whose confirm reply was lost (before any "couldn't confirm" message). */
+  const [recheckingCode, setRecheckingCode] = useState<string | null>(null);
   // Stale-rows refusal (re-audits 2026-12-21): the server's row list, and the saved batch that can't be confirmed (discard it).
   const [staleDetail, setStaleDetail] = useState<string | null>(null);
   const [staleBatch, setStaleBatch] = useState<PendingBatch | null>(null);
@@ -689,13 +700,13 @@ export default function CreditsPayoutsUploadPage() {
       });
       reply = await readReply(confirmRes);
     } catch {
-      showConfirmError(confirmUnknownMsg(batch.batchCode));
+      await resolveUnknownConfirm(batch, acceptedLabels);
       return;
     }
 
     const { status, body } = reply;
     if (status >= 500 || !body) {
-      showConfirmError(confirmUnknownMsg(batch.batchCode, status >= 500 ? serverErrorOf(body) : undefined));
+      await resolveUnknownConfirm(batch, acceptedLabels, status >= 500 ? serverErrorOf(body) : undefined);
       return;
     }
     if (!body.success) {
@@ -775,9 +786,55 @@ export default function CreditsPayoutsUploadPage() {
       acceptedLabels,
       // Present only when a visibility invoice went out without GST although the outlet is grouped (absent → []).
       invoiceGstFlags:     readInvoiceGstFlags(cd.invoiceGstFlags),
+      // Outlet notifications queued for the background sender (absent on an older API → unknown).
+      notificationsQueued: typeof (cd.notifications as { queued?: unknown } | undefined)?.queued === 'number'
+        ? Number((cd.notifications as { queued: number }).queued)
+        : null,
     });
     setSaved(true);
     setStep('done');
+  }
+
+  /**
+   * The confirm's reply was lost (network drop / 5xx / non-JSON / proxy timeout). Before saying "we couldn't confirm",
+   * ask the server what the batch's status is now: CONFIRMED → show the confirmed result; DISCARDED → say so; still
+   * waiting (after a few looks — the server may still be committing) → Retry confirm; unreadable → the old message.
+   */
+  async function resolveUnknownConfirm(batch: PendingBatch, acceptedLabels: string[], serverError?: string) {
+    setRecheckingCode(batch.batchCode);
+    try {
+      const r = await recheckConfirmedBatch(batch.id);
+      if (r.kind === 'confirmed') {
+        setConfirmError('');
+        setSavedBatch({
+          ...batch,
+          pointsCreditedRows:   0,
+          pointsCreditedTotal:  r.pointsCreditedTotal ?? 0,
+          payoutEntriesCreated: 0,
+          pointsDeductedRows:   0,
+          pointsDeductedTotal:  r.pointsDeductedTotal ?? 0,
+          skipped:              r.notApplied,
+          acceptedLabels,
+          invoiceGstFlags:      [],
+          notificationsQueued:  null,
+          recovered:            true,
+        });
+        setSaved(true);
+        setStep('done');
+      } else if (r.kind === 'discarded') {
+        clearPendingBatch();
+        showConfirmError(`Batch ${batch.batchCode} was discarded — nothing was credited. Reload this page and upload the file again.`);
+      } else if (r.kind === 'pending') {
+        showConfirmError(
+          `Batch ${batch.batchCode} is saved but NOT credited — the server still shows it waiting. ` +
+          'Press Retry confirm below (a batch can never be credited twice). Do not upload this file again.',
+        );
+      } else {
+        showConfirmError(confirmUnknownMsg(batch.batchCode, serverError));
+      }
+    } finally {
+      setRecheckingCode(null);
+    }
   }
 
   /** Show an error/notice next to the Confirm button and bring it into view. */
@@ -1145,6 +1202,13 @@ export default function CreditsPayoutsUploadPage() {
             </div>
           )}
 
+          {recheckingCode && (
+            <p className="text-sm text-gray-700 flex items-center gap-2" role="status" data-testid="confirm-rechecking">
+              <RotateCcw className="w-4 h-4 animate-spin" />
+              The confirm reply didn&apos;t come back — checking whether batch {recheckingCode} was credited…
+            </p>
+          )}
+
           {/* Next to the buttons (and scrolled into view) so a failed click is never invisible. */}
           {confirmError && (
             <div
@@ -1253,8 +1317,16 @@ export default function CreditsPayoutsUploadPage() {
               Batch: <code className="font-mono bg-gray-100 px-1 rounded">{savedBatch.batchCode}</code>
               {' · '}recorded for <strong>{monthLabel(period)}</strong>
             </p>
+            {savedBatch.recovered && (
+              <p className="text-xs text-gray-600 mt-1" data-testid="confirm-recovered">
+                The confirm reply was lost on the way back, so this page checked the batch: it is <strong>Confirmed</strong>
+                {savedBatch.pointsCreditedTotal > 0 && ` · ${savedBatch.pointsCreditedTotal.toLocaleString('en-IN')} pts credited`}
+                {savedBatch.pointsDeductedTotal > 0 && ` · ${savedBatch.pointsDeductedTotal.toLocaleString('en-IN')} pts deducted`}
+                . Full details are on Payout Status. Do not upload this file again.
+              </p>
+            )}
             {/* Show what was ACTUALLY credited (from the confirm response), not just the uploaded totals. */}
-            <p className="text-xs text-gray-500">
+            {!savedBatch.recovered && <p className="text-xs text-gray-500">
               {savedBatch.pointsCreditedRows > 0
                 ? `${savedBatch.pointsCreditedRows} outlet${savedBatch.pointsCreditedRows !== 1 ? 's' : ''} credited · ${savedBatch.pointsCreditedTotal.toLocaleString('en-IN')} pts`
                 : 'No points credited'}
@@ -1262,8 +1334,13 @@ export default function CreditsPayoutsUploadPage() {
               {savedBatch.totalPayoutPaise > 0 && ` · ₹${(savedBatch.totalPayoutPaise / 100).toLocaleString('en-IN')} payout`}
               {savedBatch.pointsDeductedRows > 0 &&
                 ` · ${savedBatch.pointsDeductedRows} deduction${savedBatch.pointsDeductedRows !== 1 ? 's' : ''} · ${savedBatch.pointsDeductedTotal.toLocaleString('en-IN')} pts deducted`}
-            </p>
+            </p>}
           </div>
+
+          {/* Outlet WhatsApp / SMS go out in the background after the confirm (incident 2026-12-23) — live progress. */}
+          {(savedBatch.recovered || (savedBatch.notificationsQueued ?? 0) > 0) && (
+            <BatchNotificationsProgress batchId={savedBatch.id} batchCode={savedBatch.batchCode} justConfirmed />
+          )}
 
           <InvoiceGstFlags flags={savedBatch.invoiceGstFlags} />
 
