@@ -2075,6 +2075,27 @@ export class AdminCoreService {
       ) {
         dto.value = { ...cur, salesPhotoViewLevels: storedPhotoLevels } as typeof dto.value;
       }
+      // Approve-override (tenant-scoped): same stale-writer safety — an ABSENT key carries a stored `true`. Untouched when
+      // nothing is stored (Deoleo persists exactly what it sent).
+      const storedOverride = isPlainObj(stored?.settingValue)
+        ? (stored!.settingValue as { allowApproveOverride?: unknown }).allowApproveOverride
+        : undefined;
+      const curAfter = dto.value as Record<string, unknown>;
+      // Audit #4: the switch is OWNER-ONLY and changed ONLY on Admin → Visibility → Config (PUT /visibility/config,
+      // GIFSY_ADMIN-checked + audited). This generic writer — reachable by a GIFSY_STAFF — refuses any CHANGE to it
+      // (same pattern as the other owner-only keys above); an absent or unchanged value passes.
+      const sentOverride = curAfter.allowApproveOverride;
+      if (sentOverride !== undefined && sentOverride !== null && (sentOverride === true) !== (storedOverride === true)) {
+        throw new ForbiddenException(
+          'Approve-override can only be switched on or off by a Gifsy Admin on Admin → Visibility → Config. Nothing was changed.',
+        );
+      }
+      if (
+        (curAfter.allowApproveOverride === undefined || curAfter.allowApproveOverride === null) &&
+        storedOverride === true
+      ) {
+        dto.value = { ...curAfter, allowApproveOverride: true } as typeof dto.value;
+      }
     }
 
     // For the TDS policy (a money-path config), capture the PRIOR value BEFORE the write so

@@ -19,6 +19,7 @@ import {
   VISIBILITY_NOT_CAPTURED_HEADERS,
   VISIBILITY_LINK_LIMIT,
   VISIBILITY_REPORT_BASE_HEADERS,
+  VISIBILITY_OVERRIDE_HEADER,
   GUIDE_MONTH_UNKNOWN_CELL,
   GUIDE_UNAVAILABLE_CELL,
   planPhotoColumns,
@@ -885,6 +886,39 @@ describe('visibility report export (visibility-captures)', () => {
       },
     });
     expect(rowOf('A001')('Window 1 – Expected POSM')).toBe(GUIDE_MONTH_UNKNOWN_CELL);
+  });
+
+  it('approve-override: switch OFF (Deoleo) → no column and the override events are never read', async () => {
+    const findMany = jest.fn().mockResolvedValue([]);
+    const { header } = await run(baseDb(), {}, NOW, 1, 'PHOTO_APPROVAL', { visibilityReviewEvent: { findMany } });
+    expect(header).not.toContain(VISIBILITY_OVERRIDE_HEADER);
+    expect(header.slice(0, VISIBILITY_REPORT_BASE_HEADERS.length)).toEqual([...VISIBILITY_REPORT_BASE_HEADERS]);
+    expect(findMany).not.toHaveBeenCalled();
+  });
+
+  it('approve-override: switch ON → "Approved by override" after Overall remark; Yes only for an APPROVED current-version override; ONE read per page', async () => {
+    const findMany = jest.fn().mockResolvedValue([
+      { captureId: 'c1', version: 1 }, // c1 APPROVED, current v1 → Yes
+      { captureId: 'c2', version: 1 }, // c2 is CHANGES_REQUESTED (v2) → blank
+    ]);
+    const prisma = { ...fakePrisma(baseDb()), visibilityReviewEvent: { findMany } } as ReturnType<typeof fakePrisma>;
+    clearVisibilityGoLiveCache();
+    const moduleRef = fakeModuleRef([
+      [TenantService, { resolveVisibilityEnabled: async () => true, resolveVisibilityCaptureMode: async () => 'PHOTO_APPROVAL' }],
+      [TenantSettingsService, { getEffectiveSettings: async () => ({ visibilityConfig: {
+        geoFence: { radiusMeters: 50 }, frequencyPerMonth: 1, outletScope: SCOPE, programs: [], subPrograms: [], allowApproveOverride: true,
+      } }) }],
+    ]);
+    const res = await runKindToBuffer(VISIBILITY_CAPTURES_KIND, {}, { prisma, moduleRef, user, now: NOW });
+    const rows = readBack(res.buffer).rows['Visibility'] as unknown[][];
+    const header = rows[0] as string[];
+    expect(header.indexOf(VISIBILITY_OVERRIDE_HEADER)).toBe(VISIBILITY_REPORT_BASE_HEADERS.length);
+    const cell = (code: string) => (rows.find((r) => r[0] === code) as unknown[])[header.indexOf(VISIBILITY_OVERRIDE_HEADER)];
+    expect(cell('A001')).toBe('Yes');
+    expect(cell('A002') ?? '').toBe('');
+    expect(cell('A003') ?? '').toBe('');
+    expect(findMany).toHaveBeenCalledTimes(1);
+    expect(findMany.mock.calls[0][0].where).toMatchObject({ clientId: T, reasonCode: 'APPROVE_OVERRIDE' });
   });
 
   it('planPhotoColumns: current-form order, retired fields appended, duplicate labels made unique', () => {

@@ -110,6 +110,23 @@ export class VisibilityAdminService {
         ? [...(current.visibilityConfig.salesPhotoViewLevels ?? [])]
         : await resolveSalesPhotoViewLevels(this.prisma, clientId, dto.salesPhotoViewLevels);
 
+    // Approve-override (tenant-scoped): ABSENT → carry the stored value (a stale editor never flips it); present →
+    // as sent. Stored ONLY when true, so a tenant that never turns it on keeps exactly today's JSON.
+    const overrideBefore = current.visibilityConfig.allowApproveOverride === true;
+    const allowApproveOverride =
+      dto.allowApproveOverride === undefined || dto.allowApproveOverride === null
+        ? overrideBefore
+        : dto.allowApproveOverride === true;
+    // Audit #4: the approve-override switch (a money-path control — an override counts the visibility for payout) is
+    // OWNER-ONLY. A GIFSY_STAFF (or any non-owner) may save the rest of the config, and may send the switch UNCHANGED,
+    // but a change → 403, nothing written.
+    const overrideChanged = allowApproveOverride !== overrideBefore;
+    if (overrideChanged && user.role !== 'GIFSY_ADMIN') {
+      throw new ForbiddenException(
+        'Only a Gifsy Admin can turn "Allow reviewers to approve a rejected photo (override)" on or off. Nothing was changed.',
+      );
+    }
+
     const value: Prisma.InputJsonValue = {
       outletScope: dto.outletScope,
       frequencyPerMonth: dto.frequencyPerMonth,
@@ -118,6 +135,7 @@ export class VisibilityAdminService {
       ...(lists.programs.length ? { programs: lists.programs } : {}),
       ...(lists.subPrograms.length ? { subPrograms: lists.subPrograms } : {}),
       ...(photoLevels.length ? { salesPhotoViewLevels: photoLevels } : {}),
+      ...(allowApproveOverride ? { allowApproveOverride: true } : {}),
     };
 
     const setting = await this.prisma.programSetting.upsert({
@@ -142,6 +160,24 @@ export class VisibilityAdminService {
         metadata: { key: 'visibilityConfig', value },
       },
     });
+    // Audit #4: a DEDICATED row for the owner-only approve-override switch whenever it changes (before → after, who).
+    if (overrideChanged) {
+      await this.prisma.auditLog.create({
+        data: {
+          action: 'UPDATE',
+          entityType: 'PROGRAM_SETTINGS',
+          entityId: setting.id,
+          actorId: user.sub,
+          metadata: {
+            key: 'visibilityConfig.allowApproveOverride',
+            before: overrideBefore,
+            after: allowApproveOverride,
+            actorRole: user.role,
+            actorName: user.name ?? null,
+          },
+        },
+      });
+    }
 
     // Bust the per-instance settings cache so the overlay re-reads this write.
     this.tenantSettings.invalidate(clientId);

@@ -250,6 +250,11 @@ export interface VisibilityConfig {
    * their team's outlets in the sales app. Empty / absent = OFF.
    */
   salesPhotoViewLevels?: string[];
+  /**
+   * Approve-override (tenant-scoped): reviewers may approve a capture whose photo(s) were rejected. Present (true) only
+   * when ON; absent = OFF.
+   */
+  allowApproveOverride?: boolean;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1087,13 +1092,32 @@ export interface VisibilityReviewEvent {
 export const IMPORTED_REVIEW_ACTOR_LABEL = 'Imported — old app approval';
 
 /**
+ * Review-event marker (in the event's reasonCode) for an approval that OVERRODE an earlier rejection — the SAME string
+ * as api/src/visibility/visibility-review.service.ts APPROVE_OVERRIDE_REASON_CODE. Never a reject-reason code.
+ */
+export const APPROVE_OVERRIDE_REASON_CODE = 'APPROVE_OVERRIDE';
+
+/** Why "Approve anyway" is unavailable once the window closed — the SAME text as the API's 400 (owner 2026-12-23). */
+export const OVERRIDE_WINDOW_CLOSED_TEXT =
+  'This window has closed — a rejected photo can no longer be approved by override.';
+
+/**
  * Plain-words description of a review-history action. A backfilled whole-capture row is a SUMMARY of
  * the capture's outcome rebuilt from earlier records (not a known "approved all photos" click), so it
  * reads as the outcome only.
  */
 export function reviewActionLabel(
-  e: Pick<VisibilityReviewEvent, 'action' | 'version' | 'statusAfter'> & { backfilled?: boolean },
+  e: Pick<VisibilityReviewEvent, 'action' | 'version' | 'statusAfter'> & { backfilled?: boolean; reasonCode?: string | null },
 ): string {
+  // Approve-override (tenant-scoped): an approval that overrode an earlier rejection is said so in plain words.
+  if (e.reasonCode === APPROVE_OVERRIDE_REASON_CODE) {
+    if (e.action === 'CAPTURE_APPROVED_ALL') {
+      return e.statusAfter && e.statusAfter !== 'APPROVED'
+        ? `Approved (overriding an earlier rejection; still ${visibilityStatusLabel(e.statusAfter).toLowerCase()})`
+        : 'Approved (overriding an earlier rejection)';
+    }
+    if (e.action === 'PHOTO_APPROVED') return 'Approved a photo (overriding an earlier rejection)';
+  }
   if (e.backfilled) {
     if (e.action === 'CAPTURE_APPROVED_ALL') return 'Approved';
     if (e.action === 'CAPTURE_REJECTED_ALL') return 'Rejected';
@@ -1126,6 +1150,11 @@ export interface VisibilityCaptureDetail extends VisibilityCapture {
    * load"). Absent otherwise — never sent for a client without a guide.
    */
   guideError?: boolean;
+  /**
+   * Approve-override (tenant-scoped): true ONLY when this tenant lets reviewers approve over a rejection — the dialog then
+   * offers "Approve anyway". Absent for every other tenant (the dialog is unchanged).
+   */
+  allowApproveOverride?: boolean;
   /** Permanent review timeline, newest first (absent on an older API). */
   reviewHistory?: VisibilityReviewEvent[];
   /** Per photo field, every photo it held this window (oldest → newest) + decision / reason / reviewer. */

@@ -474,6 +474,21 @@ describe('TenantSettingsService', () => {
       expect(dflt.visibilityConfig).not.toHaveProperty('salesPhotoViewLevels');
     });
 
+    it('allowApproveOverride: present (true) ONLY when stored strictly true; absent / false / "true" → no key', async () => {
+      const on = await new TenantSettingsService(makePrisma([
+        { settingKey: 'visibilityConfig', settingValue: { outletScope: ['SSS'], allowApproveOverride: true } },
+      ])).getEffectiveSettings('bajaj');
+      expect(on.visibilityConfig.allowApproveOverride).toBe(true);
+      for (const v of [false, 'true', 1, null]) {
+        const off = await new TenantSettingsService(makePrisma([
+          { settingKey: 'visibilityConfig', settingValue: { outletScope: ['SSS'], allowApproveOverride: v } },
+        ])).getEffectiveSettings('x');
+        expect(off.visibilityConfig).not.toHaveProperty('allowApproveOverride');
+      }
+      const dflt = await new TenantSettingsService(makePrisma([])).getEffectiveSettings('deoleo');
+      expect(dflt.visibilityConfig).not.toHaveProperty('allowApproveOverride');
+    });
+
     it('dedupes/trims the code allow-lists but ALLOWS empty (no default backfill)', async () => {
       const svc = new TenantSettingsService(makePrisma([
         {
