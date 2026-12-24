@@ -3,9 +3,11 @@
  *
  *   live = features.scratchCards && redemptionOn && startsAt ≤ now ≤ endsAt
  *
- * Used by send-otp, submit, resend, link rotation, allocation + retrieval (OQ-14), every public write, the public
+ * Used by send-otp, submit, resend, link rotation, the SALES TEAM's allocation + retrieval (OQ-14), every public write, the public
  * reveal and the public GET. The tenant flag is part of it so switching the module off stops outlet links at once.
  * NOT used by approvals / payouts / UPI correction / 194R / reports (OQ-9) — those only need ScratchFeatureGuard.
+ *
+ * Head office / Gifsy may allocate + retrieve while it is off / not started too — `allocationClosedState` below (owner 2026-12-24).
  *
  * `campaignLiveState` names the reason so callers can refuse LOUDLY with `CAMPAIGN_LIVE_MESSAGES[state]`.
  */
@@ -46,4 +48,22 @@ export function campaignLiveState(
 
 export function isCampaignLive(campaign: CampaignLiveFields, features: unknown, now: Date = new Date()): boolean {
   return campaignLiveState(campaign, features, now) === 'LIVE';
+}
+
+/**
+ * Why cards cannot be allocated / retrieved right now, or null = open. ⚠️ PLATFORM-WIDE rule, owner 2026-12-24 (changes
+ * OQ-14): POOL operators (head office / assumed Gifsy) may move cards while the campaign is SWITCHED OFF or has NOT
+ * STARTED (before launch, or after a later switch-off); everyone else needs it LIVE. ENDED stays closed for all — also when
+ * the campaign is switched off as well (`campaignLiveState` reports the switch first, so the end date is checked here).
+ */
+export function allocationClosedState(
+  actorKind: 'SALES' | 'ZONAL' | 'POOL' | 'READ',
+  campaign: CampaignLiveFields,
+  features: unknown,
+  now: Date = new Date(),
+): Exclude<CampaignLiveState, 'LIVE'> | null {
+  const state = campaignLiveState(campaign, features, now);
+  if (state === 'LIVE') return null;
+  if (actorKind !== 'POOL' || state === 'MODULE_OFF') return state;
+  return now.getTime() > campaign.endsAt.getTime() ? 'ENDED' : null;
 }

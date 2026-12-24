@@ -124,6 +124,8 @@ export default function ScratchCampaignDetailPage() {
   }
 
   const c = detail.campaign;
+  // Head office / Gifsy can move cards while it is off, but never after the end date.
+  const poolCanMove = Date.now() <= Date.parse(c.endsAt);
   const r = detail.readiness;
   return (
     <div className="mx-auto max-w-5xl space-y-4 p-4">
@@ -146,7 +148,7 @@ export default function ScratchCampaignDetailPage() {
           <CardTitle>Redemption switch</CardTitle>
           <CardDescription>
             {c.redemptionOn
-              ? 'ON. Switching off stops new redemptions, allocation and outlet links at once.'
+              ? `ON. Switching off stops new redemptions, card moves by the sales team and outlet links at once.${poolCanMove ? ' Head office and Gifsy can still move cards.' : ''}`
               : 'OFF. Switching on needs everything below to be in place.'}
           </CardDescription>
         </CardHeader>
@@ -192,7 +194,7 @@ export default function ScratchCampaignDetailPage() {
         description={
           confirm
             ? 'Reps will be able to redeem cards to outlets while the campaign dates allow.'
-            : 'New redemptions, allocations and every outlet link stop immediately. HO approvals and payouts continue.'
+            : `New redemptions, card moves by the sales team and every outlet link stop immediately.${poolCanMove ? ' Head office and Gifsy can still allocate and retrieve cards.' : ''} HO approvals and payouts continue.`
         }
       >
         <div className="flex justify-end gap-2">

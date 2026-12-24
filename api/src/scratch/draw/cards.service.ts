@@ -74,6 +74,9 @@ const linesOf = (json: Prisma.JsonValue): StoredLine[] =>
  * holding the pool rows — FOR UPDATE there deadlocked in the real-Postgres race test) → the clubs' denomination rows
  * FOR UPDATE (the draw's lock — creation vs draw serialise). Every change writes an AuditLog row in the same tx.
  */
+/** Holders named in the cancel blocker before "and N more". */
+const MAX_HOLDERS_NAMED = 10;
+
 @Injectable()
 export class ScratchCardsService {
   constructor(private readonly prisma: PrismaService) {}
@@ -84,6 +87,11 @@ export class ScratchCardsService {
     const c = await db.scratchCampaign.findFirst({ where: { id, clientId }, select: { id: true, code: true, name: true, cardPrefix: true } });
     if (!c) throw new NotFoundException('Campaign not found.');
     return c;
+  }
+
+  private async campaignEnded(db: Db, clientId: string, id: string): Promise<boolean> {
+    const c = await db.scratchCampaign.findFirst({ where: { id, clientId }, select: { endsAt: true } });
+    return !!c?.endsAt && Date.now() > c.endsAt.getTime();
   }
 
   private async clubsOf(db: Db, clientId: string, campaignId: string) {
@@ -116,9 +124,10 @@ export class ScratchCardsService {
 
   /**
    * Why a batch can't be cancelled (empty = cancellable). Gone live ⇒ that one message only (nothing else matters).
-   * Before the first switch-on no card can be allocated / issued / drawn (allocation + redemption need the campaign
-   * switched on), so the old "values already drawn" blocker is retired — cancelBatch's guarded decrement still
-   * refuses loudly if the pool were ever inconsistent.
+   * Before the first switch-on no card can be issued / drawn (redemption needs the campaign live), so the old "values
+   * already drawn" blocker is retired. Head office / Gifsy CAN allocate before launch (2026-12-24) ⇒ held cards block,
+   * naming who holds them (`holders`). cancelBatch's guarded decrement still refuses loudly if the pool were ever
+   * inconsistent.
    */
   private cancelBlockers(
     batch: { cancelledAt: Date | null; lines: Prisma.JsonValue; cardCount: number },
@@ -126,13 +135,19 @@ export class ScratchCardsService {
     statusCounts: Map<string, number>,
     denoms: Map<string, { totalCount: number; drawnCount: number }>,
     clubName: (id: string) => string,
+    heldInfo: { holders: string[]; ended: boolean } = { holders: [], ended: false },
   ): string[] {
     if (batch.cancelledAt) return ['Already cancelled.'];
     if (everSwitchedOn) return [CANCEL_GONE_LIVE];
     const out: string[] = [];
     const held = statusCounts.get('HELD') ?? 0;
     const issued = statusCounts.get('ISSUED') ?? 0;
-    if (held) out.push(`${held} of its cards are allocated to sales users — retrieve them to the pool first.`);
+    if (held) {
+      const { holders, ended } = heldInfo;
+      const who = holders.length ? ` Held by: ${holders.slice(0, MAX_HOLDERS_NAMED).join(', ')}${holders.length > MAX_HOLDERS_NAMED ? ` and ${holders.length - MAX_HOLDERS_NAMED} more` : ''}.` : '';
+      const extend = ended ? ' The campaign has ended, so extend its end date before retrieving.' : '';
+      out.push(`${held} of its cards are allocated to sales users — retrieve them to the pool first.${who}${extend}`);
+    }
     if (issued) out.push(`${issued} of its cards are already issued to outlets.`);
     for (const l of linesOf(batch.lines)) {
       const d = denoms.get(`${l.clubId}|${l.amountPaise}`);
@@ -141,6 +156,27 @@ export class ScratchCardsService {
           `${clubName(l.clubId)} ${formatRupees(BigInt(l.amountPaise))}: the pool has fewer cards than this batch created — the pool is inconsistent; contact engineering.`,
         );
       }
+    }
+    return out;
+  }
+
+  /** Who holds cards of each batch ("Ravi (PLD-1) 10 Classic"), most cards first — for the cancel blocker. */
+  private async batchHolders(db: Db, clientId: string, campaignId: string, clubName: (id: string) => string, batchId?: string): Promise<Map<string, string[]>> {
+    const groups = await db.scratchCard.groupBy({
+      by: ['stockBatchId', 'clubId', 'holderSalesUserId'],
+      where: { clientId, campaignId, status: 'HELD', ...(batchId ? { stockBatchId: batchId } : {}) },
+      _count: { _all: true },
+    });
+    const ids = [...new Set(groups.map((g) => g.holderSalesUserId).filter((x): x is string => !!x))];
+    const people = ids.length
+      ? await db.salesUser.findMany({ where: { id: { in: ids }, clientId }, select: { id: true, employeeCode: true, user: { select: { name: true } } } })
+      : [];
+    const label = new Map(people.map((p) => [p.id, `${p.user.name ?? 'No name'} (${p.employeeCode})`]));
+    const out = new Map<string, string[]>();
+    for (const g of [...groups].sort((a, b) => b._count._all - a._count._all)) {
+      const list = out.get(g.stockBatchId) ?? [];
+      list.push(`${label.get(g.holderSalesUserId ?? '') ?? 'unknown user'} ${g._count._all} ${clubName(g.clubId)}`);
+      out.set(g.stockBatchId, list);
     }
     return out;
   }
@@ -167,6 +203,11 @@ export class ScratchCardsService {
       byBatch.set(g.stockBatchId, m);
     }
     const denomMap = new Map(denoms.map((d) => [`${d.clubId}|${d.amountPaise}`, d]));
+    // Only a never-live campaign's batches can be cancelled, so holders are read only then.
+    const anyHeld = !everOn && cardGroups.some((g) => g.status === 'HELD');
+    const [holders, ended] = anyHeld
+      ? await Promise.all([this.batchHolders(this.prisma, clientId, campaignId, clubName), this.campaignEnded(this.prisma, clientId, campaignId)])
+      : [new Map<string, string[]>(), false];
 
     return {
       campaign,
@@ -192,7 +233,7 @@ export class ScratchCardsService {
       }),
       batches: batches.map((b) => {
         const counts = byBatch.get(b.id) ?? new Map<string, number>();
-        const blockers = this.cancelBlockers(b, everOn, counts, denomMap, clubName);
+        const blockers = this.cancelBlockers(b, everOn, counts, denomMap, clubName, { holders: holders.get(b.id) ?? [], ended });
         return {
           id: b.id,
           source: b.source,
@@ -569,8 +610,8 @@ export class ScratchCardsService {
     const why = reason.trim();
     if (why.length < 5) refuse('Batch not cancelled:', ['Give a reason (at least 5 characters).']);
     return this.prisma.$transaction(async (tx) => {
-      const camp = await tx.$queryRaw<Array<{ id: string }>>`
-        SELECT id FROM scratch_campaigns WHERE id = ${campaignId} AND "clientId" = ${clientId} FOR SHARE`;
+      const camp = await tx.$queryRaw<Array<{ id: string; endsAt: Date }>>`
+        SELECT id, "endsAt" FROM scratch_campaigns WHERE id = ${campaignId} AND "clientId" = ${clientId} FOR SHARE`;
       if (!camp.length) throw new NotFoundException('Campaign not found.');
       await tx.$queryRaw`
         SELECT id FROM scratch_stock_batches WHERE id = ${batchId} AND "clientId" = ${clientId} AND "campaignId" = ${campaignId} FOR UPDATE`;
@@ -597,7 +638,8 @@ export class ScratchCardsService {
       const statusCounts = new Map<string, number>();
       for (const c of cards) statusCounts.set(c.status, (statusCounts.get(c.status) ?? 0) + 1);
 
-      const blockers = this.cancelBlockers(batch, everOn, statusCounts, denomMap, clubName);
+      const holders = statusCounts.get('HELD') ? ((await this.batchHolders(tx, clientId, campaignId, clubName, batchId)).get(batchId) ?? []) : [];
+      const blockers = this.cancelBlockers(batch, everOn, statusCounts, denomMap, clubName, { holders, ended: Date.now() > camp[0].endsAt.getTime() });
       if (cards.length !== batch.cardCount) {
         blockers.push(`The batch lists ${batch.cardCount} cards but ${cards.length} exist — inconsistent; contact engineering.`);
       }

@@ -111,6 +111,17 @@ describe('/scratch/dashboard', () => {
     expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(/^Summary$/);
   });
 
+  it.each([
+    ['HO', 'SWITCHED_OFF', 1, /switched off.*head office and Gifsy can still allocate/],
+    ['MIS', 'SWITCHED_OFF', 1, /switched off.*head office and Gifsy can still allocate/],
+    ['SALES', 'SWITCHED_OFF', 1, /switched off.*Redemption, allocation and new links are closed/],
+    ['HO', 'SWITCHED_OFF', -1, /has ended.*Redemption, allocation and new links are closed/], // ended AND switched off
+  ] as const)('closed banner for %s, %s, end date %i day(s) away', async (kind, liveState, days, re) => {
+    const c = { ...c1, liveState, live: false, closedReason: 'This campaign is switched off.', endsAt: new Date(Date.now() + days * 86_400_000).toISOString() };
+    render(page({ status: 'ready', me: meOf({ kind, campaigns: [c] }) }));
+    expect((await screen.findByText(re)).textContent).toMatch(re);
+  });
+
   it('SALES view: no created / pool / issued value columns; scratched value only', async () => {
     payload = dash({
       kind: 'SALES', scope: 'team', seesAmounts: false, zones: null,

@@ -338,9 +338,20 @@ describe('preview', () => {
     expect(pv.canConfirm).toBe(false);
     expect(pv.blockers.join(' ')).toMatch(/Gold needs 8, the pool has 6 \(short by 2\)/);
     s.world.pool = 100;
-    s.world.campaign = { ...LIVE, redemptionOn: false };
+    s.world.campaign = { ...LIVE, redemptionOn: false, endsAt: new Date(NOW - 1000) };
     const pc = await s.svc.preview(ADMIN, 'camp1', fileOf(GOOD));
-    expect(pc.blockers[0]).toMatch(/Allocation and retrieval are closed: This campaign is switched off/);
+    expect(pc.blockers[0]).toMatch(/Allocation and retrieval are closed: This campaign has ended/);
+  });
+
+  it('owner 2026-12-24: a switched-off campaign can be previewed, confirmed and run', async () => {
+    const s = setup();
+    s.world.campaign = { ...LIVE, redemptionOn: false };
+    const pv = await s.svc.preview(ADMIN, 'camp1', fileOf(GOOD));
+    expect(pv.blockers).toEqual([]);
+    expect(pv.canConfirm).toBe(true);
+    const { run } = await previewConfirmRun(s);
+    await run();
+    expect(s.alloc.allocate).toHaveBeenCalled();
   });
 });
 

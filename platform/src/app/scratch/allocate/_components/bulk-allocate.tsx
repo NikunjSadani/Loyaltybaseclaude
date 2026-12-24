@@ -1,7 +1,7 @@
 'use client';
 
 /**
- * "Bulk allocate with Excel" — pool operators (CLIENT_ADMIN / assumed GIFSY_ADMIN) only, live campaign only.
+ * "Bulk allocate with Excel" — pool operators (CLIENT_ADMIN / assumed GIFSY_ADMIN) only; also before the campaign is live, never after it ended.
  * Download template → choose file → Preview (counts, reasons it can't be confirmed, per-club totals vs the pool, rejected
  * rows, name warnings, the rows that will be allocated) → Confirm (dialog with totals) → the run goes to the BACKGROUND
  * (owner 2026-12-08): this card polls its progress every ~3 s and shows the summary; the full result (every row with

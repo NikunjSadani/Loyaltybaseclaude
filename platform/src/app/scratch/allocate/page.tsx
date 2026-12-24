@@ -9,7 +9,8 @@
  * MIS_USER opens it read-only (balances + overview, no Card Management). A zonal admin (ZONAL_ADMIN — Pladis "ZTMSE",
  * 2026-12-10) moves cards from their OWN stock to anyone in their zone (the ZNM + everyone below) and takes cards back from
  * anyone in it; a banner names the zone (or says it is not set). The backend re-checks everything: downline / zone
- * scope, self-allocation, removed / inactive targets, stock, closed campaign (OQ-14).
+ * scope, self-allocation, removed / inactive targets, stock, closed campaign (OQ-14). Head office / Gifsy may also move cards
+ * while the campaign is switched off or not started, never after it ended (owner 2026-12-24) — `actor.canMove` is the gate.
  *
  * Order (old screen):
  *  0. Warning at the top (old text): a redeemed card is used up whatever the approval outcome.
@@ -31,13 +32,14 @@
 
 import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
-import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Filter, Loader2, Lock, Search, UserX } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Filter, Info, Loader2, Lock, Search, UserX } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Modal } from '@/components/ui/modal';
 import { SearchableSelect } from '@/components/ui/searchable-select';
 import {
+  ALLOCATION_CLOSED_PREFIX,
   availableToAllocate,
   balanceOf,
   canGiveInZone,
@@ -204,10 +206,10 @@ export default function ScratchAllocatePage() {
       // prefill to another campaign's team.
       if (link.campaign && link.campaign !== r.data.campaign.id) {
         setLinkNote('The retrieve link was for a different campaign, so nobody was chosen to take cards back from.');
-      } else if (!r.data.campaign.live) {
-        setLinkNote('Cards cannot be retrieved from the link because this campaign is closed.');
       } else if (r.data.actor.kind === 'READ') {
         setLinkNote('View only — cards cannot be retrieved from this account.');
+      } else if (!r.data.actor.canMove) {
+        setLinkNote(r.data.campaign.liveState === 'NOT_STARTED' ? 'Cards cannot be retrieved from the link because this campaign has not started.' : 'Cards cannot be retrieved from the link because this campaign is closed.');
       } else {
         setPrefill((cur) => ({ id: link.retrieveFrom, club: link.club, n: cur.n + 1, focus: false }));
       }
@@ -308,6 +310,12 @@ export default function ScratchAllocatePage() {
             void loadTeam(campaignId, true);
             void refreshMe();
           }}
+          onClosed={(message) => {
+            // The campaign ended (or was switched off for this viewer) while the page was open: say why, then reload its state.
+            setLinkNote(`Nothing was moved. ${message}`);
+            void loadTeam(campaignId);
+            void refreshMe();
+          }}
         />
       )}
     </div>
@@ -320,12 +328,14 @@ function TeamBody({
   onRetrieveFrom,
   onPrefillApplied,
   onMoved,
+  onClosed,
 }: {
   view: ScratchTeamView;
   prefill: RetrievePrefill;
   onRetrieveFrom: (id: string, club: string) => void;
   onPrefillApplied: () => void;
   onMoved: () => void;
+  onClosed: (message: string) => void;
 }) {
   const readOnly = view.actor.kind === 'READ';
 
@@ -348,7 +358,13 @@ function TeamBody({
           ⚠️ Scratch card will be blocked for future use once it is redeemed, irrespective of whether transaction is approved or declined.
         </span>
       </div>
-      {!view.campaign.live && (
+      {!view.campaign.live && view.campaign.openNote && (
+        <div role="status" data-testid="allocate-before-live" className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900 flex items-start gap-2">
+          <Info className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
+          <span>{view.campaign.openNote}</span>
+        </div>
+      )}
+      {!view.campaign.live && !view.campaign.openNote && (
         <div role="status" data-testid="allocate-closed" className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 flex items-start gap-2">
           <Lock className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
           <span>{view.campaign.closedMessage ?? 'Allocation and retrieval are closed for this campaign.'}</span>
@@ -366,10 +382,10 @@ function TeamBody({
       {/* Only when someone removed still holds cards — a "0" tile is noise (audit 2026-12-04). */}
       {view.removedHeldTotal > 0 && <RemovedHolders view={view} canMove={view.actor.canMove && !readOnly} onRetrieve={onRetrieveFrom} />}
 
-      {!readOnly && view.campaign.live && <CardManagement view={view} prefill={prefill} onPrefillApplied={onPrefillApplied} onMoved={onMoved} />}
+      {!readOnly && view.actor.canMove && <CardManagement view={view} prefill={prefill} onPrefillApplied={onPrefillApplied} onMoved={onMoved} onClosed={onClosed} />}
 
       {/* Pool operators only (HO / assumed Gifsy): many pool allocations from one Excel file (owner 2026-12-07). */}
-      {view.actor.kind === 'POOL' && view.campaign.live && <BulkAllocateCard view={view} onMoved={onMoved} />}
+      {view.actor.kind === 'POOL' && view.actor.canMove && <BulkAllocateCard view={view} onMoved={onMoved} />}
 
       {/* 3. Card Distribution Overview — the tree brings its own card, title and description. */}
       <CardDistributionTree view={view} />
@@ -528,7 +544,7 @@ function RemovedHolders({ view, canMove, onRetrieve }: { view: ScratchTeamView; 
                   <span className="min-w-0 flex-1 break-words">
                     {erpLabel(p)} — holds {clubs.map((c) => `${c.name} ${inr(balanceOf(p, c.id).held)}`).join(', ')}
                   </span>
-                  {canMove && view.campaign.live && (
+                  {canMove && (
                     <Button
                       size="sm"
                       variant="outline"
@@ -607,11 +623,13 @@ function CardManagement({
   prefill,
   onPrefillApplied,
   onMoved,
+  onClosed,
 }: {
   view: ScratchTeamView;
   prefill: RetrievePrefill;
   onPrefillApplied: () => void;
   onMoved: () => void;
+  onClosed: (message: string) => void;
 }) {
   const [op, setOp] = useState<Op>('allocate');
   const [role, setRole] = useState('');
@@ -824,11 +842,16 @@ function CardManagement({
     const r = await scratchAllocationApi.allocate(view.campaign.id, { idempotencyKey: requestKey, clubId, toSalesUserId: chosen.id, count: n });
     setBusy(false);
     setConfirmAllocate(false);
-    if (!r.ok) return setError(r.message);
+    if (!r.ok) return refused(r.message);
     setDone(r.data);
     setPersonId('');
     setCount('');
     onMoved();
+  }
+
+  function refused(message: string) {
+    if (message.startsWith(ALLOCATION_CLOSED_PREFIX)) onClosed(message);
+    else setError(message);
   }
 
   async function reviewRetrieve() {
@@ -848,7 +871,7 @@ function CardManagement({
     const r = await scratchAllocationApi.retrieve(view.campaign.id, { idempotencyKey: requestKey, clubId, fromSalesUserId: chosen.id, count: n });
     setBusy(false);
     setPreview(null);
-    if (!r.ok) return setError(r.message);
+    if (!r.ok) return refused(r.message);
     setDone(r.data);
     setPersonId('');
     setRemovedId('');

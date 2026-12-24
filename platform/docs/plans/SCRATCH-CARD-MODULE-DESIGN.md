@@ -34,7 +34,7 @@ that would be ⚠️P is parked under §11 Open questions instead of being desig
 - Allocate / retrieve down the existing 6-rung hierarchy (XSR…NSM; VSR = XSR) with downline scoping. Retrieval
   lands with the retrieving manager and **walks back the card's original allocation path** (OQ-2′ + OQ-13), so
   counts stay right after hierarchy changes. Cards held by a **removed (soft-deleted) rep** can be retrieved by any
-  manager above them and by Gifsy/HO (M3). Allocation and retrieval are **blocked after switch-off/end** (OQ-14).
+  manager above them and by Gifsy/HO (M3). Allocation and retrieval are **blocked after switch-off/end** (OQ-14; head office + Gifsy only after the end — 2026-12-24).
 - Redeem (every hierarchy level **holding allocated cards**, D10 + OQ-3 — no redemption straight from the central
   pool): outlet ID → outlet-mobile OTP (new purpose `SCRATCH_OUTLET`, D21′; **if the outlet list has a mobile for
   the outlet, the OTP mobile must equal it** — M4) → cumulative cases → club + card count → server-side rules →
@@ -482,7 +482,7 @@ Every failure is a typed 4xx with a human message; nothing is skipped silently.
 
 ### 4.4 "Campaign live" predicate (`isCampaignLive(c, features, now)`)
 `features.scratchCards && redemptionOn && startsAt ≤ now ≤ endsAt`. Used by send-otp, submit, resend, link
-rotation, **allocation and retrieval (OQ-14: blocked after switch-off/end)**, every public write, the public reveal
+rotation, **allocation and retrieval (OQ-14: blocked after switch-off/end; head office + Gifsy only after the end — 2026-12-24)**, every public write, the public reveal
 and the public GET (shows "campaign closed"). The tenant flag is part of it so **switching the module off for a
 client stops its outlet links immediately** (owner). Approval, payout, UPI-correction, 194R-recording and report
 endpoints do **not** use it — **HO approvals and payouts continue after switch-off / end** (OQ-9) — but every staff
@@ -506,7 +506,7 @@ endpoint still needs `features.scratchCards` via `ScratchFeatureGuard`. Setup ed
 | Approval vs approval (old D10) | per-card conditional UPDATE `WHERE approval_status='PENDING'` |
 
 ### 4.6 Allocation / retrieval (W4)
-- `POST …/allocations {idempotencyKey, clubId, toSalesUserId, count}`: campaign live (OQ-14). Caller = holder
+- `POST …/allocations {idempotencyKey, clubId, toSalesUserId, count}`: campaign live (OQ-14; head office + Gifsy also while off / not started — 2026-12-24). Caller = holder
   (SalesUser) or pool operator (CLIENT_ADMIN / assumed Gifsy). Target ∈ `descendantSalesUserIds(caller, edges)`
   **minus the caller itself** (the helper always includes the caller — self-allocation refused with 422); pool
   operators: any live SalesUser of the tenant. Target active and not deleted. Claim `count` cards from the caller's
@@ -578,7 +578,7 @@ GIFSY_STAFF only) and MIS uses the `/admin` portal (`PORTAL_ROLES.admin`, `platf
 | `GET /me` | SALES, HO, GIFSY, MIS | campaigns visible (live + ended), role, `isZnm`, holder balances per club (SALES only) |
 | `GET /campaigns/:id/dashboard` | SALES, HO, GIFSY, MIS | scoped counts per club, pending links, **messages failed / never sent / waiting**, **cards held by removed users** (M3), UNZONED draws (HO/GIFSY/MIS) |
 | `GET /campaigns/:id/team` | SALES, HO, GIFSY | allocatable targets (downline minus self) with balances; removed users with held cards listed separately |
-| `POST /campaigns/:id/allocations` · `POST …/retrievals` | SALES with a downline, HO, GIFSY | §4.6; blocked when not live (OQ-14) |
+| `POST /campaigns/:id/allocations` · `POST …/retrievals` | SALES with a downline, HO, GIFSY | §4.6; blocked when not live (OQ-14; head office + Gifsy blocked only after the end) |
 | `GET /campaigns/:id/outlets/lookup?code=` | SALES | §4.1 |
 | `POST /campaigns/:id/redeem/send-otp` · `/verify-otp` · `/quote` · `POST /campaigns/:id/redeem` | **SALES only** (OQ-3) | §4.2–4.3; `@Throttle({default:{limit:10, ttl:60_000}})` keyed per user by `IdentityThrottlerGuard`. `/quote` is a POST (it reads only, but carries the OTP ref) |
 | `GET /campaigns/:id/redemptions?scope=mine\|team&progress=&from=&to=&cursor=` | SALES (own + downline), HO/GIFSY/MIS (tenant) | cursor paging (fixes S7). **SALES (every rung) never receive an unrevealed amount** — masked server-side (D1′ scope); HO/GIFSY/MIS see amounts |
@@ -1250,7 +1250,7 @@ Amount cells for SALES render "Hidden until scratched" (server already masks —
 | Route | Roles | Built from |
 |---|---|---|
 | `/scratch` dashboard | all (MIS read-only) | `StatsCard`, `Card`, `Badge` — balances per club, pending links, messages failed / never sent / waiting, **cards held by removed users** (M3), UNZONED draws (HO/GIFSY/MIS) |
-| `/scratch/allocate` | SALES (with downline), HO, GIFSY | `Tabs` (Allocate / Retrieve), `SearchableSelect` (team, self excluded; removed users with cards in a separate group), `Modal` confirm (retrieval text from the server: which levels drop, OQ-13), `DataTable` balances. Disabled with a "campaign closed" banner after close (OQ-14) |
+| `/scratch/allocate` | SALES (with downline), HO, GIFSY | `Tabs` (Allocate / Retrieve), `SearchableSelect` (team, self excluded; removed users with cards in a separate group), `Modal` confirm (retrieval text from the server: which levels drop, OQ-13), `DataTable` balances. Disabled with a "campaign closed" banner after close (OQ-14); head office + Gifsy keep it, with a note, while off / not started |
 | `/scratch/redeem` | SALES holding cards (OQ-3) | stepper: outlet ID (lookup, format hint, "registered mobile ••••1234" when the list has one — M4) → mobile + OTP → cases → quote → submit → per-channel result + resend |
 | `/scratch/transactions` | all (MIS read-only) | `DataTable` (cursor paging), filters, resend (new link), rotate link (GIFSY, POST) |
 | `/scratch/setup/*` | GIFSY_ADMIN | campaigns, clubs (locked fields greyed once cards exist — M7) & bands (in-place) & caps, **cards** (form + Excel upload preview/confirm, batches with cancel — M7), outlets upload, templates & gradient (OTP template required), switch, zones |
@@ -1347,7 +1347,7 @@ AuditLog inside each state-changing transaction; public actions with `actorId=nu
   SMS prefix check, "never sent" after a simulated crash); APPROVED/CREDITED rules (M9: no PENDING left; APPROVED
   after close with amount; CREDITED waits for PENDING and unpaid).
 - Services with mocked Prisma: SALES can't allocate outside downline or to self; manager retrieves from a removed
-  rep (M3); allocation/retrieval refused after close (OQ-14); M4 mobile mismatch refused at send-otp and submit;
+  rep (M3); allocation/retrieval refused after close (OQ-14, by role — 2026-12-24); M4 mobile mismatch refused at send-otp and submit;
   HO approves but can't set up or redeem; GIFSY_STAFF refused on setup; MIS GET-only role matrix; SALES never get
   unrevealed amounts, non-ZNM SALES get 403 on xlsx; approvals/payouts work after close; un-assumed GIFSY refused;
   flag off ⇒ 404 staff and CLOSED public; landing endpoint answers for MIS and for flag-less tenants.
@@ -1577,7 +1577,7 @@ B5b → B6 → B7.
 | Local DB | Laptop Postgres :55432, `gifsy_scratch_dev` — **working, 150 migrations applied** | §9.3a |
 | OQ-12 | SMS on staging expected to work (DLT on `gifsy.in`); **verify with one real staging SMS early**; fallback WhatsApp-only UAT | §2.3 settings, §8.1, §9.3a |
 | OQ-13 | Retrieval walks back the **original allocation path** (+1.5 h) | §2.3 `allocPath`, §4.6, §10 W4 |
-| OQ-14 | **Allocation and retrieval blocked** after switch-off/end | §4.4, §4.6, §7.1 |
+| OQ-14 | **Allocation and retrieval blocked** after switch-off/end. ⚠️ **Changed 2026-12-24 (owner, platform-wide):** head office + Gifsy may allocate and retrieve (by hand or Excel) while the campaign is switched off or not started; the sales team and zonal admins still need it live; after the end date it is closed for everyone, also when switched off too. One rule: `allocationClosedState` in `api/src/scratch/campaign-live.ts`. Every "OQ-14" in this document means this version. | §4.4, §4.6, §7.1 |
 | Design review | 2 blockers + 9 majors + minors, each verified against code and designed in | throughout; §10 |
 | B1 ⚠️ | **"TDS method pending"** for scratch rows (shared register/194R change, approved platform-wide); PAN resolved like the upload; existing void used | §2.1, §6A, WP-B5a/b |
 | B2 (fix) | Export = POST + `ScratchPayoutExport`; NONE/FAILED only; full state machine; any-export matching + two-export flag | §2.3, §5.2a |

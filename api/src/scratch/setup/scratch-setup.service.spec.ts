@@ -63,7 +63,7 @@ function club(over: Record<string, unknown> = {}) {
   };
 }
 
-function makePrisma(state: { campaign?: ReturnType<typeof campaign> | null; clubs?: ReturnType<typeof club>[]; cardCount?: number; outletsOverCap?: unknown[]; outletCount?: number; denoms?: { clubId: string; totalCount: number }[] }) {
+function makePrisma(state: { campaign?: ReturnType<typeof campaign> | null; clubs?: ReturnType<typeof club>[]; cardCount?: number; outletsOverCap?: unknown[]; outletCount?: number; moveCount?: number; denoms?: { clubId: string; totalCount: number }[] }) {
   const p: Record<string, any> = {
     $queryRaw: jest.fn(async () => []),
     auditLog: { create: jest.fn(async () => ({})) },
@@ -92,6 +92,7 @@ function makePrisma(state: { campaign?: ReturnType<typeof campaign> | null; club
       delete: jest.fn(async () => ({})),
     },
     scratchCard: { count: jest.fn(async () => state.cardCount ?? 0) },
+    scratchAllocation: { count: jest.fn(async () => state.moveCount ?? 0) },
     scratchOutlet: {
       findMany: jest.fn(async () => state.outletsOverCap ?? []),
       count: jest.fn(async () => state.outletCount ?? 0),
@@ -326,6 +327,7 @@ describe('ScratchSetupService — clubs + bands (M7 identity lock, in-place band
 
   it('delete is refused while the club has cards or outlets', async () => {
     await expect(svc(makePrisma({ campaign: campaign(), clubs: [club({ hasCards: true })] })).deleteClub(user, 'k1')).rejects.toThrow(/has cards/);
+    await expect(svc(makePrisma({ campaign: campaign(), clubs: [club()], moveCount: 1 })).deleteClub(user, 'k1')).rejects.toThrow(/allocated before, so it cannot be deleted/);
     await expect(svc(makePrisma({ campaign: campaign(), clubs: [club()], outletCount: 2 })).deleteClub(user, 'k1')).rejects.toThrow(/2 outlet/);
     const p = makePrisma({ campaign: campaign(), clubs: [club()] });
     await svc(p).deleteClub(user, 'k1');

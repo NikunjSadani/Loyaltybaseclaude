@@ -388,6 +388,19 @@ describe('/scratch/allocate — old layout', () => {
       expect(screen.queryByRole('button', { name: /Retrieve from/ })).toBeNull();
     });
 
+    it('switched off, head office: a note, and Card Management + Excel stay open (owner 2026-12-24)', async () => {
+      const openNote = 'This campaign is switched off. Head office and Gifsy can still allocate and retrieve cards.';
+      api.team.mockResolvedValue({
+        ok: true,
+        data: { ...VIEW, campaign: { ...VIEW.campaign, live: false, liveState: 'SWITCHED_OFF', closedMessage: null, openNote }, actor: { ...VIEW.actor, kind: 'POOL', me: null, canMove: true }, pool: { k1: { inPool: 5, allocatedFromPool: 0 } } },
+      });
+      render(<ScratchAllocatePage />);
+      expect(await screen.findByTestId('allocate-before-live')).toHaveTextContent(openNote);
+      expect(screen.queryByTestId('allocate-closed')).toBeNull();
+      expect(screen.getByRole('heading', { name: 'Card Management' })).toBeInTheDocument();
+      expect(screen.getByTestId('bulk-allocate')).toBeInTheDocument();
+    });
+
     it('warning at the top (old wording) and the overview tree gets the team view', async () => {
       render(<ScratchAllocatePage />);
       const note = await screen.findByTestId('allocate-used-for-good-warning');
@@ -599,9 +612,24 @@ describe('audit fixes (2026-12-07)', () => {
 
   it('4 deep link on a closed campaign says retrieval cannot be done', async () => {
     window.history.replaceState(null, '', '/scratch/allocate?campaign=c1&retrieveFrom=s1');
-    api.team.mockResolvedValue({ ok: true, data: { ...VIEW, campaign: { ...VIEW.campaign, live: false, liveState: 'ENDED', closedMessage: 'Closed.' } } });
+    api.team.mockResolvedValue({ ok: true, data: { ...VIEW, campaign: { ...VIEW.campaign, live: false, liveState: 'ENDED', closedMessage: 'Closed.' }, actor: { ...VIEW.actor, canMove: false } } });
     render(<ScratchAllocatePage />);
     expect(await screen.findByTestId('allocate-link-note')).toHaveTextContent('Cards cannot be retrieved from the link because this campaign is closed.');
+  });
+
+  it('the campaign ends while the page is open: says nothing was moved, and reloads into the closed state', async () => {
+    window.history.replaceState(null, '', '/scratch/allocate?campaign=c1');
+    render(<ScratchAllocatePage />);
+    await ready();
+    pick('employee-hq', 'E-s1 – Ravi');
+    fireEvent.change(screen.getByLabelText('Number of Cards'), { target: { value: '2' } });
+    fireEvent.click(submitButton('Allocate Cards'));
+    api.allocate.mockResolvedValue({ ok: false, message: 'Allocation and retrieval are closed: This campaign has ended.', status: 409 });
+    api.team.mockResolvedValue({ ok: true, data: { ...VIEW, campaign: { ...VIEW.campaign, live: false, liveState: 'ENDED', closedMessage: 'Allocation and retrieval are closed: This campaign has ended.' }, actor: { ...VIEW.actor, canMove: false } } });
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm allocation' }));
+    expect(await screen.findByTestId('allocate-link-note')).toHaveTextContent('Nothing was moved. Allocation and retrieval are closed');
+    expect(await screen.findByTestId('allocate-closed')).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Card Management' })).toBeNull();
   });
 
   it('4 a header switch during the first load does not hand the link to the other campaign', async () => {
