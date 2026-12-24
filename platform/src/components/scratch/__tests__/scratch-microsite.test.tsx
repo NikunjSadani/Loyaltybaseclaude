@@ -513,3 +513,27 @@ describe('ScratchMicrosite — the campaign measure (owner 2026-12-17, Pladis)',
     expect(screen.queryByText(/Purchase value/)).toBeNull();
   });
 });
+
+describe('client logo (Brand Assets → Wordmark (colour))', () => {
+  const logo = { src: '/api/public/branding-assets?key=x.png', alt: 'Pladis India' };
+
+  it('shows on the page and on a problem screen; no logo uploaded → none', () => {
+    const { unmount } = render(<ScratchMicrosite token={TOKEN} initial={view()} logo={logo} />);
+    expect(screen.getByRole('img', { name: 'Pladis India' })).toHaveAttribute('src', logo.src);
+    unmount();
+    const second = render(<ScratchMicrosite token={TOKEN} initial={{ state: 'INVALID' }} logo={logo} />);
+    expect(screen.getByRole('img', { name: 'Pladis India' })).toBeInTheDocument();
+    second.unmount();
+    renderSite(view());
+    expect(screen.queryByRole('img', { name: 'Pladis India' })).toBeNull();
+  });
+
+  it('a logo that fails to load disappears together with its white plate', () => {
+    render(<ScratchMicrosite token={TOKEN} initial={view()} logo={logo} />);
+    const img = screen.getByRole('img', { name: 'Pladis India' });
+    const plate = img.parentElement!;
+    fireEvent.error(img);
+    expect(img).not.toBeInTheDocument();
+    expect(plate).not.toBeInTheDocument();
+  });
+});
