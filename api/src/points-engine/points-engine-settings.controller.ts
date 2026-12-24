@@ -123,12 +123,19 @@ export class PointsEngineSettingsController {
     } else {
       await write();
     }
+    // Same shape as GET: the page replaces its state with this response, so leaving the client's credit-upload deduction
+    // switch out made it read as OFF and showed a false red warning after every Save. Read it fresh (never the cache).
+    const uploadSwitch = await this.prisma.programSetting.findUnique({
+      where: { clientId_settingKey: { clientId: dto.clientId, settingKey: CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY } },
+      select: { settingValue: true },
+    });
     return {
       clientId: dto.clientId,
       enabled: dto.enabled,
       directCreditEnabled: dto.directCreditEnabled,
       firstLiveMonth: firstLiveMonth ?? null,
       allowNegativeRatePoints,
+      creditUploadNegativeDeductions: uploadSwitch?.settingValue === true,
     };
   }
 }

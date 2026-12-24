@@ -16,7 +16,13 @@ const lockPrisma = (opts: { lockFree?: boolean; switchOn?: boolean } = {}) => {
     $queryRaw: jest.fn(async (strings: TemplateStringsArray) => { order.push(strings.join('?')); return [{ locked: opts.lockFree ?? true }]; }),
     programSetting: { findUnique: jest.fn(async () => { order.push('switch.read'); return { settingValue: opts.switchOn !== false }; }) },
   };
-  return { order, tx, $transaction: jest.fn(async (cb: (t: typeof tx) => unknown) => cb(tx)) };
+  return {
+    order,
+    tx,
+    $transaction: jest.fn(async (cb: (t: typeof tx) => unknown) => cb(tx)),
+    // The post-save fresh read of the switch (outside any transaction) — returned on the PUT response.
+    programSetting: { findUnique: jest.fn(async () => ({ settingValue: opts.switchOn !== false })) },
+  };
 };
 
 const mockAdminCore = { upsertSetting: jest.fn() };
@@ -46,7 +52,14 @@ describe('PointsEngineSettingsController.set (per-tenant flag write guard)', () 
 
   it('UN-ASSUMED owner may target any tenant via dto.clientId', async () => {
     const res = await controller.set(unassumedOwner, { clientId: 'bajaj', enabled: true, directCreditEnabled: false });
-    expect(res).toEqual({ clientId: 'bajaj', enabled: true, directCreditEnabled: false, firstLiveMonth: null, allowNegativeRatePoints: false });
+    expect(res).toEqual({
+      clientId: 'bajaj',
+      enabled: true,
+      directCreditEnabled: false,
+      firstLiveMonth: null,
+      allowNegativeRatePoints: false,
+      creditUploadNegativeDeductions: true,
+    });
     expect(mockAdminCore.upsertSetting).toHaveBeenCalledTimes(1);
     const [callUser, dto, opts] = mockAdminCore.upsertSetting.mock.calls[0];
     expect(callUser.clientId).toBe('bajaj'); // write targets the TARGET tenant
@@ -154,6 +167,27 @@ describe('PointsEngineSettingsController — allowNegativeRatePoints (returns �
     const p3 = lockPrisma();
     await new PointsEngineSettingsController(adminCore2 as never, ts as never, p3 as never).set(owner, { clientId: 'bajaj', enabled: true, directCreditEnabled: false, allowNegativeRatePoints: false });
     expect(p3.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('PUT returns the credit-upload deduction switch read fresh (the page replaces its state with it — false red warning after Save)', async () => {
+    const ts = {
+      getEffectiveSettings: jest.fn(),
+      getPointsEngineFirstLiveMonthUncached: jest.fn(async () => null),
+      getPointsEngineAllowNegativeRatePointsUncached: jest.fn(async () => true),
+    };
+    const on = lockPrisma({ switchOn: true });
+    const r1 = await new PointsEngineSettingsController({ upsertSetting: jest.fn() } as never, ts as never, on as never)
+      .set(owner, { clientId: 'bajaj', enabled: true, directCreditEnabled: false, allowNegativeRatePoints: true });
+    expect(r1).toMatchObject({ allowNegativeRatePoints: true, creditUploadNegativeDeductions: true });
+    expect(on.programSetting.findUnique).toHaveBeenCalledWith({
+      where: { clientId_settingKey: { clientId: 'bajaj', settingKey: 'creditUploadNegativeDeductions' } },
+      select: { settingValue: true },
+    });
+    // Switch OFF (or never set) → false; turning the engine flag OFF never needs it, but the response stays truthful.
+    const off = lockPrisma({ switchOn: false });
+    const r2 = await new PointsEngineSettingsController({ upsertSetting: jest.fn() } as never, ts as never, off as never)
+      .set(owner, { clientId: 'deoleo', enabled: true, directCreditEnabled: false, allowNegativeRatePoints: false });
+    expect(r2.creditUploadNegativeDeductions).toBe(false);
   });
 
   it('GET returns the effective flag (false by default)', async () => {
