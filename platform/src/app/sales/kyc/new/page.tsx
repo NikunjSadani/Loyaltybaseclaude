@@ -57,6 +57,7 @@ import {
 import { PendingKycPanel, PendingKycUnavailableWarning, asPendingKyc, type PendingKyc } from '@/components/kyc/pending-kyc-panel';
 import {
   isSubstockistPolicy, substockistDocRequirement, substockistPanCardOpen, SS_PAN_REGEX, SS_PAN_FORMAT_MESSAGE,
+  substockistEffectiveGstin, substockistNoGstin,
 } from '@/lib/substockist-kyc';
 
 import type { GeoCapture } from '@/types';
@@ -1025,6 +1026,15 @@ export default function NewKYCPage() {
    *  (owner name / mobile) and the rep could not continue (staging 2026-12-16, ZZDEMO05). Such an outlet is a
    *  first KYC: every field is editable. */
   const reKycFieldLockApplies = !!selectedOutlet?.existingKyc;
+  /** Review F2 — the GSTIN exactly as the SERVER judges it (a locked GST number = the stored one; an editable one = what
+   *  is sent, blank with a non-GST document) and THE Sub-Stockist "no GSTIN" predicate built on it (server ssNoGstin). */
+  const ssEffectiveGstin = (): string => substockistEffectiveGstin({
+    gstLocked: !isSlotEditable('gstNumber'),
+    storedGstin: selectedOutlet?.existingKyc?.gstNumber,
+    typedGstin: form.gstNumber,
+    nonGstDocPicked: govRegNonGst,
+  });
+  const ssNoGstinNow = (): boolean => substockistNoGstin(ssEffectiveGstin());
   /** THE editability rule for a mapped field / document slot (flagged, blanket / first-time, or nothing on file). */
   const isSlotEditable = (wizardKey: string): boolean =>
     !reKycFieldLockApplies
@@ -1045,7 +1055,7 @@ export default function NewKYCPage() {
     // typed PAN differs from the stored one with no GSTIN → a PAN card for the NEW PAN is needed, so its slot opens.
     || (isSS && wizardKey === 'panCard' && hasReKycFlags(selectedOutlet?.reKycFlags)
       && !isWizardFieldEditable(selectedOutlet?.reKycFlags, 'panNumber') && isSlotEditable('panNumber')
-      && (govRegNonGst || form.gstNumber.trim() === '')
+      && ssNoGstinNow()
       && form.panNumber.trim().toUpperCase() !== (selectedOutlet?.existingKyc?.panNumber ?? '').trim().toUpperCase());
   const isFieldLocked = (wizardKey: string) => isSubmitted || !isSlotEditable(wizardKey);
   /** A LOCKED document slot whose document IS on file (server list): the server carries it forward, so the step
@@ -1144,10 +1154,11 @@ export default function NewKYCPage() {
    *   the field → derived from existingKyc.govRegistration.type (null type → no prior GST-ness). */
   const govRegEditable = isSlotEditable('businessDoc');
   /** Sub-Stockist on a registration-document tenant (owner decision 2026-12-24): "no GSTIN → PAN card only" — with no
-   *  GSTIN (blank, or a non-GST document picked) the registration document is NOT demanded; one the rep provides is
-   *  still validated (optional-but-valid, like the SO variant). Mirrors the server's planGovRegistration ssNoGstin.
+   *  GSTIN the registration document is NOT demanded; one the rep provides is still validated (optional-but-valid, like
+   *  the SO variant). "No GSTIN" = ssNoGstinNow(), EXACTLY the server's planGovRegistration ssNoGstin (review F2: a
+   *  LOCKED stored GSTIN counts as a GSTIN even when a non-GST document is picked).
    *  STANDARD (isSS false) → false → every registration-document rule below is unchanged. */
-  const ssGovRegOptional = isSS && govRegOn && (govRegNonGst || form.gstNumber.trim() === '');
+  const ssGovRegOptional = isSS && govRegOn && ssNoGstinNow();
   /** …and with a GST Certificate selected and no GSTIN there is nothing to upload: the slot is hidden (never sent). */
   const ssGovRegGstSlotHidden = ssGovRegOptional && !govRegNonGst && !isFieldLocked('gstNumber');
   const govRegRequired = !isSoVariant && !ssGovRegOptional;
@@ -1267,7 +1278,7 @@ export default function NewKYCPage() {
    *   GSTIN given → GST certificate required (PAN card optional); no GSTIN → PAN card required. A carried-forward
    *   document counts: the group GST certificate (gstCertInherited) / a LOCKED slot whose document is on file (re-KYC).
    *   isSS false (STANDARD, incl. Deoleo) → every value below is inert. */
-  const ssGstin = govRegNonGst ? '' : form.gstNumber;
+  const ssGstin = ssEffectiveGstin(); // review F2: the server's effective GSTIN (locked → stored)
   const ssDocReq = substockistDocRequirement(ssGstin);
   const ssPanValue = (groupPan ?? form.panNumber).trim().toUpperCase();
   const ssPanMissing = isSS && !isFieldLocked('panNumber') && !groupPanLocked && ssPanValue === '';

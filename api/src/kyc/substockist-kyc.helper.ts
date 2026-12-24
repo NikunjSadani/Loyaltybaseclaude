@@ -69,6 +69,17 @@ export function substockistSubmissionError(args: {
 export const ssFilelessDocMessage = (types: string[]): string =>
   `The ${types.map((t) => (t === 'PAN_CARD' ? 'PAN card' : 'GST certificate')).join(' and ')} upload has no file — upload it again.`;
 
+/** Review F3: a GSTIN clear refused because this partner's GSTIN is the group GSTIN for `n` other linked outlets. */
+export const ssGroupGstinSourceMessage = (n: number): string =>
+  `This GST number is shared by ${n} linked outlet${n === 1 ? '' : 's'} in the same group — it can't be removed here. Ask Gifsy to ungroup them first.`;
+
+/**
+ * Review F5: a reviewer tried to set a GST Registration Type other than Unregistered on a Sub-Stockist KYC whose GST
+ * number is being removed (approval applies the staged Unregistered).
+ */
+export const SS_GST_CLEAR_UNREGISTERED_MESSAGE =
+  'GST Registration Type is set to Unregistered because the GST number is being removed in this KYC — it cannot be changed to Regular or Composition.';
+
 /** A real `data:` URL (mime + base64 payload of meaningful length) — never a stub like "x". */
 const REAL_DATA_URL = /^data:[a-z]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/]{16,}={0,2}$/i;
 

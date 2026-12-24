@@ -243,6 +243,8 @@ import {
   SS_NO_SO_DECLARATION_MESSAGE,
   SS_SUBMITTER_MESSAGE,
   ssFilelessDocMessage,
+  ssGroupGstinSourceMessage,
+  SS_GST_CLEAR_UNREGISTERED_MESSAGE,
   SUBSTOCKIST_POLICY,
   substockistPanIssueOnFile,
   substockistSubmissionError,
@@ -2400,14 +2402,32 @@ export class KycService {
         }
         // The number / name live in the document's metadata — without the document they cannot be saved. Refuse
         // loudly rather than silently dropping what the rep typed (SO variant; STANDARD already demands the upload).
-        if (!incomingDoc && (number || name)) throw new BadRequestException(govRegUploadMessage(type));
+        // Sub-Stockist (review F1): re-sending the ON-FILE document's own type + number (+ name) unchanged is not a new
+        // value — the document on file is carried below, so nothing typed is lost.
+        const ssSameAsOnFile =
+          ssNoGstin &&
+          !!carriedDoc &&
+          type === priorType &&
+          (number ?? null) === (priorNumber ?? null) &&
+          (type !== 'GOVREG_OTHER' || (name ?? null) === (priorName ?? null));
+        if (!incomingDoc && (number || name) && !ssSameAsOnFile) throw new BadRequestException(govRegUploadMessage(type));
       }
-      // Sub-Stockist with no GSTIN and nothing uploaded → no registration document on this submission (none demanded,
-      // none carried: the old GST certificate never rides a GSTIN-less KYC). The PAN card rule (S8) applies instead.
+      // Sub-Stockist with no GSTIN and nothing uploaded → no NEW registration document on this submission (none is
+      // demanded: the PAN card rule S8 applies instead). The old GST certificate never rides a GSTIN-less KYC — but a
+      // NON-GST registration document already on file (FSSAI, Shop & Establishment…) does not depend on the GSTIN, so it
+      // is CARRIED forward with its metadata exactly like a locked one (review F1: never silently lost at approval). A
+      // newly uploaded one (incomingDoc) replaces it. STANDARD: never (ssNoGstin false).
       if (ssNoGstin && !incomingDoc) {
-        type = null;
-        number = null;
-        name = null;
+        if (carriedDoc && priorType && priorType !== 'GST_CERTIFICATE') {
+          type = priorType;
+          number = priorNumber;
+          name = priorName;
+          carried = carriedDoc;
+        } else {
+          type = null;
+          number = null;
+          name = null;
+        }
       }
     }
 
@@ -2502,6 +2522,30 @@ export class KycService {
   ): Promise<Record<string, unknown>> {
     const groupGstin = effectiveParentId ? await this.groupGstinFor(tx, clientId, effectiveParentId, partnerId) : null;
     return { gstNumber: null, ...(groupGstin ? {} : { gstRegistrationType: 'UNREGISTERED' }) };
+  }
+
+  /**
+   * Sub-Stockist GSTIN clear (review F3): refuse when this partner is its group's GSTIN SOURCE (the shared
+   * resolveGroupGstin rule) for other live linked outlets and no other member would keep the same group GSTIN once it
+   * is removed (the same group re-resolved with this partner excluded).
+   */
+  private async assertNotGroupGstinSource(
+    tx: Prisma.TransactionClient,
+    clientId: string,
+    partnerId: string,
+    parentId: string,
+  ): Promise<void> {
+    const now = await this.groupGstinFor(tx, clientId, parentId, null);
+    if (!now || now.sourcePartnerId !== partnerId) return;
+    const after = await this.groupGstinFor(tx, clientId, parentId, partnerId);
+    if (after && after.gstin === now.gstin) return;
+    const linked = await tx.outlet.findMany({
+      // Prisma `{ not }` drops NULLs → OR-wrapped so a partner-less linked outlet still counts.
+      where: { clientId, parentId, deletedAt: null, OR: [{ partnerId: null }, { partnerId: { not: partnerId } }] },
+      select: { id: true },
+    });
+    const n = linked?.length ?? 0;
+    if (n > 0) throw new BadRequestException(ssGroupGstinSourceMessage(n));
   }
 
   /** fileUrl / fileKey for an incoming document — the SAME rules as the post-tx document loop in create(). */
@@ -2998,6 +3042,13 @@ export class KycService {
       );
       if (stale.length) throw new BadRequestException(reKycStaleDocMessage(stale));
     }
+    // Sub-Stockist BLANKET re-KYC (review F4): the wizard pre-fills the on-file PAN card / GST certificate and re-sends
+    // it under its ORIGINAL key — a legacy `kyc/<submissionId>/…` key is only recognised as "the document on file"
+    // (ssIsPriorResend) against the prior submission, so load it here too (allowedDocs stays null → nothing is locked;
+    // the post-tx loop copies the recognised prior row). STANDARD / first KYC: never.
+    if (isSubstockist && !priorForCarry && outlet.partnerId && !hasReKycFlags(reKycFlags)) {
+      priorForCarry = await this.loadOnFileSubmission(outlet.partnerId);
+    }
 
     let govRegPlan: GovRegPlan | null = null;
     if (govRegOn) {
@@ -3415,6 +3466,9 @@ export class KycService {
       !isSoDeclaration &&
       govRegPlan.type &&
       !govRegPlan.incomingDoc &&
+      // Sub-Stockist no-GSTIN carry of the on-file non-GST document (review F1). STANDARD: carriedDoc is only ever set
+      // on a LOCKED (!editable) plan, so this is a no-op there.
+      !govRegPlan.carriedDoc &&
       !(govRegPlan.type === 'GST_CERTIFICATE' && groupCarryGstCert)
     ) {
       throw new BadRequestException(govRegUploadMessage(govRegPlan.type));
@@ -3505,6 +3559,8 @@ export class KycService {
         if (type === 'GST_CERTIFICATE' && groupCarryGstCert) return true;
         if (stale) return false; // F2: a carried document never proves a changed number
         if (regType) return govRegPlan?.carriedDoc?.documentType === type;
+        // Blanket re-KYC (review F4): the on-file document re-sent under its legacy key is copied by the post-tx loop.
+        if (!allowedDocs && (dto.documents ?? []).some((d) => d?.type === type && ssIsPriorResend(d))) return true;
         // Re-KYC carry-forward — EXACTLY the carry loop's rule: a locked (non-allowed) type on the prior submission is
         // copied; an OPEN PAN card / GST certificate only by ssKeepPriorDoc (audit round 2, F2: a flagged certificate
         // with no new upload is NOT carried, so it is refused here rather than passing with nothing stored).
@@ -3658,6 +3714,13 @@ export class KycService {
         // applied AND `outlet.parentId` cleared ATOMICALLY (the DB trigger clears groupId). Nothing is
         // detached at draft time — the departure is only STAGED on proposedPartner, like any re-KYC.
         partnerId = outlet.partnerId;
+        // Sub-Stockist GSTIN clear (review F3): a GSTIN that is the GROUP GSTIN SOURCE for other linked outlets can't be
+        // removed through this KYC — the siblings would silently fall back to "Regular" with no group GSTIN to invoice
+        // on. Refused loudly (inside the tx → nothing written) unless another group member keeps the same GSTIN.
+        // STANDARD → never (ssGstCleared false).
+        if (isSubstockist && ssGstCleared && effectiveParentId) {
+          await this.assertNotGroupGstinSource(tx, user.clientId, outlet.partnerId, effectiveParentId);
+        }
         // Stage the normalized, re-KYC-lock-applied identity patch (identity fields already
         // normalized via normalizeIdentityValue in partnerDetails) PLUS the KYC-captured outlet
         // address (pinned to stored for non-flagged fields by the re-KYC text lock above). `undefined`
@@ -4042,6 +4105,7 @@ export class KycService {
       }
     }
 
+    const ssResendCopied = new Set<string>();
     if (dto.documents?.length) {
       for (const doc of dto.documents) {
         if (!doc.type) continue;
@@ -4071,7 +4135,32 @@ export class KycService {
 
         // Sub-Stockist (audit round 2, F3): the on-file PAN card / GST certificate re-sent under its legacy key is the
         // document on file — carried forward above by ssKeepPriorDoc, never re-stored (its key would be refused below).
-        if (ssIsPriorResend(doc)) continue;
+        // Blanket re-KYC (no carry loop — review F4): the recognised prior row is COPIED here (same columns as the
+        // carry loop), once per type; a stale one (GSTIN cleared) is not — the S7/S8 check already judged without it.
+        if (ssIsPriorResend(doc)) {
+          if (!allowedDocs && !ssStaleOnFile(doc.type) && !ssResendCopied.has(doc.type)) {
+            const p = (priorForCarry?.documents ?? []).find((x) => x.documentType === doc.type && x.fileKey === doc.fileKey);
+            if (p) {
+              ssResendCopied.add(doc.type);
+              docPromises.push(
+                this.prisma.kycDocument.create({
+                  data: {
+                    kycSubmissionId: submission.id,
+                    documentType: p.documentType,
+                    fileUrl: p.fileUrl,
+                    fileKey: p.fileKey,
+                    fileName: p.fileName,
+                    mimeType: p.mimeType,
+                    fileSizeBytes: p.fileSizeBytes,
+                    status: 'PENDING',
+                    metadata: withoutOpenedTag(p.metadata),
+                  },
+                }),
+              );
+            }
+          }
+          continue;
+        }
 
         let fileUrl: string;
         let fileKey: string;
@@ -7024,6 +7113,7 @@ export class KycService {
 
     if (!submission) throw new NotFoundException('KYC submission not found');
     if (!submission.partner) throw new NotFoundException('No ChannelPartner linked to this submission');
+    await this.assertSsGstClearKeepsUnregistered(submission, dto);
 
     // C4: GROUP-CLASSIFICATION LOCK — a grouped outlet under an approved group classification may
     // only carry the group's (entityType, gstRegistrationType). This backstops the FE lock+prefill
@@ -7106,6 +7196,23 @@ export class KycService {
   }
 
   /**
+   * Review F5: a Sub-Stockist KYC that removes the GST number stages `gstNumber: null` + UNREGISTERED (applied at
+   * approval — applyStagedGovRegClassification). A different GST Registration Type sent for it is REFUSED with a clear
+   * message instead of being silently snapped back at approval. Reads the policy ONLY when that staging is present
+   * (STANDARD on a flag-OFF tenant — incl. Deoleo — never stages it → no extra read, behaviour unchanged).
+   */
+  private async assertSsGstClearKeepsUnregistered(
+    submission: { proposedPartner?: Prisma.JsonValue | null; outletId?: string | null; partner: { clientId: string } | null },
+    dto: GstDetailsDto,
+  ): Promise<void> {
+    if (!submission.partner || dto.gstRegistrationType === 'UNREGISTERED') return;
+    const staged = proposedGovRegKeys(submission.proposedPartner ?? null);
+    if (!staged.clearsGst || staged.gstRegistrationType !== 'UNREGISTERED') return;
+    const policy = await this.kycPolicyForOutletId(submission.partner.clientId, submission.outletId ?? null);
+    if (isSubstockistPolicy(policy)) throw new BadRequestException(SS_GST_CLEAR_UNREGISTERED_MESSAGE);
+  }
+
+  /**
    * gstDetails routing (ONE raw read): the record's tenant flag (`clients.features`, the partner's tenant — the same
    * source KycService.govRegFlagFor reads) and the outlet's group (primary live outlet's parentId, the same rule the
    * original body uses), tenant-scoped like kycTenantFilter. true only for flag ON + grouped. Record not found → false
@@ -7166,6 +7273,7 @@ export class KycService {
 
     if (!submission) throw new NotFoundException('KYC submission not found');
     if (!submission.partner) throw new NotFoundException('No ChannelPartner linked to this submission');
+    await this.assertSsGstClearKeepsUnregistered(submission, dto);
 
     // C4: GROUP-CLASSIFICATION LOCK — a grouped outlet under an approved group classification may
     // only carry the group's (entityType, gstRegistrationType). This backstops the FE lock+prefill

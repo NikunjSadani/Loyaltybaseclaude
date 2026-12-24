@@ -3299,6 +3299,101 @@ describe('KycService', () => {
         });
       });
 
+      // Review F4: the legacy-key resend fix also covers a BLANKET Sub-Stockist re-KYC (no field flags).
+      describe('review F4 — blanket re-KYC: the on-file legacy-key document is recognised and carried', () => {
+        const LEGACY_GST = 'kyc/prev-sub/GST_CERTIFICATE/1700000000000';
+        const LEGACY_PAN = 'kyc/prev-sub/PAN_CARD/1700000000000';
+        const GST_PRIOR_LEGACY = { ...GST_PRIOR, fileKey: LEGACY_GST, fileUrl: 'data:image/jpeg;base64,AAAA' };
+        const PAN_PRIOR_LEGACY = { ...PAN_PRIOR, fileKey: LEGACY_PAN, fileUrl: 'data:image/jpeg;base64,AAAA' };
+        const resend = [
+          { type: 'GST_CERTIFICATE', fileKey: LEGACY_GST, fileUrl: 'data:image/jpeg;base64,AAAA' },
+          { type: 'PAN_CARD', fileKey: LEGACY_PAN, fileUrl: 'data:image/jpeg;base64,AAAA' },
+        ];
+
+        it('GSTIN kept, both pre-filled documents re-sent under legacy keys → accepted, each copied once from the prior', async () => {
+          ssPolicy();
+          primeReentry(null, [GST_PRIOR_LEGACY, PAN_PRIOR_LEGACY]);
+          await expect(service.create(so, { ...baseDto, documents: resend } as never))
+            .resolves.toMatchObject({ submissionId: 'sub-1' });
+          expect(gstCerts().map((d) => [d.fileKey, d.fileUrl])).toEqual([[LEGACY_GST, 'data:image/jpeg;base64,AAAA']]);
+          expect(panCards().map((d) => d.fileKey)).toEqual([LEGACY_PAN]);
+        });
+
+        it('a legacy key that is NOT the prior document is still refused ("has no file")', async () => {
+          ssPolicy();
+          primeReentry(null, [PAN_PRIOR_LEGACY]);
+          await expect(service.create(so, {
+            ...baseDto, documents: [{ type: 'GST_CERTIFICATE', fileKey: 'kyc/other-sub/GST_CERTIFICATE/1' }],
+          } as never)).rejects.toThrow('The GST certificate upload has no file — upload it again.');
+          expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+        });
+
+        it('STANDARD control: a blanket re-KYC never loads the prior for this (no extra read; legacy entry handled as before)', async () => {
+          primeReentry(null, [GST_PRIOR_LEGACY]);
+          await service.create(so, { ...baseDto, documents: [{ type: 'GST_CERTIFICATE', fileKey: LEGACY_GST }] } as never)
+            .catch(() => undefined);
+          const priorLoads = mockPrisma.kycSubmission.findFirst.mock.calls.filter(
+            (c) => c[0]?.include?.documents === true,
+          );
+          expect(priorLoads).toHaveLength(0);
+        });
+      });
+
+      // Review F3: a GSTIN that is the group GSTIN source for linked outlets can't be cleared through a Sub-Stockist KYC.
+      describe('review F3 — clearing the group GSTIN source is refused', () => {
+        const GSTIN = '27ABCDE1234F1ZK';
+        const primeGroup = (linked: Array<{ id: string }>, otherMemberSameGstin = false) => {
+          // resolveGroupGstin: no parent GSTIN; this partner (cp-existing) is the only GST-holding member → the source.
+          mockTx.channelPartner.findFirst.mockResolvedValue(null);
+          // Only the resolveGroupGstin members read (it selects kycSubmissions) sees the GST holders; the uniqueness
+          // checks' candidate reads stay empty.
+          mockTx.channelPartner.findMany.mockImplementation(async (args: { select?: Record<string, unknown> }) =>
+            args?.select?.kycSubmissions
+              ? [
+                  { id: 'cp-existing', gstNumber: GSTIN, gstRegistrationType: 'REGULAR', kycSubmissions: [] },
+                  ...(otherMemberSameGstin
+                    ? [{ id: 'cp-sib', gstNumber: GSTIN, gstRegistrationType: 'REGULAR', kycSubmissions: [] }]
+                    : []),
+                ]
+              : [],
+          );
+          mockTx.outlet.findMany.mockResolvedValue(linked);
+        };
+
+        it('source for 2 linked outlets → refused with the clear message; nothing created', async () => {
+          ssPolicy();
+          primeReentry({ gstNumber: true }, [GST_PRIOR, PAN_PRIOR], { parentId: 'parent-1' });
+          primeGroup([{ id: 'o2' }, { id: 'o3' }]);
+          await expect(service.create(so, { ...baseDto, gstNumber: '', documents: [] } as never)).rejects.toThrow(
+            "This GST number is shared by 2 linked outlets in the same group — it can't be removed here. Ask Gifsy to ungroup them first.",
+          );
+          expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+        });
+
+        it('another member keeps the same GSTIN → the clear is allowed', async () => {
+          ssPolicy();
+          primeReentry({ gstNumber: true }, [GST_PRIOR, PAN_PRIOR], { parentId: 'parent-1' });
+          primeGroup([{ id: 'o2' }], true);
+          await expect(service.create(so, { ...baseDto, gstNumber: '', documents: [] } as never))
+            .resolves.toMatchObject({ submissionId: 'sub-1' });
+        });
+
+        it('the source but NO other linked outlet → the clear is allowed', async () => {
+          ssPolicy();
+          primeReentry({ gstNumber: true }, [GST_PRIOR, PAN_PRIOR], { parentId: 'parent-1' });
+          primeGroup([]);
+          await expect(service.create(so, { ...baseDto, gstNumber: '', documents: [] } as never))
+            .resolves.toMatchObject({ submissionId: 'sub-1' });
+        });
+
+        it('STANDARD control: the same grouped blank GSTIN is never refused by this rule', async () => {
+          primeReentry({ gstNumber: true }, [GST_PRIOR], { parentId: 'parent-1' });
+          primeGroup([{ id: 'o2' }, { id: 'o3' }]);
+          await expect(service.create(so, { ...baseDto, gstNumber: '', documents: [] } as never))
+            .resolves.toMatchObject({ submissionId: 'sub-1' });
+        });
+      });
+
       describe('audit round 2 — R2-F4: an opened PAN is never silently pinned', () => {
         it('PAN INVALID on file, declared opened → accepted (still open), the typed PAN is staged', async () => {
           ssPolicy();
@@ -8527,6 +8622,52 @@ describe('KycService', () => {
       await expect(
         service.gstDetails(so, 'sub-gst-1', { entityType: 'INDIVIDUAL', gstRegistrationType: 'REGULAR' }),
       ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    // Review F5: a Sub-Stockist KYC removing the GST number stages gstNumber: null + UNREGISTERED — a different type is
+    // refused loudly instead of being silently snapped back to Unregistered at approval.
+    describe('review F5 — Sub-Stockist GSTIN removal keeps Unregistered explicit', () => {
+      const ssClearSub = {
+        id: 'sub-ss', userId: 'user1', outletId: 'outlet-ss',
+        proposedPartner: { gstNumber: null, gstRegistrationType: 'UNREGISTERED' },
+        partner: { id: 'p-ss', clientId: 'bajaj' },
+      };
+
+      it('Composition / Regular → refused with the clear message; nothing written', async () => {
+        mockPrisma.outletTypeClientConfig.findFirst.mockResolvedValue({ kycPolicy: 'SUBSTOCKIST' });
+        for (const t of ['COMPOSITE', 'REGULAR'] as const) {
+          mockPrisma.kycSubmission.findFirst.mockResolvedValueOnce(ssClearSub);
+          await expect(service.gstDetails(gifsy, 'sub-ss', { entityType: 'INDIVIDUAL', gstRegistrationType: t }))
+            .rejects.toThrow(
+              'GST Registration Type is set to Unregistered because the GST number is being removed in this KYC — it cannot be changed to Regular or Composition.',
+            );
+        }
+        expect(mockPrisma.channelPartner.update).not.toHaveBeenCalled();
+      });
+
+      it('Unregistered → saved as usual', async () => {
+        mockPrisma.outletTypeClientConfig.findFirst.mockResolvedValue({ kycPolicy: 'SUBSTOCKIST' });
+        mockPrisma.kycSubmission.findFirst.mockResolvedValueOnce(ssClearSub);
+        mockPrisma.channelPartner.update.mockResolvedValueOnce({ id: 'p-ss' });
+        await expect(service.gstDetails(gifsy, 'sub-ss', { entityType: 'INDIVIDUAL', gstRegistrationType: 'UNREGISTERED' }))
+          .resolves.toMatchObject({ gstRegistrationType: 'UNREGISTERED' });
+      });
+
+      it('STANDARD control: the same staged proposal on a STANDARD outlet saves Composition as before', async () => {
+        mockPrisma.outletTypeClientConfig.findFirst.mockResolvedValue(null);
+        mockPrisma.kycSubmission.findFirst.mockResolvedValueOnce(ssClearSub);
+        mockPrisma.channelPartner.update.mockResolvedValueOnce({ id: 'p-ss' });
+        await expect(service.gstDetails(gifsy, 'sub-ss', { entityType: 'INDIVIDUAL', gstRegistrationType: 'COMPOSITE' }))
+          .resolves.toMatchObject({ gstRegistrationType: 'COMPOSITE' });
+      });
+
+      it('STANDARD control: no staged clear → no policy read at all (Deoleo path byte-identical)', async () => {
+        mockPrisma.outletTypeClientConfig.findFirst.mockClear();
+        mockPrisma.kycSubmission.findFirst.mockResolvedValueOnce({ ...ssClearSub, proposedPartner: null });
+        mockPrisma.channelPartner.update.mockResolvedValueOnce({ id: 'p-ss' });
+        await service.gstDetails(gifsy, 'sub-ss', { entityType: 'INDIVIDUAL', gstRegistrationType: 'REGULAR' });
+        expect(mockPrisma.outletTypeClientConfig.findFirst).not.toHaveBeenCalled();
+      });
     });
 
     it('throws NotFoundException when submission does not belong to tenant', async () => {

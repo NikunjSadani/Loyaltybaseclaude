@@ -259,5 +259,20 @@ describe('CL-SS — Sub-Stockist GSTIN clear stages UNREGISTERED (settings OFF)'
     await renderPage();
     const gst = await screen.findByTestId('gst-reg-type-select') as HTMLSelectElement;
     await waitFor(() => expect(gst.value).toBe('REGULAR'));
+    expect(gst).not.toBeDisabled();
+    expect(screen.queryByTestId('ss-gst-clear-unregistered-note')).not.toBeInTheDocument();
+  });
+
+  // Review F5: the reviewer can't pick Composition / Regular only to have it snap back at approval — the select is
+  // LOCKED to Unregistered with the reason shown.
+  it('CL-SS3: kycPolicy SUBSTOCKIST → the GST Registration Type is locked to Unregistered with the explicit note', async () => {
+    installFetch(staged({ kycPolicy: 'SUBSTOCKIST' }));
+    await renderPage();
+    const gst = await screen.findByTestId('gst-reg-type-select') as HTMLSelectElement;
+    await waitFor(() => expect(gst.value).toBe('UNREGISTERED'));
+    expect(gst).toBeDisabled();
+    expect(screen.getByTestId('ss-gst-clear-unregistered-note')).toHaveTextContent(
+      'Set to Unregistered because the GST number is being removed.',
+    );
   });
 });

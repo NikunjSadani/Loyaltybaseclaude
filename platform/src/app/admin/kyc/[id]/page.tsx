@@ -36,6 +36,7 @@ import type { UpiCaptureMethod } from '@/components/bank-or-upi-section';
 import { REMOVED_RAIL_NOTICE, asPayoutRail, isRemovalConsistent, type PayoutRail } from '@/lib/payout-rail';
 import { FAST_TRACK_HEADLINE, fastTrackPreviousText, parseFastTrack, type KycFastTrack } from '@/lib/kyc-fast-track';
 import { HIERARCHY_FIX_HREF, NO_ACTIVE_APPROVER_TEXT } from '@/lib/kyc-live-approver';
+import { SS_GST_CLEAR_UNREGISTERED_NOTE, isSsGstClearUnregistered } from '@/lib/substockist-kyc';
 
 import { usePermissions } from '@/lib/use-permissions';
 
@@ -303,6 +304,9 @@ type KycDetailShape = {
   stagedGstRegistrationType: GSTRegistrationType | null;
   // The submission is under the Sub-Stockist KYC policy (its GSTIN clear stages UNREGISTERED on every tenant).
   substockistPolicy: boolean;
+  // Review F5: a Sub-Stockist KYC removing the GST number (staged `gstNumber: null` + UNREGISTERED) — the GST
+  // Registration Type is LOCKED to Unregistered (the server refuses any other type for it).
+  ssGstClearUnregistered: boolean;
   // Flag-ON server signal (top-level or on classificationLock); null = not sent (fallback rules apply).
   groupGstinExists: boolean | null;
   parentRegistrationTypeMissing: boolean;
@@ -704,6 +708,7 @@ function mapApiKycDetail(s: ApiKycDetail): KycDetailShape {
     parentKycSubmissionId: typeof s.parentKycSubmissionId === 'string' && s.parentKycSubmissionId ? s.parentKycSubmissionId : null,
     stagedGstRegistrationType: asGstRegType((s.proposedPartner as Record<string, unknown> | null | undefined)?.gstRegistrationType),
     substockistPolicy: s.kycPolicy === 'SUBSTOCKIST',
+    ssGstClearUnregistered: isSsGstClearUnregistered(s.kycPolicy, s.proposedPartner),
     verificationItems: s.verificationItems ?? [],
     // Human outlet ID for the header (KYC is partner-keyed → the enrolled outlet's code).
     // Prefer the real Outlet code; fall back to the partner code if no outlet is linked yet.
@@ -1127,7 +1132,10 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
     if (!kyc) return;
     setEntityType(entityLockedTo(kyc) ?? kyc.entityType ?? '');
     const allowed = allowedGstRegTypes(kyc);
-    if (allowed) {
+    if (kyc.ssGstClearUnregistered) {
+      // Review F5: a Sub-Stockist GSTIN removal → approval applies Unregistered; the select is locked to it.
+      setGstRegType('UNREGISTERED');
+    } else if (allowed) {
       // The group lock is overridden for the GST Registration Type: offer exactly the allowed set — seed the stored
       // value when allowed, the single allowed value when there is only one, else the placeholder (reviewer picks).
       const staged = kyc.govRegistration || kyc.substockistPolicy ? kyc.stagedGstRegistrationType : null;
@@ -1211,7 +1219,8 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
   // Only Unregistered is accepted (no GSTIN anywhere) — from the server's set, or the lock's noGstinOverride.
   const noGstinLockOverride = !!allowedTypes && allowedTypes.length === 1 && allowedTypes[0] === 'UNREGISTERED' &&
     !(kyc.govRegistration && govRegHasOwnGstin(kyc.govRegistration));
-  const gstTypeLocked = Boolean(classificationLock) && !allowedTypes;
+  // Review F5: a Sub-Stockist GSTIN removal locks the type to Unregistered (the server refuses any other value).
+  const gstTypeLocked = (Boolean(classificationLock) && !allowedTypes) || kyc.ssGstClearUnregistered;
   // §6.6 / §14-4: an outlet WITH its own GSTIN cannot be approved while Unregistered — the reviewer fixes it right here
   // (the select stays editable whenever the effective GSTIN is present).
   const govRegGstinUnregistered =
@@ -1658,6 +1667,11 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
                         <option key={k} value={k}>{GST_REG_LABELS[k]}</option>
                       ))}
                   </select>
+                  {kyc.ssGstClearUnregistered && (
+                    <p data-testid="ss-gst-clear-unregistered-note" className="text-[10px] text-amber-700 mt-1">
+                      {SS_GST_CLEAR_UNREGISTERED_NOTE}
+                    </p>
+                  )}
                   {gstRegType === 'REGULAR' && (
                     <p className="text-[10px] text-green-600 mt-1">
                       GST will be applied to visibility invoices for this retailer.

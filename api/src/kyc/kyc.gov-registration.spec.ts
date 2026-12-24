@@ -1029,6 +1029,79 @@ describe('KycService — Government Registration Document (Lane B)', () => {
         } as never)).rejects.toBeInstanceOf(BadRequestException);
       });
 
+      // Review F1: a NON-GST registration document on file is never silently dropped by a GSTIN-less Sub-Stockist KYC.
+      describe('review F1 — the on-file non-GST registration document is carried', () => {
+        const FSSAI_NO = '12345678901234';
+        const fssaiOnFile = () =>
+          primeReKyc({
+            flags: { gstCertificate: true },
+            stored: { gstNumber: null },
+            priorDocs: [
+              { documentType: 'GOVREG_FSSAI_LICENSE', fileKey: KEY('old-fssai'), metadata: { govRegistrationNumber: FSSAI_NO } },
+              { documentType: 'PAN_CARD', fileKey: KEY('old-pan') },
+            ],
+          });
+        const regRows = () =>
+          [...txDocCalls(), ...postTxDocCalls()].filter((d) => String(d.documentType).startsWith('GOVREG') || d.documentType === 'GST_CERTIFICATE');
+
+        it('slot editable, no GSTIN, nothing uploaded → the FSSAI is carried WITH its number (not lost at approval)', async () => {
+          fssaiOnFile();
+          ssPolicy();
+          await expect(service.create(isr, { ...baseDto, panNumber: 'ABCDE1234F', gstNumber: '', documents: [] } as never))
+            .resolves.toMatchObject({ submissionId: 'sub-2' });
+          expect(regRows()).toEqual([
+            expect.objectContaining({ documentType: 'GOVREG_FSSAI_LICENSE', fileKey: KEY('old-fssai'), metadata: { govRegistrationNumber: FSSAI_NO } }),
+          ]);
+        });
+
+        it('…the wizard re-sending the SAME type + number with no file is not a new value → carried, not refused', async () => {
+          fssaiOnFile();
+          ssPolicy();
+          await expect(service.create(isr, {
+            ...baseDto, panNumber: 'ABCDE1234F', gstNumber: '',
+            govRegistration: { type: 'GOVREG_FSSAI_LICENSE', number: FSSAI_NO }, documents: [],
+          } as never)).resolves.toMatchObject({ submissionId: 'sub-2' });
+          expect(regRows().map((d) => d.fileKey)).toEqual([KEY('old-fssai')]);
+        });
+
+        it('…a DIFFERENT number typed with no file → refused loudly (never silently dropped)', async () => {
+          fssaiOnFile();
+          ssPolicy();
+          await expect(service.create(isr, {
+            ...baseDto, panNumber: 'ABCDE1234F', gstNumber: '',
+            govRegistration: { type: 'GOVREG_FSSAI_LICENSE', number: '99999999999999' }, documents: [],
+          } as never)).rejects.toBeInstanceOf(BadRequestException);
+          expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+        });
+
+        it('a NEW registration document uploaded replaces the one on file', async () => {
+          fssaiOnFile();
+          ssPolicy();
+          await expect(service.create(isr, {
+            ...baseDto, panNumber: 'ABCDE1234F', gstNumber: '',
+            govRegistration: { type: 'GOVREG_FSSAI_LICENSE', number: '22345678901234' },
+            documents: [regDoc('GOVREG_FSSAI_LICENSE', 'new-fssai')],
+          } as never)).resolves.toMatchObject({ submissionId: 'sub-2' });
+          expect(regRows().map((d) => d.fileKey)).toEqual([KEY('new-fssai')]);
+        });
+
+        it('an old GST certificate is still NEVER carried by a GSTIN-less KYC', async () => {
+          primeReKyc({ flags: { gstNumber: true }, priorDocs: [{ documentType: 'GST_CERTIFICATE', fileKey: KEY('old-gst') }] });
+          ssPolicy();
+          await service.create(isr, dtoWith('', [{ type: 'PAN_CARD', fileKey: KEY('pan-card') }]) as never);
+          expect(regRows()).toEqual([]);
+        });
+
+        it('STANDARD control: the same flagged FSSAI with nothing uploaded is still demanded (unchanged)', async () => {
+          fssaiOnFile();
+          await expect(service.create(isr, {
+            ...baseDto, panNumber: 'ABCDE1234F', gstNumber: '',
+            govRegistration: { type: 'GOVREG_FSSAI_LICENSE', number: FSSAI_NO }, documents: [],
+          } as never)).rejects.toBeInstanceOf(BadRequestException);
+          expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+        });
+      });
+
       it('STANDARD control: the same flagged GSTIN cleared still demands a registration document choice (stricter rule unchanged)', async () => {
         primeReKyc({ flags: { gstNumber: true }, priorDocs: [{ documentType: 'GST_CERTIFICATE', fileKey: KEY('old-gst') }] });
         await expect(service.create(isr, { ...baseDto, panNumber: 'ABCDE1234F', gstNumber: '', documents: [] } as never))

@@ -124,10 +124,35 @@ the PAN card is (S8). A registration document the rep does provide is still vali
 stages the clear plus `gstRegistrationType: UNREGISTERED` (unless a group GSTIN governs), the same staging as the
 non-GST document rule. STANDARD outlets on these tenants keep the stricter rule.
 
+**Review fixes (2026-12-24).** Each is gated on the Sub-Stockist policy. STANDARD outlets, Deoleo included, are unchanged.
+
+- **F1: a non-GST registration document on file is kept.** On a registration-document tenant, a re-KYC with no GSTIN
+  and no new registration document carries the one already on file (FSSAI, Shop & Establishment, Trade Licence,
+  Others), with its number and name. It is copied the same way as a locked carry. A new upload replaces it. If the
+  wizard re-sends the on-file type and number without a file, that is not treated as a new value, so it is carried and
+  not refused. A different number typed without a file is refused with the upload message. An old GST certificate is
+  never carried onto a submission with no GSTIN.
+- **F2: one "no GSTIN" rule.** The wizard's "no GSTIN" is exactly the server's: the effective GSTIN is blank. A locked
+  GST number counts as the stored one, even when a non-GST document is picked. An editable one counts as what the
+  wizard sends, which is blank when a non-GST document is picked. One helper pair drives this
+  (`substockistEffectiveGstin` / `substockistNoGstin` in `platform/src/lib/substockist-kyc.ts`). It sets the
+  optional registration document, the PAN card slot and the S7/S8 document rule.
+- **F3: the group GSTIN source can't be cleared.** A GSTIN clear is refused when this partner is its group's GSTIN
+  source (the shared `resolveGroupGstin` rule) for other linked outlets, unless another member keeps the same GSTIN.
+  The refusal reads `"This GST number is shared by N linked outlets in the same group — it can't be removed here. Ask
+  Gifsy to ungroup them first."` This applies on every tenant.
+- **F4: blanket re-KYC.** A legacy-key PAN card or GST certificate pre-filled by the wizard is recognised against the
+  on-file submission, and the prior row is copied. Before this fix it was refused as "has no file".
+- **F5: Unregistered is explicit.** When a Sub-Stockist KYC removes the GSTIN (staged `gstNumber: null` +
+  `UNREGISTERED`), the Gifsy panel locks the GST Registration Type to Unregistered, with the note "Set to Unregistered
+  because the GST number is being removed." `POST /v1/kyc/:id/gst-details` with any other type for that submission
+  is refused: `"GST Registration Type is set to Unregistered because the GST number is being removed in this KYC — it
+  cannot be changed to Regular or Composition."` The policy is read only when that staging is present.
+
 STANDARD re-KYC is unchanged.
 
 **Unchanged from today:** bank/UPI and the cancelled cheque, photos, address, owner signature, owner consent OTP,
-geo-fence, location gate, group/uniqueness rules, the re-KYC locks, the GIFSY-reject fast-track and the
+geo-fence, location gate, group/uniqueness rules (plus the F3 group-GSTIN-source refusal above), the re-KYC locks, the GIFSY-reject fast-track and the
 registration-document flow for a submission WITH a GSTIN (`kycGovRegistrationDoc`).
 
 **Document upload is unchanged:** `POST /v1/kyc/documents` → `{ fileKey }`, then the key goes in `documents[]` on
