@@ -104,6 +104,11 @@ describe('AdminCoreService.updateEmployee', () => {
     expect(res).toHaveProperty('employee');
     // No phone / role change → no session revoke.
     expect(mockPrisma.userSession.updateMany).not.toHaveBeenCalled();
+    // The returned employee's login is read with the explicit safe select (staging check 2026-12-24):
+    // never passwordHash / fcmToken / sessionsInvalidBefore in the response.
+    const userSelect = mockPrisma.salesUser.findFirst.mock.calls[1][0].include.user.select;
+    for (const k of ['passwordHash', 'fcmToken', 'sessionsInvalidBefore']) expect(userSelect).not.toHaveProperty(k);
+    expect(userSelect).toMatchObject({ id: true, phone: true, name: true, role: true, status: true });
   });
 
   // ── Phone change: uniqueness guard + in-place update + session revoke ─────────

@@ -37,6 +37,19 @@ const PAGE_SIZE = 20;
 /** Account roles a GIFSY_STAFF may never change (mirrors admin-core.service STAFF_PROTECTED_TARGET_ROLES). */
 const STAFF_PROTECTED_ROLES: ReadonlySet<string> = new Set(['CLIENT_ADMIN', 'VENDOR', 'GIFSY_ADMIN', 'GIFSY_STAFF']);
 const OWNER_ONLY_REASON = 'Only the Gifsy owner can change this account';
+/** Why a staff caller sees no Deactivate / Reactivate on a pending-verification or suspended login. */
+const STAFF_STATUS_REASON = 'Only active logins can be deactivated and only deactivated logins reactivated — ask the Gifsy owner to change this status';
+
+/** Status badge — the login's REAL status (a pending-verification login is not "Inactive"). */
+function statusBadge(status: string): { label: string; color: string } {
+  switch (status) {
+    case 'ACTIVE':               return { label: 'Active', color: 'bg-green-50 text-green-700 border-green-200' };
+    case 'INACTIVE':             return { label: 'Inactive', color: 'bg-gray-100 text-gray-500 border-gray-200' };
+    case 'PENDING_VERIFICATION': return { label: 'Pending verification', color: 'bg-amber-50 text-amber-700 border-amber-200' };
+    case 'SUSPENDED':            return { label: 'Suspended', color: 'bg-red-50 text-red-700 border-red-200' };
+    default:                     return { label: status, color: 'bg-gray-100 text-gray-500 border-gray-200' };
+  }
+}
 
 // ── Role display + assignable matrix (UX gate only — backend is the real gate) ──
 // ROLE_META is imported from the shared EditUserModal module (single source of truth).
@@ -324,6 +337,10 @@ export default function AdminUsersPage() {
   const canManageRow = (u: AdminUser) => canManageRows && !isStaffProtectedRow(u);
   // Edit is owner / client-admin only (staff never edit).
   const canEditRow = (u: AdminUser) => canCreate && canManageRow(u);
+  // Deactivate / Reactivate button. Owner / client admin: unchanged (ACTIVE → Deactivate, anything else → Reactivate).
+  // Staff (owner 2026-12-24): ONLY ACTIVE → Deactivate and INACTIVE → Reactivate — never on a pending-verification
+  // or suspended login (the server refuses: activating could skip KYC).
+  const canStatusAction = (u: AdminUser) => !isStaff || u.status === 'ACTIVE' || u.status === 'INACTIVE';
 
   const loadUsers = useCallback(() => {
     setLoading(true);
@@ -594,15 +611,13 @@ export default function AdminUsersPage() {
                   </td>
                   <td className="px-5 py-3">{roleBadge(u.role, u.salesUser?.hierarchyLevel?.name)}</td>
                   <td className="px-5 py-3">
-                    {u.status === 'ACTIVE' ? (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-green-50 text-green-700 text-xs font-medium border border-green-200">
-                        Active
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gray-100 text-gray-500 text-xs font-medium border border-gray-200">
-                        Inactive
-                      </span>
-                    )}
+                    {/* Real status, never "Inactive" for a pending / suspended login (staging check 2026-12-24). */}
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium border whitespace-nowrap ${statusBadge(u.status).color}`}
+                      data-testid={`status-${u.id}`}
+                    >
+                      {statusBadge(u.status).label}
+                    </span>
                   </td>
                   <td className="px-5 py-3 text-right">
                     {/* Never offer self-deactivation in the UI (the backend also guards it).
@@ -630,17 +645,26 @@ export default function AdminUsersPage() {
                         >
                           Revoke sessions
                         </button>
-                        <button
-                          onClick={() => onStatusClick(u)}
-                          disabled={updatingIds.has(u.id)}
-                          aria-busy={updatingIds.has(u.id)}
-                          aria-label={`${u.status === 'ACTIVE' ? 'Deactivate' : 'Reactivate'} ${rowLabel(u)}`}
-                          className="text-xs font-medium text-gray-500 hover:text-[var(--brand-primary)] transition-colors disabled:opacity-50"
-                        >
-                          {updatingIds.has(u.id)
-                            ? '…'
-                            : u.status === 'ACTIVE' ? 'Deactivate' : 'Reactivate'}
-                        </button>
+                        {canStatusAction(u) ? (
+                          <button
+                            onClick={() => onStatusClick(u)}
+                            disabled={updatingIds.has(u.id)}
+                            aria-busy={updatingIds.has(u.id)}
+                            aria-label={`${u.status === 'ACTIVE' ? 'Deactivate' : 'Reactivate'} ${rowLabel(u)}`}
+                            className="text-xs font-medium text-gray-500 hover:text-[var(--brand-primary)] transition-colors disabled:opacity-50"
+                          >
+                            {updatingIds.has(u.id)
+                              ? '…'
+                              : u.status === 'ACTIVE' ? 'Deactivate' : 'Reactivate'}
+                          </button>
+                        ) : (
+                          // Staff on a pending-verification / suspended login: no status change (server 403s it —
+                          // activating could skip KYC). Say why instead of an empty slot.
+                          <span className="text-xs text-gray-300" title={STAFF_STATUS_REASON} data-testid={`status-locked-${u.id}`}>
+                            <span aria-hidden="true">—</span>
+                            <span className="sr-only">{STAFF_STATUS_REASON}</span>
+                          </span>
+                        )}
                       </div>
                     ) : staffCanWrite && isStaffProtectedRow(u) ? (
                       // Staff who CAN act on other rows: say why this one has no actions (never an empty cell).
