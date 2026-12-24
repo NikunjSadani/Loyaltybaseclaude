@@ -229,6 +229,8 @@ interface ApiSalesKYC {
   willLeaveGroup?: boolean;
   // R10: the payout rail approval clears, or null (absent on an older backend).
   removedRail?: 'upi' | 'bank' | null;
+  // The submission's KYC policy (KycSubmission.kycPolicy): 'SUBSTOCKIST' or null/absent (STANDARD).
+  kycPolicy?: string | null;
   user: { id: string; name: string; phone: string; role: string };
   partner: {
     id: string;
@@ -411,8 +413,9 @@ function buildProposedChanges(
   proposed: Record<string, unknown> | null | undefined,
   hasRemovedRail = false,
   removedRail: PayoutRail | null = null,
+  substockistGstClear = false,
 ): ProposedChanges | undefined {
-  const scalar = computeProposedChanges(partner, proposed, hasRemovedRail, removedRail);
+  const scalar = computeProposedChanges(partner, proposed, hasRemovedRail, removedRail, substockistGstClear);
   const address = computeAddressChange(outlet, proposed);
   if (!scalar && !address) return undefined;
   return { ...(scalar ?? {}), ...(address ? { address } : {}) };
@@ -435,6 +438,7 @@ function computeProposedChanges(
   proposed: Record<string, unknown> | null | undefined,
   hasRemovedRail = false,
   removedRail: PayoutRail | null = null,
+  substockistGstClear = false,
 ): ProposedChanges | undefined {
   if (!proposed) return undefined;
   const out: ProposedChanges = {};
@@ -442,6 +446,11 @@ function computeProposedChanges(
     const pv = proposed[k];
     const cv = partner?.[k];
     const cur = typeof cv === 'string' ? cv : '';
+    // Sub-Stockist re-KYC that cleared the GSTIN (server stages `gstNumber: null`; approval sets it to null).
+    if (substockistGstClear && k === 'gstNumber' && pv === null && k in proposed) {
+      if (cur.length > 0) out[k] = { proposed: '', current: cur, removed: true };
+      continue;
+    }
     if (pv === null && k in proposed && REMOVABLE_PAYOUT_KEYS.has(k)) {
       if (cur.length > 0 && isRemovalConsistent(k, hasRemovedRail, removedRail)) {
         out[k] = { proposed: '', current: cur, removed: true };
@@ -1525,6 +1534,8 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
           proposedChanges: buildProposedChanges(
             s.partner, s.partner?.outlets?.[0], s.proposedPartner,
             'removedRail' in s, asPayoutRail(s.removedRail),
+            // Sub-Stockist only: a staged `gstNumber: null` is a GSTIN clear the approval applies → a removal row.
+            s.kycPolicy === 'SUBSTOCKIST',
           ),
           // Wave-3 grouped child: per-field match-with-approved-parent flags (drives the badge).
           parentVerified:  s.parentVerified ?? undefined,

@@ -344,6 +344,8 @@ const REKYC_TEXT_LABELS: Record<string, string> = {
   city: 'City',
   state: 'State',
   pincode: 'Pincode',
+  // Sub-Stockist only (audit F4): the PAN opens when it is empty / invalid on file — never present for STANDARD.
+  panNumber: 'PAN',
 };
 /** Rep-facing names of document types (stale-list refusal for an upload the server can no longer accept). */
 const REKYC_DOC_LABELS: Record<string, string> = {
@@ -2356,10 +2358,16 @@ export class KycService {
     } else {
       const gr = dto.govRegistration ?? null;
       const regDocs = (dto.documents ?? []).filter((d) => isGovRegType(d?.type));
+      // Sub-Stockist (owner decision 2026-12-24, audit item 5): "no GSTIN → PAN card only" wins on EVERY tenant — with
+      // no GSTIN this submission the registration document is NOT demanded (the Sub-Stockist rule S8 demands the PAN
+      // card instead). One the rep does provide is still validated. STANDARD: regRequired === standard (unchanged).
+      const ssNoGstin =
+        args.substockist === true && !normalizeIdentityValue('gst', (text.gstNumber as string | null | undefined) ?? null);
+      const regRequired = standard && !ssNoGstin;
       if (!gr) {
         // STANDARD: the choice is compulsory. SO Declaration: optional — absent means the default (GST Certificate),
         // so a GOVREG_* upload without a choice is refused rather than guessed.
-        if (standard || regDocs.some((d) => isNonGstGovRegType(d.type))) {
+        if (regRequired || regDocs.some((d) => isNonGstGovRegType(d.type))) {
           throw new BadRequestException(GOV_REG_CHOOSE_TYPE_MESSAGE);
         }
         type = 'GST_CERTIFICATE';
@@ -2382,11 +2390,11 @@ export class KycService {
       if (type !== 'GST_CERTIFICATE') {
         // Rules 4 / 5 (and §5.4: optional in the SO variant, but whatever is provided must be valid).
         number = normalizeGovRegNumber(gr?.number);
-        const numberErr = govRegNumberError(type, number, standard && GOV_REG_NUMBER_REQUIRED.has(type));
+        const numberErr = govRegNumberError(type, number, regRequired && GOV_REG_NUMBER_REQUIRED.has(type));
         if (numberErr) throw new BadRequestException(numberErr);
         if (type === 'GOVREG_OTHER') {
           const rawName = typeof gr?.name === 'string' ? gr.name : null;
-          const nameErr = govRegNameError(rawName, standard);
+          const nameErr = govRegNameError(rawName, regRequired);
           if (nameErr) throw new BadRequestException(nameErr);
           name = rawName && rawName.trim() ? rawName.trim() : null;
         }
@@ -2394,12 +2402,20 @@ export class KycService {
         // loudly rather than silently dropping what the rep typed (SO variant; STANDARD already demands the upload).
         if (!incomingDoc && (number || name)) throw new BadRequestException(govRegUploadMessage(type));
       }
+      // Sub-Stockist with no GSTIN and nothing uploaded → no registration document on this submission (none demanded,
+      // none carried: the old GST certificate never rides a GSTIN-less KYC). The PAN card rule (S8) applies instead.
+      if (ssNoGstin && !incomingDoc) {
+        type = null;
+        number = null;
+        name = null;
+      }
     }
 
     // "Nothing on file" + no GSTIN on file + GST number locked: a GST Certificate could never be backed by a GSTIN in
     // this re-KYC → only the non-GST registration types are accepted (the wizard offers only those).
     if (
       openedNotOnFile &&
+      type !== null && // null only for a Sub-Stockist with no GSTIN and no registration document (above)
       !E('gstNumber') &&
       !storedGstNumber &&
       (dto.govRegistration?.type === 'GST_CERTIFICATE' || incomingDoc?.type === 'GST_CERTIFICATE')
@@ -2802,7 +2818,11 @@ export class KycService {
       }
       // Stale outlets list: the wizard OPENED a field by the "nothing on file" rule, but a valid value is now on
       // file (so it would be pinned). Never drop what the rep typed silently — refuse with a reason they can act on.
-      const staleText = (dto.reKycOpenedFields ?? []).filter((f) => lock.blocked.includes(f));
+      // Sub-Stockist (audit round 2, F4): a PAN still empty / invalid on file stays OPEN (ssPanOpened above) — it is
+      // pinned by the generic lock only, so it is not stale; once a valid PAN is on file it is refused like the rest.
+      const staleText = (dto.reKycOpenedFields ?? []).filter(
+        (f) => lock.blocked.includes(f) && !(f === 'panNumber' && ssPanOpened),
+      );
       if (staleText.length) {
         throw new BadRequestException(
           `${staleText.map((f) => REKYC_TEXT_LABELS[f] ?? f).join(', ')} is already on file for this outlet and can't be changed in this re-KYC — go back to the KYC list, reopen the outlet and submit again.`,
@@ -3090,11 +3110,32 @@ export class KycService {
           : resolveUpiCaptureMethod(dto.upiCaptureMethod, manualAllowed, prior);
     }
 
+    // Sub-Stockist re-KYC (audit round 2, F1): a DELIBERATE clear of the GSTIN on file — the GSTIN is editable this
+    // submission (flagged, or a blanket re-KYC) and arrives blank — is staged as an explicit `gstNumber: null`, which
+    // approval applies (the partner's GSTIN becomes null; proposedGovRegKeys().clearsGst) and every reviewer surface shows
+    // as a removal. persistIdentity alone maps blank → undefined ("untouched"), so the OLD GSTIN would survive approval
+    // while the rule above judged the submission as "no GSTIN". Every tenant (owner decision 2026-12-24 — registration-
+    // document tenants too: "no GSTIN → PAN card only"). STANDARD → never (false).
+    let ssGstCleared = false;
+    if (
+      isSubstockist &&
+      outlet.partnerId &&
+      canProvide('gstNumber') &&
+      !normalizeIdentityValue('gst', text.gstNumber as string | null | undefined)
+    ) {
+      const storedGst = ssStoredIdentity
+        ? ssStoredIdentity.gstNumber
+        : ((
+            await this.prisma.channelPartner.findUnique({ where: { id: outlet.partnerId }, select: { gstNumber: true } })
+          )?.gstNumber ?? null);
+      ssGstCleared = !!normalizeIdentityValue('gst', storedGst);
+    }
+
     const partnerDetails = {
       businessName: text.partnerName as string,
       ownerName: text.partnerName as string,
       phone: text.mobile as string,
-      gstNumber: persistIdentity('gst', text.gstNumber),
+      gstNumber: ssGstCleared ? null : persistIdentity('gst', text.gstNumber),
       panNumber: persistIdentity('pan', text.panNumber),
       bankName: stages('bankName') ? ((text.bankName as string | undefined) ?? undefined) : undefined,
       bankAccountNumber: stages('accountNumber') ? persistIdentity('bank', text.accountNumber) : undefined,
@@ -3354,55 +3395,95 @@ export class KycService {
     }
     // ── SUB-STOCKIST KYC identity + document rule (SUBSTOCKIST-KYC.md §4 S3–S8) — after every carry-forward decision
     //    above (group GST certificate, registration-document plan, re-KYC allowed/carried set), still before any write.
+    // Shared Sub-Stockist document predicates — used by BOTH the S3–S8 rule below AND the post-tx carry / document loops,
+    // so "will the submission hold this document?" and "what is actually stored?" can never disagree (audit round 2,
+    // F2 / F3). Every predicate is false / a no-op for STANDARD (isSubstockist gates each one).
+    const ssSameId = (a: unknown, b: unknown) =>
+      String(a ?? '').trim().toUpperCase() === String(b ?? '').trim().toUpperCase();
+    // Audit F2: on a field-flagged re-KYC a CHANGED (or cleared) GSTIN / PAN needs a fresh document — the one on file
+    // (carried, or the prior file re-sent by the wizard's pre-fill) no longer proves the new number.
+    const ssGstChanged =
+      isSubstockist &&
+      !!ssStoredIdentity &&
+      isReKycFlagSet(reKycFlags, 'gstNumber') &&
+      !ssSameId(text.gstNumber, ssStoredIdentity.gstNumber);
+    const ssPanChanged =
+      isSubstockist &&
+      !!ssStoredIdentity &&
+      (isReKycFlagSet(reKycFlags, 'panNumber') || ssPanOpened) &&
+      !ssSameId(text.panNumber, ssStoredIdentity.panNumber);
+    const ssStaleOnFile = (type: string): boolean =>
+      (type === 'GST_CERTIFICATE' && (ssGstChanged || ssGstCleared)) || (type === 'PAN_CARD' && ssPanChanged);
+    const ssPriorKeys = (type: string) =>
+      new Set((priorForCarry?.documents ?? []).filter((d) => d.documentType === type).map((d) => d.fileKey));
+    const ssIdDocType = (t: unknown): boolean => t === 'PAN_CARD' || t === 'GST_CERTIFICATE';
+    // Audit round 2, F3: the wizard pre-fills the on-file document and re-sends it under its ORIGINAL key. A key the
+    // document loop cannot take (a legacy `kyc/<submissionId>/…` from the inline-upload era) that equals the prior
+    // submission's document of that type IS the document on file — it is carried forward server-side, never refused
+    // as "no file" and never re-stored.
+    const ssIsPriorResend = (d: { type?: string; fileKey?: string | null; dataUrl?: string | null } | null | undefined): boolean =>
+      isSubstockist &&
+      !!d &&
+      ssIdDocType(d.type) &&
+      typeof d.fileKey === 'string' &&
+      !hasRealDocumentFile(d, user.clientId) &&
+      ssPriorKeys(d.type as string).has(d.fileKey);
+    // Would the post-tx document loop STORE this entry? (Mirrors its skip rules for the identity documents: a
+    // registration document only through the plan; a locked slot is ignored; a prior re-send is carried instead.)
+    const ssEntryAccepted = (d: { type?: string; fileKey?: string | null; dataUrl?: string | null } | null | undefined): boolean => {
+      if (!d?.type) return false;
+      if (govRegOn && isGovRegType(d.type)) return d === govRegPlan?.incomingDoc;
+      if (allowedDocs && !allowedDocs.has(d.type)) return false;
+      return !ssIsPriorResend(d);
+    };
+    const ssNewUpload = (type: string): boolean =>
+      (dto.documents ?? []).some((d) => d?.type === type && ssEntryAccepted(d));
+    // THE keep rule for a Sub-Stockist PAN card / GST certificate in an OPEN slot (opened by the policy, not flagged
+    // itself): the prior one is carried only when no new one is accepted, it still proves the number (not stale /
+    // cleared — F1, F2), and — GST certificate — the reviewer did not flag the certificate itself.
+    const ssKeepPriorDoc = (type: string): boolean =>
+      isSubstockist &&
+      ssIdDocType(type) &&
+      !ssNewUpload(type) &&
+      !ssStaleOnFile(type) &&
+      (type === 'PAN_CARD' || !isReKycFlagSet(reKycFlags, 'gstCertificate'));
     if (isSubstockist) {
-      // Audit F1: a GST certificate / PAN card entry must carry a REAL file (a kyc/<client>/ key or a real data URL) —
-      // a type-only placeholder never counts as the document and is refused outright.
+      // Audit F1: a GST certificate / PAN card entry that will be STORED must carry a REAL file (a kyc/<client>/ key or
+      // a real data URL) — a type-only placeholder never counts as the document and is refused outright. Entries in a
+      // LOCKED slot (ignored — the prior is carried) and prior re-sends (carried) are not uploads (audit round 2, F3).
       const fileless = [
         ...new Set(
           (dto.documents ?? [])
-            .filter((d) => (d?.type === 'GST_CERTIFICATE' || d?.type === 'PAN_CARD') && !hasRealDocumentFile(d, user.clientId))
+            .filter((d) => ssIdDocType(d?.type) && ssEntryAccepted(d) && !hasRealDocumentFile(d, user.clientId))
             .map((d) => d.type as string),
         ),
       ];
       if (fileless.length) throw new BadRequestException(ssFilelessDocMessage(fileless));
-      // Audit F2: on a field-flagged re-KYC a CHANGED GSTIN / PAN needs a fresh document — the one on file (carried, or
-      // the prior file re-sent by the wizard's pre-fill) no longer proves the new number.
-      const sameId = (a: unknown, b: unknown) =>
-        String(a ?? '').trim().toUpperCase() === String(b ?? '').trim().toUpperCase();
-      const gstChanged =
-        !!ssStoredIdentity && isReKycFlagSet(reKycFlags, 'gstNumber') && !sameId(text.gstNumber, ssStoredIdentity.gstNumber);
-      const panChanged =
-        !!ssStoredIdentity &&
-        (isReKycFlagSet(reKycFlags, 'panNumber') || ssPanOpened) &&
-        !sameId(text.panNumber, ssStoredIdentity.panNumber);
-      const staleOnFile = (type: KycDocumentType): boolean =>
-        (type === 'GST_CERTIFICATE' && gstChanged) || (type === 'PAN_CARD' && panChanged);
-      const priorKeys = (type: KycDocumentType) =>
-        new Set((priorForCarry?.documents ?? []).filter((d) => d.documentType === type).map((d) => d.fileKey));
       const willHaveDoc = (type: KycDocumentType): boolean => {
         // Uploaded now AND accepted by the post-tx loop (a field-flagged re-KYC drops a non-allowed type; a flag-ON
         // tenant accepts a registration document only through the plan).
         const regType = govRegOn && isGovRegType(type);
-        const stale = staleOnFile(type);
+        const stale = ssStaleOnFile(type);
         const incoming = regType
           ? govRegPlan?.incomingDoc?.type === type &&
-            !(stale && govRegPlan.incomingDoc.fileKey && priorKeys(type).has(govRegPlan.incomingDoc.fileKey))
+            !(stale && govRegPlan.incomingDoc.fileKey && ssPriorKeys(type).has(govRegPlan.incomingDoc.fileKey))
           : (dto.documents ?? []).some(
               (d) =>
                 d?.type === type &&
+                ssEntryAccepted(d) &&
                 hasRealDocumentFile(d, user.clientId) &&
                 // F2: the prior file re-sent unchanged is still the OLD document.
-                !(stale && !!d.fileKey && priorKeys(type).has(d.fileKey)),
-            ) && (!allowedDocs || allowedDocs.has(type));
+                !(stale && !!d.fileKey && ssPriorKeys(type).has(d.fileKey)),
+            );
         if (incoming) return true;
         if (type === 'GST_CERTIFICATE' && groupCarryGstCert) return true;
         if (stale) return false; // F2: a carried document never proves a changed number
         if (regType) return govRegPlan?.carriedDoc?.documentType === type;
-        // Re-KYC carry-forward: a locked (non-allowed) type already on the prior submission is copied below — and the
-        // Sub-Stockist PAN card / GST certificate, opened-but-optional by the policy, are carried when the rep sends
-        // none (see the carry loop).
-        const carriedType = !!allowedDocs && (!allowedDocs.has(type) || type === 'PAN_CARD' || type === 'GST_CERTIFICATE');
-        return carriedType && (priorForCarry?.documents ?? []).some((d) => d.documentType === type);
+        // Re-KYC carry-forward — EXACTLY the carry loop's rule: a locked (non-allowed) type on the prior submission is
+        // copied; an OPEN PAN card / GST certificate only by ssKeepPriorDoc (audit round 2, F2: a flagged certificate
+        // with no new upload is NOT carried, so it is refused here rather than passing with nothing stored).
+        if (!allowedDocs || !(priorForCarry?.documents ?? []).some((d) => d.documentType === type)) return false;
+        return !allowedDocs.has(type) || ssKeepPriorDoc(type);
       };
       const ssError = substockistSubmissionError({
         pan: text.panNumber as string | null | undefined,
@@ -3580,6 +3661,12 @@ export class KycService {
           // GST Registration Type UNREGISTERED unless the outlet is grouped under a group GSTIN (the group lock
           // governs; invoiced on the group GSTIN). Applied ONLY at approval. Absent for GST / flag OFF.
           ...(govRegNonGst ? await this.govRegReKycStaging(tx, user.clientId, outlet.partnerId ?? null, effectiveParentId, govRegPlan) : {}),
+          // Sub-Stockist GSTIN clear on a registration-document tenant with no registration document (owner 2026-12-24):
+          // the SAME rule-10 staging as a non-GST document — explicit GSTIN clear + UNREGISTERED unless a group GSTIN
+          // governs — so approval is not blocked by a Regular/Composition type left on a GSTIN-less partner.
+          ...(!govRegNonGst && govRegOn && ssGstCleared
+            ? await this.govRegReKycStaging(tx, user.clientId, outlet.partnerId ?? null, effectiveParentId, govRegPlan)
+            : {}),
         } as unknown as Prisma.InputJsonValue;
       } else {
         // Partner-less (brand-new) outlet → resolve the owner login, then create the partner.
@@ -3690,7 +3777,8 @@ export class KycService {
           clientId: user.clientId,
           userId: ownerUserId,
           outletCode: outlet.outletCode,
-          details: partnerDetails,
+          // A brand-new partner never stages a clear (ssGstCleared needs an existing partner) → null never reaches here.
+          details: { ...partnerDetails, gstNumber: partnerDetails.gstNumber ?? undefined },
           // Inherit the owner group's APPROVED classification at create (null for ungrouped/first member).
           // SO Declaration no-PAN/no-GST owners default to INDIVIDUAL/UNREGISTERED — the group lock
           // still takes precedence when one exists; both default to null for STANDARD (unchanged).
@@ -3897,15 +3985,11 @@ export class KycService {
         if (d.documentType === 'CANCELLED_CHEQUE' && chequeExcluded) continue;
         // Kept only when the bank account is UNCHANGED (a changed one was refused above without a new cheque).
         const keepGroupCheque = d.documentType === 'CANCELLED_CHEQUE' && !chequeFlaggedItself && !chequeSent;
-        // Sub-Stockist PAN card: opened by the policy (not flagged) → the prior one is kept unless the rep sent a new one.
-        const keepSsPanCard =
-          isSubstockist && d.documentType === 'PAN_CARD' && !(dto.documents ?? []).some((x) => x.type === 'PAN_CARD');
-        // Sub-Stockist GST certificate opened by a flagged GSTIN (not itself flagged) → kept when the rep sends none
-        // (an unchanged GSTIN; a changed one was refused above without a fresh certificate).
-        const keepSsGstCert =
-          isSubstockist && d.documentType === 'GST_CERTIFICATE' && !isReKycFlagSet(reKycFlags, 'gstCertificate') &&
-          !(dto.documents ?? []).some((x) => x.type === 'GST_CERTIFICATE');
-        if (allowed.has(d.documentType) && !keepGroupCheque && !keepSsPanCard && !keepSsGstCert) continue; // flagged → the rep provides a new one
+        // Sub-Stockist PAN card / GST certificate in an OPEN slot → THE shared keep rule (ssKeepPriorDoc — the SAME
+        // predicate the S7/S8 check used): kept only when no new one is accepted and it still proves the number (a
+        // changed / cleared GSTIN or PAN never carries the old document; a flagged certificate is never carried).
+        const keepSsIdDoc = ssKeepPriorDoc(d.documentType);
+        if (allowed.has(d.documentType) && !keepGroupCheque && !keepSsIdDoc) continue; // flagged → the rep provides a new one
         // Flag ON: registration documents are carried inside the create transaction from the ACCEPTED prior
         // (planGovRegistration / audit #5–#6), never from this latest-any-status submission.
         if (govRegOn && isGovRegType(d.documentType)) continue;
@@ -3958,6 +4042,10 @@ export class KycService {
           );
           continue;
         }
+
+        // Sub-Stockist (audit round 2, F3): the on-file PAN card / GST certificate re-sent under its legacy key is the
+        // document on file — carried forward above by ssKeepPriorDoc, never re-stored (its key would be refused below).
+        if (ssIsPriorResend(doc)) continue;
 
         let fileUrl: string;
         let fileKey: string;

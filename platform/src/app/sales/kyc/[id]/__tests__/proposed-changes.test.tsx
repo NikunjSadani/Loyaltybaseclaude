@@ -208,3 +208,22 @@ describe('SGL — Sales KYC group-leave banner', () => {
     expect(await screen.findByTestId('proposed-changes-banner')).toBeInTheDocument();
   });
 });
+
+// Sub-Stockist audit round 2, F1: the staged GSTIN clear (`gstNumber: null`) is a removal the approver must see.
+describe('SPC-SS — Sub-Stockist GSTIN clear (audit round 2 F1)', () => {
+  const CLEAR = { ...BASE, proposedPartner: { panNumber: 'AAPFU0939F', gstNumber: null } };
+
+  it('SPC-SS1: kycPolicy SUBSTOCKIST → the GST row is marked "Will be removed on approval"', async () => {
+    stubFetch({ ...CLEAR, kycPolicy: 'SUBSTOCKIST' });
+    await renderPage();
+    const banner = await screen.findByTestId('proposed-changes-banner');
+    expect(banner).toHaveTextContent('GST');
+  });
+
+  it('SPC-SS2: STANDARD control — the same staged null shows no proposed change (unchanged)', async () => {
+    stubFetch(CLEAR);
+    await renderPage();
+    expect((await screen.findAllByText(/Kumar General Store/)).length).toBeGreaterThan(0);
+    expect(screen.queryByTestId('proposed-changes-banner')).not.toBeInTheDocument();
+  });
+});

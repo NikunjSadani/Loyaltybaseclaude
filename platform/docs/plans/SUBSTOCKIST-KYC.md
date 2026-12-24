@@ -97,11 +97,32 @@ When the slot is open, the rep may upload a new PAN card. If they send none, the
 changed GSTIN needs its own certificate). When the GSTIN is unchanged and nothing is sent, the prior certificate is
 carried forward as before.
 
+**Re-KYC: clearing the GSTIN (audit round 2, F1).** When the GSTIN is editable (flagged, or a blanket re-KYC) and the
+rep blanks a GSTIN that is on file, the proposal stages an explicit `gstNumber: null`. Approval applies it (the
+partner's GSTIN becomes null), and the reviewer pages show the GSTIN as "Will be removed on approval" (driven by
+`submission.kycPolicy`). The old GST certificate is never carried onto a GSTIN-less submission.
+
+**One keep rule (audit round 2, F2/F3).** S7/S8 and the carry-forward share one predicate (`ssKeepPriorDoc`): a PAN
+card / GST certificate in an open slot is carried only when no new one is accepted, the number is unchanged, and (GST
+certificate) the certificate itself is not flagged. A flagged certificate with no new upload is refused. The real-file
+check (S9) judges only entries that will be stored: a locked-slot entry is ignored, and the on-file document re-sent
+under a legacy `kyc/<submissionId>/…` key is carried, not refused.
+
+**Opened PAN (audit round 2, F4).** The wizard declares an opened PAN in `reKycOpenedFields`. If a valid PAN is on file
+by submit time, the server refuses with `"PAN is already on file for this outlet and can't be changed in this re-KYC —
+go back to the KYC list, reopen the outlet and submit again."`.
+
+**Registration-document tenants (`kycGovRegistrationDoc` ON) — owner decision 2026-12-24.** "No GSTIN → PAN card
+only" wins here too. With no GSTIN on the submission (first KYC or re-KYC), no registration document is demanded and
+the PAN card is (S8). A registration document the rep does provide is still validated. A re-KYC that clears the GSTIN
+stages the clear plus `gstRegistrationType: UNREGISTERED` (unless a group GSTIN governs), the same staging as the
+non-GST document rule. STANDARD outlets on these tenants keep the stricter rule.
+
 STANDARD re-KYC is unchanged.
 
 **Unchanged from today:** bank/UPI and the cancelled cheque, photos, address, owner signature, owner consent OTP,
 geo-fence, location gate, group/uniqueness rules, the re-KYC locks, the GIFSY-reject fast-track and the
-registration-document flow (`kycGovRegistrationDoc`; when that flag is on, its rules still apply on top).
+registration-document flow for a submission WITH a GSTIN (`kycGovRegistrationDoc`).
 
 **Document upload is unchanged:** `POST /v1/kyc/documents` → `{ fileKey }`, then the key goes in `documents[]` on
 create. The two types are `PAN_CARD` and `GST_CERTIFICATE`. The wizard shows the PAN card as required when the GSTIN

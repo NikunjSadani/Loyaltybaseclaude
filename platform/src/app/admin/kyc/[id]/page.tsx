@@ -132,6 +132,8 @@ interface ApiKycDetail {
   // when nothing is removed. A rail NAME, never a value — exposed even when the values are hidden.
   // Absent on an older backend (→ the per-field removal diff stands on its own).
   removedRail?: 'upi' | 'bank' | null;
+  // The submission's KYC policy (KycSubmission.kycPolicy): 'SUBSTOCKIST' or null/absent (STANDARD).
+  kycPolicy?: string | null;
   // Gifsy-set classification (current stored values; null until an admin saves them).
   entityType?: EntityType | null;
   gstRegistrationType?: GSTRegistrationType | null;
@@ -402,6 +404,7 @@ function computeProposedChanges(
   proposed: Record<string, unknown> | null | undefined,
   hasRemovedRail = false,
   removedRail: PayoutRail | null = null,
+  substockistGstClear = false,
 ): ProposedChanges | undefined {
   if (!proposed) return undefined;
   const out: ProposedChanges = {};
@@ -409,6 +412,11 @@ function computeProposedChanges(
     const pv = proposed[k];
     const cv = partner?.[k];
     const cur = typeof cv === 'string' ? cv : '';
+    // Sub-Stockist re-KYC that cleared the GSTIN (server stages `gstNumber: null`; approval sets it to null).
+    if (substockistGstClear && k === 'gstNumber' && pv === null && k in proposed) {
+      if (cur.length > 0) out[k] = { proposed: '', current: cur, removed: true };
+      continue;
+    }
     if (pv === null && k in proposed && REMOVABLE_PAYOUT_KEYS.has(k)) {
       if (cur.length > 0 && isRemovalConsistent(k, hasRemovedRail, removedRail)) {
         out[k] = { proposed: '', current: cur, removed: true };
@@ -645,6 +653,8 @@ function mapApiKycDetail(s: ApiKycDetail): KycDetailShape {
   const removedRail = asPayoutRail(s.removedRail);
   const scalarChanges = computeProposedChanges(
     s.partner as Record<string, unknown> | null | undefined, proposedRaw, hasRemovedRail, removedRail,
+    // Sub-Stockist only: a staged `gstNumber: null` is a GSTIN clear the approval applies → shown as a removal.
+    s.kycPolicy === 'SUBSTOCKIST',
   );
   const addressChange = computeAddressChange(
     s.partner?.outlets?.[0] as Record<string, unknown> | null | undefined,

@@ -1137,6 +1137,14 @@ export default function NewKYCPage() {
    *   registration document or GSTIN) → the server allows any type, so every type is offered. An older server without
    *   the field → derived from existingKyc.govRegistration.type (null type → no prior GST-ness). */
   const govRegEditable = isSlotEditable('businessDoc');
+  /** Sub-Stockist on a registration-document tenant (owner decision 2026-12-24): "no GSTIN → PAN card only" — with no
+   *  GSTIN (blank, or a non-GST document picked) the registration document is NOT demanded; one the rep provides is
+   *  still validated (optional-but-valid, like the SO variant). Mirrors the server's planGovRegistration ssNoGstin.
+   *  STANDARD (isSS false) → false → every registration-document rule below is unchanged. */
+  const ssGovRegOptional = isSS && govRegOn && (govRegNonGst || form.gstNumber.trim() === '');
+  /** …and with a GST Certificate selected and no GSTIN there is nothing to upload: the slot is hidden (never sent). */
+  const ssGovRegGstSlotHidden = ssGovRegOptional && !govRegNonGst && !isFieldLocked('gstNumber');
+  const govRegRequired = !isSoVariant && !ssGovRegOptional;
   const priorGstness: GovRegPriorGstness = (() => {
     const k = selectedOutlet?.existingKyc;
     if (!k) return null;
@@ -1194,7 +1202,7 @@ export default function NewKYCPage() {
   }, [lockedGstinPan, form.panNumber]);
   /** SO variant + non-GST: a typed Registration No. / Others name needs its document uploaded (server §5.4). */
   const soGovRegUploadMsg =
-    govRegOn && isSoVariant && govRegNonGst && govRegEditable && !docs.businessDoc
+    govRegOn && (isSoVariant || ssGovRegOptional) && govRegNonGst && govRegEditable && !docs.businessDoc
       && (govRegNumber.trim() !== '' || (govRegType === 'GOVREG_OTHER' && govRegName.trim() !== ''))
       ? `Upload the ${GOV_REG_HEADING} (${govRegDisplayLabel(govRegType, govRegName)}).`
       : null;
@@ -1202,7 +1210,7 @@ export default function NewKYCPage() {
   const govRegSubmitError: string | null = !govRegOn
     ? null
     : govRegistrationFirstError({
-        type: govRegType, number: govRegNumber, name: govRegName, required: !isSoVariant, editable: govRegEditable,
+        type: govRegType, number: govRegNumber, name: govRegName, required: govRegRequired, editable: govRegEditable,
       })
       ?? soGovRegUploadMsg
       ?? (panRequiredNonGst && form.panNumber.trim() === '' ? 'PAN is required.' : null)
@@ -1266,7 +1274,7 @@ export default function NewKYCPage() {
   const ssPanCardLocked = isFieldLocked('panCard');
   /** The GST certificate slot shows (and travels) — always, except a Sub-Stockist KYC with no GSTIN (non-registration
    *  tenants; with the registration-document flag ON the picker's own rules govern the slot, unchanged). */
-  const ssShowGstCertSlot = !isSS || govRegOn || ssDocReq.gstCertificate === 'required';
+  const ssShowGstCertSlot = !isSS || (govRegOn ? !ssGovRegGstSlotHidden : ssDocReq.gstCertificate === 'required');
   /* Audit F2 (mirror of the server): on a re-KYC a CHANGED GSTIN / PAN needs a fresh document — the pre-filled prior
    * file (carriedOver) no longer proves the new number, so it doesn't satisfy the rule and is not sent. */
   const sameId = (a?: string | null, b?: string | null) => (a ?? '').trim().toUpperCase() === (b ?? '').trim().toUpperCase();
@@ -1276,6 +1284,10 @@ export default function NewKYCPage() {
   // Field-flagged re-KYC only, like the server (flagged or opened PAN = editable here); a blanket re-KYC carries as before.
   const ssPanChanged = isSS && !!ssStored && hasReKycFlags(selectedOutlet?.reKycFlags) && !isFieldLocked('panNumber')
     && !sameId(ssPanValue, ssStored.panNumber);
+  /** Sub-Stockist (audit F4): the PAN is editable on this field-flagged re-KYC ONLY because nothing valid is on file
+   *  (not flagged itself) — reported to the server as an opened field (stale-list refusal, audit round 2 F4). */
+  const ssPanOpenedByRule = isSS && reKycFieldLockApplies && hasReKycFlags(selectedOutlet?.reKycFlags)
+    && !isWizardFieldEditable(selectedOutlet?.reKycFlags, 'panNumber') && isSlotEditable('panNumber');
   const ssGstCertStale = ssGstChanged && !!docs.businessDoc?.carriedOver;
   const ssPanCardStale = ssPanChanged && !!docs.panCard?.carriedOver;
   /* Audit F5: the PAN must equal the PAN inside a valid GSTIN — checked for a Sub-Stockist whatever the registration
@@ -2202,7 +2214,11 @@ export default function NewKYCPage() {
         // `mobile` too: opened when the partner has NO phone on file. If one is stored meanwhile, the server must
         // REFUSE (stale page) rather than silently pin the stored number — else the consent OTP goes to the stored
         // phone while the OTP screen shows the typed one.
-        const fields = (['partnerName', 'mobile', 'address', 'city', 'state', 'pincode'] as const).filter((k) => isMissingOnFile(k));
+        const fields: string[] = (['partnerName', 'mobile', 'address', 'city', 'state', 'pincode'] as const).filter((k) => isMissingOnFile(k));
+        // Sub-Stockist only (audit round 2, F4): the PAN opened because the stored one is empty / invalid (server
+        // onFileTextIssues, or the fallback in isSlotEditable). If a valid PAN is on file by submit time the server must
+        // REFUSE (stale page) rather than silently pin it over what the rep typed. STANDARD never opens the PAN.
+        if (isSS && ssPanOpenedByRule) fields.push('panNumber');
         const docTypes = (Object.keys(DOC_TYPE_MAP) as DocKey[])
           .filter((k) => isMissingOnFile(k) && !!docs[k])
           .map((k) => docTypeOf(k));
@@ -3007,9 +3023,10 @@ export default function NewKYCPage() {
   } else {
     // Government Registration Document (flag ON): the upload is compulsory in STANDARD unless the slot is locked on
     // this re-KYC (the server carries the previous one forward) or the group's GST certificate is inherited.
-    if (!docs.businessDoc && !gstCertInherited && !isSoVariant && govRegEditable) basicMissing.push(GOV_REG_HEADING);
+    // Sub-Stockist with no GSTIN (owner 2026-12-24): not demanded — the PAN card is (below).
+    if (!docs.businessDoc && !gstCertInherited && !isSoVariant && govRegEditable && !ssGovRegOptional) basicMissing.push(GOV_REG_HEADING);
     basicMissing.push(...govRegistrationChecklist({
-      type: govRegType, number: govRegNumber, name: govRegName, required: !isSoVariant, editable: govRegEditable,
+      type: govRegType, number: govRegNumber, name: govRegName, required: govRegRequired, editable: govRegEditable,
     }));
     // SO variant: a typed Registration No. / Others name needs the document (the server refuses it otherwise).
     if (soGovRegUploadMsg) basicMissing.push(GOV_REG_HEADING);
@@ -3730,7 +3747,7 @@ export default function NewKYCPage() {
                 onNumberChange={setGovRegNumber}
                 name={govRegName}
                 onNameChange={setGovRegName}
-                required={!isSoVariant}
+                required={govRegRequired}
                 locked={isFieldLocked('businessDoc')}
                 badge={<FlagBadge field="businessDoc" />}
                 inputClassName={inputCls}
@@ -3876,7 +3893,7 @@ export default function NewKYCPage() {
                 {docSlotFrame('businessDoc', <>
                 <FileUploadCard docKey="businessDoc"
                   label={govRegOn ? `${GOV_REG_HEADING} (${govRegDisplayLabel(govRegType, govRegName)})` : 'GST Certificate'}
-                  required={!isSoVariant} inherited={gstCertInherited}
+                  required={!isSoVariant && !ssGovRegOptional} inherited={gstCertInherited}
                   inheritedTestId="gst-cert-inherited-note"
                   hint={isSoVariant ? 'Optional · PDF or image · Max 5 MB' : 'PDF or image · Max 5 MB · Auto-compressed'} inputRef={businessDocRef} />
                 {/* KYC-M2: the standalone "Inherited from group" note was removed — the

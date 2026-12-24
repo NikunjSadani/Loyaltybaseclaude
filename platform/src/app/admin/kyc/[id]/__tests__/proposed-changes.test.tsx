@@ -220,3 +220,26 @@ describe('KYCGL — Admin KYC group-leave banner', () => {
     expect(await screen.findByTestId('proposed-changes-banner')).toBeInTheDocument();
   });
 });
+
+// Sub-Stockist audit round 2, F1: a Sub-Stockist re-KYC that CLEARED the GSTIN stages `gstNumber: null`, which approval
+// applies — the reviewer must see the GSTIN as "Will be removed on approval", never the old value as if unchanged.
+describe('KYCSS — Sub-Stockist GSTIN clear (audit round 2 F1)', () => {
+  const CLEAR = { ...REKYC_SUBMISSION, proposedPartner: { panNumber: 'AABCS1429B', gstNumber: null } };
+
+  it('KYCSS1: kycPolicy SUBSTOCKIST + gstNumber:null → the GSTIN shows as a removal in the banner + field', async () => {
+    stubFetch({ ...CLEAR, kycPolicy: 'SUBSTOCKIST' });
+    render(<KYCDetailPage params={Promise.resolve({ id: 'KYC001' })} />);
+    const banner = await screen.findByTestId('proposed-changes-banner');
+    expect(banner).toHaveTextContent('GSTIN');
+    expect(banner).toHaveTextContent('Will be removed on approval');
+    expect(await screen.findByTestId('proposed-removal-badge')).toBeInTheDocument();
+  });
+
+  it('KYCSS2: STANDARD control — the same staged null (no Sub-Stockist policy) renders exactly as before (no removal row)', async () => {
+    stubFetch(CLEAR);
+    render(<KYCDetailPage params={Promise.resolve({ id: 'KYC001' })} />);
+    expect(await screen.findByText('27AABCS1429B1Z5')).toBeInTheDocument();
+    expect(screen.queryByTestId('proposed-removal-badge')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('proposed-changes-banner')).not.toBeInTheDocument();
+  });
+});

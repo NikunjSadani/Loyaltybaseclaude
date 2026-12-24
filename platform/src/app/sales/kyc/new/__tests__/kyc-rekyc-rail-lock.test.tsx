@@ -82,6 +82,8 @@ interface Scenario {
   submitResponse?: { ok: boolean; body: unknown };
   /** Overrides merged into existingKyc. */
   existing?: Record<string, unknown>;
+  /** Overrides merged into the outlet row (e.g. the Sub-Stockist policy). */
+  outlet?: Record<string, unknown>;
 }
 
 function install(sc: Scenario) {
@@ -95,6 +97,7 @@ function install(sc: Scenario) {
         ...(sc.requiredPaymentType ? { requiredPaymentType: sc.requiredPaymentType } : {}),
         existingKyc: { ...existingKyc(sc.rail), ...(sc.existing ?? {}) },
         reKycFlags: { ...sc.flags, remarks: 'Please re-check.' },
+        ...(sc.outlet ?? {}),
       }] } }) });
     if (u === '/api/kyc' && opts?.method === 'POST') {
       posted.push(JSON.parse(String(opts.body)));
@@ -333,4 +336,65 @@ describe('KYC submit — server rejection shown verbatim', () => {
     await waitFor(() => expect(posted.length).toBe(1));
     expect(posted[0].reKycOpenedFields).toBeUndefined();
   }, 20000);
+});
+
+// Sub-Stockist audit round 2, F4: a PAN opened because the stored one is empty / invalid must be declared as opened, so a
+// valid PAN stored meanwhile makes the server REFUSE (stale page) instead of silently pinning it over the typed PAN.
+describe('Sub-Stockist — opened PAN declared on submit (audit round 2 F4)', () => {
+  const SS_OUTLET = { kycPolicy: 'SUBSTOCKIST', kycCanSubmit: true, kycCannotSubmitReason: null };
+  async function signAndSubmit(container: HTMLElement) {
+    const canvas = container.querySelector('canvas') as HTMLCanvasElement;
+    fireEvent.mouseDown(canvas, { clientX: 5, clientY: 5 });
+    fireEvent.mouseMove(canvas, { clientX: 30, clientY: 30 });
+    fireEvent.mouseUp(canvas);
+    fireEvent.click(screen.getByRole('checkbox', { name: /I agree to the/i }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /programme communications/i }));
+    const submit = await screen.findByRole('button', { name: /send otp to outlet owner/i });
+    await waitFor(() => expect(submit).not.toBeDisabled(), { timeout: 15_000 });
+    fireEvent.click(submit);
+  }
+
+  it('SSF4a: PAN INVALID on file → opened → reKycOpenedFields carries panNumber; the server refusal is shown verbatim', async () => {
+    const MSG = "PAN is already on file for this outlet and can't be changed in this re-KYC — go back to the KYC list, reopen the outlet and submit again.";
+    const posted = install({
+      rail: 'upi', flags: { upiId: true }, outlet: SS_OUTLET,
+      existing: { panNumber: 'BAD', onFileTextIssues: { panNumber: 'INVALID' } },
+      submitResponse: { ok: false, body: { success: false, error: MSG } },
+    });
+    const { container } = await walkToBankStep(async () => {
+      const pan = screen.getByPlaceholderText('AAPFU0939F') as HTMLInputElement;
+      await waitFor(() => expect(pan).not.toBeDisabled());
+      fireEvent.change(pan, { target: { value: 'AAPFU0939F' } });
+    });
+    await signAndSubmit(container);
+    await waitFor(() => expect(posted.length).toBe(1));
+    expect(posted[0].panNumber).toBe('AAPFU0939F');
+    expect(posted[0].reKycOpenedFields).toEqual(['panNumber']);
+    expect(await screen.findByText(MSG)).toBeInTheDocument();
+  }, 30000);
+
+  it('SSF4b: a VALID PAN on file (not opened) is never declared as opened', async () => {
+    const posted = install({
+      rail: 'upi', flags: { upiId: true }, outlet: SS_OUTLET,
+      submitResponse: { ok: false, body: { success: false, error: 'stop' } },
+    });
+    const { container } = await walkToBankStep();
+    await signAndSubmit(container);
+    await waitFor(() => expect(posted.length).toBe(1));
+    expect(posted[0].reKycOpenedFields).toBeUndefined();
+  }, 30000);
+
+  it('SSF4c: STANDARD control — an invalid stored PAN never opens the PAN, nothing is declared', async () => {
+    const posted = install({
+      rail: 'upi', flags: { upiId: true },
+      existing: { panNumber: 'BAD' },
+      submitResponse: { ok: false, body: { success: false, error: 'stop' } },
+    });
+    const { container } = await walkToBankStep(() => {
+      expect(screen.getByPlaceholderText('AAPFU0939F')).toBeDisabled();
+    });
+    await signAndSubmit(container);
+    await waitFor(() => expect(posted.length).toBe(1));
+    expect(posted[0].reKycOpenedFields).toBeUndefined();
+  }, 30000);
 });

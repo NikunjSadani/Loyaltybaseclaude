@@ -986,6 +986,64 @@ describe('KycService — Government Registration Document (Lane B)', () => {
       expect(txDocCalls()).toEqual([expect.objectContaining({ documentType: 'GST_CERTIFICATE', fileKey: KEY('old-gst') })]);
     });
 
+    // Owner decision 2026-12-24 (audit item 5): "no GSTIN → PAN card only" wins on registration-document tenants too.
+    describe('no GSTIN → PAN card only (owner 2026-12-24)', () => {
+      const PAN_CARD = { type: 'PAN_CARD', fileKey: KEY('pan-card') };
+
+      it('re-KYC: flagged GSTIN CLEARED + a PAN card → accepted; no registration document demanded; GSTIN clear staged; old GST certificate NOT carried', async () => {
+        primeReKyc({ flags: { gstNumber: true }, priorDocs: [{ documentType: 'GST_CERTIFICATE', fileKey: KEY('old-gst') }] });
+        ssPolicy();
+        await expect(service.create(isr, dtoWith('', [PAN_CARD]) as never)).resolves.toMatchObject({ submissionId: 'sub-2' });
+        const all = [...txDocCalls(), ...postTxDocCalls()];
+        expect(all.filter((d) => d.documentType === 'GST_CERTIFICATE')).toEqual([]);
+        expect(all.filter((d) => d.documentType === 'PAN_CARD').map((d) => d.fileKey)).toEqual([KEY('pan-card')]);
+        expect(stagedProposal()).toHaveProperty('gstNumber', null);
+        expect(stagedProposal()).toHaveProperty('gstRegistrationType', 'UNREGISTERED');
+      });
+
+      it('re-KYC: flagged GSTIN CLEARED with NO PAN card → the PAN card is demanded (not a registration document)', async () => {
+        primeReKyc({ flags: { gstNumber: true }, priorDocs: [{ documentType: 'GST_CERTIFICATE', fileKey: KEY('old-gst') }] });
+        ssPolicy();
+        await expect(service.create(isr, dtoWith('', []) as never))
+          .rejects.toThrow('PAN card upload is required when there is no GSTIN.');
+        expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+      });
+
+      it('first KYC with no GSTIN and no registration choice → only the PAN card is needed', async () => {
+        primeNew();
+        mockPrisma.outletTypeClientConfig.findFirst.mockResolvedValue({ kycPolicy: 'SUBSTOCKIST' });
+        mockPrisma.salesUser.findFirst.mockReset();
+        mockPrisma.salesUser.findFirst.mockResolvedValueOnce({ hierarchyLevel: { code: 'XSR', level: 1 } }).mockResolvedValue(null);
+        await expect(service.create(isr, { ...baseDto, panNumber: 'ABCDE1234F', documents: [PAN_CARD] } as never))
+          .resolves.toMatchObject({ submissionId: 'sub-1' });
+        expect(txDocCalls().filter((d) => String(d.documentType).startsWith('GOVREG') || d.documentType === 'GST_CERTIFICATE')).toEqual([]);
+      });
+
+      it('a non-GST document the rep DOES provide is still validated (number required when uploaded)', async () => {
+        primeReKyc({ flags: { gstNumber: true }, priorDocs: [{ documentType: 'GST_CERTIFICATE', fileKey: KEY('old-gst') }] });
+        ssPolicy();
+        await expect(service.create(isr, {
+          ...baseDto, panNumber: 'ABCDE1234F', gstNumber: '',
+          govRegistration: { type: 'GOVREG_FSSAI_LICENSE', number: '12' },
+          documents: [regDoc('GOVREG_FSSAI_LICENSE', 'fssai'), PAN_CARD],
+        } as never)).rejects.toBeInstanceOf(BadRequestException);
+      });
+
+      it('STANDARD control: the same flagged GSTIN cleared still demands a registration document choice (stricter rule unchanged)', async () => {
+        primeReKyc({ flags: { gstNumber: true }, priorDocs: [{ documentType: 'GST_CERTIFICATE', fileKey: KEY('old-gst') }] });
+        await expect(service.create(isr, { ...baseDto, panNumber: 'ABCDE1234F', gstNumber: '', documents: [] } as never))
+          .rejects.toThrow('A GSTIN is required to submit KYC for this outlet.');
+        expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+      });
+
+      it('STANDARD control: first KYC with no GSTIN and no choice → the registration choice is still demanded', async () => {
+        primeNew();
+        await expect(service.create(isr, { ...baseDto, panNumber: 'ABCDE1234F', documents: [] } as never))
+          .rejects.toThrow('Choose the Government Registration Document type.');
+        expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+      });
+    });
+
     it('STANDARD control: the same flagged + changed GSTIN does NOT open the registration slot (unchanged)', async () => {
       primeReKyc({ flags: { gstNumber: true }, priorDocs: [{ documentType: 'GST_CERTIFICATE', fileKey: KEY('old-gst') }] });
       await service.create(isr, dtoWith(NEW_GSTIN, [regDoc('GST_CERTIFICATE', 'new-gst')]) as never);

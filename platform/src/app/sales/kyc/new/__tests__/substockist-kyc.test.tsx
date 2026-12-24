@@ -249,6 +249,33 @@ describe('SSK — Sub-Stockist KYC wizard rules', () => {
     await waitFor(() => expect(gateItems()).not.toContain('A valid PAN'));
   });
 
+  // Owner decision 2026-12-24 (audit item 5): "no GSTIN → PAN card only" also on registration-document tenants.
+  it('SSK12: registration-document tenant, no GSTIN → only the PAN card is demanded (no registration document)', async () => {
+    storedRole.role = 'SALES_ISR';
+    installFetch(SS_ROW, { kycGovRegistrationDoc: true });
+    render(<NewKYCPage />);
+    await gotoDetails();
+    await screen.findByPlaceholderText('AAPFU0939F');
+    expect(gateItems()).toContain('PAN card');
+    expect(gateItems()).not.toContain('Government Registration Document');
+    expect(screen.getByTestId('ss-pan-card-slot')).toHaveAttribute('data-required', 'true');
+    // Typing a GSTIN → the GST certificate (registration document) is demanded again, the PAN card optional.
+    fireEvent.change(screen.getByPlaceholderText('27AAPFU0939F1Z5'), { target: { value: '27ABCDE1234F1Z5' } });
+    fireEvent.change(screen.getByPlaceholderText('AAPFU0939F'), { target: { value: 'ABCDE1234F' } });
+    await waitFor(() => expect(gateItems()).toContain('Government Registration Document'));
+    expect(gateItems()).not.toContain('PAN card');
+  });
+
+  it('SSK13: STANDARD control — the same registration-document tenant still demands the registration document', async () => {
+    storedRole.role = 'SALES_ISR';
+    installFetch(STD_ROW, { kycGovRegistrationDoc: true });
+    render(<NewKYCPage />);
+    await gotoDetails();
+    await screen.findByPlaceholderText('AAPFU0939F');
+    expect(gateItems()).toContain('Government Registration Document');
+    expect(screen.queryByTestId('ss-pan-card-slot')).not.toBeInTheDocument();
+  });
+
   it('SSK11 (F5): a group-pinned PAN that differs from the GSTIN\'s PAN is flagged inline and blocks Continue', async () => {
     storedRole.role = 'SALES_ISR';
     installFetch({ ...SS_ROW, parentPrefill: { ownerName: 'Anil', groupPan: 'ZZZZZ9999Z' } }, {});

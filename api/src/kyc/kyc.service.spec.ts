@@ -3172,6 +3172,156 @@ describe('KycService', () => {
         expect(mockTx.kycSubmission.create.mock.calls[0][0].data.proposedPartner.panNumber).toBe('ABCDE1234F');
       });
 
+      // ── Audit round 2 ──────────────────────────────────────────────────────────────────────────────────────────
+      describe('audit round 2 — R2-F1: a deliberate GSTIN clear is staged and applied', () => {
+        it('GSTIN flagged + CLEARED → proposal stages an explicit gstNumber: null; the old GST certificate is NOT carried', async () => {
+          ssPolicy();
+          primeReentry({ gstNumber: true }, [GST_PRIOR, PAN_PRIOR]);
+          await expect(service.create(so, { ...baseDto, gstNumber: '', documents: [] } as never))
+            .resolves.toMatchObject({ submissionId: 'sub-1' });
+          const proposal = partnerUpdateData();
+          expect(proposal).toHaveProperty('gstNumber', null);
+          expect(gstCerts()).toHaveLength(0);
+          expect(panCards().map((d) => d.fileKey)).toEqual(['kyc/deoleo/PRIOR/pan.jpg']);
+        });
+
+        it('BLANKET Sub-Stockist re-KYC clearing the stored GSTIN → also staged as gstNumber: null', async () => {
+          ssPolicy();
+          primeReentry(null);
+          mockPrisma.channelPartner.findUnique.mockResolvedValueOnce({ gstNumber: '27ABCDE1234F1ZK' });
+          await expect(service.create(so, {
+            ...baseDto, gstNumber: '', documents: [{ type: 'PAN_CARD', fileKey: 'kyc/deoleo/2026-12/pan.jpg' }],
+          } as never)).resolves.toMatchObject({ submissionId: 'sub-1' });
+          expect(partnerUpdateData()).toHaveProperty('gstNumber', null);
+        });
+
+        it('GSTIN kept → no clear is staged (the GSTIN rides as before)', async () => {
+          ssPolicy();
+          primeReentry({ gstNumber: true }, [GST_PRIOR]);
+          await service.create(so, { ...baseDto, documents: [] } as never);
+          expect(partnerUpdateData().gstNumber).toBe('27ABCDE1234F1ZK');
+        });
+
+        it('STANDARD control: the same flagged GSTIN blanked → no null staged (absent = untouched), certificate carried as before', async () => {
+          primeReentry({ gstNumber: true }, [GST_PRIOR]);
+          await service.create(so, { ...baseDto, gstNumber: '', documents: [] } as never);
+          expect(partnerUpdateData().gstNumber).toBeUndefined();
+          expect(gstCerts().map((d) => d.fileKey)).toEqual(['kyc/deoleo/PRIOR/gst.pdf']);
+        });
+      });
+
+      describe('audit round 2 — R2-F2: the S7 check and the carry loop share ONE keep rule', () => {
+        it('GST certificate itself flagged, GSTIN unchanged, none uploaded → refused (nothing would be stored)', async () => {
+          ssPolicy();
+          primeReentry({ gstCertificate: true }, [GST_PRIOR, PAN_PRIOR]);
+          await expect(service.create(so, { ...baseDto, documents: [] } as never))
+            .rejects.toThrow('GST certificate upload is required when a GSTIN is entered.');
+          expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+        });
+
+        it('…a NEW certificate uploaded → accepted and stored (once)', async () => {
+          ssPolicy();
+          primeReentry({ gstCertificate: true }, [GST_PRIOR, PAN_PRIOR]);
+          await expect(service.create(so, {
+            ...baseDto, documents: [{ type: 'GST_CERTIFICATE', fileKey: 'kyc/deoleo/2026-12/gst-new.pdf' }],
+          } as never)).resolves.toMatchObject({ submissionId: 'sub-1' });
+          expect(gstCerts().map((d) => d.fileKey)).toEqual(['kyc/deoleo/2026-12/gst-new.pdf']);
+        });
+
+        it('STANDARD control: a flagged certificate with none uploaded is still NOT demanded and NOT carried (unchanged)', async () => {
+          primeReentry({ gstCertificate: true }, [GST_PRIOR]);
+          await expect(service.create(so, { ...baseDto, documents: [] } as never)).resolves.toMatchObject({ submissionId: 'sub-1' });
+          expect(gstCerts()).toHaveLength(0);
+        });
+      });
+
+      describe('audit round 2 — R2-F3: the real-file check only judges entries that will be stored', () => {
+        const LEGACY_GST = 'kyc/prev-sub/GST_CERTIFICATE/1700000000000';
+        const LEGACY_PAN = 'kyc/prev-sub/PAN_CARD/1700000000000';
+        const GST_PRIOR_LEGACY = { ...GST_PRIOR, fileKey: LEGACY_GST, fileUrl: 'data:image/jpeg;base64,AAAA' };
+        const PAN_PRIOR_LEGACY = { ...PAN_PRIOR, fileKey: LEGACY_PAN, fileUrl: 'data:image/jpeg;base64,AAAA' };
+
+        it('LOCKED slots: wizard re-sends legacy-key GST certificate + PAN card → ignored (prior carried), never "has no file"', async () => {
+          ssPolicy();
+          primeReentry({ mobileNumber: true }, [GST_PRIOR_LEGACY, PAN_PRIOR_LEGACY]);
+          await expect(service.create(so, {
+            ...baseDto,
+            documents: [
+              { type: 'GST_CERTIFICATE', fileKey: LEGACY_GST, fileUrl: 'data:image/jpeg;base64,AAAA' },
+              { type: 'PAN_CARD', fileKey: LEGACY_PAN, fileUrl: 'data:image/jpeg;base64,AAAA' },
+            ],
+          } as never)).resolves.toMatchObject({ submissionId: 'sub-1' });
+          expect(gstCerts().map((d) => d.fileKey)).toEqual([LEGACY_GST]);
+          expect(panCards().map((d) => d.fileKey)).toEqual([LEGACY_PAN]);
+        });
+
+        it('OPEN slot: the on-file certificate re-sent under its legacy key (GSTIN unchanged) → carried once, not refused', async () => {
+          ssPolicy();
+          primeReentry({ gstNumber: true }, [GST_PRIOR_LEGACY, PAN_PRIOR_LEGACY]);
+          await expect(service.create(so, {
+            ...baseDto,
+            documents: [
+              { type: 'GST_CERTIFICATE', fileKey: LEGACY_GST, fileUrl: 'data:image/jpeg;base64,AAAA' },
+              { type: 'PAN_CARD', fileKey: LEGACY_PAN, fileUrl: 'data:image/jpeg;base64,AAAA' },
+            ],
+          } as never)).resolves.toMatchObject({ submissionId: 'sub-1' });
+          expect(gstCerts().map((d) => d.fileKey)).toEqual([LEGACY_GST]);
+          expect(panCards().map((d) => d.fileKey)).toEqual([LEGACY_PAN]);
+        });
+
+        it('OPEN slot: a type-only placeholder (no file) is still refused with the clear "has no file" error', async () => {
+          ssPolicy();
+          primeReentry({ gstNumber: true }, [GST_PRIOR]);
+          await expect(service.create(so, { ...baseDto, documents: [{ type: 'GST_CERTIFICATE' }] } as never))
+            .rejects.toThrow('The GST certificate upload has no file — upload it again.');
+        });
+
+        it('OPEN slot + GSTIN CHANGED: the legacy prior re-sent is still the OLD document → refused (F2 holds)', async () => {
+          ssPolicy();
+          primeReentry({ gstNumber: true }, [GST_PRIOR_LEGACY]);
+          await expect(service.create(so, {
+            ...baseDto, gstNumber: NEW_GSTIN,
+            documents: [{ type: 'GST_CERTIFICATE', fileKey: LEGACY_GST, fileUrl: 'data:image/jpeg;base64,AAAA' }],
+          } as never)).rejects.toThrow('GST certificate upload is required when a GSTIN is entered.');
+        });
+
+        it('STANDARD control: a locked legacy-key GST certificate entry is ignored and the prior carried (unchanged)', async () => {
+          primeReentry({ mobileNumber: true }, [GST_PRIOR_LEGACY]);
+          await expect(service.create(so, {
+            ...baseDto, documents: [{ type: 'GST_CERTIFICATE', fileKey: LEGACY_GST }],
+          } as never)).resolves.toMatchObject({ submissionId: 'sub-1' });
+          expect(gstCerts().map((d) => d.fileKey)).toEqual([LEGACY_GST]);
+        });
+      });
+
+      describe('audit round 2 — R2-F4: an opened PAN is never silently pinned', () => {
+        it('PAN INVALID on file, declared opened → accepted (still open), the typed PAN is staged', async () => {
+          ssPolicy();
+          primeReentry({ mobileNumber: true }, [GST_PRIOR], {}, { panNumber: 'BAD' });
+          await expect(service.create(so, {
+            ...baseDto, panNumber: 'ABCDE1234F', reKycOpenedFields: ['panNumber'], documents: [],
+          } as never)).resolves.toMatchObject({ submissionId: 'sub-1' });
+          expect(partnerUpdateData().panNumber).toBe('ABCDE1234F');
+        });
+
+        it('…but a VALID PAN is on file by submit time → loud stale-page refusal, never a silent pin', async () => {
+          ssPolicy();
+          primeReentry({ mobileNumber: true }, [GST_PRIOR]); // stored PAN ABCDE1234F is valid
+          await expect(service.create(so, {
+            ...baseDto, panNumber: 'ZZZZZ9999Z', reKycOpenedFields: ['panNumber'], documents: [],
+          } as never)).rejects.toThrow(
+            "PAN is already on file for this outlet and can't be changed in this re-KYC — go back to the KYC list, reopen the outlet and submit again.",
+          );
+          expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+        });
+
+        it('STANDARD control: a changed unflagged PAN NOT declared opened is still pinned to the stored PAN (unchanged)', async () => {
+          primeReentry({ mobileNumber: true }, [GST_PRIOR]);
+          await service.create(so, { ...baseDto, panNumber: 'ZZZZZ9999Z' } as never);
+          expect(partnerUpdateData().panNumber).toBe('ABCDE1234F');
+        });
+      });
+
       it('STANDARD control: the same flagged re-KYC still IGNORES an incoming PAN card (unchanged)', async () => {
         primeReentry({ gstNumber: true }, [GST_PRIOR]);
         await service.create(so, {
