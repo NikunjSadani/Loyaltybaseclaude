@@ -11054,23 +11054,6 @@ describe('KycService', () => {
       });
     });
 
-    it('GET /kyc/policy: rules for a Sub-Stockist outlet, canSubmit by level; STANDARD → rules null; foreign outlet → 404', async () => {
-      mockPrisma.outlet.findFirst.mockResolvedValue({ id: 'o1', outletTypeId: 'ot-ss', outletType: { code: 'SUB_STOCKIST' } });
-      mockPrisma.outletTypeClientConfig.findFirst.mockResolvedValue({ kycPolicy: SS });
-      primeTree(LADDER);
-      await expect(service.getKycPolicy(bIsr, 'o1')).resolves.toMatchObject({
-        kycPolicy: SS, canSubmit: true, rules: expect.objectContaining({ panRequired: true, soDeclarationAllowed: false }),
-      });
-      await expect(service.getKycPolicy(bAsm, 'o1')).resolves.toMatchObject({
-        canSubmit: false, cannotSubmitReason: 'Only an XSR or SO can submit a Sub-Stockist KYC.',
-      });
-      mockPrisma.outletTypeClientConfig.findFirst.mockResolvedValue(null);
-      await expect(service.getKycPolicy(bIsr, 'o1')).resolves.toMatchObject({ kycPolicy: 'STANDARD', rules: null });
-      mockPrisma.outlet.findFirst.mockResolvedValue(null);
-      await expect(service.getKycPolicy(bIsr, 'o-other-tenant')).rejects.toBeInstanceOf(NotFoundException);
-    });
-
-    // ── Approval = the tenant's NORMAL chain (client change 2026-12-24: no declaration, no wait-for-ASM) ──
     describe('approval follows the normal chain (Bajaj multi-level)', () => {
       beforeEach(() => multiLevel(true));
 

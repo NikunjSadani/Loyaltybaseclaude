@@ -14,23 +14,6 @@ export const isSubstockistPolicy = (p: unknown): boolean => p === SUBSTOCKIST_PO
 export const SS_PAN_REGEX = /^[A-Z]{5}[0-9]{4}[A-Z]$/;
 export const SS_PAN_FORMAT_MESSAGE = 'PAN must be 5 letters, 4 digits and 1 letter (e.g. ABCDE1234F).';
 
-/** GET /v1/kyc/policy response (contract §3). */
-export interface KycPolicyResponse {
-  outletId: string;
-  outletTypeCode: string | null;
-  kycPolicy: KycPolicy;
-  rules: {
-    soDeclarationAllowed: boolean;
-    panRequired: boolean;
-    gstinRequired: boolean;
-    gstCertificateRequiredWithGstin: boolean;
-    panCardRequiredWithoutGstin: boolean;
-    submitterLevels: string[];
-  } | null;
-  canSubmit: boolean;
-  cannotSubmitReason: string | null;
-}
-
 /**
  * Contract §4 S7/S8: which identity document is REQUIRED right now, given the GSTIN typed so far.
  * GSTIN present → GST certificate required, PAN card optional. No GSTIN → PAN card required.

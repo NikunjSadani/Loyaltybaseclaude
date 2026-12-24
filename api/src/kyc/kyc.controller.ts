@@ -148,16 +148,6 @@ export class KycController {
     return this.kyc.checkPhoneAvailable(user, phone ?? '');
   }
 
-  /**
-   * GET /v1/kyc/policy?outletId=<outlet id> — the KYC policy the wizard must enforce for this outlet (Sub-Stockist KYC,
-   * platform/docs/plans/SUBSTOCKIST-KYC.md §3). Tenant-scoped. Static path declared before `:id`.
-   */
-  @Get('policy')
-  @RequirePermission('kyc:initiate')
-  kycPolicy(@CurrentUser() user: JwtPayload, @Query('outletId') outletId: string) {
-    return this.kyc.getKycPolicy(user, outletId ?? '');
-  }
-
   @Get('sla-metrics')
   @Roles('GIFSY_ADMIN')
   @RequirePermission('kyc:read')

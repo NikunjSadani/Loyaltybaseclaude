@@ -44,18 +44,22 @@ When the switch is ON for an outlet's type, its KYC:
 
 ## 3. How the frontend knows the policy applies
 
-1. **Before submission (new KYC / re-KYC wizard):** call `GET /v1/kyc/policy?outletId=<outlet id>`. It needs the
-   permission `kyc:initiate` and is tenant-scoped; another tenant's outlet or an unknown id gets a 404.
+1. **Before submission (new KYC / re-KYC wizard): on the outlet list the wizard already loads.**
+   `GET /v1/sales/outlets` (the rep's assigned outlets — the wizard's outlet picker) carries the policy on each
+   Sub-Stockist row. There is **no separate policy endpoint and no extra request** (owner 2026-12-24: no new per-outlet
+   call, no new failure mode for STANDARD / live Deoleo).
    ```json
-   { "outletId": "…", "outletTypeCode": "SUB_STOCKIST", "kycPolicy": "SUBSTOCKIST",
-     "rules": { "soDeclarationAllowed": false, "panRequired": true, "gstinRequired": false,
-                "gstCertificateRequiredWithGstin": true, "panCardRequiredWithoutGstin": true,
-                "submitterLevels": ["XSR", "SO"] },
-     "canSubmit": true, "cannotSubmitReason": null }
+   { "id": "…", "type": "SUB_STOCKIST", …,
+     "kycPolicy": "SUBSTOCKIST", "kycCanSubmit": true, "kycCannotSubmitReason": null }
    ```
-   - For `STANDARD`, `rules` is `null`.
-   - When the caller is not an XSR or SO, `canSubmit` is `false` and
-     `cannotSubmitReason` is `"Only an XSR or SO can submit a Sub-Stockist KYC."`.
+   - Only rows whose outlet type is `SUBSTOCKIST` for this tenant get the three keys. **Every other row is unchanged —
+     no key is added** — so a STANDARD tenant (Deoleo) gets a byte-identical payload. The wizard reads an absent
+     `kycPolicy` as STANDARD (also the safe reading for an older API: the server enforces every rule at submit).
+   - Server cost: ONE batched `OutletTypeClientConfig` read per list call (`where: { clientId, kycPolicy: SUBSTOCKIST }`,
+     skipped for an empty list), plus one read of the caller's hierarchy level **only** when a Sub-Stockist row exists.
+     Never a per-row query. A failed config read is logged and leaves the rows unchanged (never a failed list).
+   - `kycCanSubmit` is `false`, with `kycCannotSubmitReason: "Only an XSR or SO can submit a Sub-Stockist KYC."`, when
+     the caller is not an XSR or SO (same level-rank rule as S1).
 2. **On a submission (detail `GET /v1/kyc/:id`):** `submission.kycPolicy` is the policy **stored on the submission at
    create**. It is never re-read from the config, so a later switch flip never changes an in-flight KYC.
 

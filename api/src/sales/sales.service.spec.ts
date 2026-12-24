@@ -42,6 +42,8 @@ const mockPrisma = {
   visibilityGuide: { findUnique: jest.fn() },
   visibilityGuideVersion: { findMany: jest.fn() },
   visibilityGuideCampaign: { findMany: jest.fn() },
+  // Sub-Stockist KYC policy (SUBSTOCKIST-KYC.md §3): ONE batched read on the /sales/outlets list (default: none).
+  outletTypeClientConfig: { findMany: jest.fn() },
 };
 
 // TenantService.resolveClient feeds the DB-backed feature blob into /sales/me
@@ -77,6 +79,7 @@ describe('SalesService', () => {
     mockPrisma.visibilityGuide.findUnique.mockResolvedValue(null);
     mockPrisma.visibilityGuideVersion.findMany.mockResolvedValue([]);
     mockPrisma.visibilityGuideCampaign.findMany.mockResolvedValue([]);
+    mockPrisma.outletTypeClientConfig.findMany.mockResolvedValue([]);
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         SalesService,
@@ -545,6 +548,73 @@ describe('SalesService', () => {
       // The outlet query reaches the ISR under the deleted SO; the deleted SO itself is not in the team.
       const where = mockPrisma.salesUserAssignment.findMany.mock.calls[0][0].where;
       expect([...where.salesUserId.in].sort()).toEqual(['asm', 'isr1']);
+    });
+
+    // ── Sub-Stockist KYC policy on the rows the wizard already loads (SUBSTOCKIST-KYC.md §3) ──
+    describe('Sub-Stockist kycPolicy on the outlet rows', () => {
+      const row = (id: string, type: string) => ({
+        outlet: { id, outletCode: id, name: id, phone: null, city: 'C', district: 'D', state: 'S', outletType: { code: type }, partner: null },
+      });
+      const prime = () => {
+        mockPrisma.salesUser.findFirst.mockResolvedValueOnce({ id: 'caller-su', subordinates: [] });
+        mockPrisma.salesUser.findMany.mockResolvedValue([{ id: 'caller-su', reportingToId: null }]);
+        mockPrisma.salesUserAssignment.findMany.mockResolvedValue([row('ss1', 'SUB_STOCKIST'), row('w1', 'WHOLESALER'), row('ss2', 'SUB_STOCKIST')]);
+      };
+      const bajaj: JwtPayload = { sub: 'u-isr', role: 'SALES_ISR', clientId: 'bajaj', phone: '', name: '' };
+
+      it('SUBSTOCKIST rows carry kycPolicy + canSubmit; other rows get NO new key; ONE batched config read', async () => {
+        prime();
+        mockPrisma.outletTypeClientConfig.findMany.mockResolvedValue([{ outletType: { code: 'SUB_STOCKIST' } }]);
+        mockPrisma.salesUser.findFirst.mockResolvedValueOnce({ hierarchyLevel: { code: 'XSR' } }); // the caller's level
+        const res = await service.getMyOutlets(bajaj);
+        const byId = Object.fromEntries(res.outlets.map((o: Record<string, unknown>) => [o.id, o]));
+        expect(byId.ss1).toMatchObject({ kycPolicy: 'SUBSTOCKIST', kycCanSubmit: true, kycCannotSubmitReason: null });
+        expect(byId.ss2).toMatchObject({ kycPolicy: 'SUBSTOCKIST', kycCanSubmit: true });
+        expect('kycPolicy' in byId.w1).toBe(false);
+        expect('kycCanSubmit' in byId.w1).toBe(false);
+        expect(mockPrisma.outletTypeClientConfig.findMany).toHaveBeenCalledTimes(1);
+        expect(mockPrisma.outletTypeClientConfig.findMany.mock.calls[0][0]).toEqual({
+          where: { clientId: 'bajaj', kycPolicy: 'SUBSTOCKIST' },
+          select: { outletType: { select: { code: true } } },
+        });
+      });
+
+      it('an ASM-level caller → kycCanSubmit false with the server reason', async () => {
+        prime();
+        mockPrisma.outletTypeClientConfig.findMany.mockResolvedValue([{ outletType: { code: 'SUB_STOCKIST' } }]);
+        mockPrisma.salesUser.findFirst.mockResolvedValueOnce({ hierarchyLevel: { code: 'ASM' } });
+        const res = await service.getMyOutlets({ ...bajaj, role: 'SALES_ASM' });
+        expect(res.outlets.find((o: { id: string }) => o.id === 'ss1')).toMatchObject({
+          kycPolicy: 'SUBSTOCKIST', kycCanSubmit: false, kycCannotSubmitReason: 'Only an XSR or SO can submit a Sub-Stockist KYC.',
+        });
+      });
+
+      it('Deoleo / any STANDARD tenant: no row gains a key, no caller-level read (byte-identical payload)', async () => {
+        prime();
+        const res = await service.getMyOutlets(caller); // config read returns [] (no SUBSTOCKIST rows)
+        for (const o of res.outlets as Record<string, unknown>[]) {
+          expect(o).not.toHaveProperty('kycPolicy');
+          expect(o).not.toHaveProperty('kycCanSubmit');
+        }
+        expect(mockPrisma.outletTypeClientConfig.findMany).toHaveBeenCalledTimes(1);
+        expect(mockPrisma.salesUser.findFirst).toHaveBeenCalledTimes(1); // only the caller lookup — no level read
+      });
+
+      it('a failed config read leaves the rows untouched (the server enforces at submit) — never a failed list', async () => {
+        prime();
+        mockPrisma.outletTypeClientConfig.findMany.mockRejectedValue(new Error('db down'));
+        const res = await service.getMyOutlets(caller);
+        expect(res.outlets).toHaveLength(3);
+        expect(res.outlets.some((o: Record<string, unknown>) => 'kycPolicy' in o)).toBe(false);
+      });
+
+      it('an empty list makes no config read', async () => {
+        mockPrisma.salesUser.findFirst.mockResolvedValueOnce({ id: 'caller-su', subordinates: [] });
+        mockPrisma.salesUser.findMany.mockResolvedValue([{ id: 'caller-su', reportingToId: null }]);
+        mockPrisma.salesUserAssignment.findMany.mockResolvedValue([]);
+        await service.getMyOutlets(caller);
+        expect(mockPrisma.outletTypeClientConfig.findMany).not.toHaveBeenCalled();
+      });
     });
 
     it('KYC phone pre-check parity: partnerPhone = a live non-parent partner\'s phone only; phoneUniqueness = the tenant policy (null on a failed read)', async () => {

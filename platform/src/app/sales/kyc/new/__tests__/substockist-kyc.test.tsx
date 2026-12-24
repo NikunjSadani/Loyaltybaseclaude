@@ -1,15 +1,17 @@
 /**
  * SSK — Sales New-KYC: Sub-Stockist KYC policy (platform/docs/plans/SUBSTOCKIST-KYC.md §3–§4).
  *
- * GET /api/kyc/policy?outletId= drives the wizard. STANDARD → the form is unchanged. SUBSTOCKIST →
+ * The policy rides on the /sales/outlets row the wizard ALREADY loads (`kycPolicy: 'SUBSTOCKIST'` only on such a row).
+ * Absent → STANDARD, with no extra request. SUBSTOCKIST →
  *   SSK1  the SO-Declaration chooser is never offered (an SO with the Bajaj flag goes straight to Details)
  *   SSK2  STANDARD control: the same SO still gets the chooser
  *   SSK3  no GSTIN → "PAN Card" REQUIRED, no GST certificate slot; typing a GSTIN → GST certificate required + PAN card
  *         optional; clearing it → back (live)
  *   SSK4  PAN required + inline format error; GSTIN not compulsory
- *   SSK5  canSubmit:false → the start button is replaced by the server's reason
+ *   SSK5  kycCanSubmit:false → the start button is replaced by the server's reason
  *   SSK6  STANDARD outlet: no PAN card slot, GST certificate shown, GSTIN compulsory as before
- *   SSK7  the submit payload carries the PAN card (PAN_CARD) and never a hidden GST certificate
+ *   SSK7  NO separate policy request is ever made (STANDARD and Sub-Stockist alike)
+ *   SSK8  field-flagged re-KYC with the GSTIN flagged → the PAN card upload is offered
  */
 import React from 'react';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
@@ -37,36 +39,29 @@ import NewKYCPage from '../page';
 type Json = Record<string, unknown>;
 const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
 
-const OUTLET: Json = { id: 'OUT1', outletCode: 'SS-1', name: 'Ganesh Sub Stockist', mobile: '', type: 'SUB_STOCKIST', kycStatus: 'NOT_STARTED', kycId: '' };
+const BASE: Json = { id: 'OUT1', outletCode: 'SS-1', name: 'Ganesh Sub Stockist', mobile: '', type: 'SUB_STOCKIST', kycStatus: 'NOT_STARTED', kycId: '' };
+const SS_ROW: Json = { ...BASE, kycPolicy: 'SUBSTOCKIST', kycCanSubmit: true, kycCannotSubmitReason: null };
+const STD_ROW: Json = { ...BASE, type: 'SSS' }; // no kycPolicy key — exactly what a STANDARD row looks like
 
-const SS_POLICY = {
-  outletId: 'OUT1', outletTypeCode: 'SUB_STOCKIST', kycPolicy: 'SUBSTOCKIST',
-  rules: { soDeclarationAllowed: false, panRequired: true, gstinRequired: false, gstCertificateRequiredWithGstin: true,
-    panCardRequiredWithoutGstin: true, submitterLevels: ['XSR', 'SO'] },
-  canSubmit: true, cannotSubmitReason: null,
-};
-const STD_POLICY = { outletId: 'OUT1', outletTypeCode: 'SSS', kycPolicy: 'STANDARD', rules: null, canSubmit: true, cannotSubmitReason: null };
-
-function installFetch(policy: Json, features: Json = { soDeclarationKyc: true }) {
+function installFetch(row: Json, features: Json = { soDeclarationKyc: true }) {
   const calls: string[] = [];
   vi.stubGlobal('fetch', vi.fn((url: string) => {
     const u = String(url);
     calls.push(u);
-    if (u.includes('/api/sales/outlets')) return ok({ success: true, data: { outlets: [OUTLET] } });
+    if (u.includes('/api/sales/outlets')) return ok({ success: true, data: { outlets: [row] } });
     if (u.includes('/api/sales/me')) return ok({ success: true, data: { features } });
-    if (u.startsWith('/api/kyc/policy')) return ok({ success: true, data: policy });
     return ok({ success: true, data: {} });
   }));
   return calls;
 }
 
-async function selectOutlet() {
+async function gotoDetails() {
   fireEvent.click(await screen.findByTestId('outlet-dropdown-trigger'));
   fireEvent.click(await screen.findByTestId('outlet-option-OUT1'));
+  fireEvent.click(screen.getByRole('button', { name: /continue/i }));
 }
 
 const gstCertLabel = () => screen.queryByText('GST Certificate', { selector: 'label' });
-
 const gateItems = () => {
   const g = screen.queryByTestId('step-gate');
   return g ? within(g).queryAllByRole('listitem').map((li) => li.textContent?.trim()) : [];
@@ -81,35 +76,26 @@ afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); });
 
 describe('SSK — Sub-Stockist KYC wizard rules', () => {
   it('SSK1: an SO with the SO-Declaration flag goes straight to Details — no chooser — for a Sub-Stockist outlet', async () => {
-    const calls = installFetch(SS_POLICY);
+    installFetch(SS_ROW);
     render(<NewKYCPage />);
-    await selectOutlet();
-    await waitFor(() => expect(calls.some((c) => c === '/api/kyc/policy?outletId=OUT1')).toBe(true));
-    await waitFor(() => expect(screen.getByRole('button', { name: /continue/i })).not.toBeDisabled());
-    await new Promise((r) => setTimeout(r, 0));
-    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+    await gotoDetails();
     await screen.findByPlaceholderText('AAPFU0939F');
     expect(screen.queryByTestId('flow-choice-so-declaration')).not.toBeInTheDocument();
   });
 
   it('SSK2: STANDARD control — the same SO still gets the SO-Declaration chooser', async () => {
-    installFetch(STD_POLICY);
+    installFetch(STD_ROW);
     render(<NewKYCPage />);
-    await selectOutlet();
-    await new Promise((r) => setTimeout(r, 0));
-    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+    await gotoDetails();
     expect(await screen.findByTestId('flow-choice-so-declaration')).toBeInTheDocument();
   });
 
   it('SSK3: document requirements follow the GSTIN live (PAN card ↔ GST certificate)', async () => {
-    installFetch(SS_POLICY);
+    installFetch(SS_ROW);
     render(<NewKYCPage />);
-    await selectOutlet();
-    await new Promise((r) => setTimeout(r, 0));
-    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+    await gotoDetails();
     await screen.findByPlaceholderText('AAPFU0939F');
 
-    // No GSTIN → PAN card required, no GST certificate slot.
     const slot = await screen.findByTestId('ss-pan-card-slot');
     expect(slot).toHaveAttribute('data-required', 'true');
     expect(within(slot).getByText(/^PAN Card$/)).toBeInTheDocument();
@@ -117,7 +103,6 @@ describe('SSK — Sub-Stockist KYC wizard rules', () => {
     expect(gateItems()).toContain('PAN card');
     expect(gateItems()).not.toContain('GST Certificate');
 
-    // Type a GSTIN → GST certificate required, PAN card optional.
     fireEvent.change(screen.getByPlaceholderText('27AAPFU0939F1Z5'), { target: { value: '27ABCDE1234F1Z5' } });
     await waitFor(() => expect(gstCertLabel()).toBeInTheDocument());
     expect(screen.getByTestId('ss-pan-card-slot')).toHaveAttribute('data-required', 'false');
@@ -125,18 +110,15 @@ describe('SSK — Sub-Stockist KYC wizard rules', () => {
     expect(gateItems()).toContain('GST Certificate');
     expect(gateItems()).not.toContain('PAN card');
 
-    // Clear it → back to PAN card required.
     fireEvent.change(screen.getByPlaceholderText('27AAPFU0939F1Z5'), { target: { value: '' } });
     await waitFor(() => expect(screen.getByTestId('ss-pan-card-slot')).toHaveAttribute('data-required', 'true'));
     expect(gstCertLabel()).not.toBeInTheDocument();
   });
 
   it('SSK4: PAN is required with an inline format error; the GSTIN is optional', async () => {
-    installFetch(SS_POLICY);
+    installFetch(SS_ROW);
     render(<NewKYCPage />);
-    await selectOutlet();
-    await new Promise((r) => setTimeout(r, 0));
-    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+    await gotoDetails();
     const pan = await screen.findByPlaceholderText('AAPFU0939F');
     expect(gateItems()).toContain('PAN');
     expect(gateItems()).not.toContain('GST Number');
@@ -153,22 +135,21 @@ describe('SSK — Sub-Stockist KYC wizard rules', () => {
     expect(gateItems()).not.toContain('A valid PAN');
   });
 
-  it('SSK5: canSubmit false → the start button is replaced by the server reason', async () => {
+  it('SSK5: kycCanSubmit false → the start button is replaced by the server reason', async () => {
     storedRole.role = 'SALES_ASM';
-    installFetch({ ...SS_POLICY, canSubmit: false, cannotSubmitReason: 'Only an XSR or SO can submit a Sub-Stockist KYC.' });
+    installFetch({ ...SS_ROW, kycCanSubmit: false, kycCannotSubmitReason: 'Only an XSR or SO can submit a Sub-Stockist KYC.' });
     render(<NewKYCPage />);
-    await selectOutlet();
+    fireEvent.click(await screen.findByTestId('outlet-dropdown-trigger'));
+    fireEvent.click(await screen.findByTestId('outlet-option-OUT1'));
     expect(await screen.findByTestId('ss-cannot-submit')).toHaveTextContent('Only an XSR or SO can submit a Sub-Stockist KYC.');
     expect(screen.queryByRole('button', { name: /continue/i })).not.toBeInTheDocument();
   });
 
   it('SSK6: STANDARD outlet — no PAN card slot, the GST certificate + compulsory GSTIN exactly as before', async () => {
     storedRole.role = 'SALES_ISR';
-    installFetch(STD_POLICY, {});
+    installFetch(STD_ROW, {});
     render(<NewKYCPage />);
-    await selectOutlet();
-    await new Promise((r) => setTimeout(r, 0));
-    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+    await gotoDetails();
     await screen.findByPlaceholderText('AAPFU0939F');
     expect(screen.queryByTestId('ss-pan-card-slot')).not.toBeInTheDocument();
     expect(gstCertLabel()).toBeInTheDocument();
@@ -178,55 +159,23 @@ describe('SSK — Sub-Stockist KYC wizard rules', () => {
     expect(gateItems()).not.toContain('PAN card');
   });
 
-  it('SSK7: a failed policy read BLOCKS (no silent STANDARD fallback) until Retry loads it', async () => {
-    storedRole.role = 'SALES_ISR';
-    let fail = true;
-    vi.stubGlobal('fetch', vi.fn((url: string) => {
-      const u = String(url);
-      if (u.includes('/api/sales/outlets')) return ok({ success: true, data: { outlets: [OUTLET] } });
-      if (u.includes('/api/sales/me')) return ok({ success: true, data: { features: {} } });
-      if (u.startsWith('/api/kyc/policy')) {
-        return fail
-          ? Promise.resolve({ ok: false, status: 503, json: () => Promise.resolve({ success: false }) })
-          : ok({ success: true, data: STD_POLICY });
-      }
-      return ok({ success: true, data: {} });
-    }));
-    render(<NewKYCPage />);
-    await selectOutlet();
-    expect(await screen.findByTestId('kyc-policy-read-failed')).toHaveTextContent("Couldn't check this outlet's KYC rules");
-    expect(screen.getByRole('button', { name: /continue/i })).toBeDisabled();
-    fail = false;
-    fireEvent.click(screen.getByRole('button', { name: /retry/i }));
-    await waitFor(() => expect(screen.queryByTestId('kyc-policy-read-failed')).not.toBeInTheDocument());
-    expect(screen.getByRole('button', { name: /continue/i })).not.toBeDisabled();
+  it('SSK7: no separate policy request — STANDARD and Sub-Stockist alike', async () => {
+    for (const row of [STD_ROW, SS_ROW]) {
+      const calls = installFetch(row, {});
+      storedRole.role = 'SALES_ISR';
+      const { unmount } = render(<NewKYCPage />);
+      await gotoDetails();
+      await screen.findByPlaceholderText('AAPFU0939F');
+      expect(calls.some((c) => c.includes('/kyc/policy'))).toBe(false);
+      unmount();
+      vi.unstubAllGlobals();
+    }
   });
 
-  it('SSK8: the documents are HELD until the policy answer arrives (no late remount of the cards)', async () => {
-    storedRole.role = 'SALES_ISR';
-    let release: () => void = () => {};
-    vi.stubGlobal('fetch', vi.fn((url: string) => {
-      const u = String(url);
-      if (u.includes('/api/sales/outlets')) return ok({ success: true, data: { outlets: [OUTLET] } });
-      if (u.includes('/api/sales/me')) return ok({ success: true, data: { features: {} } });
-      if (u.startsWith('/api/kyc/policy')) return new Promise((r) => { release = () => r({ ok: true, status: 200, json: () => Promise.resolve({ success: true, data: SS_POLICY }) }); });
-      return ok({ success: true, data: {} });
-    }));
-    render(<NewKYCPage />);
-    await selectOutlet();
-    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
-    expect(await screen.findByTestId('kyc-policy-pending')).toBeInTheDocument();
-    expect(screen.queryByText(/tap to open camera/i)).not.toBeInTheDocument();
-    expect(gateItems()).toContain('KYC rules (checking…)');
-    release();
-    expect(await screen.findByTestId('ss-pan-card-slot')).toBeInTheDocument();
-    expect(screen.queryByTestId('kyc-policy-pending')).not.toBeInTheDocument();
-  });
-
-  it('SSK9: field-flagged re-KYC with the GSTIN flagged → the PAN card upload is OFFERED (no up-front block)', async () => {
+  it('SSK8: field-flagged re-KYC with the GSTIN flagged → the PAN card upload is OFFERED', async () => {
     storedRole.role = 'SALES_ISR';
     const reentry = {
-      ...OUTLET, kycStatus: 'RE_KYC_REQUIRED', kycId: 'K9', mobile: '9812345678',
+      ...SS_ROW, kycStatus: 'RE_KYC_REQUIRED', kycId: 'K9', mobile: '9812345678',
       reKycFlags: { gstNumber: true },
       existingKyc: {
         partnerName: 'Anil', mobile: '9812345678', gstNumber: '27ABCDE1234F1Z5', panNumber: 'ABCDE1234F',
@@ -235,13 +184,7 @@ describe('SSK — Sub-Stockist KYC wizard rules', () => {
         onFileDocTypes: ['GST_CERTIFICATE', 'SELFIE', 'STORE_BOARD_PHOTO'],
       },
     };
-    vi.stubGlobal('fetch', vi.fn((url: string) => {
-      const u = String(url);
-      if (u.includes('/api/sales/outlets')) return ok({ success: true, data: { outlets: [reentry] } });
-      if (u.includes('/api/sales/me')) return ok({ success: true, data: { features: {} } });
-      if (u.startsWith('/api/kyc/policy')) return ok({ success: true, data: SS_POLICY });
-      return ok({ success: true, data: {} });
-    }));
+    installFetch(reentry, {});
     window.history.replaceState({}, '', '/sales/kyc/new?outletId=OUT1');
     render(<NewKYCPage />);
     const gst = await screen.findByPlaceholderText('27AAPFU0939F1Z5', {}, { timeout: 5000 });

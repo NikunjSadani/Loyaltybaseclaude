@@ -45,6 +45,7 @@ import {
 } from '../common/gov-registration';
 import { hasReKycFlags, reKycTextIssues, type ReKycFlags } from '../common/rekyc-fields';
 import { loadGovRegistrationDocs } from '../kyc/gov-registration-scope';
+import { SS_SUBMITTER_MESSAGE, SUBSTOCKIST_POLICY, isSubstockistSubmitterLevel } from '../kyc/substockist-kyc.helper';
 import { resolveEffectiveKycStatus, type KycSubmissionCandidate } from '../kyc/kyc-eligibility';
 import { outletPayability } from '../points-engine/points-compute-kyc';
 import { govRegAcceptedSubmissionWhere } from '../kyc/gov-registration-uniqueness';
@@ -1955,11 +1956,47 @@ export class SalesService {
       phoneUniqueness = null;
     }
 
+    const outlets = await this.buildOutlets(subtreeIds, user.clientId, { salesUserId: salesUser.id, edges, tokenRole: user.role });
     return {
-      outlets: await this.buildOutlets(subtreeIds, user.clientId, { salesUserId: salesUser.id, edges, tokenRole: user.role }),
+      outlets: await this.withSubstockistKycPolicy(outlets, user),
       members,
       phoneUniqueness,
     };
+  }
+
+  /**
+   * Sub-Stockist KYC policy on the rows the KYC wizard ALREADY loads (platform/docs/plans/SUBSTOCKIST-KYC.md §3): ONE
+   * batched OutletTypeClientConfig read per call (only the SUBSTOCKIST rows of this tenant) — never per outlet. Rows
+   * whose outlet type is SUBSTOCKIST gain `kycPolicy: 'SUBSTOCKIST'` + `kycCanSubmit` / `kycCannotSubmitReason` (the
+   * caller's level, read once and only when such a row exists). Every other row is returned UNTOUCHED — no key added —
+   * so a STANDARD tenant (live Deoleo) gets a byte-identical payload; the wizard reads an absent key as STANDARD. A
+   * failed read is logged and leaves the rows untouched (the server still enforces every rule at submit).
+   */
+  private async withSubstockistKycPolicy<T extends { type: string }>(rows: T[], user: JwtPayload) {
+    type WithPolicy = T & { kycPolicy?: 'SUBSTOCKIST'; kycCanSubmit?: boolean; kycCannotSubmitReason?: string | null };
+    if (rows.length === 0) return rows as WithPolicy[];
+    let ssTypes: Set<string>;
+    try {
+      const cfgs = await this.prisma.outletTypeClientConfig.findMany({
+        where: { clientId: user.clientId, kycPolicy: SUBSTOCKIST_POLICY },
+        select: { outletType: { select: { code: true } } },
+      });
+      ssTypes = new Set((cfgs ?? []).map((c) => c.outletType?.code).filter((c): c is string => !!c));
+    } catch (err) {
+      this.logger.warn(`KYC policy read unavailable for the outlets list: ${(err as Error)?.message ?? err}`);
+      return rows as WithPolicy[];
+    }
+    if (ssTypes.size === 0 || !rows.some((r) => ssTypes.has(r.type))) return rows as WithPolicy[];
+    const me = await this.prisma.salesUser.findFirst({
+      where: { userId: user.sub, clientId: user.clientId, deletedAt: null, isActive: true },
+      select: { hierarchyLevel: { select: { code: true } } },
+    });
+    const canSubmit = !!user.role?.startsWith('SALES') && isSubstockistSubmitterLevel(me?.hierarchyLevel?.code);
+    return rows.map((r): WithPolicy =>
+      ssTypes.has(r.type)
+        ? { ...r, kycPolicy: SUBSTOCKIST_POLICY, kycCanSubmit: canSubmit, kycCannotSubmitReason: canSubmit ? null : SS_SUBMITTER_MESSAGE }
+        : r,
+    );
   }
 
   /**

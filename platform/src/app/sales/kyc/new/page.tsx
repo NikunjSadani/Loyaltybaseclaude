@@ -57,7 +57,6 @@ import {
 import { PendingKycPanel, PendingKycUnavailableWarning, asPendingKyc, type PendingKyc } from '@/components/kyc/pending-kyc-panel';
 import {
   isSubstockistPolicy, substockistDocRequirement, substockistPanCardOpen, SS_PAN_REGEX, SS_PAN_FORMAT_MESSAGE,
-  type KycPolicyResponse,
 } from '@/lib/substockist-kyc';
 
 import type { GeoCapture } from '@/types';
@@ -104,6 +103,11 @@ interface AssignedOutlet {
   /** Per-outlet payout MANDATE — pins the KYC paymentMode (see pinnedPaymentMode).
    *  Absent (legacy data) → treated as 'ANY' (rep chooses). */
   requiredPaymentType?: OutletPaymentType;
+  /** Sub-Stockist KYC (SUBSTOCKIST-KYC.md §3): present ONLY on a Sub-Stockist-policy row of /sales/outlets.
+   *  Absent (every STANDARD row, or an older API) → STANDARD; the server still enforces every rule at submit. */
+  kycPolicy?: 'SUBSTOCKIST';
+  kycCanSubmit?: boolean;
+  kycCannotSubmitReason?: string | null;
   /** Present for re-entry outlets (rejected/resubmission/re-KYC) and approved */
   kycStatus?:    'APPROVED' | 'RE_KYC_REQUIRED' | 'REJECTED' | 'RE_UPLOAD_REQUIRED' | 'RESUBMISSION_REQUIRED' | 'DRAFT';
   /** The REAL latest KYC status from the API (NOT_STARTED / SUBMITTED / PENDING_GIFSY /
@@ -354,6 +358,10 @@ function parseOutletsBody(body: any): { outlets: AssignedOutlet[]; phones: Regis
     distributorName: o.distributorName || undefined,
     distributorCode: o.distributorCode || undefined,
     requiredPaymentType: o.requiredPaymentType ?? undefined,
+    // Sub-Stockist policy — copied only when the server sent it (STANDARD rows stay exactly as before).
+    ...(o.kycPolicy === 'SUBSTOCKIST'
+      ? { kycPolicy: 'SUBSTOCKIST' as const, kycCanSubmit: o.kycCanSubmit !== false, kycCannotSubmitReason: o.kycCannotSubmitReason ?? null }
+      : {}),
     // Approved-parent pre-fill (grouped-before-KYC child) — present only when set.
     parentPrefill:   o.parentPrefill ?? undefined,
   }));
@@ -700,62 +708,18 @@ export default function NewKYCPage() {
   // Only a Sales Officer may file an SO Declaration (owner rule 2026-10-15); an ISR always uses the
   // normal document flow and never sees the chooser. Mirrors the server-side gate in KycService.create.
   /* ── Sub-Stockist KYC policy (SUBSTOCKIST-KYC.md §3) ──
-   * GET /v1/kyc/policy?outletId= for the selected outlet. STANDARD (every tenant/outlet type unless Gifsy turned the
-   * switch on, incl. Deoleo) → nothing below changes the form. SUBSTOCKIST → no SO Declaration, PAN
-   * required, GSTIN optional, GST certificate when a GSTIN is given else a PAN card; XSR/SO only. The SERVER enforces
-   * every rule; a failed read BLOCKS the flow with Retry (never a silent STANDARD fallback). */
-  // Every answer is recorded per outlet (STANDARD too). Until it arrives the Details step HOLDS its document cards
-  // ("Checking this outlet's KYC rules…"), so the answer never re-renders mounted document / camera cards mid-tap
-  // (they are inline components — a re-render remounts them). A failed read BLOCKS (never a silent STANDARD fallback).
-  const [kycPolicyRead, setKycPolicyRead] = useState<
-    { outletId: string; state: 'ok' | 'failed'; data: KycPolicyResponse | null } | null
-  >(null);
-  const [kycPolicyRetry, setKycPolicyRetry] = useState(0);
-  useEffect(() => {
-    const oid = selectedOutlet?.outletId;
-    if (!oid) return;
-    let cancelled = false;
-    // Retry after a failure → back to "checking" (pending) until the new answer lands.
-    setKycPolicyRead((prev) => (prev && prev.outletId === oid && prev.state === 'failed' ? null : prev));
-    (async () => {
-      try {
-        const r = await fetch(`/api/kyc/policy?outletId=${encodeURIComponent(oid)}`, { cache: 'no-store' });
-        const body = r && r.ok ? await r.json().catch(() => null) : null;
-        // The envelope may be { success, data } or the bare object — accept both.
-        const data = (body && typeof body === 'object' && 'data' in body ? body.data : body) as KycPolicyResponse | null;
-        if (cancelled) return;
-        if (!r?.ok || !data || typeof data !== 'object') {
-          setKycPolicyRead({ outletId: oid, state: 'failed', data: null });
-        } else {
-          setKycPolicyRead({ outletId: oid, state: 'ok', data });
-        }
-      } catch {
-        if (!cancelled) setKycPolicyRead({ outletId: oid, state: 'failed', data: null });
-      }
-    })();
-    return () => { cancelled = true; };
-  }, [selectedOutlet?.outletId, kycPolicyRetry]);
-  const kycPolicyForOutlet =
-    kycPolicyRead && kycPolicyRead.outletId === selectedOutlet?.outletId ? kycPolicyRead : null;
+   * Read from the outlet row the wizard ALREADY loads (/sales/outlets carries `kycPolicy` only on a Sub-Stockist row) —
+   * no extra request, nothing to wait for, nothing new that can fail. Absent → STANDARD (every tenant/outlet type
+   * unless Gifsy turned the switch on, incl. Deoleo) → nothing below changes the form. SUBSTOCKIST → no SO Declaration,
+   * PAN required, GSTIN optional, GST certificate when a GSTIN is given else a PAN card; XSR/SO only. The SERVER
+   * enforces every rule at submit. */
   /** The selected outlet's type uses the Sub-Stockist KYC policy. */
-  const isSS = kycPolicyForOutlet?.state === 'ok' && isSubstockistPolicy(kycPolicyForOutlet.data?.kycPolicy);
+  const isSS = isSubstockistPolicy(selectedOutlet?.kycPolicy);
   /** Server-told "you can't submit this one" (S1: not an XSR / SO) — the start button is replaced by this reason. */
   const ssCannotSubmitReason: string | null =
-    isSS && kycPolicyForOutlet?.data?.canSubmit === false
-      ? (kycPolicyForOutlet.data.cannotSubmitReason || 'Only an XSR or SO can submit a Sub-Stockist KYC.')
+    isSS && selectedOutlet?.kycCanSubmit === false
+      ? (selectedOutlet.kycCannotSubmitReason || 'Only an XSR or SO can submit a Sub-Stockist KYC.')
       : null;
-  const kycPolicyReadFailed = kycPolicyForOutlet?.state === 'failed';
-  /** An outlet is selected but its policy answer hasn't arrived yet (first read, or a Retry in flight). */
-  const kycPolicyPending = !!selectedOutlet && !kycPolicyForOutlet;
-  const KYC_POLICY_FAILED_MSG = 'Couldn’t check this outlet’s KYC rules — Retry';
-  const kycPolicyFailedNotice = (
-    <div data-testid="kyc-policy-read-failed" role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 flex items-start gap-2">
-      <AlertCircle className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
-      <p className="text-xs font-medium text-red-700 flex-1">Couldn&apos;t check this outlet&apos;s KYC rules.</p>
-      <button type="button" onClick={() => setKycPolicyRetry((n) => n + 1)}
-        className="text-xs font-semibold text-red-700 underline shrink-0">Retry</button>
-    </div>
-  );
 
   // Sub-Stockist KYC: the SO Declaration flow is not available (S2) → no chooser, never the variant.
   const soFlag = features.soDeclarationKyc && getStoredUser()?.role === 'SALES_SO' && !isSS;
@@ -794,11 +758,6 @@ export default function NewKYCPage() {
   }, [locationGate.blocking]);
   const [flowVariant, setFlowVariant] = useState<FlowVariant | null>(null);
   const isSoVariant = soFlag && flowVariant === 'SO_DECLARATION';
-  // Sub-Stockist KYC: the policy can arrive after the rep reached the flow chooser (e.g. the re-KYC deep-link jump) —
-  // the SO Declaration is not available, so move straight on to the details.
-  useEffect(() => {
-    if (isSS && step === 'choose') setStep('basic');
-  }, [isSS, step]);
 
   /* New SO-declaration fields */
   const [soFatherName, setSoFatherName]   = useState('');
@@ -2137,11 +2096,6 @@ export default function NewKYCPage() {
       setSubmitError(SETTINGS_UNAVAILABLE_MSG);
       return;
     }
-    // The outlet's KYC rules are unknown (pending / failed read) — never submit against a guessed policy.
-    if (kycPolicyPending || kycPolicyReadFailed) {
-      setSubmitError(kycPolicyReadFailed ? KYC_POLICY_FAILED_MSG : 'Still checking this outlet’s KYC rules — try again in a moment.');
-      return;
-    }
     // Sub-Stockist KYC: the server already told us this caller can't submit it (S1) — say so, send nothing.
     if (ssCannotSubmitReason) {
       setSubmitError(ssCannotSubmitReason);
@@ -3042,9 +2996,6 @@ export default function NewKYCPage() {
     if (ssGstinInvalid) basicMissing.push('A valid 15-character GSTIN (or leave it blank)');
     if (ssDocReq.panCard === 'required' && !ssPanCardSatisfied) basicMissing.push('PAN card');
   }
-  // KYC policy not known yet / unreadable: the documents are held (never a silent STANDARD fallback).
-  if (kycPolicyPending) basicMissing.push('KYC rules (checking…)');
-  else if (kycPolicyReadFailed) basicMissing.push('KYC rules (tap Retry)');
   // Settings unreadable: hold the Details step (never a silent fallback to the flag-OFF form).
   if (featuresUnavailableBlocks) basicMissing.push(onFileReadFailed ? 'Documents on file (tap Retry above)' : 'KYC settings (tap Retry above)');
   // SO-Declaration variant: the S/o (father's name) field is collected on this step. The owner's
@@ -3510,7 +3461,6 @@ export default function NewKYCPage() {
             </div>
             </div>{/* /dropRef wrapper — only covers the dropdown trigger + popup */}
 
-            {kycPolicyReadFailed && kycPolicyFailedNotice}
             {ssCannotSubmitReason ? (
               <div data-testid="ss-cannot-submit" role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5">
                 <p className="text-xs font-medium text-red-700">{ssCannotSubmitReason}</p>
@@ -3519,7 +3469,7 @@ export default function NewKYCPage() {
             <Button
               variant="primary"
               className="w-full font-bold"
-              disabled={!selectedOutlet || kycPolicyReadFailed}
+              disabled={!selectedOutlet}
               onClick={() => setStep(soFlag && flowVariant === null ? 'choose' : 'basic')}
             >
               {selectedOutlet?.kycStatus === 'RE_KYC_REQUIRED' ? 'Begin Re-KYC →' : 'Continue →'}
@@ -3876,17 +3826,7 @@ export default function NewKYCPage() {
               </div>
             )}
 
-            {/* KYC Documents — HELD until this outlet's KYC policy is known (a late answer must never remount these
-                cards mid-tap), and blocked with Retry when it couldn't be read. */}
-            {(kycPolicyPending || kycPolicyReadFailed) ? (
-              <div className="pt-1">
-                {kycPolicyReadFailed ? kycPolicyFailedNotice : (
-                  <p data-testid="kyc-policy-pending" className="text-xs text-gray-500 flex items-center gap-1.5">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" /> Checking this outlet&apos;s KYC rules…
-                  </p>
-                )}
-              </div>
-            ) : (
+            {/* KYC Documents */}
             <div className="pt-1 space-y-4">
               <p className="text-xs font-semibold text-gray-700 flex items-center gap-1.5">
                 <FileText className="h-3.5 w-3.5 text-[var(--brand-primary)]" /> KYC Documents
@@ -3934,7 +3874,6 @@ export default function NewKYCPage() {
                     hint="Front-facing camera · Auto-compressed to JPEG" facing="user" />)}
               </div>
             </div>
-            )}
 
             <StepGate missing={basicMissing} busy={basicBusy} />
             <div className="flex gap-3">

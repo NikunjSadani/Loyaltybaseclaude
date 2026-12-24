@@ -5145,41 +5145,6 @@ export class KycService {
     return cfg?.kycPolicy ?? 'STANDARD';
   }
 
-  /** GET /v1/kyc/policy?outletId= — what the wizard must enforce for this outlet (contract §3). */
-  async getKycPolicy(user: JwtPayload, outletId: string) {
-    const outlet = outletId
-      ? await this.prisma.outlet.findFirst({
-          where: { id: outletId, clientId: user.clientId, deletedAt: null },
-          select: { id: true, outletTypeId: true, outletType: { select: { code: true } } },
-        })
-      : null;
-    if (!outlet) throw new NotFoundException('Outlet not found');
-    const kycPolicy = await this.kycPolicyForOutletId(user.clientId, outlet.id);
-    if (!isSubstockistPolicy(kycPolicy)) {
-      return { outletId: outlet.id, outletTypeCode: outlet.outletType?.code ?? null, kycPolicy, rules: null, canSubmit: true, cannotSubmitReason: null };
-    }
-    const me = await this.prisma.salesUser.findFirst({
-      where: { userId: user.sub, clientId: user.clientId, deletedAt: null, isActive: true },
-      select: { hierarchyLevel: { select: { code: true } } },
-    });
-    const canSubmit = !!user.role?.startsWith('SALES') && isSubstockistSubmitterLevel(me?.hierarchyLevel?.code);
-    return {
-      outletId: outlet.id,
-      outletTypeCode: outlet.outletType?.code ?? null,
-      kycPolicy,
-      rules: {
-        soDeclarationAllowed: false,
-        panRequired: true,
-        gstinRequired: false,
-        gstCertificateRequiredWithGstin: true,
-        panCardRequiredWithoutGstin: true,
-        submitterLevels: ['XSR', 'SO'],
-      },
-      canSubmit,
-      cannotSubmitReason: canSubmit ? null : SS_SUBMITTER_MESSAGE,
-    };
-  }
-
   // ─── POST /v1/kyc/:id/first-approve ──────────────────────────────────────────
   async firstApprove(user: JwtPayload, id: string, dto: FirstApproveKycDto) {
     const { remarks } = dto;
