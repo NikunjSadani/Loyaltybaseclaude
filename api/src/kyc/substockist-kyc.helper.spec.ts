@@ -1,12 +1,6 @@
 import {
-  DECLARATION_PLACEHOLDERS,
-  declarationTextHash,
-  istDate,
-  istDateTime,
+  isSubstockistPolicy,
   isSubstockistSubmitterLevel,
-  maskPhone,
-  normalizeDeclarationTemplate,
-  renderDeclaration,
   SS_GST_CERT_REQUIRED_MESSAGE,
   SS_PAN_CARD_REQUIRED_MESSAGE,
   SS_PAN_FORMAT_MESSAGE,
@@ -14,47 +8,11 @@ import {
   substockistSubmissionError,
 } from './substockist-kyc.helper';
 
-// Sub-Stockist KYC pure rules — platform/docs/plans/SUBSTOCKIST-KYC.md §2 / §4 / §6.
+// Sub-Stockist KYC pure rules — platform/docs/plans/SUBSTOCKIST-KYC.md §4.
 describe('substockist-kyc.helper', () => {
-  describe('normalizeDeclarationTemplate', () => {
-    it('null / empty / whitespace → not configured (null)', () => {
-      expect(normalizeDeclarationTemplate(null)).toEqual({ value: null });
-      expect(normalizeDeclarationTemplate('')).toEqual({ value: null });
-      expect(normalizeDeclarationTemplate('  \n ')).toEqual({ value: null });
-    });
-    it('keeps the wording exactly (only CRLF → LF) and accepts every documented placeholder', () => {
-      const all = DECLARATION_PLACEHOLDERS.map((p) => `{${p}}`).join(' ');
-      expect(normalizeDeclarationTemplate(`Line 1\r\n  ${all}`)).toEqual({ value: `Line 1\n  ${all}` });
-    });
-    it('refuses an unknown placeholder, naming it', () => {
-      const r = normalizeDeclarationTemplate('I, {approverName}, {foo} and {Pan}');
-      expect(r).toEqual({ error: expect.stringContaining('{foo}, {Pan}') });
-    });
-    it('refuses over 8000 characters and a non-string', () => {
-      expect(normalizeDeclarationTemplate('x'.repeat(8001))).toEqual({ error: expect.stringContaining('max 8000') });
-      expect(normalizeDeclarationTemplate(42)).toEqual({ error: expect.any(String) });
-    });
-  });
-
-  describe('renderDeclaration', () => {
-    it('replaces every occurrence; blank values render as —', () => {
-      const t = '{approverName} ({approverRole}) / {approverName} / gst {gstin} / code {approverEmployeeCode}';
-      expect(renderDeclaration(t, { approverName: 'Ravi', approverRole: 'RSM', gstin: 'N/A', approverEmployeeCode: '' })).toBe(
-        'Ravi (RSM) / Ravi / gst N/A / code —',
-      );
-    });
-    it('the hash is a stable sha256 of the exact text', () => {
-      expect(declarationTextHash('abc')).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
-      expect(declarationTextHash('abc ')).not.toBe(declarationTextHash('abc'));
-    });
-  });
-
-  describe('IST formatting', () => {
-    it('formats in IST (UTC+5:30), across the date line', () => {
-      const d = new Date('2026-12-23T19:00:00.000Z'); // 00:30 IST on the 24th
-      expect(istDate(d)).toBe('24-Dec-2026');
-      expect(istDateTime(d)).toBe('24-Dec-2026 00:30');
-    });
+  it('isSubstockistPolicy: only the SUBSTOCKIST value', () => {
+    expect(isSubstockistPolicy('SUBSTOCKIST')).toBe(true);
+    for (const v of ['STANDARD', 'SUBSTOCKIST_ASM_DECLARATION', null, undefined, '']) expect(isSubstockistPolicy(v)).toBe(false);
   });
 
   describe('isSubstockistSubmitterLevel (level RANK, not role names)', () => {
@@ -93,10 +51,5 @@ describe('substockist-kyc.helper', () => {
         substockistSubmissionError({ ...base, gstin: '27ZZZZZ9999Z1Z5', hasGstCertificate: true }),
       ).toBe('PAN must match the PAN inside the GSTIN (ZZZZZ9999Z).');
     });
-  });
-
-  it('maskPhone', () => {
-    expect(maskPhone('9876543210')).toBe('******3210');
-    expect(maskPhone('')).toBeNull();
   });
 });

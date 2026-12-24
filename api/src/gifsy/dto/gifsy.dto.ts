@@ -304,14 +304,10 @@ export class UpdateOutletTypeConfigDto {
   salesAssistedRedeemEnabled?: boolean;
 
   // Sub-Stockist KYC (platform/docs/plans/SUBSTOCKIST-KYC.md §2) — GIFSY_ADMIN-only to change (service-enforced).
-  // Shape-only here; the value set + template rules (length, known placeholders) are validated in GifsyService.
+  // Shape-only here; the value set is validated in GifsyService.
   @IsOptional()
   @IsString()
   kycPolicy?: string;
-
-  // null / '' clears it (not configured → the ASM-level approval is refused until set).
-  @IsOptional()
-  approverDeclarationTemplate?: string | null;
 }
 
 /**

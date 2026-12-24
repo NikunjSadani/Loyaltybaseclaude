@@ -694,7 +694,7 @@ export class ScheduledReportsService {
     // Live hierarchy (owner 2026-12-22): field-stage KYCs nobody in the field can act on (no live manager above the rep).
     const fieldRows = await this.prisma.kycSubmission.findMany({
       where: { user: { clientId }, status: { in: [...FIELD_APPROVAL_STATUSES] } },
-      select: { id: true, status: true, userId: true, submitterManagerChain: true, kycPolicy: true },
+      select: { id: true, status: true, userId: true, submitterManagerChain: true },
     });
     let fieldNoActiveApprover = 0;
     if ((fieldRows ?? []).length > 0) {

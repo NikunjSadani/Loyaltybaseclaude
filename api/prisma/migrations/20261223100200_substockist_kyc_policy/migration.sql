@@ -1,13 +1,11 @@
--- Sub-Stockist KYC policy (SUBSTOCKIST-KYC.md §10). All additive: NOT NULL columns carry a STANDARD default and the
--- nullable ones start NULL, so every existing row (incl. LIVE Deoleo) behaves exactly as before. Nothing is seeded.
--- PLATFORM-WIDE additive schema, owner-approved 2026-12-23.
+-- Sub-Stockist KYC policy (platform/docs/plans/SUBSTOCKIST-KYC.md §7). All additive: both columns are NOT NULL with a
+-- STANDARD default, so every existing row (incl. LIVE Deoleo) behaves exactly as before. Nothing is seeded.
+-- PLATFORM-WIDE additive schema, owner-approved 2026-12-23 (reduced 2026-12-24: no declaration columns / enum values).
 
-CREATE TYPE "OutletKycPolicy" AS ENUM ('STANDARD', 'SUBSTOCKIST_ASM_DECLARATION');
+CREATE TYPE "OutletKycPolicy" AS ENUM ('STANDARD', 'SUBSTOCKIST');
 
 ALTER TABLE "outlet_type_client_configs"
-  ADD COLUMN "kycPolicy" "OutletKycPolicy" NOT NULL DEFAULT 'STANDARD',
-  ADD COLUMN "approverDeclarationTemplate" TEXT;
+  ADD COLUMN "kycPolicy" "OutletKycPolicy" NOT NULL DEFAULT 'STANDARD';
 
 ALTER TABLE "kyc_submissions"
-  ADD COLUMN "kycPolicy" "OutletKycPolicy" NOT NULL DEFAULT 'STANDARD',
-  ADD COLUMN "approverDeclaration" JSONB;
+  ADD COLUMN "kycPolicy" "OutletKycPolicy" NOT NULL DEFAULT 'STANDARD';

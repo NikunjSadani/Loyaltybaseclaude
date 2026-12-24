@@ -33,16 +33,6 @@ export const isFieldApprovalStatus = (s: string | null | undefined): boolean => 
 export const NO_ACTIVE_APPROVER_MESSAGE =
   "No active manager above this rep. Fix it in Hierarchy: add a phone/name to their manager's position, or change who the rep reports to.";
 
-/**
- * Sub-Stockist KYC (owner 2026-12-23, SUBSTOCKIST-KYC.md §5.1): the declaration must be signed at ASM level or above,
- * so a policy KYC with no live ASM-or-above in the rep's chain WAITS (the SO's approval never ends the manager stage).
- * Shown in place of NO_ACTIVE_APPROVER_MESSAGE for those KYCs.
- */
-export const SS_WAITING_FOR_ASM_MESSAGE = 'Waiting for an ASM — no active ASM or above for this outlet.';
-const SUBSTOCKIST_POLICY_VALUE = 'SUBSTOCKIST_ASM_DECLARATION';
-/** A Sub-Stockist-policy KYC always follows the multi-level climb (whatever the tenant flag says). */
-export const forcesMultiLevel = (s: { kycPolicy?: string | null }): boolean => s.kycPolicy === SUBSTOCKIST_POLICY_VALUE;
-
 /** Sales ladder rank by level code (the internal codes are the same on every tenant; Bajaj only relabels them). */
 const LEVEL_RANK: Record<string, number> = { XSR: 1, SO: 2, ASM: 3, RSM: 4, ZNM: 5, NSM: 6 };
 /** The rank of the level a field status is waiting for (PENDING_RSM = the RSM bucket). */
@@ -121,8 +111,6 @@ export interface LiveApproval {
   /** The status to SHOW / store: the live approver's level (stored status when nobody is left). */
   effectiveStatus: string;
   noActiveApprover: boolean;
-  /** The loud text for `noActiveApprover` (the Sub-Stockist "Waiting for an ASM" text, else the generic one). */
-  awaitingMessage?: string;
 }
 
 export interface LiveApprovalSubmission {
@@ -130,8 +118,6 @@ export interface LiveApprovalSubmission {
   status: string;
   userId: string;
   submitterManagerChain?: string[] | null;
-  /** Sub-Stockist KYC: a policy submission always uses the multi-level climb (forcesMultiLevel). */
-  kycPolicy?: string | null;
 }
 
 type LiveApprovalReader = {
@@ -167,14 +153,12 @@ export async function resolveLiveApprovals(
   } catch {
     multiLevel = false;
   }
-  // Per submission: the tenant flag, OR a Sub-Stockist-policy KYC (which always climbs — SUBSTOCKIST-KYC.md §5.1).
-  const mlFor = (s: LiveApprovalSubmission): boolean => multiLevel || forcesMultiLevel(s);
   const byUserId = new Map(nodes.map((n) => [n.userId, n]));
 
   const approvedRankByKyc = new Map<string, number>();
   const rankOf = new Map<string, number>();
-  if (field.some(mlFor)) {
-    const pastFirst = field.filter((s) => mlFor(s) && s.status !== 'PENDING_SO_APPROVAL');
+  if (multiLevel) {
+    const pastFirst = field.filter((s) => s.status !== 'PENDING_SO_APPROVAL');
     if (pastFirst.length > 0) {
       const rows =
         ((await prisma.kycStatusHistory.findMany({
@@ -222,7 +206,7 @@ export async function resolveLiveApprovals(
         submitter: byUserId.get(s.userId),
         chain: s.submitterManagerChain ?? [],
         nodes,
-        multiLevel: mlFor(s),
+        multiLevel,
         approvedRank: approvedRankByKyc.get(s.id) ?? null,
         rankOf,
       }),
@@ -271,7 +255,6 @@ export async function resolveLiveApprovals(
         approverLevelName: null,
         effectiveStatus: s.status,
         noActiveApprover: true,
-        awaitingMessage: forcesMultiLevel(s) ? SS_WAITING_FOR_ASM_MESSAGE : NO_ACTIVE_APPROVER_MESSAGE,
       });
       continue;
     }

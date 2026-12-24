@@ -25,13 +25,7 @@ import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { sniffFileType } from '../common/file-signature';
 import { isLocationRequired, LOCATION_REQUIRED_FEATURE } from '../common/location-gate.helper';
 import { isGovRegistrationEnabled } from '../common/gov-registration';
-import {
-  DECLARATION_PLACEHOLDERS,
-  KYC_POLICIES,
-  KYC_POLICY_INVALID_MESSAGE,
-  KYC_POLICY_OWNER_ONLY_MESSAGE,
-  normalizeDeclarationTemplate,
-} from '../kyc/substockist-kyc.helper';
+import { KYC_POLICIES, KYC_POLICY_INVALID_MESSAGE, KYC_POLICY_OWNER_ONLY_MESSAGE } from '../kyc/substockist-kyc.helper';
 import {
   BRANDING_ASSET_MIME,
   brandingAssetRouteUrl,
@@ -1513,11 +1507,8 @@ export class GifsyService {
         targetsEnabled: row?.targetsEnabled ?? DEFAULT_FLAGS.targetsEnabled,
         kycRequired: row?.kycRequired ?? DEFAULT_FLAGS.kycRequired,
         salesAssistedRedeemEnabled: effectiveSalesRedeem(row?.salesAssistedRedeemEnabled, type.code),
-        // Sub-Stockist KYC (SUBSTOCKIST-KYC.md §2): the policy (default STANDARD) + the declaration template
-        // (null = not configured) + the placeholder names the console editor offers.
+        // Sub-Stockist KYC (SUBSTOCKIST-KYC.md §2): the outlet type's KYC policy (default STANDARD).
         kycPolicy: row?.kycPolicy ?? 'STANDARD',
-        approverDeclarationTemplate: row?.approverDeclarationTemplate ?? null,
-        approverDeclarationPlaceholders: [...DECLARATION_PLACEHOLDERS],
       };
     });
   }
@@ -1556,34 +1547,23 @@ export class GifsyService {
       }
     }
 
-    // ── Sub-Stockist KYC policy + declaration template (SUBSTOCKIST-KYC.md §2) ──
-    // GIFSY_ADMIN ONLY (strict role — a GIFSY_STAFF never changes them, whatever its permissions). Validated before any
-    // write; every change is audit-logged with old → new below.
+    // ── Sub-Stockist KYC policy (SUBSTOCKIST-KYC.md §2) — GIFSY_ADMIN ONLY (strict role: a GIFSY_STAFF never changes
+    // it, whatever its permissions). Validated before any write; a change is audit-logged old → new below.
     const policyTouched = body.kycPolicy !== undefined;
-    const templateTouched = body.approverDeclarationTemplate !== undefined;
-    if (policyTouched || templateTouched) {
+    let policyBefore: string | null = null;
+    if (policyTouched) {
       if (user.role !== 'GIFSY_ADMIN') throw new ForbiddenException(KYC_POLICY_OWNER_ONLY_MESSAGE);
-      if (policyTouched) {
-        if (!(KYC_POLICIES as readonly string[]).includes(String(body.kycPolicy))) {
-          throw new BadRequestException(KYC_POLICY_INVALID_MESSAGE);
-        }
-        createData.kycPolicy = body.kycPolicy;
-        updateData.kycPolicy = body.kycPolicy;
+      if (!(KYC_POLICIES as readonly string[]).includes(String(body.kycPolicy))) {
+        throw new BadRequestException(KYC_POLICY_INVALID_MESSAGE);
       }
-      if (templateTouched) {
-        const t = normalizeDeclarationTemplate(body.approverDeclarationTemplate);
-        if ('error' in t) throw new BadRequestException(t.error);
-        createData.approverDeclarationTemplate = t.value;
-        updateData.approverDeclarationTemplate = t.value;
-      }
+      createData.kycPolicy = body.kycPolicy;
+      updateData.kycPolicy = body.kycPolicy;
+      const prev = await this.prisma.outletTypeClientConfig.findUnique({
+        where: { clientId_outletTypeId: { clientId: slug, outletTypeId: outletType.id } },
+        select: { kycPolicy: true },
+      });
+      policyBefore = prev?.kycPolicy ?? 'STANDARD';
     }
-    const before =
-      policyTouched || templateTouched
-        ? await this.prisma.outletTypeClientConfig.findUnique({
-            where: { clientId_outletTypeId: { clientId: slug, outletTypeId: outletType.id } },
-            select: { kycPolicy: true, approverDeclarationTemplate: true },
-          })
-        : null;
 
     const row = await this.prisma.outletTypeClientConfig.upsert({
       where: {
@@ -1595,10 +1575,17 @@ export class GifsyService {
       create: { clientId: slug, outletTypeId: outletType.id, ...createData },
       update: updateData,
     });
-    if (policyTouched || templateTouched) {
-      await this.auditKycPolicyChange(user, slug, outletType.code, row.id, before, {
-        kycPolicy: row.kycPolicy,
-        approverDeclarationTemplate: row.approverDeclarationTemplate ?? null,
+    if (policyTouched && policyBefore !== row.kycPolicy) {
+      await this.prisma.auditLog.create({
+        data: {
+          action: 'UPDATE',
+          entityType: 'OUTLET_TYPE_CLIENT_CONFIG',
+          entityId: row.id,
+          actorId: user.sub,
+          oldValues: { kycPolicy: policyBefore } as Prisma.InputJsonValue,
+          newValues: { kycPolicy: row.kycPolicy } as Prisma.InputJsonValue,
+          metadata: { clientId: slug, outletTypeCode: outletType.code, change: 'kyc-policy' },
+        },
       });
     }
 
@@ -1617,43 +1604,6 @@ export class GifsyService {
       kycRequired: row.kycRequired,
       salesAssistedRedeemEnabled: effectiveSalesRedeem(row.salesAssistedRedeemEnabled, outletType.code),
       kycPolicy: row.kycPolicy ?? 'STANDARD',
-      approverDeclarationTemplate: row.approverDeclarationTemplate ?? null,
-      approverDeclarationPlaceholders: [...DECLARATION_PLACEHOLDERS],
     };
-  }
-
-  /** Audit row for a Sub-Stockist KYC policy / declaration-template change (only the fields that changed). */
-  private async auditKycPolicyChange(
-    user: JwtPayload,
-    slug: string,
-    code: string,
-    rowId: string,
-    before: { kycPolicy: string; approverDeclarationTemplate: string | null } | null,
-    after: { kycPolicy: string; approverDeclarationTemplate: string | null },
-  ): Promise<void> {
-    const oldValues: Record<string, unknown> = {};
-    const newValues: Record<string, unknown> = {};
-    const prevPolicy = before?.kycPolicy ?? 'STANDARD';
-    const prevTpl = before?.approverDeclarationTemplate ?? null;
-    if (prevPolicy !== after.kycPolicy) {
-      oldValues.kycPolicy = prevPolicy;
-      newValues.kycPolicy = after.kycPolicy;
-    }
-    if (prevTpl !== after.approverDeclarationTemplate) {
-      oldValues.approverDeclarationTemplate = prevTpl;
-      newValues.approverDeclarationTemplate = after.approverDeclarationTemplate;
-    }
-    if (Object.keys(newValues).length === 0) return;
-    await this.prisma.auditLog.create({
-      data: {
-        action: 'UPDATE',
-        entityType: 'OUTLET_TYPE_CLIENT_CONFIG',
-        entityId: rowId,
-        actorId: user.sub,
-        oldValues: oldValues as Prisma.InputJsonValue,
-        newValues: newValues as Prisma.InputJsonValue,
-        metadata: { clientId: slug, outletTypeCode: code, change: 'kyc-policy' },
-      },
-    });
   }
 }

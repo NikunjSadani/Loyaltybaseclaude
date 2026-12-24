@@ -59,9 +59,6 @@ enum OtpPurpose {
   // OtpCode.referenceId scopes it to the ScratchOutlet / redemption attempt. Isolated migration
   // 20261130100100_otp_purpose_scratch_outlet (ADD VALUE alone). See SCRATCH-CARD-MODULE-DESIGN.md §2.1.
   SCRATCH_OUTLET
-  // Sub-Stockist KYC (SUBSTOCKIST-KYC.md §5.3): the ASM-level approver's OWN-phone OTP that confirms the
-  // declaration signature. OtpCode.referenceId = the KycSubmission id. Isolated migration (ADD VALUE alone).
-  KYC_APPROVER_DECLARATION
 }
 
 enum AuditAction {
@@ -143,9 +140,6 @@ enum KycDocumentType {
   // The dual-signed SO Declaration PDF (SO Declaration KYC variant). See SO-DECLARATION-KYC.md.
   SO_DECLARATION
   OTHER
-  // Sub-Stockist KYC: the ASM-level approver's signed declaration PDF (SUBSTOCKIST-KYC.md §5.4). Visible to Gifsy
-  // operators + the tenant's CLIENT_ADMIN only. Isolated migration (ADD VALUE alone).
-  ASM_DECLARATION
   // Government Registration Document (per-tenant flag kycGovRegistrationDoc). Never address-proof types.
   // Number/name live in KycDocument.metadata. See KYC-GOV-REGISTRATION-DESIGN.md.
   GOVREG_FSSAI_LICENSE
@@ -171,11 +165,11 @@ enum KycVariant {
 }
 
 // Per client x outlet-type KYC policy (OutletTypeClientConfig.kycPolicy; stored per submission at create).
-// STANDARD = today's flow everywhere (default). SUBSTOCKIST_ASM_DECLARATION = PAN required / GSTIN optional /
-// doc rules + XSR-or-SO submit + declaration at the ASM-level step. See platform/docs/plans/SUBSTOCKIST-KYC.md.
+// STANDARD = today's flow everywhere (default). SUBSTOCKIST = PAN required / GSTIN optional / GST certificate or PAN
+// card / XSR-or-SO submit / no SO-Declaration; approval = the tenant's normal chain. See SUBSTOCKIST-KYC.md.
 enum OutletKycPolicy {
   STANDARD
-  SUBSTOCKIST_ASM_DECLARATION
+  SUBSTOCKIST
 }
 
 // ── Field-level KYC verification (P3.4a — the 7-field Gifsy grid, Option A) ──────
@@ -1068,9 +1062,6 @@ model KycSubmission {
   // ── Sub-Stockist KYC policy (additive; STANDARD keeps every tenant byte-identical) ──
   // The outlet type's policy AT CREATE (never re-read), so a switch flip never changes an in-flight KYC.
   kycPolicy           OutletKycPolicy @default(STANDARD)
-  // The ASM-level approver's IMMUTABLE declaration snapshot, written once at that firstApprove:
-  // { text, textHash, template, fields, approver*, otpVerifiedAt, signedAt, signatureKey, pdfKey, pdfDocumentId }.
-  approverDeclaration Json?
 
   // Shop-board name vs address-proof name mismatch, declared by the submitting rep.
   // When true, the tenant's `kycAddressProofWaiver` feature waives the Address Proof
@@ -1294,9 +1285,8 @@ model OutletTypeClientConfig {
   // (code === 'WHOLESALER') in isSalesRedeemEnabledForPartner; an explicit true/false then wins.
   salesAssistedRedeemEnabled Boolean?
   // Sub-Stockist KYC (SUBSTOCKIST-KYC.md §2): the KYC policy for this client's outlets of this type (GIFSY_ADMIN-
-  // only to change) and the ASM-level declaration template ({placeholders}; NULL = not configured → approval refused).
-  kycPolicy                   OutletKycPolicy @default(STANDARD)
-  approverDeclarationTemplate String?         @db.Text
+  // only to change). Default STANDARD.
+  kycPolicy                  OutletKycPolicy @default(STANDARD)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

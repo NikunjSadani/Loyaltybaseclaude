@@ -191,7 +191,30 @@ export function allowedDocTypes(
     for (const t of docTypesForFlag(k)) out.add(t);
   }
   for (const t of notOnFileDocTypes(flags, onFileDocTypes, ctx)) out.add(t);
+  if (substockistPanCardOpen(flags, onFileDocTypes, ctx)) out.add('PAN_CARD');
   return out;
+}
+
+/** GSTIN / PAN-side re-KYC flags: the keys whose change can make the Sub-Stockist rule demand a PAN card. */
+const SUBSTOCKIST_PAN_CARD_TRIGGER_KEYS = ['gstNumber', 'panNumber', 'gstCertificate'] as const;
+
+/**
+ * Sub-Stockist KYC (platform/docs/plans/SUBSTOCKIST-KYC.md §4 S8): no re-KYC flag governs the PAN card, so a
+ * field-flagged re-KYC would drop a PAN card upload — while the policy's document rule demands one whenever there is
+ * no GSTIN (deadlock: GSTIN flagged + cleared, nothing on file). The PAN card is therefore OPEN on a Sub-Stockist
+ * re-KYC whenever its document rule could require it: the GSTIN / PAN / GST-document side is flagged, or no PAN card
+ * is on file. The caller still carries the prior PAN card forward when the rep sends none. STANDARD (flag false /
+ * absent) → never (unchanged).
+ */
+export function substockistPanCardOpen(
+  flags: ReKycFlags,
+  onFileDocTypes?: Iterable<string> | null,
+  ctx?: NotOnFileContext,
+): boolean {
+  if (ctx?.substockistPolicy !== true || !hasReKycFlags(flags)) return false;
+  if (SUBSTOCKIST_PAN_CARD_TRIGGER_KEYS.some((k) => isReKycFlagSet(flags, k))) return true;
+  if (!onFileDocTypes) return false; // on-file list unknown → only the flag triggers (conservative)
+  return ![...onFileDocTypes].includes('PAN_CARD');
 }
 
 /** KycDocument.metadata key/value marking a document captured in a slot OPENED by the "nothing on file" rule
@@ -209,6 +232,8 @@ export interface NotOnFileContext {
    * opened only when there is a bank account to verify. Absent → treated as NOT reachable (cheque stays shut).
    */
   bankRailReachable?: boolean;
+  /** The submission is under the Sub-Stockist KYC policy (SUBSTOCKIST) — see substockistPanCardOpen. */
+  substockistPolicy?: boolean;
 }
 
 /**
