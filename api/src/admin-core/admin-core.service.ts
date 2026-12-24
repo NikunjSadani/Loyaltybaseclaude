@@ -7,7 +7,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { TICKET_REMARKS_EMAIL_KEY } from '../tickets/ticket-remarks-inbox';
-import { Prisma, KycStatus, PayoutStatus, UserRole } from '@prisma/client';
+import { Prisma, KycStatus, PayoutStatus, UserRole, UserStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { SalesNotificationsService } from '../notifications/sales-notifications.service';
 import { TenantService } from '../tenant/tenant.service';
@@ -283,12 +283,41 @@ export class AdminCoreService {
     }
   }
 
+  /**
+   * The ONLY User columns an admin users response may carry (list / getOne / create / update / employee edit).
+   * Explicit allow-list (staging check 2026-12-24 found passwordHash + fcmToken in GET/PATCH responses): never
+   * passwordHash, fcmToken (a push credential), sessionsInvalidBefore or any future password* / token* / otp*
+   * column — a new column stays OUT until it is added here on purpose.
+   */
+  static readonly ADMIN_USER_SAFE_SELECT = {
+    id: true,
+    clientId: true,
+    phone: true,
+    email: true,
+    name: true,
+    role: true,
+    status: true,
+    avatarUrl: true,
+    preferredLanguage: true,
+    lastLoginAt: true,
+    loginCount: true,
+    gifsyRoleId: true,
+    vendorId: true,
+    createdAt: true,
+    updatedAt: true,
+    deletedAt: true,
+  } as const satisfies Prisma.UserSelect;
+
   /** 403 copy for a GIFSY_STAFF acting on a CLIENT_ADMIN login (owner 2026-12-23). */
   static readonly STAFF_CLIENT_ADMIN_MSG = 'Client admin accounts can only be changed by the Gifsy owner.';
   /** 403 copy for a GIFSY_STAFF acting on a VENDOR login — vendor lifecycle is owner-only (vendor-admin.service). */
   static readonly STAFF_VENDOR_MSG = 'Vendor accounts can only be changed by the Gifsy owner.';
   /** 403 copy for a GIFSY_STAFF PATCH carrying anything but `status` (owner 2026-12-23, after two audits). */
   static readonly STAFF_STATUS_ONLY_MSG = 'Gifsy staff can only deactivate or reactivate users.';
+  /** 403 copy: staff set ACTIVE only on an INACTIVE user — never on PENDING_VERIFICATION / SUSPENDED (owner 2026-12-24). */
+  static readonly STAFF_REACTIVATE_ONLY_MSG = 'Gifsy staff can only reactivate deactivated users.';
+  /** 403 copy: staff set INACTIVE only on an ACTIVE user (owner 2026-12-24). */
+  static readonly STAFF_DEACTIVATE_ONLY_MSG = 'Gifsy staff can only deactivate active users.';
   /** 403 copy for a GIFSY_STAFF create — creating users stays owner / client-admin only. */
   static readonly STAFF_NO_CREATE_MSG = 'Gifsy staff cannot create users — ask the Gifsy owner or the client admin.';
   /** 409 copy when a staff write's role-pinned WHERE matched nothing after the target was found (TOCTOU, audit F2). */
@@ -602,6 +631,7 @@ export class AdminCoreService {
           status: 'ACTIVE',
           clientId,
         },
+        select: AdminCoreService.ADMIN_USER_SAFE_SELECT, // never passwordHash / fcmToken in the response
       });
     } catch (e) {
       if (isActivePhoneConflict(e)) throw new BadRequestException(ACTIVE_PHONE_IN_USE_MSG);
@@ -624,7 +654,8 @@ export class AdminCoreService {
   async getUser(user: JwtPayload, id: string) {
     const found = await this.prisma.user.findFirst({
       where: { id, clientId: user.clientId },
-      include: { channelPartner: true, salesUser: true },
+      // Explicit safe columns (no passwordHash / fcmToken / sessionsInvalidBefore) + the same relations as before.
+      select: { ...AdminCoreService.ADMIN_USER_SAFE_SELECT, channelPartner: true, salesUser: true },
     });
     if (!found) throw new NotFoundException('User not found');
     // P5 audit F2: a non-owner must not read an operator account's details (mirrors listUsers +
@@ -657,6 +688,21 @@ export class AdminCoreService {
     this.assertCanManageTarget(user, target);
     // A staff caller may not deactivate / reactivate a CLIENT_ADMIN or a VENDOR login (owner 2026-12-23).
     this.assertStaffMayManageTarget(user, target);
+
+    // Staff status transitions (owner 2026-12-24, staging real-login check): ONLY ACTIVE → INACTIVE (deactivate) and
+    // INACTIVE → ACTIVE (reactivate). Never activate a PENDING_VERIFICATION / SUSPENDED user (that could skip KYC /
+    // a suspension), never "deactivate" a pending one, no no-op writes. The write below is also pinned to the status
+    // read here (staffFromStatus), so a status change in between → 409, never a transition the rule forbids.
+    let staffFromStatus: UserStatus | undefined;
+    if (user.role === 'GIFSY_STAFF') {
+      if (dto.status === 'ACTIVE' && target.status !== 'INACTIVE') {
+        throw new ForbiddenException(AdminCoreService.STAFF_REACTIVATE_ONLY_MSG);
+      }
+      if (dto.status === 'INACTIVE' && target.status !== 'ACTIVE') {
+        throw new ForbiddenException(AdminCoreService.STAFF_DEACTIVATE_ONLY_MSG);
+      }
+      staffFromStatus = target.status as UserStatus;
+    }
 
     // Deactivation guards — fire when the status is set to anything other than
     // ACTIVE (INACTIVE / SUSPENDED / PENDING_VERIFICATION), so a SUSPEND can't
@@ -752,7 +798,11 @@ export class AdminCoreService {
     // Staff (audit F2 TOCTOU): the write is ALSO pinned to "target is still not a protected role", so a role
     // change between the read above and this write can't let a staff status change land on a client admin /
     // vendor / operator — count 0 → 409 below. Non-staff: no extra condition (unchanged).
-    const staffGuard = this.staffWriteGuard(user);
+    // Staff: ALSO pinned to the status the transition rule was checked against (staffFromStatus).
+    const staffGuard: Prisma.UserWhereInput = {
+      ...this.staffWriteGuard(user),
+      ...(staffFromStatus ? { status: staffFromStatus } : {}),
+    };
     let count: number;
     try {
       ({ count } = await this.prisma.user.updateMany({
@@ -779,7 +829,10 @@ export class AdminCoreService {
     }
 
     // Re-fetch the full row to return the correct updated state.
-    const updated = await this.prisma.user.findFirst({ where: { id, clientId } });
+    const updated = await this.prisma.user.findFirst({
+      where: { id, clientId },
+      select: AdminCoreService.ADMIN_USER_SAFE_SELECT, // never passwordHash / fcmToken in the response
+    });
 
     // Force re-login on all devices when the account's authority changes: a phone (login
     // identity) change, a deactivation/suspension, OR a role change. Mirrors the dedicated
@@ -1410,7 +1463,8 @@ export class AdminCoreService {
     // Re-fetch the joined row to return the correct updated state.
     const updated = await this.prisma.salesUser.findFirst({
       where: { id: salesUserId, clientId },
-      include: { user: true, hierarchyLevel: true },
+      // The login's safe columns only — never passwordHash / fcmToken / sessionsInvalidBefore in the response.
+      include: { user: { select: AdminCoreService.ADMIN_USER_SAFE_SELECT }, hierarchyLevel: true },
     });
 
     return {

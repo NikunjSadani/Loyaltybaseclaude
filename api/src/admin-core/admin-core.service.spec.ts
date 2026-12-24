@@ -1128,7 +1128,8 @@ describe('AdminCoreService', () => {
       mockPrisma.user.updateMany.mockResolvedValue({ count: 1 });
       await expect(service.updateUser(staffAssumed, target.id, { status: 'INACTIVE' } as never)).resolves.toBeDefined();
       expect(mockPrisma.user.updateMany).toHaveBeenCalledWith({
-        where: { id: target.id, clientId: 'deoleo', ...STAFF_PIN },
+        // role-pinned AND pinned to the status the transition rule was checked against (ACTIVE)
+        where: { id: target.id, clientId: 'deoleo', ...STAFF_PIN, status: 'ACTIVE' },
         data: expect.objectContaining({ status: 'INACTIVE' }),
       });
       expect(mockPrisma.userSession.updateMany).toHaveBeenCalledWith({
@@ -1145,6 +1146,67 @@ describe('AdminCoreService', () => {
       mockPrisma.user.updateMany.mockResolvedValue({ count: 1 });
       await expect(service.updateUser(staffAssumed, 'mis9', { status: 'ACTIVE' } as never)).resolves.toBeDefined();
       expect(mockPrisma.user.updateMany.mock.calls[0][0].data.status).toBe('ACTIVE');
+    });
+
+    // ── Staff status transitions (owner 2026-12-24): ONLY ACTIVE → INACTIVE and INACTIVE → ACTIVE ──
+    it.each([
+      ['PENDING_VERIFICATION', 'ACTIVE', 'Gifsy staff can only reactivate deactivated users.'],
+      ['SUSPENDED', 'ACTIVE', 'Gifsy staff can only reactivate deactivated users.'],
+      ['ACTIVE', 'ACTIVE', 'Gifsy staff can only reactivate deactivated users.'],
+      ['PENDING_VERIFICATION', 'INACTIVE', 'Gifsy staff can only deactivate active users.'],
+      ['SUSPENDED', 'INACTIVE', 'Gifsy staff can only deactivate active users.'],
+      ['INACTIVE', 'INACTIVE', 'Gifsy staff can only deactivate active users.'],
+    ])('staff %s → %s is refused (403) — never activates a pending / suspended login, nothing written', async (from, to, msg) => {
+      mockPrisma.user.findFirst.mockResolvedValueOnce({ ...OUTLET, status: from });
+      await expect(service.updateUser(staffAssumed, 'p9', { status: to } as never)).rejects.toThrow(new ForbiddenException(msg));
+      expect(mockPrisma.user.updateMany).not.toHaveBeenCalled();
+      expect(mockPrisma.userSession.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('staff reactivation write is pinned to status INACTIVE (a concurrent status change → 409)', async () => {
+      mockPrisma.user.findFirst.mockResolvedValueOnce({ ...MIS, status: 'INACTIVE' });
+      mockPrisma.user.count.mockResolvedValueOnce(0);
+      mockPrisma.user.updateMany.mockResolvedValueOnce({ count: 0 }); // e.g. moved to PENDING meanwhile
+      await expect(service.updateUser(staffAssumed, 'mis9', { status: 'ACTIVE' } as never)).rejects.toThrow(new ConflictException(CHANGED));
+      expect(mockPrisma.user.updateMany.mock.calls[0][0].where).toEqual({ id: 'mis9', clientId: 'deoleo', ...STAFF_PIN, status: 'INACTIVE' });
+    });
+
+    it('GIFSY_ADMIN may still activate a PENDING_VERIFICATION login (unchanged)', async () => {
+      mockPrisma.user.findFirst
+        .mockResolvedValueOnce({ ...OUTLET, status: 'PENDING_VERIFICATION' })
+        .mockResolvedValueOnce({ ...OUTLET, status: 'ACTIVE' });
+      mockPrisma.user.count.mockResolvedValueOnce(0);
+      mockPrisma.user.updateMany.mockResolvedValueOnce({ count: 1 });
+      await expect(service.updateUser(gifsy, 'p9', { status: 'ACTIVE' } as never)).resolves.toBeDefined();
+      expect(mockPrisma.user.updateMany.mock.calls[0][0].where).toEqual({ id: 'p9', clientId: 'deoleo' });
+    });
+
+    // ── Response hygiene (staging check 2026-12-24): never passwordHash / fcmToken / sessionsInvalidBefore ──
+    it('getUser / updateUser / createUser read with the explicit safe select (no secret columns)', async () => {
+      const assertSafe = (select: Record<string, unknown>) => {
+        expect(select).toBeDefined();
+        for (const k of ['passwordHash', 'fcmToken', 'sessionsInvalidBefore']) expect(select).not.toHaveProperty(k);
+        expect(select).toMatchObject({ id: true, phone: true, name: true, role: true, status: true });
+      };
+      // getUser
+      mockPrisma.user.findFirst.mockResolvedValueOnce({ id: 'mis9', role: 'MIS_USER' });
+      await service.getUser(clientAdmin, 'mis9');
+      const getArgs = mockPrisma.user.findFirst.mock.calls[0][0];
+      expect(getArgs.include).toBeUndefined();
+      assertSafe(getArgs.select);
+      expect(getArgs.select).toMatchObject({ channelPartner: true, salesUser: true });
+      // updateUser — the re-fetch that is returned
+      mockPrisma.user.findFirst
+        .mockResolvedValueOnce({ ...MIS })
+        .mockResolvedValueOnce({ id: 'mis9' });
+      mockPrisma.user.updateMany.mockResolvedValueOnce({ count: 1 });
+      await service.updateUser(clientAdmin, 'mis9', { name: 'New' });
+      assertSafe(mockPrisma.user.findFirst.mock.calls[2][0].select);
+      // createUser
+      mockPrisma.user.findFirst.mockResolvedValueOnce(null);
+      mockPrisma.user.create.mockResolvedValueOnce({ id: 'n1' });
+      await service.createUser(clientAdmin, { name: 'X', phone: '9123456780', role: 'MIS_USER' as never });
+      assertSafe(mockPrisma.user.create.mock.calls[0][0].select);
     });
 
     it('staff reactivation still honours the phone check (another ACTIVE holder → 400)', async () => {

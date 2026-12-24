@@ -474,7 +474,10 @@ describe('Admin User Accounts page — GIFSY_STAFF row actions', () => {
     createdAt: '2026-06-05T00:00:00.000Z',
     salesUser: { id: 'su1', employeeCode: 'PUNE101', hierarchyLevelId: 'l1', reportingToId: null },
   };
-  const ALL = [...USERS, MEERA, VENDOR, EMP];
+  // A pending-verification outlet login (e.g. a group parent awaiting KYC) and a suspended one.
+  const PENDING = { id: 'pv1', name: 'Grp Parent Pending', email: null, phone: '9900000071', role: 'WHOLESALER', status: 'PENDING_VERIFICATION', createdAt: '2026-06-06T00:00:00.000Z' };
+  const SUSP = { id: 'sp1', name: 'Suspended Store', email: null, phone: '9900000072', role: 'SSS', status: 'SUSPENDED', createdAt: '2026-06-07T00:00:00.000Z' };
+  const ALL = [...USERS, MEERA, VENDOR, EMP, PENDING, SUSP];
   function withAll(extra?: (url: string, init?: RequestInit) => unknown) {
     return (url: string, init?: RequestInit) => {
       const custom = extra?.(url, init);
@@ -638,6 +641,48 @@ describe('Admin User Accounts page — GIFSY_STAFF row actions', () => {
       expect(screen.queryByTestId('owner-only-u1')).not.toBeInTheDocument();
     },
   );
+
+  it('ST10: the status badge shows the REAL status — "Pending verification" / "Suspended", never "Inactive" (everyone)', async () => {
+    for (const role of ['GIFSY_STAFF', 'GIFSY_ADMIN']) {
+      if (role === 'GIFSY_STAFF') asStaff(['users:write']);
+      else { mockSession.role = role; mockPerms.role = role; }
+      installFetch(withAll());
+      const { unmount } = render(<AdminUsersPage />);
+      await rowOf('Grp Parent Pending');
+      expect(screen.getByTestId('status-pv1')).toHaveTextContent('Pending verification');
+      expect(screen.getByTestId('status-sp1')).toHaveTextContent('Suspended');
+      expect(screen.getByTestId('status-u2')).toHaveTextContent('Inactive');
+      expect(screen.getByTestId('status-u3')).toHaveTextContent('Active');
+      unmount();
+    }
+  });
+
+  it('ST11: staff see NO Deactivate/Reactivate on a pending-verification or suspended login — a "—" with the reason (Revoke stays)', async () => {
+    asStaff(['users:read', 'users:write']);
+    installFetch(withAll());
+    render(<AdminUsersPage />);
+    for (const [name, id] of [['Grp Parent Pending', 'pv1'], ['Suspended Store', 'sp1']] as const) {
+      const row = await rowOf(name);
+      expect(within(row).queryByRole('button', { name: /^(deactivate|reactivate) /i })).not.toBeInTheDocument();
+      expect(within(row).getByRole('button', { name: `Revoke sessions for ${name}` })).toBeInTheDocument();
+      const locked = within(row).getByTestId(`status-locked-${id}`);
+      expect(locked.getAttribute('title')).toMatch(/only active logins can be deactivated and only deactivated logins reactivated/i);
+      expect(locked.querySelector('.sr-only')?.textContent).toMatch(/ask the Gifsy owner/);
+    }
+    // ACTIVE → Deactivate, INACTIVE → Reactivate still offered.
+    expect(within(await rowOf('Meera Rao')).getByRole('button', { name: 'Deactivate Meera Rao' })).toBeInTheDocument();
+    expect(within(await rowOf('Ravi Kumar')).getByRole('button', { name: 'Reactivate Ravi Kumar' })).toBeInTheDocument();
+  });
+
+  it('ST12: the GIFSY_ADMIN button logic is unchanged — Reactivate on a pending-verification login', async () => {
+    mockSession.role = 'GIFSY_ADMIN';
+    mockPerms.role = 'GIFSY_ADMIN';
+    installFetch(withAll());
+    render(<AdminUsersPage />);
+    const row = await rowOf('Grp Parent Pending');
+    expect(within(row).getByRole('button', { name: 'Reactivate Grp Parent Pending' })).toBeInTheDocument();
+    expect(within(row).queryByTestId('status-locked-pv1')).not.toBeInTheDocument();
+  });
 
   it('ST9: MIS_USER — no row actions, no Create, "Managing users in:"', async () => {
     mockSession.role = 'MIS_USER';
