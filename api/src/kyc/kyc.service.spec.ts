@@ -3181,6 +3181,8 @@ describe('KycService', () => {
             .resolves.toMatchObject({ submissionId: 'sub-1' });
           const proposal = partnerUpdateData();
           expect(proposal).toHaveProperty('gstNumber', null);
+          // Settings-OFF tenant too: UNREGISTERED is staged (no group GSTIN) — never Regular with no GSTIN.
+          expect(proposal).toHaveProperty('gstRegistrationType', 'UNREGISTERED');
           expect(gstCerts()).toHaveLength(0);
           expect(panCards().map((d) => d.fileKey)).toEqual(['kyc/deoleo/PRIOR/pan.jpg']);
         });
@@ -3193,6 +3195,7 @@ describe('KycService', () => {
             ...baseDto, gstNumber: '', documents: [{ type: 'PAN_CARD', fileKey: 'kyc/deoleo/2026-12/pan.jpg' }],
           } as never)).resolves.toMatchObject({ submissionId: 'sub-1' });
           expect(partnerUpdateData()).toHaveProperty('gstNumber', null);
+          expect(partnerUpdateData()).toHaveProperty('gstRegistrationType', 'UNREGISTERED');
         });
 
         it('GSTIN kept → no clear is staged (the GSTIN rides as before)', async () => {
@@ -3200,12 +3203,14 @@ describe('KycService', () => {
           primeReentry({ gstNumber: true }, [GST_PRIOR]);
           await service.create(so, { ...baseDto, documents: [] } as never);
           expect(partnerUpdateData().gstNumber).toBe('27ABCDE1234F1ZK');
+          expect(partnerUpdateData()).not.toHaveProperty('gstRegistrationType');
         });
 
         it('STANDARD control: the same flagged GSTIN blanked → no null staged (absent = untouched), certificate carried as before', async () => {
           primeReentry({ gstNumber: true }, [GST_PRIOR]);
           await service.create(so, { ...baseDto, gstNumber: '', documents: [] } as never);
           expect(partnerUpdateData().gstNumber).toBeUndefined();
+          expect(partnerUpdateData()).not.toHaveProperty('gstRegistrationType');
           expect(gstCerts().map((d) => d.fileKey)).toEqual(['kyc/deoleo/PRIOR/gst.pdf']);
         });
       });
@@ -3313,6 +3318,32 @@ describe('KycService', () => {
             "PAN is already on file for this outlet and can't be changed in this re-KYC — go back to the KYC list, reopen the outlet and submit again.",
           );
           expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+        });
+
+        it('R2-F5 deadlock: PAN opened (invalid on file), no GSTIN, PAN card on file → the NEW PAN card upload is accepted', async () => {
+          ssPolicy();
+          primeReentry({ mobileNumber: true }, [PAN_PRIOR], {}, { panNumber: 'BAD', gstNumber: null });
+          await expect(service.create(so, {
+            ...baseDto, gstNumber: '', panNumber: 'ABCDE1234F',
+            documents: [{ type: 'PAN_CARD', fileKey: 'kyc/deoleo/2026-12/pan-new.jpg' }],
+          } as never)).resolves.toMatchObject({ submissionId: 'sub-1' });
+          expect(panCards().map((d) => d.fileKey)).toEqual(['kyc/deoleo/2026-12/pan-new.jpg']);
+        });
+
+        it('R2-F5: …same case with NO new card → refused with the clear PAN card message (the old card proves the old PAN)', async () => {
+          ssPolicy();
+          primeReentry({ mobileNumber: true }, [PAN_PRIOR], {}, { panNumber: 'BAD', gstNumber: null });
+          await expect(service.create(so, { ...baseDto, gstNumber: '', panNumber: 'ABCDE1234F', documents: [] } as never))
+            .rejects.toThrow('PAN card upload is required when there is no GSTIN.');
+        });
+
+        it('R2-F5 STANDARD control: the same flags never open a PAN card (an incoming one is ignored)', async () => {
+          primeReentry({ mobileNumber: true }, [PAN_PRIOR], {}, { panNumber: 'BAD', gstNumber: null });
+          await service.create(so, {
+            ...baseDto, gstNumber: '', panNumber: 'ABCDE1234F',
+            documents: [{ type: 'PAN_CARD', fileKey: 'kyc/deoleo/2026-12/pan-new.jpg' }],
+          } as never);
+          expect(panCards().map((d) => d.fileKey)).toEqual(['kyc/deoleo/PRIOR/pan.jpg']);
         });
 
         it('STANDARD control: a changed unflagged PAN NOT declared opened is still pinned to the stored PAN (unchanged)', async () => {

@@ -238,3 +238,26 @@ describe('CL — Gifsy classification + group inheritance', () => {
     expect(await screen.findByText(/set & save entity type and gst registration type above to finalize/i)).toBeInTheDocument();
   });
 });
+
+// Sub-Stockist GSTIN clear on a registration-document-OFF tenant: the re-KYC staged UNREGISTERED (applied at approval).
+describe('CL-SS — Sub-Stockist GSTIN clear stages UNREGISTERED (settings OFF)', () => {
+  const staged = (extra: Sub = {}) => baseSubmission({
+    entityType: 'INDIVIDUAL', gstRegistrationType: 'REGULAR',
+    proposedPartner: { gstNumber: null, gstRegistrationType: 'UNREGISTERED' },
+    ...extra,
+  });
+
+  it('CL-SS1: kycPolicy SUBSTOCKIST → the classification shows the staged UNREGISTERED and counts as saved', async () => {
+    installFetch(staged({ kycPolicy: 'SUBSTOCKIST' }));
+    await renderPage();
+    const gst = await screen.findByTestId('gst-reg-type-select') as HTMLSelectElement;
+    await waitFor(() => expect(gst.value).toBe('UNREGISTERED'));
+  });
+
+  it('CL-SS2: STANDARD control (settings OFF, no policy) → the stored REGULAR is shown exactly as before', async () => {
+    installFetch(staged());
+    await renderPage();
+    const gst = await screen.findByTestId('gst-reg-type-select') as HTMLSelectElement;
+    await waitFor(() => expect(gst.value).toBe('REGULAR'));
+  });
+});

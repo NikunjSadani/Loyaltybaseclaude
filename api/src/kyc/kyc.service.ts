@@ -2489,6 +2489,21 @@ export class KycService {
     return out;
   }
 
+  /**
+   * Sub-Stockist GSTIN clear (audit round 2 F1 + owner 2026-12-24), on ANY tenant: `gstNumber: null` + UNREGISTERED
+   * unless the outlet stays grouped under a group GSTIN (self excluded — a partner clearing its own GSTIN is never the
+   * group's GSTIN source). Same shape as govRegReKycStaging, without its flag-ON plan dependency.
+   */
+  private async ssGstClearStaging(
+    tx: Prisma.TransactionClient,
+    clientId: string,
+    partnerId: string | null,
+    effectiveParentId: string | null,
+  ): Promise<Record<string, unknown>> {
+    const groupGstin = effectiveParentId ? await this.groupGstinFor(tx, clientId, effectiveParentId, partnerId) : null;
+    return { gstNumber: null, ...(groupGstin ? {} : { gstRegistrationType: 'UNREGISTERED' }) };
+  }
+
   /** fileUrl / fileKey for an incoming document — the SAME rules as the post-tx document loop in create(). */
   private resolveIncomingDocFile(doc: KycDocumentDto, submissionId: string): { fileUrl: string; fileKey: string } {
     if (doc.fileKey) {
@@ -2964,6 +2979,17 @@ export class KycService {
       openedDocTypes = notOnFileDocTypes(reKycFlags, onFile, { bankRailReachable });
       // Sub-Stockist: the PAN card opens when its document rule could require one (common/rekyc-fields).
       allowedDocs = allowedDocTypes(reKycFlags, onFile, { bankRailReachable, substockistPolicy: isSubstockist }) ?? new Set<string>();
+      // Sub-Stockist (audit round 2, F5 — deadlock): the PAN was OPENED (empty / invalid on file, F4) and the rep's PAN
+      // differs from the stored one with NO GSTIN → S8 needs a PAN card for the NEW PAN (the one on file proves the old
+      // one), so the PAN card slot opens even when nothing PAN/GST-side is flagged. Mirrored by the wizard. STANDARD: never.
+      if (
+        isSubstockist &&
+        ssPanOpened &&
+        !normalizeIdentityValue('gst', text.gstNumber as string | null | undefined) &&
+        String(text.panNumber ?? '').trim().toUpperCase() !== String(ssStoredIdentity?.panNumber ?? '').trim().toUpperCase()
+      ) {
+        allowedDocs.add('PAN_CARD');
+      }
       // Stale outlets list: the wizard opened a slot by the rule but a document is now on file (or the slot is
       // otherwise shut) → refuse loudly rather than silently dropping the upload. Registration documents on a
       // flag-ON tenant are judged by the plan (accepted prior) below.
@@ -3661,11 +3687,11 @@ export class KycService {
           // GST Registration Type UNREGISTERED unless the outlet is grouped under a group GSTIN (the group lock
           // governs; invoiced on the group GSTIN). Applied ONLY at approval. Absent for GST / flag OFF.
           ...(govRegNonGst ? await this.govRegReKycStaging(tx, user.clientId, outlet.partnerId ?? null, effectiveParentId, govRegPlan) : {}),
-          // Sub-Stockist GSTIN clear on a registration-document tenant with no registration document (owner 2026-12-24):
-          // the SAME rule-10 staging as a non-GST document — explicit GSTIN clear + UNREGISTERED unless a group GSTIN
-          // governs — so approval is not blocked by a Regular/Composition type left on a GSTIN-less partner.
-          ...(!govRegNonGst && govRegOn && ssGstCleared
-            ? await this.govRegReKycStaging(tx, user.clientId, outlet.partnerId ?? null, effectiveParentId, govRegPlan)
+          // Sub-Stockist GSTIN clear (every tenant, owner 2026-12-24): the SAME rule-10 staging as a non-GST document —
+          // explicit GSTIN clear + UNREGISTERED unless a group GSTIN governs — so the partner never ends up Regular /
+          // Composition with no GSTIN and Gifsy approval is never blocked by it. STANDARD → never (ssGstCleared false).
+          ...(!govRegNonGst && ssGstCleared
+            ? await this.ssGstClearStaging(tx, user.clientId, outlet.partnerId ?? null, effectiveParentId)
             : {}),
         } as unknown as Prisma.InputJsonValue;
       } else {

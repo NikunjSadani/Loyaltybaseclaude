@@ -100,7 +100,13 @@ carried forward as before.
 **Re-KYC: clearing the GSTIN (audit round 2, F1).** When the GSTIN is editable (flagged, or a blanket re-KYC) and the
 rep blanks a GSTIN that is on file, the proposal stages an explicit `gstNumber: null`. Approval applies it (the
 partner's GSTIN becomes null), and the reviewer pages show the GSTIN as "Will be removed on approval" (driven by
-`submission.kycPolicy`). The old GST certificate is never carried onto a GSTIN-less submission.
+`submission.kycPolicy`). The old GST certificate is never carried onto a GSTIN-less submission. On every tenant the
+clear also stages `gstRegistrationType: UNREGISTERED` unless a group GSTIN governs. The Gifsy classification panel
+shows the staged value, so the partner never ends up Regular with no GSTIN and approval is not blocked by it.
+
+**Re-KYC: opened PAN changed with no GSTIN (audit round 2, F5).** If the PAN was opened because it is empty / invalid on
+file, and the rep's PAN differs from the stored one with no GSTIN, the PAN card slot opens (server allowed set and
+wizard), so the rep can upload the card for the new PAN.
 
 **One keep rule (audit round 2, F2/F3).** S7/S8 and the carry-forward share one predicate (`ssKeepPriorDoc`): a PAN
 card / GST certificate in an open slot is carried only when no new one is accepted, the number is unchanged, and (GST

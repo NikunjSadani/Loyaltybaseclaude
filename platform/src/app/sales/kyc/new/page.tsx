@@ -1040,7 +1040,13 @@ export default function NewKYCPage() {
         || form.gstNumber.trim().toUpperCase() !== (selectedOutlet?.existingKyc?.gstNumber ?? '').trim().toUpperCase()))
     // Sub-Stockist (audit F4): an unflagged PAN EMPTY / INVALID on file is opened (and demanded). The server reports it in
     // onFileTextIssues (isMissingOnFile above); this also covers an older server that doesn't.
-    || (isSS && wizardKey === 'panNumber' && !SS_PAN_REGEX.test((selectedOutlet?.existingKyc?.panNumber ?? '').trim().toUpperCase()));
+    || (isSS && wizardKey === 'panNumber' && !SS_PAN_REGEX.test((selectedOutlet?.existingKyc?.panNumber ?? '').trim().toUpperCase()))
+    // Sub-Stockist (audit round 2, F5 — mirror of the server): the PAN was opened by the rule above (not flagged) and the
+    // typed PAN differs from the stored one with no GSTIN → a PAN card for the NEW PAN is needed, so its slot opens.
+    || (isSS && wizardKey === 'panCard' && hasReKycFlags(selectedOutlet?.reKycFlags)
+      && !isWizardFieldEditable(selectedOutlet?.reKycFlags, 'panNumber') && isSlotEditable('panNumber')
+      && (govRegNonGst || form.gstNumber.trim() === '')
+      && form.panNumber.trim().toUpperCase() !== (selectedOutlet?.existingKyc?.panNumber ?? '').trim().toUpperCase());
   const isFieldLocked = (wizardKey: string) => isSubmitted || !isSlotEditable(wizardKey);
   /** A LOCKED document slot whose document IS on file (server list): the server carries it forward, so the step
    *  gates never demand it here — even when its preview could not be loaded (pending:// / foreign / too large /

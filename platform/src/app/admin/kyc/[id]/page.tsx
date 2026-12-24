@@ -301,6 +301,8 @@ type KycDetailShape = {
   govRegistration: GovRegistrationView | null;
   // A re-KYC staged a GST Registration Type change (applied at approval), e.g. UNREGISTERED on a GST→FSSAI switch.
   stagedGstRegistrationType: GSTRegistrationType | null;
+  // The submission is under the Sub-Stockist KYC policy (its GSTIN clear stages UNREGISTERED on every tenant).
+  substockistPolicy: boolean;
   // Flag-ON server signal (top-level or on classificationLock); null = not sent (fallback rules apply).
   groupGstinExists: boolean | null;
   parentRegistrationTypeMissing: boolean;
@@ -701,6 +703,7 @@ function mapApiKycDetail(s: ApiKycDetail): KycDetailShape {
     parentPartnerCode: typeof s.parentPartnerCode === 'string' && s.parentPartnerCode.trim() ? s.parentPartnerCode : null,
     parentKycSubmissionId: typeof s.parentKycSubmissionId === 'string' && s.parentKycSubmissionId ? s.parentKycSubmissionId : null,
     stagedGstRegistrationType: asGstRegType((s.proposedPartner as Record<string, unknown> | null | undefined)?.gstRegistrationType),
+    substockistPolicy: s.kycPolicy === 'SUBSTOCKIST',
     verificationItems: s.verificationItems ?? [],
     // Human outlet ID for the header (KYC is partner-keyed → the enrolled outlet's code).
     // Prefer the real Outlet code; fall back to the partner code if no outlet is linked yet.
@@ -1127,12 +1130,13 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
     if (allowed) {
       // The group lock is overridden for the GST Registration Type: offer exactly the allowed set — seed the stored
       // value when allowed, the single allowed value when there is only one, else the placeholder (reviewer picks).
-      const staged = kyc.govRegistration ? kyc.stagedGstRegistrationType : null;
+      const staged = kyc.govRegistration || kyc.substockistPolicy ? kyc.stagedGstRegistrationType : null;
       const current = staged ?? kyc.gstRegistrationType;
       setGstRegType(current && allowed.includes(current) ? current : allowed.length === 1 ? allowed[0] : '');
     } else {
-      // Flag-ON tenants: a value a re-KYC staged (applied at approval) is what approval will use → show it.
-      const staged = kyc.govRegistration ? kyc.stagedGstRegistrationType : null;
+      // Flag-ON tenants (and a Sub-Stockist GSTIN clear on any tenant): a value a re-KYC staged (applied at approval) is
+      // what approval will use → show it.
+      const staged = kyc.govRegistration || kyc.substockistPolicy ? kyc.stagedGstRegistrationType : null;
       setGstRegType(kyc.classificationLock?.gstRegistrationType ?? staged ?? kyc.gstRegistrationType ?? '');
     }
     setClassificationError(null);
@@ -1223,7 +1227,7 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
     !allowedTypes && !classificationLock && !!kyc.govRegistration && !govRegHasOwnGstin(kyc.govRegistration) &&
     noGroupGstin && !!gstRegType && gstRegType !== 'UNREGISTERED';
   // Override hints show only while the SAVED (or re-KYC-staged) value is not one the server accepts.
-  const stagedForApproval = kyc.govRegistration ? kyc.stagedGstRegistrationType : null;
+  const stagedForApproval = kyc.govRegistration || kyc.substockistPolicy ? kyc.stagedGstRegistrationType : null;
   const overrideUnresolved = !!allowedTypes && !(
     (kyc.gstRegistrationType != null && allowedTypes.includes(kyc.gstRegistrationType)) ||
     (stagedForApproval != null && allowedTypes.includes(stagedForApproval))
@@ -1274,7 +1278,7 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
       kyc.entityType != null && kyc.entityType === entityType && (
         (kyc.gstRegistrationType != null && kyc.gstRegistrationType === gstRegType) ||
         // A value the re-KYC already staged (applied at approval) counts as persisted (flag-ON tenants only).
-        (!!kyc.govRegistration && kyc.stagedGstRegistrationType != null && kyc.stagedGstRegistrationType === gstRegType)
+        ((!!kyc.govRegistration || kyc.substockistPolicy) && kyc.stagedGstRegistrationType != null && kyc.stagedGstRegistrationType === gstRegType)
       )
     );
   // Registration-number clash hold: the latest field verify's message, else getOne's (recomputed on load). Approval

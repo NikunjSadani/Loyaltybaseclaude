@@ -249,6 +249,30 @@ describe('SSK — Sub-Stockist KYC wizard rules', () => {
     await waitFor(() => expect(gateItems()).not.toContain('A valid PAN'));
   });
 
+  it('SSK14 (R2-F5): PAN opened (invalid on file), no GSTIN, PAN card on file → typing a new PAN opens the PAN card upload', async () => {
+    storedRole.role = 'SALES_ISR';
+    installReentry(reentryRow({ mobileNumber: true }, { panNumber: 'BAD', gstNumber: '', onFileTextIssues: { panNumber: 'INVALID' } }));
+    window.history.replaceState({}, '', '/sales/kyc/new?outletId=OUT1');
+    render(<NewKYCPage />);
+    const pan = await screen.findByPlaceholderText('AAPFU0939F', {}, { timeout: 5000 });
+    await waitFor(() => expect(pan).not.toBeDisabled());
+    fireEvent.change(pan, { target: { value: 'ABCDE1234F' } });
+    const slot = await screen.findByTestId('ss-pan-card-slot');
+    await waitFor(() => expect(within(slot).queryByTestId('kept-on-file-panCard')).not.toBeInTheDocument());
+    expect(within(slot).getByText(/tap to upload/i).closest('button')).not.toBeDisabled();
+    expect(gateItems()).toContain('PAN card');
+  });
+
+  it('SSK15 (R2-F5 control): a VALID PAN on file, unchanged → the PAN card slot stays locked (kept on file)', async () => {
+    storedRole.role = 'SALES_ISR';
+    installReentry(reentryRow({ mobileNumber: true }, { gstNumber: '' }));
+    window.history.replaceState({}, '', '/sales/kyc/new?outletId=OUT1');
+    render(<NewKYCPage />);
+    await screen.findByPlaceholderText('AAPFU0939F', {}, { timeout: 5000 });
+    expect(await screen.findByTestId('kept-on-file-panCard')).toBeInTheDocument();
+    expect(gateItems()).not.toContain('PAN card');
+  });
+
   // Owner decision 2026-12-24 (audit item 5): "no GSTIN → PAN card only" also on registration-document tenants.
   it('SSK12: registration-document tenant, no GSTIN → only the PAN card is demanded (no registration document)', async () => {
     storedRole.role = 'SALES_ISR';
