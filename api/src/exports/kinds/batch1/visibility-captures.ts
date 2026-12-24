@@ -65,6 +65,7 @@ import {
   visibilityWindowUniverseWhere,
 } from '../../../visibility/visibility-scope.helper';
 import { windowClosedSafe } from '../../../visibility/visibility-metrics';
+import { APPROVE_OVERRIDE_REASON_CODE } from '../../../visibility/visibility-review-events';
 import {
   VISIBILITY_STATUS_ORDER,
   VISIBILITY_WORDS,
@@ -101,6 +102,13 @@ export const VISIBILITY_REPORT_BASE_HEADERS = [
   'Status', 'Captured by', 'Rep code', 'Rep designation', 'Manager', 'Captured on', 'Submitted on', 'Re-takes',
   'Location check', 'Duplicate photo', 'Reviewed by', 'Reviewed on', 'Overall remark',
 ] as const;
+
+/**
+ * Approve-override (tenant-scoped): "Yes" when the capture's CURRENT version was approved by overriding a rejection,
+ * blank otherwise. The column exists ONLY for a tenant with `visibilityConfig.allowApproveOverride` ON — every other
+ * tenant's workbook (Deoleo) keeps exactly today's columns.
+ */
+export const VISIBILITY_OVERRIDE_HEADER = 'Approved by override';
 
 /** Per CAMERA field: `<Label> – <suffix>`. */
 export const VISIBILITY_PHOTO_SUFFIXES = ['Photo', 'Decision', 'Reason', 'Reviewed by', 'Reviewed on', 'Location'] as const;
@@ -468,8 +476,11 @@ async function runVisibilityCaptures(
   const photoSuffixes: readonly string[] = withGuideColumn ? VISIBILITY_PHOTO_SUFFIXES_WITH_GUIDE : VISIBILITY_PHOTO_SUFFIXES;
 
   // ── Sheet 1: Visibility ──
+  // Approve-override column: only for a tenant with the switch ON (Deoleo + every other tenant: unchanged columns).
+  const withOverrideColumn = cfg.allowApproveOverride === true;
   const headers = [
     ...VISIBILITY_REPORT_BASE_HEADERS,
+    ...(withOverrideColumn ? [VISIBILITY_OVERRIDE_HEADER] : []),
     ...columns.flatMap((c) => photoSuffixes.map((s) => `${c.label} – ${s}`)),
   ];
   const main = await out.addSheet('Visibility', headers);
@@ -544,6 +555,21 @@ async function runVisibilityCaptures(
       ? new Map<string, { lat: number; lng: number }>()
       : await referenceGeoByPartnerId(ctx, captures.map((c) => c.outlet?.partnerId ?? ''));
     const reviewsById = new Map(captures.map((c) => [c.id, readPhotoReviews(c.photoReviews)]));
+    // Approve-override (switch ON only): ONE batched read per page — the override-marked approval events of these
+    // captures (indexed by captureId); "Yes" when one belongs to the capture's CURRENT version and it is APPROVED.
+    const overrideVersions = new Set<string>();
+    if (withOverrideColumn) {
+      const evs = await prisma.visibilityReviewEvent.findMany({
+        where: {
+          clientId,
+          captureId: { in: captures.map((c) => c.id) },
+          reasonCode: APPROVE_OVERRIDE_REASON_CODE,
+          action: { in: ['CAPTURE_APPROVED_ALL', 'PHOTO_APPROVED'] },
+        },
+        select: { captureId: true, version: true },
+      });
+      for (const e of evs ?? []) overrideVersions.add(`${e.captureId}:${e.version}`);
+    }
     await users.load(
       captures.flatMap((c) => [c.approvedByUserId, ...Object.values(reviewsById.get(c.id) ?? {}).map((r) => r.reviewedByUserId)]),
     );
@@ -697,6 +723,9 @@ async function runVisibilityCaptures(
         reviewedBy,
         reviewedOn,
         remark,
+        ...(withOverrideColumn
+          ? [c.status === 'APPROVED' && overrideVersions.has(`${c.id}:${c.currentVersion}`) ? 'Yes' : '']
+          : []),
         ...photoCells,
       ]);
     }

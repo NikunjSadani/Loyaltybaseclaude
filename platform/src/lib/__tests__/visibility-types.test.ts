@@ -419,4 +419,14 @@ describe('plain visibility status words', () => {
     expect(reviewActionLabel({ action: 'CAPTURE_APPROVED_ALL', version: 1, statusAfter: 'SUBMITTED' })).toBe('Approved all photos (still waiting for review)');
     expect(reviewActionLabel({ action: 'CHANGES_REQUESTED_RESULT', version: 1, statusAfter: 'CHANGES_REQUESTED' })).toBe('Capture moved to "Needs re-take"');
   });
+
+  it('approve-override events say so in plain words; other events are unchanged', () => {
+    expect(reviewActionLabel({ action: 'CAPTURE_APPROVED_ALL', version: 2, statusAfter: 'APPROVED', reasonCode: 'APPROVE_OVERRIDE' }))
+      .toBe('Approved (overriding an earlier rejection)');
+    expect(reviewActionLabel({ action: 'CAPTURE_APPROVED_ALL', version: 2, statusAfter: 'SUBMITTED', reasonCode: 'APPROVE_OVERRIDE' }))
+      .toBe('Approved (overriding an earlier rejection; still waiting for review)');
+    expect(reviewActionLabel({ action: 'PHOTO_APPROVED', version: 2, statusAfter: 'APPROVED', reasonCode: 'APPROVE_OVERRIDE' }))
+      .toBe('Approved a photo (overriding an earlier rejection)');
+    expect(reviewActionLabel({ action: 'PHOTO_APPROVED', version: 2, statusAfter: 'APPROVED', reasonCode: null })).toBe('Approved a photo');
+  });
 });

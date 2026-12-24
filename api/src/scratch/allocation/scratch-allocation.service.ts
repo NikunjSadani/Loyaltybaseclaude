@@ -13,7 +13,8 @@
  *     zone (removed reps included) into their own stock. Never redeems, never approves (other services).
  *   - MIS_USER: read-only (balances, team, removed holders).
  * Writes: advisory lock on the idempotency key + replay check FIRST (same-key twins serialise and replay — never an
- * availability 409) → campaign row FOR SHARE (vs the switch's FOR UPDATE) + live check (OQ-14) → cards `FOR UPDATE SKIP
+ * availability 409) → campaign row FOR SHARE (vs the switch's FOR UPDATE) + open check (OQ-14: live;
+ * pool operators also while switched off / not started — owner 2026-12-24) → cards `FOR UPDATE SKIP
  * LOCKED` → card update + ScratchAllocation + hops + AuditLog in ONE transaction; P2002 on the per-user key (belt and
  * braces) ⇒ replay the first result. All or nothing: fewer free cards than asked ⇒ 409, nothing moves.
  */
@@ -33,7 +34,7 @@ import type { JwtPayload } from '../../common/decorators/current-user.decorator'
 import { loadSalesHierarchy, SALES_HIERARCHY_SELECT } from '../../sales/sales-hierarchy.loader';
 import { descendantSalesUserIds } from '../../sales/sales-hierarchy-access.helper';
 import { isZonalLevel, loadZonalByUser, ZONAL_ADMIN_ROLE, zoneMembers, type ZoneStatus } from '../../sales/zonal';
-import { CAMPAIGN_LIVE_MESSAGES, campaignLiveState, CampaignLiveState } from '../campaign-live';
+import { allocationClosedState, CAMPAIGN_LIVE_MESSAGES, campaignLiveState, CampaignLiveState } from '../campaign-live';
 import { SCRATCH_GIFSY_ROLES, SCRATCH_HO_ROLES, SCRATCH_MIS_ROLES, SCRATCH_SALES_ROLES } from '../scratch.types';
 import {
   AllocationActor,
@@ -86,6 +87,9 @@ export interface MoveResult {
 }
 
 export const ALLOCATION_CLOSED_PREFIX = 'Allocation and retrieval are closed';
+/** Head office / Gifsy on a campaign that is not live but still open to them (allocationClosedState) — shown on the page. */
+export const POOL_ONLY_NOTE =
+  'Head office and Gifsy can still allocate and retrieve cards. The sales team cannot move cards, and outlets cannot redeem or scratch, until the campaign is live.';
 /** Request ids with this prefix are bulk-allocation row keys (campaign-wide, never per user) — refused from the screens' DTOs. */
 export const BULK_KEY_PREFIX = 'bulk-';
 export const isBulkKey = (key: string): boolean => key.startsWith(BULK_KEY_PREFIX);
@@ -271,14 +275,14 @@ export class ScratchAllocationService {
     return club;
   }
 
-  /** Lock the campaign row FOR SHARE and refuse when it is not live (OQ-14) — loud, with the reason. */
-  private async lockLiveCampaign(tx: Prisma.TransactionClient, clientId: string, campaignId: string): Promise<void> {
+  /** Lock the campaign row FOR SHARE and refuse when it is closed to this actor (allocationClosedState) — loud, with the reason. */
+  private async lockOpenCampaign(tx: Prisma.TransactionClient, clientId: string, campaignId: string, kind: ScratchActor['kind']): Promise<void> {
     const rows = await tx.$queryRaw<{ redemptionOn: boolean; startsAt: Date; endsAt: Date }[]>`
       SELECT "redemptionOn", "startsAt", "endsAt" FROM scratch_campaigns
       WHERE id = ${campaignId} AND "clientId" = ${clientId} FOR SHARE`;
     if (rows.length === 0) throw new NotFoundException('Campaign not found.');
-    const state = campaignLiveState(rows[0], await this.features(tx, clientId));
-    if (state !== 'LIVE') throw new ConflictException(`${ALLOCATION_CLOSED_PREFIX}: ${CAMPAIGN_LIVE_MESSAGES[state]}`);
+    const state = allocationClosedState(kind, rows[0], await this.features(tx, clientId));
+    if (state) throw new ConflictException(`${ALLOCATION_CLOSED_PREFIX}: ${CAMPAIGN_LIVE_MESSAGES[state]}`);
   }
 
   private async people(db: Db, clientId: string, ids?: string[]): Promise<Map<string, PersonRow>> {
@@ -313,7 +317,7 @@ export class ScratchAllocationService {
           // Same-key twins are serialised FIRST and replayed BEFORE any card is claimed (see lockIdempotencyKey).
           const done = await this.lockIdempotencyKey(tx, clientId, campaignId, user.sub, dto.idempotencyKey, want);
           if (done) return done;
-          await this.lockLiveCampaign(tx, clientId, campaignId);
+          await this.lockOpenCampaign(tx, clientId, campaignId, actor.kind);
           const club = await this.club(tx, clientId, campaignId, dto.clubId);
           const mv = await this.zoneNow(tx, clientId, user, mover, true);
           const edges = await this.hierarchyFor(tx, clientId, mv);
@@ -391,7 +395,7 @@ export class ScratchAllocationService {
         async (tx) => {
           const done = await this.lockIdempotencyKey(tx, clientId, campaignId, user.sub, dto.idempotencyKey, want);
           if (done) return done;
-          await this.lockLiveCampaign(tx, clientId, campaignId);
+          await this.lockOpenCampaign(tx, clientId, campaignId, actor.kind);
           const club = await this.club(tx, clientId, campaignId, dto.clubId);
           const mv = await this.zoneNow(tx, clientId, user, mover, true);
           const edges = await this.hierarchyFor(tx, clientId, mv);
@@ -726,7 +730,10 @@ export class ScratchAllocationService {
     await this.refuseTierHidden(user, actor.clientId);
     const clientId = actor.clientId;
     const campaign = await this.campaign(this.prisma, clientId, campaignId);
-    const liveState: CampaignLiveState = campaignLiveState(campaign, await this.features(this.prisma, clientId));
+    const features = await this.features(this.prisma, clientId);
+    const liveState: CampaignLiveState = campaignLiveState(campaign, features);
+    // MIS sees the campaign's own state (head office can still move cards), not "closed"; canMove stays false for them.
+    const closed = allocationClosedState(actor.kind === 'READ' ? 'POOL' : actor.kind, campaign, features);
     const clubs = await this.prisma.scratchClub.findMany({
       where: { campaignId, clientId },
       select: { id: true, name: true, sortOrder: true },
@@ -821,11 +828,14 @@ export class ScratchAllocationService {
         : await this.prisma.scratchCard.groupBy({ by: ['clubId'], where: { campaignId, clientId, status: 'IN_POOL' }, _count: { _all: true } });
     const poolBal = balances.get(POOL_KEY);
     return {
-      campaign: { id: campaign.id, name: campaign.name, code: campaign.code, liveState, live: liveState === 'LIVE', closedMessage: liveState === 'LIVE' ? null : `${ALLOCATION_CLOSED_PREFIX}: ${CAMPAIGN_LIVE_MESSAGES[liveState]}` },
+      campaign: { id: campaign.id, name: campaign.name, code: campaign.code, liveState, live: liveState === 'LIVE',
+        closedMessage: closed ? `${ALLOCATION_CLOSED_PREFIX}: ${CAMPAIGN_LIVE_MESSAGES[closed]}` : null,
+        /** Not live, but open to head office / Gifsy (shown to them and MIS); null otherwise. */
+        openNote: !closed && liveState !== 'LIVE' ? `${CAMPAIGN_LIVE_MESSAGES[liveState]} ${POOL_ONLY_NOTE}` : null },
       clubs,
       actor: {
         kind: actor.kind,
-        canMove: actor.kind !== 'READ' && liveState === 'LIVE',
+        canMove: actor.kind !== 'READ' && !closed,
         me: selfId ? person(selfId) : null,
         /**
          * ZONAL only (additive 2026-12-10; null for everyone else): the zone the zonal admin works in — its ZNM (null

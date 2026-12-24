@@ -3,7 +3,7 @@ import { Inter } from 'next/font/google';
 import { headers } from 'next/headers';
 import './globals.css';
 import { ToastProvider } from '@/components/ui/toast';
-import { getTenantConfig, getBrandStyle } from '@/lib/platform/server';
+import { getTenantConfig, getBrandStyle, isScratchOnlyTenant } from '@/lib/platform/server';
 import { resolveFaviconIcoHref } from '@/lib/platform/favicon';
 import { ClientConfigProvider } from '@/lib/platform/client-config-context';
 import PwaHead from '@/components/pwa/PwaHead';
@@ -61,6 +61,8 @@ export default async function RootLayout({
 }) {
   const config = await getTenantConfig();
   const brandStyle = getBrandStyle(config);
+  // After getTenantConfig (it warms the snapshot this reads).
+  const scratchOnly = await isScratchOnlyTenant();
 
   // Resolve the active portal from the path (proxy injects x-pathname). PWA install
   // metadata is only emitted for the installable shells — /sales and /partner — never
@@ -98,6 +100,9 @@ export default async function RootLayout({
         <link rel="icon" type="image/png" sizes="192x192" href={`/icons/${config.slug}/icon-192.png`} />
         {/* PWA install meta (manifest + iOS) — only for the /sales + /partner shells */}
         {pwaScope && <PwaHead scope={pwaScope} />}
+        {/* Scratch-only clients have no /sales or /partner app: just the icon an iPhone uses when someone saves the site
+            to the home screen (Android uses the 192 png above). Every other client is unchanged. */}
+        {scratchOnly && !pwaScope && <link rel="apple-touch-icon" href={`/icons/${config.slug}/apple-touch-icon-180.png`} />}
         {/* Expected identity (lib/page-identity-meta.ts): read ONCE per document by lib/page-identity.ts and sent
             with every write, so a save from this page after another sign-in / brand / outlet switch in another tab
             is refused by the API (409 SESSION_IDENTITY_CHANGED). Ids only; absent on signed-out pages. */}

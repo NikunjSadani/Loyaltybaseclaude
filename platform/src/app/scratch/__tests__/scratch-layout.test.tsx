@@ -14,7 +14,7 @@
  */
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, act, fireEvent } from '@testing-library/react';
+import { render, screen, act, fireEvent, within } from '@testing-library/react';
 
 vi.mock('next/navigation', () => ({
   usePathname: () => '/scratch',
@@ -40,8 +40,9 @@ vi.mock('@/lib/auth-client', async (orig) => {
   const actual = await orig<typeof import('@/lib/auth-client')>();
   return { ...actual, logout: vi.fn(), getStoredUser: () => ({ role: roleRef.current, name: 'Asha Rao' }) };
 });
+const wordmarkColorRef: { current: string | undefined } = { current: undefined };
 vi.mock('@/lib/platform/client-config-context', () => ({
-  useClientConfig: () => ({ slug: 'pladis', branding: { appName: 'Pladis Rewards', wordmarkWhiteUrl: undefined } }),
+  useClientConfig: () => ({ slug: 'pladis', branding: { appName: 'Pladis Rewards', wordmarkWhiteUrl: undefined, wordmarkColorUrl: wordmarkColorRef.current } }),
 }));
 vi.mock('@/lib/platform/app-display-name', () => ({ appDisplayName: (b: { appName?: string }) => b.appName ?? 'App' }));
 vi.mock('@/components/layout/site-footer', () => ({ SiteFooter: () => null }));
@@ -296,6 +297,36 @@ describe('/scratch layout', () => {
     expect(screen.getByTestId('sidebar').getAttribute('data-user')).toBe('Asha Rao');
   });
 
+  it('phone header: the colour wordmark when uploaded, the name when it fails to load', async () => {
+    wordmarkColorRef.current = '/api/public/branding-assets?key=pladis.png';
+    try {
+      render(page());
+      await flush();
+      const img = within(document.querySelector('header')!).getByRole('img', { name: 'Pladis Rewards' });
+      expect(img).toHaveAttribute('src', '/api/public/branding-assets?key=pladis.png');
+      expect(img.className).toContain('lg:hidden');
+      fireEvent.error(img);
+      expect(within(document.querySelector('header')!).queryByRole('img')).toBeNull();
+      expect(screen.getAllByText('Pladis Rewards', { selector: 'header p' })).toHaveLength(2);
+    } finally {
+      wordmarkColorRef.current = undefined;
+    }
+  });
+
+  it('never shows the host wordmark while a Gifsy admin works inside another brand', async () => {
+    roleRef.current = 'GIFSY_ADMIN';
+    wordmarkColorRef.current = '/host-logo.png';
+    localStorage.setItem('assumedBrand', 'Pladis India');
+    try {
+      render(page());
+      await flush();
+      expect(within(document.querySelector('header')!).queryByRole('img')).toBeNull();
+    } finally {
+      localStorage.removeItem('assumedBrand');
+      wordmarkColorRef.current = undefined;
+    }
+  });
+
   it('a Gifsy admin working inside a brand on the shared host sees the ASSUMED brand name, not the host brand', async () => {
     roleRef.current = 'GIFSY_ADMIN';
     localStorage.setItem('assumedBrand', 'Pladis India');
@@ -303,7 +334,7 @@ describe('/scratch layout', () => {
       render(page());
       await flush();
       expect(screen.getByTestId('sidebar').getAttribute('data-logo')).toBe('Pladis India');
-      expect(screen.getByText('Pladis India', { selector: 'header p' })).toBeInTheDocument();
+      expect(screen.getAllByText('Pladis India', { selector: 'header p' })).toHaveLength(2); // phone + desktop line
       expect(screen.queryByText('Pladis Rewards')).not.toBeInTheDocument();
     } finally {
       localStorage.removeItem('assumedBrand');

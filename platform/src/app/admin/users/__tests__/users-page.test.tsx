@@ -37,6 +37,23 @@ vi.mock('@/lib/auth-client', () => ({
   getAssumedBrand: () => mockGetAssumedBrand(),
 }));
 
+// ── Mock the permission source (RBAC Option-X) — controllable per test. Mirrors the real hook's
+// semantics: non-staff are never gated (has() true); staff are gated on their granted keys, and
+// `ready` is false until GET /api/auth/me resolves.
+const mockPerms = { role: 'GIFSY_ADMIN' as string | null, permissions: [] as string[], ready: true, error: false };
+const mockRetry = vi.fn();
+vi.mock('@/lib/use-permissions', () => ({
+  STAFF_ROLE: 'GIFSY_STAFF',
+  usePermissions: () => ({
+    role: mockPerms.role,
+    permissions: mockPerms.permissions,
+    ready: mockPerms.ready,
+    error: mockPerms.error,
+    has: (p: string) => (mockPerms.role !== 'GIFSY_STAFF' ? true : mockPerms.permissions.includes(p)),
+    retry: mockRetry,
+  }),
+}));
+
 import AdminUsersPage from '../page';
 
 const USERS = [
@@ -78,7 +95,21 @@ beforeEach(() => {
   mockSession.userId = 'self-op';
   mockGetAssumedBrand.mockReturnValue(null); // default: platform (gifsy) context
   mockDisplayName = 'Deoleo India';
+  mockPerms.role = 'GIFSY_ADMIN';
+  mockPerms.permissions = [];
+  mockPerms.ready = true;
+  mockPerms.error = false;
+  mockRetry.mockReset();
 });
+
+/** Sign in as an ASSUMED GIFSY_STAFF with the given granted keys. */
+function asStaff(permissions: string[], ready = true) {
+  mockSession.role = 'GIFSY_STAFF';
+  mockGetAssumedBrand.mockReturnValue('Bajaj Consumer Care');
+  mockPerms.role = 'GIFSY_STAFF';
+  mockPerms.permissions = permissions;
+  mockPerms.ready = ready;
+}
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe('Admin User Accounts page', () => {
@@ -423,5 +454,244 @@ describe('Admin User Accounts page', () => {
     expect(await screen.findByText('User with this phone already exists')).toBeInTheDocument();
     // modal stays open so the operator can correct the input
     expect(await screen.findByRole('dialog')).toBeInTheDocument();
+  });
+});
+
+// ── Row actions for GIFSY_STAFF (owner decision 2026-12-23, after two audits): Revoke sessions + Deactivate /
+// Reactivate ONLY for a staff role holding users:write — never Edit, never Create, and no actions on a client-admin,
+// vendor or operator row (a muted "—" with the reason instead). ──
+describe('Admin User Accounts page — GIFSY_STAFF row actions', () => {
+  function rowOf(name: string) {
+    return screen.findByText(name).then((el) => el.closest('tr')!);
+  }
+  const actionsCell = (row: HTMLElement) => row.querySelector('td:last-child') as HTMLElement;
+
+  // USERS + an ACTIVE MIS_USER (Meera), a VENDOR login and a sales employee.
+  const MEERA = { id: 'u3', name: 'Meera Rao', email: null, phone: '9900000042', role: 'MIS_USER', status: 'ACTIVE', createdAt: '2026-06-03T00:00:00.000Z' };
+  const VENDOR = { id: 'v1', name: 'Gift Vendor Co', email: null, phone: '9900000043', role: 'VENDOR', status: 'ACTIVE', createdAt: '2026-06-04T00:00:00.000Z' };
+  const EMP = {
+    id: 'e1', name: 'Rahul ISR', email: null, phone: '9900000051', role: 'SALES_ISR', status: 'ACTIVE',
+    createdAt: '2026-06-05T00:00:00.000Z',
+    salesUser: { id: 'su1', employeeCode: 'PUNE101', hierarchyLevelId: 'l1', reportingToId: null },
+  };
+  // A pending-verification outlet login (e.g. a group parent awaiting KYC) and a suspended one.
+  const PENDING = { id: 'pv1', name: 'Grp Parent Pending', email: null, phone: '9900000071', role: 'WHOLESALER', status: 'PENDING_VERIFICATION', createdAt: '2026-06-06T00:00:00.000Z' };
+  const SUSP = { id: 'sp1', name: 'Suspended Store', email: null, phone: '9900000072', role: 'SSS', status: 'SUSPENDED', createdAt: '2026-06-07T00:00:00.000Z' };
+  const ALL = [...USERS, MEERA, VENDOR, EMP, PENDING, SUSP];
+  function withAll(extra?: (url: string, init?: RequestInit) => unknown) {
+    return (url: string, init?: RequestInit) => {
+      const custom = extra?.(url, init);
+      if (custom !== undefined) return custom;
+      return url.startsWith('/api/admin/users?') && (!init || !init.method)
+        ? jsonRes(true, 200, {
+            success: true,
+            data: { users: ALL, pagination: { page: 1, limit: 20, total: ALL.length, pages: 1, hasNextPage: false, hasPrevPage: false } },
+          })
+        : undefined;
+    };
+  }
+
+  it('ST1: staff WITH users:write get Revoke sessions + Deactivate/Reactivate (named) — NO Edit — on MIS, sales and other client rows; no Create', async () => {
+    asStaff(['users:read', 'users:write', 'sales_org:manage_hierarchy']);
+    installFetch(withAll());
+    render(<AdminUsersPage />);
+    for (const name of ['Meera Rao', 'Rahul ISR']) {
+      const row = await rowOf(name);
+      expect(within(row).getByRole('button', { name: `Revoke sessions for ${name}` })).toBeInTheDocument();
+      expect(within(row).getByRole('button', { name: `Deactivate ${name}` })).toBeInTheDocument();
+      expect(within(row).queryByRole('button', { name: /^edit /i })).not.toBeInTheDocument();
+    }
+    expect(within(await rowOf('Ravi Kumar')).getByRole('button', { name: 'Reactivate Ravi Kumar' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^edit /i })).not.toBeInTheDocument(); // no Edit anywhere
+    expect(screen.queryByRole('button', { name: /create user/i })).not.toBeInTheDocument();
+  });
+
+  it.each([['Priya Sharma', 'u1'], ['Gift Vendor Co', 'v1']])(
+    'ST1b: a client-admin / vendor row (%s) shows staff a muted "—" with the owner-only reason, no buttons',
+    async (name, id) => {
+      asStaff(['users:read', 'users:write']);
+      installFetch(withAll());
+      render(<AdminUsersPage />);
+      const row = await rowOf(name);
+      expect(within(row).queryByRole('button')).not.toBeInTheDocument();
+      const dash = within(actionsCell(row)).getByTestId(`owner-only-${id}`);
+      expect(dash).toHaveAttribute('title', 'Only the Gifsy owner can change this account');
+      expect(within(dash).getByText('Only the Gifsy owner can change this account')).toHaveClass('sr-only');
+    },
+  );
+
+  it('ST2: staff WITHOUT users:write see no row actions, no Create, and "Managing users in:"', async () => {
+    asStaff(['users:read']);
+    installFetch(withAll());
+    render(<AdminUsersPage />);
+    expect(within(await rowOf('Meera Rao')).queryByRole('button')).not.toBeInTheDocument();
+    expect(within(await rowOf('Ravi Kumar')).queryByRole('button')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /create user/i })).not.toBeInTheDocument();
+    expect(screen.getByText(/Managing users in:/)).toBeInTheDocument();
+    expect(screen.queryByText(/Creating users in:/)).not.toBeInTheDocument();
+    expect(screen.getByText('Find and view the user accounts of this program.')).toBeInTheDocument();
+  });
+
+  it('ST3: nothing renders in the actions cell while the staff permissions are still loading (no flash)', async () => {
+    asStaff(['users:read', 'users:write'], /* ready */ false);
+    installFetch(withAll());
+    render(<AdminUsersPage />);
+    expect(within(await rowOf('Meera Rao')).queryByRole('button')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('owner-only-u1')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /create user/i })).not.toBeInTheDocument();
+  });
+
+  it('ST4: fails closed if the permission source does not agree the caller is staff', async () => {
+    asStaff(['users:write']);
+    mockPerms.role = null; // stored user not hydrated / inconsistent
+    installFetch(withAll());
+    render(<AdminUsersPage />);
+    expect(within(await rowOf('Meera Rao')).queryByRole('button')).not.toBeInTheDocument();
+  });
+
+  it('ST5: a permission-load FAILURE shows a "Couldn\'t load your permissions" banner whose Retry calls perms.retry()', async () => {
+    asStaff([], /* ready */ false);
+    mockPerms.error = true;
+    installFetch(withAll());
+    render(<AdminUsersPage />);
+    const banner = await screen.findByRole('alert');
+    expect(banner).toHaveTextContent(/Couldn.t load your permissions/);
+    await userEvent.click(within(banner).getByRole('button', { name: 'Retry' }));
+    expect(mockRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('ST5b: no permission banner for non-staff or a healthy staff load', async () => {
+    asStaff(['users:write']);
+    installFetch(withAll());
+    render(<AdminUsersPage />);
+    await rowOf('Meera Rao');
+    expect(screen.queryByText(/Couldn.t load your permissions/)).not.toBeInTheDocument();
+  });
+
+  it('ST6: staff Deactivate asks first; confirming PATCHes ONLY { status: INACTIVE } (cancel sends nothing)', async () => {
+    asStaff(['users:read', 'users:write']);
+    const { calls } = installFetch(withAll((url, init) => {
+      if (/\/api\/admin\/users\/u3$/.test(url) && init?.method === 'PATCH') {
+        return jsonRes(true, 200, { success: true, data: { user: { id: 'u3' } } });
+      }
+      return undefined;
+    }));
+    render(<AdminUsersPage />);
+    const row = await rowOf('Meera Rao');
+    // Cancel → nothing sent.
+    await userEvent.click(within(row).getByRole('button', { name: 'Deactivate Meera Rao' }));
+    let dialog = await screen.findByRole('dialog', { name: 'Deactivate this user?' });
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(calls.some((c) => c.init?.method === 'PATCH')).toBe(false);
+    // Confirm → status-only PATCH.
+    await userEvent.click(within(row).getByRole('button', { name: 'Deactivate Meera Rao' }));
+    dialog = await screen.findByRole('dialog', { name: 'Deactivate this user?' });
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Deactivate' }));
+    await waitFor(() => {
+      const patch = calls.find((c) => /\/api\/admin\/users\/u3$/.test(c.url) && c.init?.method === 'PATCH');
+      expect(patch).toBeTruthy();
+      expect(JSON.parse(String(patch!.init!.body))).toEqual({ status: 'INACTIVE' });
+    });
+    expect(await within(row).findByRole('button', { name: 'Reactivate Meera Rao' })).toBeInTheDocument();
+  });
+
+  it('ST7: in-flight rows are tracked per row — a slow toggle stays busy (aria-busy) while another row\'s finishes', async () => {
+    asStaff(['users:read', 'users:write']);
+    let releaseRavi: (v: unknown) => void = () => {};
+    installFetch(withAll((url, init) => {
+      if (/\/api\/admin\/users\/u2$/.test(url) && init?.method === 'PATCH') {
+        return new Promise((res) => { releaseRavi = () => res({ ok: true, status: 200, json: () => Promise.resolve({ success: true, data: {} }) }); });
+      }
+      if (/\/api\/admin\/users\/e1$/.test(url) && init?.method === 'PATCH') {
+        return jsonRes(true, 200, { success: true, data: {} });
+      }
+      return undefined;
+    }));
+    render(<AdminUsersPage />);
+    // Ravi (INACTIVE) → Reactivate goes straight through and hangs.
+    const raviRow = await rowOf('Ravi Kumar');
+    await userEvent.click(within(raviRow).getByRole('button', { name: 'Reactivate Ravi Kumar' }));
+    const raviBtn = within(raviRow).getByRole('button', { name: 'Reactivate Ravi Kumar' });
+    await waitFor(() => expect(raviBtn).toHaveAttribute('aria-busy', 'true'));
+    expect(raviBtn).toBeDisabled();
+    // Rahul (ACTIVE) → confirm + finish while Ravi is still in flight.
+    const rahulRow = await rowOf('Rahul ISR');
+    await userEvent.click(within(rahulRow).getByRole('button', { name: 'Deactivate Rahul ISR' }));
+    await userEvent.click(within(await screen.findByRole('dialog', { name: 'Deactivate this user?' })).getByRole('button', { name: 'Deactivate' }));
+    expect(await within(rahulRow).findByRole('button', { name: 'Reactivate Rahul ISR' })).toHaveAttribute('aria-busy', 'false');
+    // Ravi's busy state was NOT cleared by Rahul's request settling.
+    expect(raviBtn).toHaveAttribute('aria-busy', 'true');
+    releaseRavi(undefined);
+    expect(await within(raviRow).findByRole('button', { name: 'Deactivate Ravi Kumar' })).toHaveAttribute('aria-busy', 'false');
+  });
+
+  it.each([['GIFSY_ADMIN'], ['CLIENT_ADMIN']])(
+    'ST8: %s is unchanged — Edit + named Revoke/Deactivate + Create; "Creating users in:"',
+    async (role) => {
+      mockSession.role = role;
+      mockPerms.role = role;
+      installFetch();
+      render(<AdminUsersPage />);
+      const row = await rowOf('Priya Sharma');
+      expect(within(row).getByRole('button', { name: /edit priya sharma/i })).toBeInTheDocument();
+      expect(within(row).getByRole('button', { name: 'Revoke sessions for Priya Sharma' })).toBeInTheDocument();
+      expect(within(row).getByRole('button', { name: 'Deactivate Priya Sharma' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /create user/i })).toBeInTheDocument();
+      expect(screen.getByText(/Creating users in:/)).toBeInTheDocument();
+      expect(screen.queryByTestId('owner-only-u1')).not.toBeInTheDocument();
+    },
+  );
+
+  it('ST10: the status badge shows the REAL status — "Pending verification" / "Suspended", never "Inactive" (everyone)', async () => {
+    for (const role of ['GIFSY_STAFF', 'GIFSY_ADMIN']) {
+      if (role === 'GIFSY_STAFF') asStaff(['users:write']);
+      else { mockSession.role = role; mockPerms.role = role; }
+      installFetch(withAll());
+      const { unmount } = render(<AdminUsersPage />);
+      await rowOf('Grp Parent Pending');
+      expect(screen.getByTestId('status-pv1')).toHaveTextContent('Pending verification');
+      expect(screen.getByTestId('status-sp1')).toHaveTextContent('Suspended');
+      expect(screen.getByTestId('status-u2')).toHaveTextContent('Inactive');
+      expect(screen.getByTestId('status-u3')).toHaveTextContent('Active');
+      unmount();
+    }
+  });
+
+  it('ST11: staff see NO Deactivate/Reactivate on a pending-verification or suspended login — a "—" with the reason (Revoke stays)', async () => {
+    asStaff(['users:read', 'users:write']);
+    installFetch(withAll());
+    render(<AdminUsersPage />);
+    for (const [name, id] of [['Grp Parent Pending', 'pv1'], ['Suspended Store', 'sp1']] as const) {
+      const row = await rowOf(name);
+      expect(within(row).queryByRole('button', { name: /^(deactivate|reactivate) /i })).not.toBeInTheDocument();
+      expect(within(row).getByRole('button', { name: `Revoke sessions for ${name}` })).toBeInTheDocument();
+      const locked = within(row).getByTestId(`status-locked-${id}`);
+      expect(locked.getAttribute('title')).toMatch(/only active logins can be deactivated and only deactivated logins reactivated/i);
+      expect(locked.querySelector('.sr-only')?.textContent).toMatch(/ask the Gifsy owner/);
+    }
+    // ACTIVE → Deactivate, INACTIVE → Reactivate still offered.
+    expect(within(await rowOf('Meera Rao')).getByRole('button', { name: 'Deactivate Meera Rao' })).toBeInTheDocument();
+    expect(within(await rowOf('Ravi Kumar')).getByRole('button', { name: 'Reactivate Ravi Kumar' })).toBeInTheDocument();
+  });
+
+  it('ST12: the GIFSY_ADMIN button logic is unchanged — Reactivate on a pending-verification login', async () => {
+    mockSession.role = 'GIFSY_ADMIN';
+    mockPerms.role = 'GIFSY_ADMIN';
+    installFetch(withAll());
+    render(<AdminUsersPage />);
+    const row = await rowOf('Grp Parent Pending');
+    expect(within(row).getByRole('button', { name: 'Reactivate Grp Parent Pending' })).toBeInTheDocument();
+    expect(within(row).queryByTestId('status-locked-pv1')).not.toBeInTheDocument();
+  });
+
+  it('ST9: MIS_USER — no row actions, no Create, "Managing users in:"', async () => {
+    mockSession.role = 'MIS_USER';
+    mockPerms.role = 'MIS_USER';
+    installFetch();
+    render(<AdminUsersPage />);
+    const row = await rowOf('Priya Sharma');
+    expect(within(row).queryByRole('button')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /create user/i })).not.toBeInTheDocument();
+    expect(screen.getByText(/Managing users in:/)).toBeInTheDocument();
   });
 });

@@ -196,6 +196,14 @@ describe('ScratchCardsService — cancel blockers (owner: only while the campaig
     expect(b.join(' ')).toMatch(/1 of its cards are already issued/);
     expect(b.join(' ')).not.toMatch(/drawn/);
   });
+  it('held cards: names the holders (first 10), and says to extend an ended campaign', () => {
+    const run = (holders: string[], ended: boolean) =>
+      (svc as unknown as { cancelBlockers: (...a: unknown[]) => string[] }).cancelBlockers(
+        open, false, new Map([['HELD', 10]]), new Map([['c1|5000', { totalCount: 30, drawnCount: 0 }]]), () => 'Gold', { holders, ended },
+      )[0];
+    expect(run(['Ravi (PLD-1) 10 Gold'], false)).toBe('10 of its cards are allocated to sales users — retrieve them to the pool first. Held by: Ravi (PLD-1) 10 Gold.');
+    expect(run(Array.from({ length: 12 }, (_, i) => `P${i}`), true)).toMatch(/P9 and 2 more\. The campaign has ended, so extend its end date before retrieving\.$/);
+  });
   it('pool smaller than the batch ⇒ inconsistency blocker', () => {
     expect(blockers(open, false, { IN_POOL: 10 }, { 'c1|5000': { totalCount: 5, drawnCount: 0 } }).join(' ')).toMatch(/pool has fewer cards than this batch created/);
   });

@@ -109,7 +109,7 @@ const BRANDING_ASSET_FIELD: Record<BrandingAssetKind, BrandingAssetField> = {
 const BRANDING_ASSET_META: { kind: BrandingAssetKind; label: string; hint: string; dark?: boolean }[] = [
   { kind: 'logo',          label: 'Logo',            hint: 'Square mark — app icon / hexagon slot' },
   { kind: 'wordmarkWhite', label: 'Wordmark (white)', hint: 'For DARK surfaces (sales navy header, sidebar)', dark: true },
-  { kind: 'wordmarkColor', label: 'Wordmark (colour)', hint: 'For LIGHT surfaces (white partner header)' },
+  { kind: 'wordmarkColor', label: 'Wordmark (colour)', hint: 'For LIGHT surfaces (white partner header, scratch-card outlet page and phone header) — use a PNG with a transparent background' },
   { kind: 'favicon',       label: 'Favicon',         hint: 'Browser-tab icon' },
 ];
 

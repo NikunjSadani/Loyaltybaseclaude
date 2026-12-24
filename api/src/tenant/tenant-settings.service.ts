@@ -226,6 +226,13 @@ export interface VisibilityConfigSettings {
    * every other tenant's settings / config responses stay byte-identical.
    */
   salesPhotoViewLevels?: string[];
+  /**
+   * Approve-override (owner 2026-12-23, TENANT-SCOPED — Bajaj): when true, a Gifsy reviewer may approve-all a capture
+   * whose photo(s) were REJECTED (explicit `overrideRejected` on the approve request; logged as an override). Read with a
+   * strict `=== true`. ABSENT = OFF — the key is only present on the effective config when the tenant stored `true`, so
+   * every other tenant's settings / config responses stay byte-identical.
+   */
+  allowApproveOverride?: boolean;
 }
 
 /**
@@ -744,6 +751,7 @@ export class TenantSettingsService {
         ...(base.visibilityConfig.salesPhotoViewLevels
           ? { salesPhotoViewLevels: [...base.visibilityConfig.salesPhotoViewLevels] }
           : {}),
+        ...(base.visibilityConfig.allowApproveOverride === true ? { allowApproveOverride: true } : {}),
       },
       tdsPolicy:          { ...base.tdsPolicy },
     };
@@ -882,6 +890,8 @@ export class TenantSettingsService {
               programs:           this.stringList(v.programs,    []),
               subPrograms:        this.stringList(v.subPrograms, []),
               ...(photoLevels.length ? { salesPhotoViewLevels: photoLevels } : {}),
+              // Approve-override: present ONLY when stored strictly `true` (absent = OFF, byte-identical).
+              ...(v.allowApproveOverride === true ? { allowApproveOverride: true } : {}),
             };
           }
           break;

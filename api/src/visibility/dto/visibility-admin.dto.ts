@@ -1,4 +1,4 @@
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   IsArray,
   IsBoolean,
@@ -85,6 +85,16 @@ export class SetVisibilityConfigDto {
   @IsArray()
   @IsString({ each: true })
   salesPhotoViewLevels?: string[];
+
+  /**
+   * Approve-override (TENANT-SCOPED): let reviewers approve a capture whose photo(s) were rejected. OPTIONAL — an ABSENT
+   * key carries over the stored value (a stale editor never flips it); stored only when `true`.
+   */
+  // Strict boolean: the RAW value (the global implicit conversion would turn the string "false" into true).
+  @IsOptional()
+  @Transform(({ obj }) => (obj as Record<string, unknown>).allowApproveOverride)
+  @IsBoolean()
+  allowApproveOverride?: boolean;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

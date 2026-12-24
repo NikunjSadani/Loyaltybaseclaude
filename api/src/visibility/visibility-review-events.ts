@@ -10,6 +10,13 @@ import { Prisma, VisibilityCaptureStatus, VisibilityReviewAction } from '@prisma
 export const IMPORTED_REVIEW_ACTOR_LABEL = 'Imported — old app approval';
 
 /**
+ * Review-event marker for an approval that OVERRODE an earlier rejection (tenant switch
+ * `visibilityConfig.allowApproveOverride`). Stored in the event's free `reasonCode` column of the EXISTING actions
+ * (CAPTURE_APPROVED_ALL / PHOTO_APPROVED) — no new enum value, so no schema change. Never one of the reject-reason codes.
+ */
+export const APPROVE_OVERRIDE_REASON_CODE = 'APPROVE_OVERRIDE';
+
+/**
  * Tie-break rank for events sharing one timestamp (one transaction writes e.g. PHOTO_REJECTED +
  * CHANGES_REQUESTED_RESULT with the same `now`): a submission comes first, then a photo decision,
  * then a whole-capture decision, then the resulting status move. Newest-first lists sort by

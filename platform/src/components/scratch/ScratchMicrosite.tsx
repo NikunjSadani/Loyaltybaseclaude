@@ -24,6 +24,7 @@
  */
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { gradientReadability, gradientStyle, DEFAULT_GRADIENT, TONE_TEXT } from '@/app/sc/[token]/theme';
+import { BrandWordmark } from './BrandWordmark';
 import { StatusScreen, type LinkProblem } from './StatusScreen';
 import { UpiStep, type UpiSubmit } from './UpiStep';
 import { ScratchCardModal, type RevealPhase } from './ScratchCardModal';
@@ -72,7 +73,13 @@ function initialPlacement(revealed: PublicCard[]): Record<number, PublicCard> {
   return out;
 }
 
-export function ScratchMicrosite({ token, initial }: { token: string; initial: MicrositeInitial }) {
+/** The client's colour wordmark, resolved by the page from the host; absent → no logo (the page as it was before). */
+export interface MicrositeLogo {
+  src: string;
+  alt: string;
+}
+
+export function ScratchMicrosite({ token, initial, logo }: { token: string; initial: MicrositeInitial; logo?: MicrositeLogo }) {
   const [problem, setProblem] = useState<LinkProblem | null>(problemOf(initial));
   const [view, setView] = useState<PublicView | null>(initial.state === 'OK' ? initial : null);
   const [step, setStep] = useState<Step>(initial.state === 'OK' ? stepOf(initial) : 'details');
@@ -198,6 +205,13 @@ export function ScratchMicrosite({ token, initial }: { token: string; initial: M
   return (
     <main className="flex min-h-screen flex-col px-4 py-6" style={gradientStyle(gradient)}>
       <div className="mx-auto flex w-full max-w-2xl flex-1 flex-col justify-center">
+        {/* On a white plate: a brand colour can't be relied on to show up on whatever gradient the campaign uses. */}
+        <BrandWordmark
+          src={logo?.src}
+          alt={logo?.alt ?? ''}
+          className="h-10 w-auto max-w-full object-contain"
+          plateClassName="mx-auto mb-4 max-w-full rounded-xl bg-white px-4 py-2 shadow"
+        />
         {problem ? (
           <StatusScreen problem={problem} onRetry={reload} retrying={busy} />
         ) : view ? (

@@ -7,6 +7,7 @@ import {
 import { useAdminSession, type AdminRole } from '@/lib/admin-session';
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { getAssumedBrand } from '@/lib/auth-client';
+import { usePermissions, STAFF_ROLE } from '@/lib/use-permissions';
 import {
   EditUserModal,
   ROLE_META,
@@ -32,6 +33,23 @@ interface Pagination {
 }
 
 const PAGE_SIZE = 20;
+
+/** Account roles a GIFSY_STAFF may never change (mirrors admin-core.service STAFF_PROTECTED_TARGET_ROLES). */
+const STAFF_PROTECTED_ROLES: ReadonlySet<string> = new Set(['CLIENT_ADMIN', 'VENDOR', 'GIFSY_ADMIN', 'GIFSY_STAFF']);
+const OWNER_ONLY_REASON = 'Only the Gifsy owner can change this account';
+/** Why a staff caller sees no Deactivate / Reactivate on a pending-verification or suspended login. */
+const STAFF_STATUS_REASON = 'Only active logins can be deactivated and only deactivated logins reactivated — ask the Gifsy owner to change this status';
+
+/** Status badge — the login's REAL status (a pending-verification login is not "Inactive"). */
+function statusBadge(status: string): { label: string; color: string } {
+  switch (status) {
+    case 'ACTIVE':               return { label: 'Active', color: 'bg-green-50 text-green-700 border-green-200' };
+    case 'INACTIVE':             return { label: 'Inactive', color: 'bg-gray-100 text-gray-500 border-gray-200' };
+    case 'PENDING_VERIFICATION': return { label: 'Pending verification', color: 'bg-amber-50 text-amber-700 border-amber-200' };
+    case 'SUSPENDED':            return { label: 'Suspended', color: 'bg-red-50 text-red-700 border-red-200' };
+    default:                     return { label: status, color: 'bg-gray-100 text-gray-500 border-gray-200' };
+  }
+}
 
 // ── Role display + assignable matrix (UX gate only — backend is the real gate) ──
 // ROLE_META is imported from the shared EditUserModal module (single source of truth).
@@ -272,7 +290,11 @@ export default function AdminUsersPage() {
   const [toast,   setToast]   = useState<string | null>(null);
   // A warning toast (amber) for a save that committed with a problem to report — never a green tick.
   const [toastWarn, setToastWarn] = useState(false);
-  const [updatingId, setUpdatingId] = useState<string | null>(null);
+  // Rows with a status change in flight. A Set (not one id) so two quick toggles on different rows never
+  // clear each other's busy state — each request removes ONLY its own id when it settles.
+  const [updatingIds, setUpdatingIds] = useState<ReadonlySet<string>>(() => new Set());
+  // "Deactivate" asks first (same pattern as the Revoke-sessions confirm); Reactivate goes straight through.
+  const [deactivateTarget, setDeactivateTarget] = useState<AdminUser | null>(null);
   // "Revoke sessions" — the user whose sessions are being revoked (confirm modal),
   // plus an in-flight flag so the confirm button can't double-fire.
   const [revokeTarget, setRevokeTarget] = useState<AdminUser | null>(null);
@@ -297,6 +319,28 @@ export default function AdminUsersPage() {
     [session.role, platformContext],
   );
   const canCreate = roles.length > 0;
+
+  // Row actions (owner decision 2026-12-23, after two independent audits):
+  //   - GIFSY_ADMIN + CLIENT_ADMIN (canCreate): Edit + Revoke sessions + Deactivate/Reactivate, as before.
+  //   - GIFSY_STAFF holding users:write (e.g. "Project Manager"): Revoke sessions + Deactivate/Reactivate ONLY —
+  //     never Edit (a phone edit on any login would let them OTP-login as it) and never Create — and on NO
+  //     client-admin, vendor or operator row (those get a muted "—" with the reason).
+  // The server enforces all of it (admin-core.service: status-only PATCH for staff, protected target roles,
+  // create refused). Staff gating fails CLOSED: no buttons until the permission set has loaded (no flash),
+  // none if the permission source disagrees that the caller is staff, and a retry banner if the load failed.
+  const perms = usePermissions();
+  const isStaff = session.role === STAFF_ROLE;
+  const staffCanWrite = isStaff && perms.ready && perms.role === STAFF_ROLE && perms.has('users:write');
+  const canManageRows = canCreate || staffCanWrite;
+  /** Rows a staff caller may never act on — only the Gifsy owner can change these accounts. */
+  const isStaffProtectedRow = (u: AdminUser) => isStaff && STAFF_PROTECTED_ROLES.has(u.role);
+  const canManageRow = (u: AdminUser) => canManageRows && !isStaffProtectedRow(u);
+  // Edit is owner / client-admin only (staff never edit).
+  const canEditRow = (u: AdminUser) => canCreate && canManageRow(u);
+  // Deactivate / Reactivate button. Owner / client admin: unchanged (ACTIVE → Deactivate, anything else → Reactivate).
+  // Staff (owner 2026-12-24): ONLY ACTIVE → Deactivate and INACTIVE → Reactivate — never on a pending-verification
+  // or suspended login (the server refuses: activating could skip KYC).
+  const canStatusAction = (u: AdminUser) => !isStaff || u.status === 'ACTIVE' || u.status === 'INACTIVE';
 
   const loadUsers = useCallback(() => {
     setLoading(true);
@@ -379,7 +423,8 @@ export default function AdminUsersPage() {
       showToast(VACANT_LOGIN_REACTIVATE_MSG, true);
       return;
     }
-    setUpdatingId(u.id);
+    if (updatingIds.has(u.id)) return; // already in flight for this row
+    setUpdatingIds((prev) => new Set(prev).add(u.id));
     try {
       const res = await fetch(`/api/admin/users/${u.id}`, {
         method:  'PATCH',
@@ -390,13 +435,35 @@ export default function AdminUsersPage() {
       if (res.ok && body.success) {
         setUsers((prev) => prev.map((x) => (x.id === u.id ? { ...x, status: next } : x)));
       } else {
-        showToast(body?.error ?? 'Could not update user status.');
+        showToast(body?.error ?? 'Could not update user status.', true);
       }
     } catch {
-      showToast('Network error updating user status.');
+      showToast('Network error updating user status.', true);
     } finally {
-      setUpdatingId(null);
+      setUpdatingIds((prev) => {
+        const s = new Set(prev);
+        s.delete(u.id); // only OUR id — never another row's in-flight state
+        return s;
+      });
     }
+  }
+
+  /** The user's display name for row-action labels (a vacant / former login never shows its synthetic name). */
+  function rowLabel(u: AdminUser): string {
+    return vacantLoginLabel(u) ?? u.name;
+  }
+
+  /** Row button: Deactivate opens the confirm; Reactivate goes straight through. */
+  function onStatusClick(u: AdminUser) {
+    if (u.status === 'ACTIVE') setDeactivateTarget(u);
+    else void toggleStatus(u);
+  }
+
+  async function confirmDeactivate() {
+    const u = deactivateTarget;
+    if (!u) return;
+    setDeactivateTarget(null);
+    await toggleStatus(u);
   }
 
   return (
@@ -406,7 +473,11 @@ export default function AdminUsersPage() {
         <div>
           <h1 className="text-xl font-bold text-gray-900">User Accounts</h1>
           <p className="text-sm text-gray-500 mt-0.5">
-            Create and manage admin-tier accounts (Gifsy Admin, Client Admin, MIS User).
+            {canCreate
+              ? 'Create and manage admin-tier accounts (Gifsy Admin, Client Admin, MIS User).'
+              : staffCanWrite
+                ? 'Find a user, deactivate or reactivate their login, or sign them out of all devices.'
+                : 'Find and view the user accounts of this program.'}
           </p>
         </div>
         {canCreate && (
@@ -424,9 +495,26 @@ export default function AdminUsersPage() {
       <div className="flex items-center gap-2 bg-white border border-gray-200 rounded-xl px-4 py-3 text-sm text-gray-600 shadow-sm">
         <Building2 className="w-4 h-4 text-[var(--brand-primary)] shrink-0" />
         <span>
-          Creating users in: <strong className="text-gray-900">{tenantLabel}</strong>
+          {canCreate ? 'Creating users in:' : 'Managing users in:'} <strong className="text-gray-900">{tenantLabel}</strong>
         </span>
       </div>
+
+      {/* Staff permission load failed (transient) — say so and offer a retry; never a silent "no buttons". */}
+      {isStaff && perms.error && (
+        <div role="alert" className="flex items-center justify-between gap-3 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-sm text-amber-900">
+          <span className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            Couldn&apos;t load your permissions, so the row actions are hidden.
+          </span>
+          <button
+            type="button"
+            onClick={() => perms.retry()}
+            className="px-3 py-1.5 text-xs font-semibold border border-amber-300 rounded-lg hover:bg-amber-100 transition-colors"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Search */}
       <div className="relative max-w-sm">
@@ -523,29 +611,28 @@ export default function AdminUsersPage() {
                   </td>
                   <td className="px-5 py-3">{roleBadge(u.role, u.salesUser?.hierarchyLevel?.name)}</td>
                   <td className="px-5 py-3">
-                    {u.status === 'ACTIVE' ? (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-green-50 text-green-700 text-xs font-medium border border-green-200">
-                        Active
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gray-100 text-gray-500 text-xs font-medium border border-gray-200">
-                        Inactive
-                      </span>
-                    )}
+                    {/* Real status, never "Inactive" for a pending / suspended login (staging check 2026-12-24). */}
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium border whitespace-nowrap ${statusBadge(u.status).color}`}
+                      data-testid={`status-${u.id}`}
+                    >
+                      {statusBadge(u.status).label}
+                    </span>
                   </td>
                   <td className="px-5 py-3 text-right">
                     {/* Never offer self-deactivation in the UI (the backend also guards it).
                         For the signed-in user's own row, show a muted dash instead. */}
                     {session.userId && u.id === session.userId ? (
                       <span className="text-xs text-gray-300">—</span>
-                    ) : canCreate ? (
+                    ) : canManageRow(u) ? (
                       <div className="flex items-center justify-end gap-3">
-                        {/* A former employee's closed login (no position any more) is history, not editable. */}
-                        {!(isVacantPlaceholderPhone(u.phone) && !u.salesUser) && (
+                        {/* Edit: owner / client-admin only (staff never edit). A former employee's closed login
+                            (no position any more) is history, not editable. */}
+                        {canEditRow(u) && !(isVacantPlaceholderPhone(u.phone) && !u.salesUser) && (
                           <button
                             onClick={() => setEditTarget(u)}
                             className="text-gray-500 hover:text-[var(--brand-primary)] transition-colors"
-                            aria-label={`Edit ${vacantLoginLabel(u) ?? u.name}`}
+                            aria-label={`Edit ${rowLabel(u)}`}
                             title="Edit user"
                           >
                             <SquarePen className="w-4 h-4" />
@@ -553,20 +640,38 @@ export default function AdminUsersPage() {
                         )}
                         <button
                           onClick={() => setRevokeTarget(u)}
+                          aria-label={`Revoke sessions for ${rowLabel(u)}`}
                           className="text-xs font-medium text-gray-500 hover:text-[var(--brand-primary)] transition-colors"
                         >
                           Revoke sessions
                         </button>
-                        <button
-                          onClick={() => toggleStatus(u)}
-                          disabled={updatingId === u.id}
-                          className="text-xs font-medium text-gray-500 hover:text-[var(--brand-primary)] transition-colors disabled:opacity-50"
-                        >
-                          {updatingId === u.id
-                            ? '…'
-                            : u.status === 'ACTIVE' ? 'Deactivate' : 'Reactivate'}
-                        </button>
+                        {canStatusAction(u) ? (
+                          <button
+                            onClick={() => onStatusClick(u)}
+                            disabled={updatingIds.has(u.id)}
+                            aria-busy={updatingIds.has(u.id)}
+                            aria-label={`${u.status === 'ACTIVE' ? 'Deactivate' : 'Reactivate'} ${rowLabel(u)}`}
+                            className="text-xs font-medium text-gray-500 hover:text-[var(--brand-primary)] transition-colors disabled:opacity-50"
+                          >
+                            {updatingIds.has(u.id)
+                              ? '…'
+                              : u.status === 'ACTIVE' ? 'Deactivate' : 'Reactivate'}
+                          </button>
+                        ) : (
+                          // Staff on a pending-verification / suspended login: no status change (server 403s it —
+                          // activating could skip KYC). Say why instead of an empty slot.
+                          <span className="text-xs text-gray-300" title={STAFF_STATUS_REASON} data-testid={`status-locked-${u.id}`}>
+                            <span aria-hidden="true">—</span>
+                            <span className="sr-only">{STAFF_STATUS_REASON}</span>
+                          </span>
+                        )}
                       </div>
+                    ) : staffCanWrite && isStaffProtectedRow(u) ? (
+                      // Staff who CAN act on other rows: say why this one has no actions (never an empty cell).
+                      <span className="text-xs text-gray-300" title={OWNER_ONLY_REASON} data-testid={`owner-only-${u.id}`}>
+                        <span aria-hidden="true">—</span>
+                        <span className="sr-only">{OWNER_ONLY_REASON}</span>
+                      </span>
                     ) : null}
                   </td>
                 </tr>
@@ -613,7 +718,7 @@ export default function AdminUsersPage() {
         />
       )}
 
-      {editTarget && canCreate && (
+      {editTarget && canEditRow(editTarget) && (
         <EditUserModal
           user={editTarget}
           roles={roles}
@@ -650,7 +755,7 @@ export default function AdminUsersPage() {
             <div className="px-6 py-5 space-y-4">
               <p className="text-sm text-gray-600">
                 This revokes all active sessions for{' '}
-                <strong className="text-gray-900">{revokeTarget.name}</strong>. They are signed out
+                <strong className="text-gray-900">{rowLabel(revokeTarget)}</strong>. They are signed out
                 within the session window (on their next refresh) — not instantly, as a currently
                 valid access token stays usable until it expires.
               </p>
@@ -668,6 +773,51 @@ export default function AdminUsersPage() {
                   className="px-4 py-2 text-sm font-semibold bg-red-600 text-white rounded-lg hover:bg-red-700 transition-colors disabled:opacity-50"
                 >
                   {revoking ? 'Revoking…' : 'Revoke sessions'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Deactivate confirm modal — same pattern as the Revoke-sessions confirm. */}
+      {deactivateTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="deactivate-user-title"
+          onClick={() => setDeactivateTarget(null)}
+        >
+          <div className="bg-white rounded-2xl shadow-xl w-full max-w-md" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between px-6 py-4 border-b border-gray-100">
+              <h2 id="deactivate-user-title" className="text-base font-semibold text-gray-900">Deactivate this user?</h2>
+              <button
+                onClick={() => setDeactivateTarget(null)}
+                className="p-1 rounded hover:bg-gray-100 text-gray-400 hover:text-gray-600 transition-colors"
+                aria-label="Close"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="px-6 py-5 space-y-4">
+              <p className="text-sm text-gray-600">
+                <strong className="text-gray-900">{rowLabel(deactivateTarget)}</strong> will no longer be able to
+                log in, and is signed out of all devices within the session window. Their phone number is freed for
+                another account. You can reactivate them later from this page.
+              </p>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  onClick={() => setDeactivateTarget(null)}
+                  className="px-4 py-2 text-sm font-medium border border-gray-200 text-gray-600 rounded-lg hover:bg-gray-50 transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={confirmDeactivate}
+                  className="px-4 py-2 text-sm font-semibold bg-red-600 text-white rounded-lg hover:bg-red-700 transition-colors"
+                >
+                  Deactivate
                 </button>
               </div>
             </div>

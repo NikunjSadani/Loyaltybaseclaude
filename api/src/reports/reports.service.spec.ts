@@ -31,6 +31,8 @@ const mockPrisma = {
   salesHierarchyLevel: { findMany: jest.fn() },
   salesUser: { findMany: jest.fn() },
   salesUserAssignment: { findMany: jest.fn() },
+  // Session Report: Outlet ID / Outlet Name (one tenant-wide channelPartner read — user-outlet-ids.helper).
+  channelPartner: { findMany: jest.fn() },
 };
 
 // visibilityStatus is master-gated; default ON so the existing scoping tests run.
@@ -53,6 +55,7 @@ describe('ReportsService', () => {
     mockPrisma.salesHierarchyLevel.findMany.mockResolvedValue([]);
     mockPrisma.salesUser.findMany.mockResolvedValue([]);
     mockPrisma.salesUserAssignment.findMany.mockResolvedValue([]);
+    mockPrisma.channelPartner.findMany.mockResolvedValue([]);
     clearUserAreaCache();
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -426,15 +429,15 @@ describe('ReportsService', () => {
         expect(wb.SheetNames).toEqual(['Session Report', 'About']);
         const aoa = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets['Session Report'], { header: 1, defval: '' });
         const header = aoa[0] as string[];
-        expect(header.slice(0, 11)).toEqual([
-          'S.No', 'Name', 'Mobile', 'Role', 'App Installed',
+        expect(header.slice(0, 13)).toEqual([
+          'S.No', 'Name', 'Mobile', 'Outlet ID', 'Outlet Name', 'Role', 'App Installed',
           'ISR ID', 'SO ID', 'ASM ID', 'SM ID', 'ZH ID', 'Last Login',
         ]);
-        expect(header).toHaveLength(11 + 13);
+        expect(header).toHaveLength(13 + 13);
         const rowOf = (name: string) => aoa.find((r) => r[1] === name) as unknown[];
-        expect(rowOf('uIsr').slice(4, 10)).toEqual(['Yes — Android, iOS', 'I1', 'S1', 'A1', 'M1', 'Z1']);
-        expect(rowOf('uR2').slice(4, 10)).toEqual(['No', 'I1 | I2', 'S1 | S2', 'A1 | A1', 'M1 | M1', 'Z1 | Z1']);
-        expect(rowOf('uAdmin').slice(4, 10)).toEqual(['No', '', '', '', '', '']);
+        expect(rowOf('uIsr').slice(6, 12)).toEqual(['Yes — Android, iOS', 'I1', 'S1', 'A1', 'M1', 'Z1']);
+        expect(rowOf('uR2').slice(6, 12)).toEqual(['No', 'I1 | I2', 'S1 | S2', 'A1 | A1', 'M1 | M1', 'Z1 | Z1']);
+        expect(rowOf('uAdmin').slice(6, 12)).toEqual(['No', '', '', '', '', '']);
         const about = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets['About'], { header: 1, defval: '' }) as string[][];
         const labels = about.map((r) => r[0]);
         expect(labels).toEqual(expect.arrayContaining([
@@ -456,6 +459,193 @@ describe('ReportsService', () => {
         expect(rows[0]).toMatchObject({ appInstalled: false, levelIds: [] });
         expect(mockPrisma.pwaInstall.findMany).not.toHaveBeenCalled();
         expect(mockPrisma.salesUser.findMany).not.toHaveBeenCalled();
+        expect(mockPrisma.channelPartner.findMany).not.toHaveBeenCalled();
+        expect(rows[0]).toMatchObject({ outletIds: '', outletNames: '' });
+      });
+    });
+
+    // ── Outlet ID / Outlet Name (owner 2026-12-23, all tenants) ─────────────────────────────────────────────────
+    describe('Outlet ID / Outlet Name columns', () => {
+      const T = 'bajaj-co';
+      const admin: JwtPayload = { sub: 'a1', role: 'CLIENT_ADMIN', clientId: T, phone: '', name: '' };
+      // Relative to now — never a hardcoded date.
+      const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000);
+      const usr = (id: string, role: string, phone: string) => ({ id, name: id, phone, role, lastLoginAt: daysAgo(1) });
+      const ol = (code: string, name: string, clientId = T, isActive = true) => ({ outletCode: code, name, clientId, isActive });
+      type Row = { userId: string; outletIds: string; outletNames: string };
+
+      /** Rows as the DB returns them (partner order + outlet order already applied by the asserted orderBy). */
+      const seed = () => {
+        mockPrisma.user.findMany.mockResolvedValue([
+          usr('uSingle', 'SSS', '9000000001'),
+          usr('uMulti', 'WHOLESALER', '9830011252'),
+          usr('uStaff', 'SALES_ISR', '9000000003'),
+          usr('uAdmin', 'CLIENT_ADMIN', '9000000004'),
+        ]);
+        mockPrisma.userActivityDay.findMany.mockResolvedValue([]);
+        mockPrisma.channelPartner.findMany.mockResolvedValue([
+          // single-outlet login
+          { userId: 'uSingle', groupId: null, phone: '9000000001', clientId: T, outlets: [ol('BJ10023', 'Shree Traders')] },
+          // multi-outlet login: 2 own outlets (one inactive — own outlets count while live) + group g1
+          {
+            userId: 'uMulti', groupId: 'g1', phone: '9830011252', clientId: T,
+            outlets: [ol('BJ20001', 'Multi Mart Main'), ol('BJ20002', 'Multi Mart Annex', T, false)],
+          },
+          // login-less siblings of g1: same phone → operable (only ACTIVE outlets); other phone → not
+          { userId: null, groupId: 'g1', phone: '+919830011252', clientId: T, outlets: [ol('BJ20101', 'Multi Mart East, Pune'), ol('BJ20102', 'Closed', T, false)] },
+          { userId: null, groupId: 'g1', phone: '9111111111', clientId: T, outlets: [ol('BJ20201', 'Someone Else')] },
+          // ANOTHER tenant's partner + an outlet of another tenant (must never appear even if returned)
+          { userId: 'uSingle', groupId: null, phone: '9000000001', clientId: 'deoleo', outlets: [ol('DE00001', 'Deoleo Store', 'deoleo')] },
+          { userId: null, groupId: 'g1', phone: '9830011252', clientId: 'deoleo', outlets: [ol('DE00002', 'Deoleo Sibling', 'deoleo')] },
+        ]);
+      };
+      const jsonOf = async () => {
+        const res = await service.sessionReport(admin, {});
+        if (res.kind !== 'json') throw new Error('expected json');
+        const rows = (res.data as { rows: Row[] }).rows;
+        return new Map(rows.map((r) => [r.userId, r]));
+      };
+
+      it('single-outlet login: its outlet code + outlet name', async () => {
+        seed();
+        const byId = await jsonOf();
+        expect(byId.get('uSingle')).toMatchObject({ outletIds: 'BJ10023', outletNames: 'Shree Traders' });
+      });
+
+      it('multi-outlet login: ALL operable outlets "; "-joined, own (primary first) then group siblings, same order in both columns', async () => {
+        seed();
+        const byId = await jsonOf();
+        const r = byId.get('uMulti')!;
+        expect(r.outletIds).toBe('BJ20001; BJ20002; BJ20101');
+        // A name containing a comma ("Multi Mart East, Pune") stays ONE entry — the columns stay aligned.
+        expect(r.outletNames).toBe('Multi Mart Main; Multi Mart Annex; Multi Mart East, Pune');
+        const ids = r.outletIds.split('; ');
+        const names = r.outletNames.split('; ');
+        expect(names).toHaveLength(ids.length);
+        expect(names[ids.indexOf('BJ20101')]).toBe('Multi Mart East, Pune');
+      });
+
+      it('staff / admin logins: both blank', async () => {
+        seed();
+        const byId = await jsonOf();
+        expect(byId.get('uStaff')).toMatchObject({ outletIds: '', outletNames: '' });
+        expect(byId.get('uAdmin')).toMatchObject({ outletIds: '', outletNames: '' });
+      });
+
+      // ── audit B F7 / F8 ──────────────────────────────────────────────────────────────────────────────────────
+      /** A focused fixture: the given users + the channelPartner rows the (tenant-pinned) DB read returns. */
+      const seedWith = (users: ReturnType<typeof usr>[], partners: unknown[]) => {
+        mockPrisma.user.findMany.mockResolvedValue(users);
+        mockPrisma.userActivityDay.findMany.mockResolvedValue([]);
+        mockPrisma.channelPartner.findMany.mockResolvedValue(partners);
+      };
+
+      it('a ";" inside an outlet NAME is shown as "," — the Nth name still lines up with the Nth ID', async () => {
+        seedWith(
+          [usr('uSemi', 'WHOLESALER', '9822222222')],
+          [{
+            userId: 'uSemi', groupId: null, phone: '9822222222', clientId: T,
+            outlets: [ol('BJ30001', 'Shree Traders; Pune'), ol('BJ30002', 'Annex ;Kothrud ; West'), ol('BJ30003', 'Plain')],
+          }],
+        );
+        const r = (await jsonOf()).get('uSemi')!;
+        expect(r.outletIds).toBe('BJ30001; BJ30002; BJ30003');
+        expect(r.outletNames).toBe('Shree Traders, Pune; Annex, Kothrud, West; Plain');
+        expect(r.outletNames.split('; ')).toHaveLength(r.outletIds.split('; ').length);
+        expect(r.outletNames.split('; ')[1]).toBe('Annex, Kothrud, West');
+      });
+
+      it('an INACTIVE sibling outlet is excluded (own inactive outlets still count while live)', async () => {
+        seedWith(
+          [usr('uG', 'SSS', '9833333333')],
+          [
+            { userId: 'uG', groupId: 'g7', phone: '9833333333', clientId: T, outlets: [ol('BJ40001', 'Own Active'), ol('BJ40002', 'Own Inactive', T, false)] },
+            { userId: null, groupId: 'g7', phone: '9833333333', clientId: T, outlets: [ol('BJ40101', 'Sib Active'), ol('BJ40102', 'Sib Inactive', T, false)] },
+          ],
+        );
+        const r = (await jsonOf()).get('uG')!;
+        expect(r.outletIds).toBe('BJ40001; BJ40002; BJ40101');
+        expect(r.outletIds).not.toMatch(/BJ40102/);
+        expect(r.outletNames).not.toMatch(/Sib Inactive/);
+      });
+
+      it('a login with operable siblings but NO own outlet lists the siblings\' active outlets', async () => {
+        seedWith(
+          [usr('uNoOwn', 'SSS', '9844444444')],
+          [
+            { userId: 'uNoOwn', groupId: 'g8', phone: '9844444444', clientId: T, outlets: [] },
+            { userId: null, groupId: 'g8', phone: '+919844444444', clientId: T, outlets: [ol('BJ50101', 'Sibling One')] },
+            { userId: null, groupId: 'g8', phone: '9844444444', clientId: T, outlets: [ol('BJ50201', 'Sibling Two')] },
+          ],
+        );
+        expect((await jsonOf()).get('uNoOwn')).toMatchObject({ outletIds: 'BJ50101; BJ50201', outletNames: 'Sibling One; Sibling Two' });
+      });
+
+      it('a PARENT (group-owner) login is blank — parents are excluded by the read (isParent: false), never listed', async () => {
+        // The DB read excludes isParent partners, so a parent's row never comes back → its login has no outlets.
+        seedWith([usr('uParent', 'WHOLESALER', '9855555555'), usr('uChild', 'SSS', '9855555555')], [
+          { userId: 'uChild', groupId: 'g9', phone: '9855555555', clientId: T, outlets: [ol('BJ60001', 'Child Store')] },
+        ]);
+        const byId = await jsonOf();
+        expect(mockPrisma.channelPartner.findMany.mock.calls[0][0].where).toMatchObject({ isParent: false, deletedAt: null });
+        expect(byId.get('uParent')).toMatchObject({ outletIds: '', outletNames: '' });
+        expect(byId.get('uChild')).toMatchObject({ outletIds: 'BJ60001' });
+      });
+
+      it('a SOFT-DELETED user\'s partner is ignored — the user is not in the report and its outlets never leak onto another row', async () => {
+        // The users read is deletedAt:null, so 'uGone' is absent; its partner row may still come back from the
+        // tenant-wide partner read and must be dropped (no row for it, nothing attached to anyone else).
+        seedWith([usr('uLive', 'SSS', '9866666666')], [
+          { userId: 'uLive', groupId: null, phone: '9866666666', clientId: T, outlets: [ol('BJ70001', 'Live Store')] },
+          { userId: 'uGone', groupId: null, phone: '9877777777', clientId: T, outlets: [ol('BJ79999', 'Gone Store')] },
+        ]);
+        const byId = await jsonOf();
+        expect(mockPrisma.user.findMany.mock.calls[0][0].where).toMatchObject({ clientId: T, deletedAt: null });
+        expect(byId.has('uGone')).toBe(false);
+        expect(byId.get('uLive')).toMatchObject({ outletIds: 'BJ70001', outletNames: 'Live Store' });
+        const all = [...byId.values()].map((r) => `${r.outletIds} ${r.outletNames}`).join(' ');
+        expect(all).not.toMatch(/BJ79999|Gone Store/);
+      });
+
+      it('tenant isolation: ONE tenant-pinned read; another tenant\'s partner / outlet never appears', async () => {
+        seed();
+        const byId = await jsonOf();
+        expect(mockPrisma.channelPartner.findMany).toHaveBeenCalledTimes(1); // never per row
+        const args = mockPrisma.channelPartner.findMany.mock.calls[0][0];
+        expect(args.where).toEqual({
+          clientId: T, deletedAt: null, isParent: false,
+          OR: [{ userId: { not: null } }, { userId: null, groupId: { not: null } }],
+        });
+        expect(args.where.userId).toBeUndefined(); // no 10k-element IN list
+        expect(args.select.outlets.where).toEqual({ clientId: T, deletedAt: null });
+        expect(args.select.outlets.orderBy).toEqual([{ isPrimary: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }]);
+        expect(args.orderBy).toEqual([{ createdAt: 'asc' }, { id: 'asc' }]);
+        const all = [...byId.values()].map((r) => `${r.outletIds} ${r.outletNames}`).join(' ');
+        expect(all).not.toMatch(/DE0000|Deoleo/);
+        expect(all).not.toMatch(/BJ20201|BJ20102/); // other-phone sibling + inactive sibling outlet
+      });
+
+      it('Excel: Outlet ID + Outlet Name right after Mobile, cells match, About row present', async () => {
+        seed();
+        const res = await service.sessionReport(admin, { format: ReportFormat.XLSX });
+        if (res.kind !== 'xlsx') throw new Error('expected xlsx');
+        const wb = XLSX.read(res.buffer, { type: 'buffer' });
+        const aoa = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets['Session Report'], { header: 1, defval: '' });
+        expect((aoa[0] as string[]).slice(0, 7)).toEqual(['S.No', 'Name', 'Mobile', 'Outlet ID', 'Outlet Name', 'Role', 'App Installed']);
+        const rowOf = (name: string) => aoa.find((r) => r[1] === name) as unknown[];
+        expect(rowOf('uMulti').slice(3, 5)).toEqual(['BJ20001; BJ20002; BJ20101', 'Multi Mart Main; Multi Mart Annex; Multi Mart East, Pune']);
+        expect(rowOf('uSingle').slice(3, 5)).toEqual(['BJ10023', 'Shree Traders']);
+        expect(rowOf('uStaff').slice(3, 5)).toEqual(['', '']);
+        const about = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets['About'], { header: 1, defval: '' }) as string[][];
+        expect(about.map((r) => r[0])).toContain('Outlet ID / Outlet Name');
+      });
+
+      it('a tenant level named "Outlet" never collides with the Outlet ID column', async () => {
+        seed();
+        mockPrisma.salesHierarchyLevel.findMany.mockResolvedValue([{ code: 'OUT', name: 'Outlet', level: 1 }]);
+        const res = await service.sessionReport(admin, {});
+        if (res.kind !== 'json') throw new Error('expected json');
+        expect((res.data as { idHeaders: string[] }).idHeaders).toEqual(['Outlet ID (OUT)']);
       });
     });
   });

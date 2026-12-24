@@ -21,7 +21,7 @@ import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { istDateKey, istMonthBounds, istMonthKey } from '../common/ist-date';
 
 const mockTx = {
-  salesUser: { updateMany: jest.fn(), update: jest.fn(), upsert: jest.fn() },
+  salesUser: { updateMany: jest.fn(), update: jest.fn(), upsert: jest.fn(), findMany: jest.fn() },
   user: { updateMany: jest.fn(), upsert: jest.fn() },
   salesUserAssignment: { updateMany: jest.fn(), create: jest.fn() },
   salesHierarchyLevel: { upsert: jest.fn() },
@@ -207,20 +207,22 @@ describe('AdminCoreService', () => {
         { id: 'nooutlet', name: 'N', phone: '9000000004', email: null, role: 'SSS', status: 'ACTIVE', salesUser: null },
       ]);
       mockPrisma.user.count.mockResolvedValue(5);
+      const ol = (code: string) => ({ outletCode: code, name: `N-${code}`, clientId: 'deoleo', isActive: true });
+      const ols = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => ol(`${prefix}${i}`));
       mockPrisma.channelPartner.findMany
         // own partners (outlets already primary-first — the DB applies the asserted orderBy)
         .mockResolvedValueOnce([
-          { userId: 'sss', groupId: null, outlets: [{ outletCode: 'BJ10023' }] },
-          { userId: 'multi', groupId: null, outlets: [{ outletCode: 'BJ20001' }, { outletCode: 'BJ20002' }, { outletCode: 'BJ20003' }] },
-          { userId: 'grouped', groupId: 'g1', outlets: [{ outletCode: 'BJ30001' }] },
-          { userId: 'nooutlet', groupId: null, outlets: [] },
+          { userId: 'sss', groupId: null, clientId: 'deoleo', outlets: [ol('BJ10023')] },
+          { userId: 'multi', groupId: null, clientId: 'deoleo', outlets: [ol('BJ20001'), ol('BJ20002'), ol('BJ20003')] },
+          { userId: 'grouped', groupId: 'g1', clientId: 'deoleo', outlets: [ol('BJ30001')] },
+          { userId: 'nooutlet', groupId: null, clientId: 'deoleo', outlets: [] },
         ])
-        // login-less siblings of g1
+        // login-less siblings of g1 (outlets already active-only — the DB applies the asserted where)
         .mockResolvedValueOnce([
-          { groupId: 'g1', phone: '919830011252', _count: { outlets: 1 } },  // same phone → operable
-          { groupId: 'g1', phone: '9830011252', _count: { outlets: 2 } },    // same phone → operable
-          { groupId: 'g1', phone: '9111111111', _count: { outlets: 5 } },    // other phone → NOT operable
-          { groupId: 'g1', phone: '9830011252', _count: { outlets: 0 } },    // no active outlet → adds 0
+          { groupId: 'g1', phone: '919830011252', clientId: 'deoleo', outlets: ols('S1-', 1) },  // same phone → operable
+          { groupId: 'g1', phone: '9830011252', clientId: 'deoleo', outlets: ols('S2-', 2) },    // same phone → operable
+          { groupId: 'g1', phone: '9111111111', clientId: 'deoleo', outlets: ols('S3-', 5) },    // other phone → NOT operable
+          { groupId: 'g1', phone: '9830011252', clientId: 'deoleo', outlets: [] },               // no active outlet → adds 0
         ]);
 
       const res = await service.listUsers(clientAdmin, {});
@@ -233,12 +235,14 @@ describe('AdminCoreService', () => {
       });
       expect(ownArgs.select.outlets).toEqual({
         where: { clientId: 'deoleo', deletedAt: null },
-        select: { outletCode: true }, // only the client's outlet code — never the row id / CP- partnerCode
-        orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }],
+        // the client's outlet code + outlet name (+ tenant/active for the in-memory re-check) — never the row id / CP- partnerCode
+        select: { outletCode: true, name: true, clientId: true, isActive: true },
+        orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
       });
       const sibArgs = mockPrisma.channelPartner.findMany.mock.calls[1][0];
       expect(sibArgs.where).toEqual({ clientId: 'deoleo', deletedAt: null, isParent: false, userId: null, groupId: { in: ['g1'] } });
-      expect(sibArgs.select._count).toEqual({ select: { outlets: { where: { clientId: 'deoleo', isActive: true, deletedAt: null } } } });
+      expect(sibArgs.select.outlets.where).toEqual({ clientId: 'deoleo', isActive: true, deletedAt: null });
+      expect(sibArgs.orderBy).toEqual([{ createdAt: 'asc' }, { id: 'asc' }]);
 
       const byId = Object.fromEntries(res.users.map((u) => [u.id, u]));
       expect(byId.admin).toMatchObject({ outletCode: null, additionalOutletCount: 0 });
@@ -255,7 +259,9 @@ describe('AdminCoreService', () => {
         { id: 'p1', name: 'P', phone: '9000000005', email: null, role: 'SSS', status: 'ACTIVE', salesUser: null },
       ]);
       mockPrisma.user.count.mockResolvedValue(1);
-      mockPrisma.channelPartner.findMany.mockResolvedValueOnce([{ userId: 'p1', groupId: null, outlets: [{ outletCode: 'X1' }] }]);
+      mockPrisma.channelPartner.findMany.mockResolvedValueOnce([
+        { userId: 'p1', groupId: null, clientId: 'deoleo', outlets: [{ outletCode: 'X1', name: 'X', clientId: 'deoleo', isActive: true }] },
+      ]);
       await service.listUsers(clientAdmin, {});
       expect(mockPrisma.channelPartner.findMany).toHaveBeenCalledTimes(1);
 
@@ -274,7 +280,9 @@ describe('AdminCoreService', () => {
       ]);
       mockPrisma.user.count.mockResolvedValue(1);
       mockPrisma.channelPartner.findMany
-        .mockResolvedValueOnce([{ userId: 'p1', groupId: 'g1', outlets: [{ outletCode: 'B1' }] }])
+        .mockResolvedValueOnce([
+          { userId: 'p1', groupId: 'g1', clientId: 'bajaj', outlets: [{ outletCode: 'B1', name: 'B', clientId: 'bajaj', isActive: true }] },
+        ])
         .mockResolvedValueOnce([]);
       await service.listUsers(assumedBajaj, {});
       expect(mockPrisma.user.findMany.mock.calls[0][0].where.clientId).toBe('bajaj');
@@ -282,7 +290,7 @@ describe('AdminCoreService', () => {
         expect(args.where.clientId).toBe('bajaj');
       }
       expect(mockPrisma.channelPartner.findMany.mock.calls[0][0].select.outlets.where.clientId).toBe('bajaj');
-      expect(mockPrisma.channelPartner.findMany.mock.calls[1][0].select._count.select.outlets.where.clientId).toBe('bajaj');
+      expect(mockPrisma.channelPartner.findMany.mock.calls[1][0].select.outlets.where.clientId).toBe('bajaj');
     });
 
     it('makes employees searchable by their hierarchy employeeCode', async () => {
@@ -708,7 +716,9 @@ describe('AdminCoreService', () => {
     it('P4-GUARD: a GIFSY_STAFF cannot edit a GIFSY_ADMIN target (blocks owner phone-swap takeover)', async () => {
       mockPrisma.user.findFirst.mockResolvedValueOnce({ id: 'owner', role: 'GIFSY_ADMIN', phone: '9830011252' });
       await expect(
-        service.updateUser(gifsyStaff, 'owner', { phone: '9999999999' }),
+        // Status-only body (a phone body is now refused even earlier — staff status-only rule), so this
+        // still proves the OPERATOR-row guard fires on the owner target.
+        service.updateUser(gifsyStaff, 'owner', { status: 'INACTIVE' } as never),
       ).rejects.toBeInstanceOf(ForbiddenException);
       // Guard fires before any write.
       expect(mockPrisma.user.updateMany).not.toHaveBeenCalled();
@@ -718,7 +728,7 @@ describe('AdminCoreService', () => {
     it('P4-GUARD: a GIFSY_STAFF cannot edit another GIFSY_STAFF target', async () => {
       mockPrisma.user.findFirst.mockResolvedValueOnce({ id: 'st2', role: 'GIFSY_STAFF', phone: '9800000002' });
       await expect(
-        service.updateUser(gifsyStaff, 'st2', { name: 'X' }),
+        service.updateUser(gifsyStaff, 'st2', { status: 'INACTIVE' } as never),
       ).rejects.toBeInstanceOf(ForbiddenException);
       expect(mockPrisma.user.updateMany).not.toHaveBeenCalled();
     });
@@ -1061,6 +1071,299 @@ describe('AdminCoreService', () => {
       mockPrisma.user.findFirst.mockResolvedValue({ id: 'owner', role: 'GIFSY_ADMIN' });
       await expect(service.deleteUser(gifsyStaff, 'owner')).rejects.toBeInstanceOf(ForbiddenException);
       expect(mockPrisma.user.updateMany).not.toHaveBeenCalled();
+    });
+  });
+
+  // ── Owner rule 2026-12-23 (⚠️ platform-wide, approved after two audits): a GIFSY_STAFF may only
+  //    DEACTIVATE / REACTIVATE + REVOKE SESSIONS — never edit, never create, never touch a client admin / vendor. ──
+  describe('GIFSY_STAFF: status-only + protected targets', () => {
+    // A staff member ASSUMED into a tenant (clientId = the tenant) — the only way staff reach client users.
+    const staffAssumed: JwtPayload = { sub: 'st1', role: 'GIFSY_STAFF' as never, clientId: 'deoleo', phone: '', name: '', gifsyRoleId: 'role1' } as JwtPayload;
+    const CA = { id: 'ca9', role: 'CLIENT_ADMIN', phone: '9830011252', email: null, status: 'ACTIVE' };
+    const VENDOR = { id: 'v9', role: 'VENDOR', phone: '9830011253', email: null, status: 'ACTIVE' };
+    const MIS = { id: 'mis9', role: 'MIS_USER', phone: '9900000041', email: null, status: 'ACTIVE' };
+    const SALES = { id: 'sr9', role: 'SALES_ISR', phone: '9900000051', email: null, status: 'ACTIVE' };
+    const OUTLET = { id: 'p9', role: 'SSS', phone: '9900000061', email: null, status: 'ACTIVE' };
+    const STATUS_ONLY = 'Gifsy staff can only deactivate or reactivate users.';
+    const CHANGED = 'This user changed while you were saving — reload and try again.';
+    const STAFF_PIN = { role: { notIn: ['CLIENT_ADMIN', 'VENDOR', 'GIFSY_ADMIN', 'GIFSY_STAFF'] } };
+
+    // Every target role × every non-status field: refused BEFORE any read or write (so no mock is queued).
+    const TARGET_ROLES = ['MIS_USER', 'SALES_ISR', 'SSS', 'WHOLESALER', 'SUB_STOCKIST', 'CLIENT_ADMIN', 'VENDOR', 'GIFSY_ADMIN', 'GIFSY_STAFF', 'ZONAL_ADMIN'];
+    const EDITS: [string, Record<string, unknown>][] = [
+      ['phone', { phone: '9999999999' }],
+      ['role', { role: 'MIS_USER' }],
+      ['name', { name: 'Renamed' }],
+      ['email', { email: 'x@deoleo.com' }],
+      ['email cleared', { email: null }],
+      ['phone + status', { phone: '9999999999', status: 'INACTIVE' }],
+    ];
+    it.each(TARGET_ROLES.flatMap((r) => EDITS.map(([label, dto]) => [r, label, dto] as const)))(
+      'a %s target: staff PATCH with %s → 403 status-only, nothing read or written',
+      async (_role, _label, dto) => {
+        await expect(service.updateUser(staffAssumed, 'any', dto as never)).rejects.toThrow(new ForbiddenException(STATUS_ONLY));
+        expect(mockPrisma.user.findFirst).not.toHaveBeenCalled();
+        expect(mockPrisma.user.updateMany).not.toHaveBeenCalled();
+        expect(mockPrisma.userSession.updateMany).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ['an empty body', {}],
+      ['SUSPENDED', { status: 'SUSPENDED' }],
+      ['PENDING_VERIFICATION', { status: 'PENDING_VERIFICATION' }],
+    ])('staff PATCH with %s → 403 (only ACTIVE / INACTIVE)', async (_l, dto) => {
+      await expect(service.updateUser(staffAssumed, 'mis9', dto as never)).rejects.toThrow(new ForbiddenException(STATUS_ONLY));
+      expect(mockPrisma.user.updateMany).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['MIS_USER', MIS],
+      ['a sales user', SALES],
+      ['an outlet login', OUTLET],
+    ])('staff CAN deactivate %s (status-only) — write is role-pinned, sessions swept', async (_label, target) => {
+      mockPrisma.user.findFirst
+        .mockResolvedValueOnce(target)                          // target
+        .mockResolvedValueOnce({ ...target, status: 'INACTIVE' }); // re-fetch
+      mockPrisma.user.updateMany.mockResolvedValue({ count: 1 });
+      await expect(service.updateUser(staffAssumed, target.id, { status: 'INACTIVE' } as never)).resolves.toBeDefined();
+      expect(mockPrisma.user.updateMany).toHaveBeenCalledWith({
+        // role-pinned AND pinned to the status the transition rule was checked against (ACTIVE)
+        where: { id: target.id, clientId: 'deoleo', ...STAFF_PIN, status: 'ACTIVE' },
+        data: expect.objectContaining({ status: 'INACTIVE' }),
+      });
+      expect(mockPrisma.userSession.updateMany).toHaveBeenCalledWith({
+        where: { userId: target.id, revokedAt: null },
+        data: { revokedAt: expect.any(Date) },
+      });
+    });
+
+    it('staff CAN reactivate an inactive MIS user (status ACTIVE)', async () => {
+      mockPrisma.user.findFirst
+        .mockResolvedValueOnce({ ...MIS, status: 'INACTIVE' })
+        .mockResolvedValueOnce({ ...MIS, status: 'ACTIVE' });
+      mockPrisma.user.count.mockResolvedValueOnce(0); // reactivation phone check: no other ACTIVE holder
+      mockPrisma.user.updateMany.mockResolvedValue({ count: 1 });
+      await expect(service.updateUser(staffAssumed, 'mis9', { status: 'ACTIVE' } as never)).resolves.toBeDefined();
+      expect(mockPrisma.user.updateMany.mock.calls[0][0].data.status).toBe('ACTIVE');
+    });
+
+    // ── Staff status transitions (owner 2026-12-24): ONLY ACTIVE → INACTIVE and INACTIVE → ACTIVE ──
+    it.each([
+      ['PENDING_VERIFICATION', 'ACTIVE', 'Gifsy staff can only reactivate deactivated users.'],
+      ['SUSPENDED', 'ACTIVE', 'Gifsy staff can only reactivate deactivated users.'],
+      ['ACTIVE', 'ACTIVE', 'Gifsy staff can only reactivate deactivated users.'],
+      ['PENDING_VERIFICATION', 'INACTIVE', 'Gifsy staff can only deactivate active users.'],
+      ['SUSPENDED', 'INACTIVE', 'Gifsy staff can only deactivate active users.'],
+      ['INACTIVE', 'INACTIVE', 'Gifsy staff can only deactivate active users.'],
+    ])('staff %s → %s is refused (403) — never activates a pending / suspended login, nothing written', async (from, to, msg) => {
+      mockPrisma.user.findFirst.mockResolvedValueOnce({ ...OUTLET, status: from });
+      await expect(service.updateUser(staffAssumed, 'p9', { status: to } as never)).rejects.toThrow(new ForbiddenException(msg));
+      expect(mockPrisma.user.updateMany).not.toHaveBeenCalled();
+      expect(mockPrisma.userSession.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('staff reactivation write is pinned to status INACTIVE (a concurrent status change → 409)', async () => {
+      mockPrisma.user.findFirst.mockResolvedValueOnce({ ...MIS, status: 'INACTIVE' });
+      mockPrisma.user.count.mockResolvedValueOnce(0);
+      mockPrisma.user.updateMany.mockResolvedValueOnce({ count: 0 }); // e.g. moved to PENDING meanwhile
+      await expect(service.updateUser(staffAssumed, 'mis9', { status: 'ACTIVE' } as never)).rejects.toThrow(new ConflictException(CHANGED));
+      expect(mockPrisma.user.updateMany.mock.calls[0][0].where).toEqual({ id: 'mis9', clientId: 'deoleo', ...STAFF_PIN, status: 'INACTIVE' });
+    });
+
+    it('GIFSY_ADMIN may still activate a PENDING_VERIFICATION login (unchanged)', async () => {
+      mockPrisma.user.findFirst
+        .mockResolvedValueOnce({ ...OUTLET, status: 'PENDING_VERIFICATION' })
+        .mockResolvedValueOnce({ ...OUTLET, status: 'ACTIVE' });
+      mockPrisma.user.count.mockResolvedValueOnce(0);
+      mockPrisma.user.updateMany.mockResolvedValueOnce({ count: 1 });
+      await expect(service.updateUser(gifsy, 'p9', { status: 'ACTIVE' } as never)).resolves.toBeDefined();
+      expect(mockPrisma.user.updateMany.mock.calls[0][0].where).toEqual({ id: 'p9', clientId: 'deoleo' });
+    });
+
+    // ── Response hygiene (staging check 2026-12-24): never passwordHash / fcmToken / sessionsInvalidBefore ──
+    it('getUser / updateUser / createUser read with the explicit safe select (no secret columns)', async () => {
+      const assertSafe = (select: Record<string, unknown>) => {
+        expect(select).toBeDefined();
+        for (const k of ['passwordHash', 'fcmToken', 'sessionsInvalidBefore']) expect(select).not.toHaveProperty(k);
+        expect(select).toMatchObject({ id: true, phone: true, name: true, role: true, status: true });
+      };
+      // getUser
+      mockPrisma.user.findFirst.mockResolvedValueOnce({ id: 'mis9', role: 'MIS_USER' });
+      await service.getUser(clientAdmin, 'mis9');
+      const getArgs = mockPrisma.user.findFirst.mock.calls[0][0];
+      expect(getArgs.include).toBeUndefined();
+      assertSafe(getArgs.select);
+      expect(getArgs.select).toMatchObject({ channelPartner: true, salesUser: true });
+      // updateUser — the re-fetch that is returned
+      mockPrisma.user.findFirst
+        .mockResolvedValueOnce({ ...MIS })
+        .mockResolvedValueOnce({ id: 'mis9' });
+      mockPrisma.user.updateMany.mockResolvedValueOnce({ count: 1 });
+      await service.updateUser(clientAdmin, 'mis9', { name: 'New' });
+      assertSafe(mockPrisma.user.findFirst.mock.calls[2][0].select);
+      // createUser
+      mockPrisma.user.findFirst.mockResolvedValueOnce(null);
+      mockPrisma.user.create.mockResolvedValueOnce({ id: 'n1' });
+      await service.createUser(clientAdmin, { name: 'X', phone: '9123456780', role: 'MIS_USER' as never });
+      assertSafe(mockPrisma.user.create.mock.calls[0][0].select);
+    });
+
+    it('staff reactivation still honours the phone check (another ACTIVE holder → 400)', async () => {
+      mockPrisma.user.findFirst.mockResolvedValueOnce({ ...MIS, status: 'INACTIVE' });
+      mockPrisma.user.count.mockResolvedValueOnce(1);
+      await expect(service.updateUser(staffAssumed, 'mis9', { status: 'ACTIVE' } as never)).rejects.toBeInstanceOf(BadRequestException);
+      expect(mockPrisma.user.updateMany).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['CLIENT_ADMIN', CA, 'Client admin accounts can only be changed by the Gifsy owner.'],
+      ['VENDOR', VENDOR, 'Vendor accounts can only be changed by the Gifsy owner.'],
+      ['GIFSY_ADMIN', { id: 'own', role: 'GIFSY_ADMIN', phone: '9', status: 'ACTIVE' }, 'Operator accounts can only be managed by the platform owner.'],
+      ['GIFSY_STAFF', { id: 'st2', role: 'GIFSY_STAFF', phone: '9', status: 'ACTIVE' }, 'Operator accounts can only be managed by the platform owner.'],
+    ])('staff status-only PATCH on a %s target → 403, nothing written', async (_l, target, msg) => {
+      mockPrisma.user.findFirst.mockResolvedValueOnce(target);
+      await expect(service.updateUser(staffAssumed, target.id, { status: 'INACTIVE' } as never)).rejects.toThrow(new ForbiddenException(msg));
+      expect(mockPrisma.user.updateMany).not.toHaveBeenCalled();
+      expect(mockPrisma.userSession.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('staff CANNOT reactivate an inactive client admin either', async () => {
+      mockPrisma.user.findFirst.mockResolvedValueOnce({ ...CA, status: 'INACTIVE' });
+      await expect(service.updateUser(staffAssumed, 'ca9', { status: 'ACTIVE' } as never)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(mockPrisma.user.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('TOCTOU: the target became protected between read and write → 409, no session sweep', async () => {
+      mockPrisma.user.findFirst.mockResolvedValueOnce(MIS); // read: still an MIS user
+      mockPrisma.user.updateMany.mockResolvedValueOnce({ count: 0 }); // role-pinned write matched nothing
+      await expect(service.updateUser(staffAssumed, 'mis9', { status: 'INACTIVE' } as never)).rejects.toThrow(new ConflictException(CHANGED));
+      expect(mockPrisma.userSession.updateMany).not.toHaveBeenCalled();
+    });
+
+    it.each([['CLIENT_ADMIN', CA], ['VENDOR', VENDOR]])('staff CANNOT revoke a %s login\'s sessions', async (_l, target) => {
+      mockPrisma.user.findFirst.mockResolvedValueOnce({ id: target.id, role: target.role });
+      await expect(service.revokeUserSessions(staffAssumed, target.id)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(mockPrisma.userSession.updateMany).not.toHaveBeenCalled();
+      expect(mockPrisma.user.update).not.toHaveBeenCalled();
+      expect(mockPrisma.user.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('staff CAN revoke a sales user\'s sessions — the stamp is role-pinned', async () => {
+      mockPrisma.user.findFirst.mockResolvedValueOnce({ id: 'sr9', role: 'SALES_ISR' });
+      mockPrisma.user.updateMany.mockResolvedValueOnce({ count: 1 });
+      mockPrisma.userSession.updateMany.mockResolvedValue({ count: 1 });
+      await expect(service.revokeUserSessions(staffAssumed, 'sr9')).resolves.toEqual({ revoked: 1 });
+      expect(mockPrisma.user.updateMany).toHaveBeenCalledWith({
+        where: { id: 'sr9', ...STAFF_PIN },
+        data: { sessionsInvalidBefore: expect.any(Date) },
+      });
+    });
+
+    it('TOCTOU on revoke: target became protected → 409, no sessions revoked', async () => {
+      mockPrisma.user.findFirst.mockResolvedValueOnce({ id: 'sr9', role: 'SALES_ISR' });
+      mockPrisma.user.updateMany.mockResolvedValueOnce({ count: 0 });
+      await expect(service.revokeUserSessions(staffAssumed, 'sr9')).rejects.toThrow(new ConflictException(CHANGED));
+      expect(mockPrisma.userSession.updateMany).not.toHaveBeenCalled();
+    });
+
+    it.each([['CLIENT_ADMIN', CA], ['VENDOR', VENDOR], ['MIS_USER', MIS], ['a sales user', SALES], ['an outlet login', OUTLET]])(
+      'staff (even holding users:delete) CANNOT soft-delete %s — 403 status-only, before any read or write',
+      async (_l, target) => {
+        await expect(service.deleteUser(staffAssumed, target.id)).rejects.toThrow(new ForbiddenException(STATUS_ONLY));
+        expect(mockPrisma.user.findFirst).not.toHaveBeenCalled();
+        expect(mockPrisma.user.updateMany).not.toHaveBeenCalled();
+        expect(mockPrisma.userSession.updateMany).not.toHaveBeenCalled();
+      },
+    );
+
+    it('GIFSY_ADMIN can still soft-delete (unchanged, no staff pin on the write)', async () => {
+      mockPrisma.user.findFirst.mockResolvedValueOnce(MIS);
+      mockPrisma.user.updateMany.mockResolvedValueOnce({ count: 1 });
+      await expect(service.deleteUser(gifsy, 'mis9')).resolves.toEqual({ message: 'User deleted successfully' });
+      expect(mockPrisma.user.updateMany.mock.calls[0][0].where).toEqual({ id: 'mis9', clientId: 'deoleo' });
+    });
+
+    it('staff CANNOT create a user (any role) — 403 before any read', async () => {
+      await expect(
+        service.createUser(staffAssumed, { name: 'X', phone: '9123456780', role: 'MIS_USER' as never }),
+      ).rejects.toThrow(new ForbiddenException('Gifsy staff cannot create users — ask the Gifsy owner or the client admin.'));
+      expect(mockPrisma.user.findFirst).not.toHaveBeenCalled();
+      expect(mockPrisma.user.create).not.toHaveBeenCalled();
+    });
+
+    it.each([['CLIENT_ADMIN'], ['VENDOR']])('staff bulk-resign including a %s-linked position is refused whole (names the code)', async (role) => {
+      mockPrisma.salesUser.findMany.mockResolvedValueOnce([
+        { id: 's1', userId: 'u1', employeeCode: 'E1', user: { role: 'SALES_ISR' } },
+        { id: 's2', userId: 'x9', employeeCode: 'E2', user: { role } },
+      ]);
+      await expect(
+        service.bulkEditUsers(staffAssumed, { action: 'resign', employeeCodes: ['E1', 'E2'] }),
+      ).rejects.toThrow(/can only be changed by the Gifsy owner\. Remove E2/);
+      expect(mockTx.user.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('staff bulk-resign of sales positions works; the deactivation is role-pinned', async () => {
+      mockPrisma.salesUser.findMany.mockResolvedValueOnce([{ id: 's1', userId: 'u1', employeeCode: 'E1', user: { role: 'SALES_ISR' } }]);
+      mockTx.user.updateMany.mockResolvedValueOnce({ count: 1 });
+      await expect(service.bulkEditUsers(staffAssumed, { action: 'resign', employeeCodes: ['E1'] })).resolves.toMatchObject({ resigned: 1 });
+      expect(mockTx.user.updateMany).toHaveBeenCalledWith({ where: { id: { in: ['u1'] }, ...STAFF_PIN }, data: { status: 'INACTIVE' } });
+    });
+
+    it('TOCTOU on staff bulk-resign: a login became protected → 409 (whole resign rolled back)', async () => {
+      mockPrisma.salesUser.findMany.mockResolvedValueOnce([
+        { id: 's1', userId: 'u1', employeeCode: 'E1', user: { role: 'SALES_ISR' } },
+        { id: 's2', userId: 'u2', employeeCode: 'E2', user: { role: 'SALES_ISR' } },
+      ]);
+      mockTx.user.updateMany.mockResolvedValueOnce({ count: 1 });
+      await expect(service.bulkEditUsers(staffAssumed, { action: 'resign', employeeCodes: ['E1', 'E2'] })).rejects.toThrow(
+        new ConflictException(CHANGED),
+      );
+    });
+
+    it('staff hierarchy upload touching a client-admin/vendor-linked Employee ID is refused INSIDE the tx, before any write, keyed on the exact save key', async () => {
+      mockTx.salesUser.findMany.mockResolvedValueOnce([{ employeeCode: ' E2' }]);
+      await expect(
+        service.saveHierarchyConfig(staffAssumed, { employees: [{ id: ' E2', name: 'X', mobile: '9999999999' }] } as never),
+      ).rejects.toThrow(/Employee ID\(s\)  E2 belong to such a login/);
+      // Same value the save would upsert on (raw emp.id, not a separately trimmed copy) — audit F3.
+      expect(mockTx.salesUser.findMany.mock.calls[0][0].where).toEqual({
+        clientId: 'deoleo', employeeCode: { in: [' E2'] }, user: { role: { in: ['CLIENT_ADMIN', 'VENDOR'] } },
+      });
+      expect(mockTx.programSetting.upsert).not.toHaveBeenCalled();
+      expect(mockPrisma.salesUser.findMany).not.toHaveBeenCalled();
+    });
+
+    it('CLIENT_ADMIN caller is unchanged — may still edit a fellow client admin\'s phone and revoke its sessions', async () => {
+      mockPrisma.user.findFirst
+        .mockResolvedValueOnce(CA)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ ...CA, phone: '9999999997' });
+      mockPrisma.user.updateMany.mockResolvedValue({ count: 1 });
+      await expect(service.updateUser(clientAdmin, 'ca9', { phone: '9999999997' })).resolves.toBeDefined();
+      expect(mockPrisma.user.updateMany.mock.calls[0][0].where).toEqual({ id: 'ca9', clientId: 'deoleo' }); // no staff pin
+
+      mockPrisma.user.findFirst.mockResolvedValueOnce({ id: 'ca9', role: 'CLIENT_ADMIN' });
+      await expect(service.revokeUserSessions(clientAdmin, 'ca9')).resolves.toBeDefined();
+      expect(mockPrisma.user.update).toHaveBeenCalledWith({ where: { id: 'ca9' }, data: { sessionsInvalidBefore: expect.any(Date) } });
+    });
+
+    it('CLIENT_ADMIN caller may still create an MIS user', async () => {
+      mockPrisma.user.findFirst.mockResolvedValueOnce(null);
+      mockPrisma.user.create.mockResolvedValueOnce({ id: 'new1' });
+      await expect(service.createUser(clientAdmin, { name: 'X', phone: '9123456780', role: 'MIS_USER' as never })).resolves.toEqual({ user: { id: 'new1' } });
+    });
+
+    it('GIFSY_ADMIN is unrestricted — may demote and deactivate a client admin', async () => {
+      mockPrisma.user.findFirst
+        .mockResolvedValueOnce(CA)
+        .mockResolvedValueOnce({ ...CA, role: 'MIS_USER', status: 'INACTIVE' });
+      mockPrisma.user.count.mockResolvedValueOnce(2); // not the last active admin
+      mockPrisma.user.updateMany.mockResolvedValue({ count: 1 });
+      await expect(
+        service.updateUser(gifsy, 'ca9', { role: 'MIS_USER', status: 'INACTIVE' } as never),
+      ).resolves.toBeDefined();
+      expect(mockPrisma.user.updateMany.mock.calls[0][0].where).toEqual({ id: 'ca9', clientId: 'deoleo' });
     });
   });
 
@@ -1472,6 +1775,33 @@ describe('AdminCoreService', () => {
         mockPrisma.programSetting.findUnique.mockResolvedValueOnce({ settingValue: { ...base, salesPhotoViewLevels: ['XSR', 'SO'] } });
         await service.upsertSetting(gifsy, { key: 'visibilityConfig', value: { ...base, salesPhotoViewLevels: [] } });
         expect(written().salesPhotoViewLevels).toEqual([]);
+      });
+
+      it('allowApproveOverride: an ABSENT key carries a stored true; an UNCHANGED value passes; nothing stored → untouched', async () => {
+        mockPrisma.programSetting.findUnique.mockResolvedValueOnce({ settingValue: { ...base, allowApproveOverride: true } });
+        await service.upsertSetting(gifsy, { key: 'visibilityConfig', value: { ...base, frequencyPerMonth: 2 } });
+        expect(written()).toEqual({ ...base, frequencyPerMonth: 2, allowApproveOverride: true });
+        mockPrisma.programSetting.upsert.mockClear();
+        mockPrisma.programSetting.findUnique.mockResolvedValueOnce({ settingValue: { ...base, allowApproveOverride: true } });
+        await service.upsertSetting(gifsy, { key: 'visibilityConfig', value: { ...base, allowApproveOverride: true } });
+        expect(written().allowApproveOverride).toBe(true);
+        mockPrisma.programSetting.upsert.mockClear();
+        mockPrisma.programSetting.findUnique.mockResolvedValueOnce({ settingValue: base });
+        await service.upsertSetting(gifsy, { key: 'visibilityConfig', value: base });
+        expect(written()).toBe(base); // Deoleo-style: same object, untouched
+      });
+
+      it('audit #4: the generic writer REFUSES a change to allowApproveOverride (either direction), nothing written', async () => {
+        for (const [storedVal, sent] of [[undefined, true], [true, false]] as const) {
+          mockPrisma.programSetting.upsert.mockClear();
+          mockPrisma.programSetting.findUnique.mockResolvedValueOnce({
+            settingValue: storedVal === undefined ? base : { ...base, allowApproveOverride: storedVal },
+          });
+          await expect(
+            service.upsertSetting(gifsy, { key: 'visibilityConfig', value: { ...base, allowApproveOverride: sent } }),
+          ).rejects.toThrow('Approve-override can only be switched on or off by a Gifsy Admin');
+          expect(mockPrisma.programSetting.upsert).not.toHaveBeenCalled();
+        }
       });
 
       it('salesPhotoViewLevels: a present list is checked against the tenant levels (case-insensitive); unknown → 400', async () => {

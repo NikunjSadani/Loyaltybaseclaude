@@ -360,7 +360,7 @@ export function needsAttention(t: TenantDigest): string[] {
  * Gifsy-wide (not tenant) attention items: run notices (a shared input failed, the window was capped…),
  * Gifsy-wide OTP failures (pre-login + Gifsy staff, or their load failure) and Voucher Dispersal.
  */
-export function gifsyWideItems(input: Pick<DigestInput, 'voucherDispersal' | 'gifsyOtpFailed' | 'runNotices' | 'authEvents'>): AttentionItem[] {
+export function gifsyWideItems(input: Pick<DigestInput, 'voucherDispersal' | 'gifsyOtpFailed' | 'runNotices' | 'authEvents' | 'notificationOutbox'>): AttentionItem[] {
   const out: AttentionItem[] = (input.runNotices ?? []).map((text) => ({ text, events: 1 }));
   const otp = input.gifsyOtpFailed;
   if (otp && !otp.ok) out.push({ text: `Couldn't load the Gifsy-wide OTP failures (${otp.error})`, events: 1 });
@@ -396,6 +396,17 @@ export function gifsyWideItems(input: Pick<DigestInput, 'voucherDispersal' | 'gi
     if (a.internalSecretConfigured === false) {
       out.push({ text: 'Sign-in security: INTERNAL_PROXY_SECRET is not configured on the API — device binding is OFF (lost-response devices must sign in again)', events: 1 });
     }
+  }
+  const nob = input.notificationOutbox;
+  if (nob && !nob.ok) out.push({ text: `Couldn't load the outlet-message queue check (${nob.error})`, events: 1 });
+  else if (nob && nob.ok && nob.data.stale > 0) {
+    out.push({
+      text:
+        `Outlet messages stuck: ${plural(nob.data.stale, 'WhatsApp/SMS/app notice', 'WhatsApp/SMS/app notices')} ready to send but still waiting more than an hour after they were queued` +
+        `${nob.data.clients.length ? ` (${nob.data.clients.join(', ')})` : ''}` +
+        `${nob.data.oldestAt ? `, oldest queued ${istStamp(Date.parse(nob.data.oldestAt))}` : ''} — check the push-drain scheduler / PUSH_WORKER_ENABLED (runbook: NOTIFICATION-OUTBOX.md)`,
+      events: nob.data.stale,
+    });
   }
   const vd = input.voucherDispersal;
   if (!vd) return out;
@@ -509,7 +520,7 @@ export function gifsyWideItems(input: Pick<DigestInput, 'voucherDispersal' | 'gi
 }
 
 /** Gifsy-wide bullets (text only). */
-export function gifsyWideAttention(input: Pick<DigestInput, 'voucherDispersal' | 'gifsyOtpFailed' | 'runNotices' | 'authEvents'>): string[] {
+export function gifsyWideAttention(input: Pick<DigestInput, 'voucherDispersal' | 'gifsyOtpFailed' | 'runNotices' | 'authEvents' | 'notificationOutbox'>): string[] {
   return gifsyWideItems(input).map((a) => a.text);
 }
 
@@ -547,6 +558,7 @@ export function failedSections(input: DigestInput): Array<{ key: string; label: 
   if (input.gifsyOtpFailed && !input.gifsyOtpFailed.ok) out.push({ key: 'gifsy/otp', label: 'Gifsy-wide OTP failures' });
   if (input.voucherDispersal && !input.voucherDispersal.ok) out.push({ key: 'gifsy/voucher-dispersal', label: 'Voucher dispersal' });
   if (input.authEvents && !input.authEvents.ok) out.push({ key: 'gifsy/auth-events', label: 'Sign-in security events' });
+  if (input.notificationOutbox && !input.notificationOutbox.ok) out.push({ key: 'gifsy/notification-outbox', label: 'Outlet-message queue check' });
   return out;
 }
 

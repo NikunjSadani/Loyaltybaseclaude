@@ -61,6 +61,9 @@ beforeEach(() => {
   api.uploads.mockResolvedValue({ ok: true, data: [] });
 });
 
+/** Open one closed line of the page by its title. */
+const openLine = async (name: RegExp) => fireEvent.click(await screen.findByRole('button', { name, expanded: false }));
+
 async function choose() {
   render(<ScratchOutletsPage />);
   await screen.findByRole('link', { name: /download template/i });
@@ -85,19 +88,21 @@ describe('Scratch outlet list page', () => {
     api.preview.mockResolvedValue({ ok: true, data: PREVIEW });
     await choose();
     fireEvent.click(screen.getByRole('button', { name: /preview/i }));
+    await openLine(/4 rows will NOT be applied/);
     await screen.findByText(/does not match the campaign's outlet-ID format/);
     expect(api.preview).toHaveBeenCalledWith('c1', file);
     expect(screen.getByText(/already bound to outlet 99999/)).toBeInTheDocument();
+    await openLine(/1 row to check/);
     expect(screen.getByText(/Matches 2 portal outlets/)).toBeInTheDocument();
     // shared-mobile rows are listed as not applied (Rejected), each naming the other row
     expect(screen.getByText(/used on row 7 \(outlet 77777\)/)).toBeInTheDocument();
     expect(screen.getByText(/used on row 6 \(outlet 66666\)/)).toBeInTheDocument();
     expect(screen.getByText('4 rows will NOT be applied')).toBeInTheDocument();
-    expect(screen.getByTestId('count-rejected')).toHaveTextContent('3');
+    expect(screen.getByTestId('not-applied')).toHaveTextContent('3 rejected · 1 conflict');
     // the page says up front that a shared mobile is rejected
     expect(screen.getByText(/rows that share a mobile/)).toBeInTheDocument();
-    expect(screen.getByTestId('count-conflict')).toHaveTextContent('1');
     expect(screen.getByRole('button', { name: /confirm 2 outlets/i })).toBeInTheDocument();
+    await openLine(/1 new outlet/);
     // staff see the outlet mobile in full in the preview too (owner 2026-11-30) — same as the outlet list
     expect(screen.getAllByText('9876543210').length).toBeGreaterThan(0);
   });
@@ -113,8 +118,10 @@ describe('Scratch outlet list page', () => {
     fireEvent.click(await screen.findByRole('button', { name: /confirm 2 outlets/i }));
     await screen.findByText(/1 added, 1 updated/);
     expect(api.confirm).toHaveBeenCalledWith('c1', 'pv1', file);
-    // 1 bad ID + 2 shared-mobile rows + 1 conflict
+    // 1 bad ID + 2 shared-mobile rows + 1 conflict — the count shows while closed
     expect(screen.getByText(/4 rows were not applied/)).toBeInTheDocument();
+    expect(screen.queryByText(/used on row 7/)).toBeNull();
+    await openLine(/4 rows were not applied/);
     expect(screen.getByText(/used on row 7 \(outlet 77777\)/)).toBeInTheDocument();
   });
 
@@ -128,10 +135,11 @@ describe('Scratch outlet list page', () => {
     await choose();
     fireEvent.click(screen.getByRole('button', { name: /preview/i }));
     expect(await screen.findByText('10000 rows will NOT be applied')).toBeInTheDocument();
+    await openLine(/10000 rows will NOT be applied/);
     expect(screen.getByTestId('row-cap-note')).toHaveTextContent('Showing the first 200 of 10,000 rows not applied — use Download for the full list.');
     expect(screen.getByText('Bad row 199')).toBeInTheDocument();
     expect(screen.queryByText('Bad row 200')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Download rows not applied' }));
     expect(api.buildNotApplied).toHaveBeenCalledTimes(1);
     expect((api.buildNotApplied.mock.calls[0][0] as unknown[]).length).toBe(10_000);
     expect(click).toHaveBeenCalledTimes(1);
@@ -142,7 +150,8 @@ describe('Scratch outlet list page', () => {
     api.preview.mockResolvedValue({ ok: true, data: PREVIEW });
     await choose();
     fireEvent.click(screen.getByRole('button', { name: /preview/i }));
-    await screen.findByText('4 rows will NOT be applied');
+    await openLine(/4 rows will NOT be applied/);
+    expect(screen.getByText(/used on row 7/)).toBeInTheDocument();
     expect(screen.queryByTestId('row-cap-note')).not.toBeInTheDocument();
   });
 
@@ -217,6 +226,7 @@ describe('Scratch outlet list page — "Outlet beats + ISR mapping" switch (owne
     });
     await choose();
     fireEvent.click(screen.getByRole('button', { name: /preview/i }));
+    await openLine(/1 new outlet/);
     expect(await screen.findByText('B1 · Mon')).toBeInTheDocument();
     expect(screen.getAllByText('Unmapped (anyone)').length).toBeGreaterThan(0);
   });
@@ -235,6 +245,7 @@ describe('Scratch outlet list page — audit fixes 2026-12-08', () => {
     api.list.mockResolvedValue({ ok: true, data: { total: 1, page: 1, pageSize: 50, rows: [listRow], mappingEnabled: true } });
     api.duplicates.mockResolvedValue({ ok: true, data: { checkedOutlets: 2, truncated: false, beatsNotChecked: [], pairs: [{ beat: 'Mon', why: 'SAME_NAME', a: { id: 'a', outletCode: '111', noIdYet: false, newOutletRef: null, name: 'Ravi Kirana' }, b: { id: 'b', outletCode: null, noIdYet: true, newOutletRef: 'b', name: 'ravi kirana' } }] } });
     render(<ScratchOutletsPage />);
+    await openLine(/Possible duplicate outlets/);
     fireEvent.click(await screen.findByRole('button', { name: 'Check now' }));
     expect(await screen.findByTestId('possible-duplicates')).toHaveTextContent('Beat Mon · Same name: Ravi Kirana (111) ↔ ravi kirana (new outlet, no ID yet, ref b)');
   });
@@ -294,6 +305,9 @@ describe('Scratch outlet list page — audit fixes 2026-12-08', () => {
     fireEvent.click(screen.getByRole('button', { name: /preview/i }));
     fireEvent.click(await screen.findByRole('button', { name: /^Confirm/ }));
     const box = await screen.findByTestId('tds-carried-over');
+    // the closed line already counts what needs checking
+    expect(within(box).getByRole('button', { expanded: false })).toHaveTextContent('1 with NO PAN linked');
+    fireEvent.click(within(box).getByRole('button', { expanded: false }));
     expect(box).toHaveTextContent("55555: 2 rows (₹1,500.00) moved · linked to the portal outlet's PAN · FY 2026-27 Q3");
     expect(box).toHaveTextContent('PAN NOT linked');
     expect(box).toHaveTextContent('1 row (₹500.00) already had TDS worked out — they now count under the portal PAN; the TDS already worked out is not redone.');
@@ -306,8 +320,94 @@ describe('Scratch outlet list page — duplicates card notes (audit 2026-12-08)'
     api.list.mockResolvedValue({ ok: true, data: { total: 0, page: 1, pageSize: 50, rows: [], mappingEnabled: true } });
     api.duplicates.mockResolvedValue({ ok: true, data: { checkedOutlets: 900, truncated: false, beatsNotChecked: [{ beat: 'Huge', outlets: 700 }], outletsWithoutBeat: 3, beatMax: 500, pairs: [] } });
     render(<ScratchOutletsPage />);
+    await openLine(/Possible duplicate outlets/);
     fireEvent.click(await screen.findByRole('button', { name: 'Check now' }));
     expect(await screen.findByTestId('beats-not-checked')).toHaveTextContent('more than 500 outlets in one beat');
     expect(screen.getByTestId('outlets-without-beat')).toHaveTextContent('3 outlets have no beat');
+  });
+});
+
+describe('Scratch outlet list page — closed lines (owner 2026-12-23)', () => {
+  const many = {
+    ...PREVIEW,
+    warnings: [{ ...PREVIEW.newRows.rows[0], warnings: ['Check this one'] }],
+    mobileChanges: [{ rowNumber: 2, outletCode: '22222', name: 'A', from: '9111111111', to: '9222222222' }],
+  };
+
+  it('everything starts closed: counts, Confirm and Download show, no row is drawn; a line opens and closes again', async () => {
+    api.preview.mockResolvedValue({ ok: true, data: many });
+    await choose();
+    fireEvent.click(screen.getByRole('button', { name: /preview/i }));
+    const confirm = await screen.findByRole('button', { name: /confirm 2 outlets/i });
+    const line = screen.getByRole('button', { name: /4 rows will NOT be applied/, expanded: false });
+    // Confirm comes before the lines, so nobody scrolls past rows to reach it
+    expect(confirm.compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByRole('button', { name: /1 row to check/, expanded: false })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /1 outlet gets a new mobile/, expanded: false })).toBeInTheDocument();
+    for (const what of ['rows not applied', 'rows to check', 'new mobiles']) expect(screen.getByRole('button', { name: `Download ${what}` })).toBeEnabled();
+    expect(screen.queryByText('Check this one')).toBeNull();
+    expect(screen.queryByText(/used on row 7/)).toBeNull();
+
+    fireEvent.click(line);
+    expect(screen.getByText(/used on row 7/)).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Rows not applied' })).toHaveAttribute('tabindex', '0');
+    expect(screen.queryByText('Check this one')).toBeNull(); // the others stay closed
+    fireEvent.click(line);
+    expect(screen.queryByText(/used on row 7/)).toBeNull();
+  });
+
+  it('a new preview starts closed again', async () => {
+    api.preview.mockResolvedValueOnce({ ok: true, data: many }).mockResolvedValueOnce({ ok: true, data: { ...many, previewId: 'pv2' } });
+    await choose();
+    fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    await openLine(/4 rows will NOT be applied/);
+    fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    expect(await screen.findByRole('button', { name: /4 rows will NOT be applied/, expanded: false })).toBeInTheDocument();
+  });
+
+  it('a clean file shows no "not applied" line', async () => {
+    api.preview.mockResolvedValue({ ok: true, data: { ...PREVIEW, rejected: [], conflicts: [] } });
+    await choose();
+    fireEvent.click(screen.getByRole('button', { name: /preview/i }));
+    await screen.findByRole('button', { name: /confirm 2 outlets/i });
+    expect(screen.queryByTestId('not-applied')).toBeNull();
+  });
+
+  it('real warnings are counted apart from routine "mobile kept" notes and listed first', async () => {
+    const note = (i: number) => ({ ...PREVIEW.newRows.rows[0], rowNumber: i + 10, outletCode: `K${i}`, kept: ['Already redeemed — its bound mobile is kept'], warnings: [] });
+    api.preview.mockResolvedValue({ ok: true, data: { ...PREVIEW, warnings: [...Array.from({ length: 300 }, (_, i) => note(i)), { ...PREVIEW.newRows.rows[0], rowNumber: 999, warnings: ['Really check this'] }] } });
+    await choose();
+    fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    const box = await screen.findByTestId('preview-warnings');
+    expect(box).toHaveTextContent('301 rows to check');
+    expect(box).toHaveTextContent('1 with a warning · 300 already redeemed, mobile kept');
+    await openLine(/301 rows to check/);
+    expect(within(box).getAllByRole('row')[1]).toHaveTextContent('Really check this');
+  });
+
+  it('a clean file says "0 rows not applied", keeps the unchanged / KYC counts, and the outcome is announced', async () => {
+    api.preview.mockResolvedValue({ ok: true, data: { ...PREVIEW, rejected: [], conflicts: [], counts: { ...PREVIEW.counts, unchanged: 7 } } });
+    await choose();
+    fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    expect(await screen.findByTestId('preview-other-counts')).toHaveTextContent('0 rows not applied · 7 unchanged · 1 KYC-linked');
+    expect(screen.getByTestId('upload-announcement')).toHaveTextContent('Preview ready: 2 to apply, 0 not applied');
+  });
+
+  it('50 uploads (the API cap) is never stated as the total', async () => {
+    const up = (i: number) => ({ id: `u${i}`, fileName: `f${i}.xlsx`, rowsInFile: 1, createdCount: 1, updatedCount: 0, rejectedCount: 0, rejectedRows: [], confirmedAt: '2026-12-07T10:00:00Z', uploadedBy: null });
+    api.uploads.mockResolvedValue({ ok: true, data: Array.from({ length: 50 }, (_, i) => up(i)) });
+    render(<ScratchOutletsPage />);
+    expect(await screen.findByRole('button', { name: /Upload history.*Latest 50 confirmed uploads/ })).toBeInTheDocument();
+  });
+
+  it('a failed duplicate check is shown even with the line closed', async () => {
+    api.list.mockResolvedValue({ ok: true, data: { total: 0, page: 1, pageSize: 50, rows: [], mappingEnabled: true } });
+    api.duplicates.mockResolvedValue({ ok: false, status: 500, message: 'Server error' });
+    render(<ScratchOutletsPage />);
+    await openLine(/Possible duplicate outlets/);
+    fireEvent.click(await screen.findByRole('button', { name: 'Check now' }));
+    await screen.findByText(/Couldn.t check for duplicates: Server error/);
+    fireEvent.click(screen.getByRole('button', { name: /Possible duplicate outlets.*The check failed/, expanded: true }));
+    expect(screen.getByText(/Couldn.t check for duplicates: Server error/)).toBeInTheDocument();
   });
 });

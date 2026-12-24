@@ -18,6 +18,7 @@ import { WalletService } from '../wallet/wallet.service';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { InvoicesService } from '../invoices/invoices.service';
 import { TdsStatutoryConfigService } from '../tds/tds-statutory.config.service';
+import { NotificationOutboxService, type OutboxRowInput } from '../notifications/notification-outbox.service';
 import { DEFAULT_RESOLVED_TDS_STATUTORY, financialYear } from '../tds/tds.helpers';
 
 // Statutory resolver mock → the built-in code defaults, so the withholding math is identical
@@ -101,7 +102,8 @@ const mockTx = {
   // cross-tenant PAN aggregation runs behind the per-PAN advisory lock (tx.$executeRaw).
   outlet: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
   channelPartner: { findMany: jest.fn().mockResolvedValue([]) },
-  wallet: { findFirst: jest.fn(), upsert: jest.fn().mockResolvedValue({ id: 'w1' }) },
+  // findMany: the confirm's in-transaction notification step reads every credited partner's balance AFTER the credit.
+  wallet: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), upsert: jest.fn().mockResolvedValue({ id: 'w1' }) },
   // Visibility-payout TDS read + write targets (atomic with the download / confirm).
   tdsDeductionEntry: { createMany: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
   tdsRecoveryEntry: { createMany: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
@@ -146,6 +148,30 @@ const mockPrisma = {
   heldOpeningBalance: { count: jest.fn().mockResolvedValue(0) },
   $transaction: jest.fn(async (cb: (tx: typeof mockTx) => unknown, _opts?: { timeout?: number; maxWait?: number }) => cb(mockTx)),
 };
+
+// ─── Notification OUTBOX (incident 2026-12-23) ─────────────────────────────────
+// The confirm writes its outlet notifications as outbox rows INSIDE its transaction; nothing is sent by the request.
+// `flushOutbox()` plays the drain: it makes the exact call each row records, so the assertions below prove the same
+// messages still go out — only after the confirm has returned.
+const outboxRows: OutboxRowInput[] = [];
+const mockOutbox = {
+  enqueueMany: jest.fn(async (_db: unknown, rows: OutboxRowInput[]) => {
+    outboxRows.push(...rows);
+    return rows.length;
+  }),
+};
+async function flushOutbox(): Promise<void> {
+  for (const r of outboxRows.splice(0)) {
+    const call =
+      r.payload.method === 'notifyUserWithChannels'
+        ? mockNotifications.notifyUserWithChannels(r.payload.params)
+        : mockNotifications.notifyUser(r.payload.params);
+    await Promise.resolve(call).catch(() => undefined);
+  }
+}
+/** The partner identity + post-credit balance the confirm's notification step reads (tx.channelPartner/wallet.findMany). */
+let partnerFixture: { userId: string | null; ownerName: string | null; phone: string | null } | null;
+let balanceFixture: number;
 
 const mockNotifications = {
   enqueue: jest.fn().mockResolvedValue({ id: 'n1' }),
@@ -276,7 +302,16 @@ describe('CreditsService', () => {
     mockTx.outlet.findMany.mockImplementation(async (a?: { where?: { outletCode?: { in?: string[] } } }) =>
       (a?.where?.outletCode?.in ?? []).map((outletCode) => ({ outletCode, partnerId: 'p1' })),
     );
-    mockTx.channelPartner.findMany.mockResolvedValue([]);
+    // The notification step's partner read selects ownerName; every other (TDS/PAN) channelPartner read gets [] as before.
+    outboxRows.length = 0;
+    partnerFixture = { userId: 'partnerUser1', ownerName: 'Ravi Traders', phone: '9900000041' };
+    balanceFixture = 500;
+    mockTx.channelPartner.findMany.mockImplementation(async (a?: { where?: { id?: { in?: string[] } }; select?: { ownerName?: boolean } }) =>
+      a?.select?.ownerName && partnerFixture ? (a.where?.id?.in ?? []).map((id) => ({ id, ...partnerFixture })) : [],
+    );
+    mockTx.wallet.findMany.mockImplementation(async (a?: { where?: { partnerId?: { in?: string[] } } }) =>
+      (a?.where?.partnerId?.in ?? []).map((partnerId) => ({ partnerId, redeemablePoints: balanceFixture })),
+    );
     mockTx.tdsDeductionEntry.findMany.mockResolvedValue([]);
     mockTx.tdsRecoveryEntry.findMany.mockResolvedValue([]);
     mockTx.autoInvoice.findMany.mockResolvedValue([]);
@@ -321,6 +356,7 @@ describe('CreditsService', () => {
         { provide: TenantSettingsService, useValue: mockTenantSettings },
         { provide: InvoicesService, useValue: mockInvoicesService },
         { provide: TdsStatutoryConfigService, useValue: mockStatutory },
+        { provide: NotificationOutboxService, useValue: mockOutbox },
       ],
     }).compile();
     service = module.get(CreditsService);
@@ -871,6 +907,52 @@ describe('CreditsService', () => {
   });
 
   describe('getBatch', () => {
+    it('reports confirmInProgress for a waiting batch with a never-blocking FOR SHARE NOWAIT probe (55P03 → true)', async () => {
+      mockPrisma.creditBatch.findFirst.mockResolvedValue({ id: 'b1', status: 'PENDING_CONFIRM', rows: [] });
+      mockTx.auditLog.findFirst.mockResolvedValue(null);
+      (mockPrisma as unknown as { auditLog?: unknown }).auditLog = { findFirst: jest.fn().mockResolvedValue(null) };
+      try {
+        mockTx.$queryRaw.mockResolvedValueOnce([{ status: 'CONFIRMED' }]);
+        // Not running, and the status read UNDER the probe (fresher than the row read before it) is returned too.
+        expect(await service.getBatch(admin, 'b1')).toMatchObject({ status: 'PENDING_CONFIRM', confirmInProgress: false, probeStatus: 'CONFIRMED' });
+        const sql = (mockTx.$queryRaw.mock.calls.at(-1)![0] as string[]).join('?');
+        expect(sql).toMatch(/SELECT status::text AS status FROM "credit_batches" WHERE id = \? FOR SHARE NOWAIT/);
+        mockTx.$queryRaw.mockRejectedValueOnce(Object.assign(new Error('could not obtain lock on row'), { code: '55P03' }));
+        expect(await service.getBatch(admin, 'b1')).toMatchObject({ confirmInProgress: true, probeStatus: null });
+        mockTx.$queryRaw.mockRejectedValueOnce(new Error('connection reset'));
+        expect((await service.getBatch(admin, 'b1')).confirmInProgress).toBeNull();
+        // A confirmed batch is never probed.
+        mockPrisma.creditBatch.findFirst.mockResolvedValue({ id: 'b1', status: 'CONFIRMED', rows: [] });
+        const calls = mockTx.$queryRaw.mock.calls.length;
+        expect((await service.getBatch(admin, 'b1')).confirmInProgress).toBeUndefined();
+        expect(mockTx.$queryRaw.mock.calls.length).toBe(calls);
+      } finally {
+        delete (mockPrisma as unknown as { auditLog?: unknown }).auditLog;
+      }
+    });
+
+    it('Resend failed is tenant-scoped, re-queues only certain non-sends via the outbox, audited IN THE SAME transaction', async () => {
+      mockPrisma.creditBatch.findFirst.mockResolvedValue({ id: 'b1', status: 'CONFIRMED' });
+      const resend = jest.fn().mockResolvedValue(3);
+      (mockOutbox as unknown as { resendDefiniteFailures: jest.Mock }).resendDefiniteFailures = resend;
+      (mockPrisma as unknown as { auditLog?: unknown }).auditLog = { create: jest.fn().mockResolvedValue({}) };
+      try {
+        await expect(service.resendBatchNotifications(admin, 'b1')).resolves.toEqual({ requeued: 3 });
+        expect(resend).toHaveBeenCalledWith(mockTx, 'deoleo', 'CREDIT_BATCH', 'b1');
+        expect(mockTx.auditLog.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+          entityId: 'b1', metadata: { event: 'CREDIT_BATCH_NOTIFICATIONS_RESENT', clientId: 'deoleo', requeued: 3 },
+        }) });
+        // An audit failure rolls the re-queue back with it (same transaction) — the error surfaces.
+        mockTx.auditLog.create.mockRejectedValueOnce(new Error('audit down'));
+        await expect(service.resendBatchNotifications(admin, 'b1')).rejects.toThrow('audit down');
+        expect(mockPrisma.creditBatch.findFirst.mock.calls.at(-1)![0].where).toEqual({ id: 'b1', clientId: 'deoleo' });
+        mockPrisma.creditBatch.findFirst.mockResolvedValue(null);
+        await expect(service.resendBatchNotifications(admin, 'other')).rejects.toBeInstanceOf(NotFoundException);
+      } finally {
+        delete (mockPrisma as unknown as { auditLog?: unknown }).auditLog;
+      }
+    });
+
     it('throws NotFound when outside the tenant', async () => {
       mockPrisma.creditBatch.findFirst.mockResolvedValue(null);
       await expect(service.getBatch(admin, 'b1')).rejects.toBeInstanceOf(NotFoundException);
@@ -929,10 +1011,15 @@ describe('CreditsService', () => {
       });
       // O1 resolves to partner p1.
       mockTx.outlet.findFirst.mockResolvedValue({ partnerId: 'p1' });
-      // Post-commit push loop resolves p1 → its userId so the WALLET_POINTS_EARNED push fires.
-      mockPrisma.channelPartner.findFirst.mockResolvedValue({ userId: 'partnerUser1' });
+      // The notification step resolves p1 → its userId so the WALLET_POINTS_EARNED bell/push is queued.
+      partnerFixture = { userId: 'partnerUser1', ownerName: null, phone: null };
 
       const res = await service.confirmBatch(admin, 'b1');
+      // Nothing is sent by the confirm request itself — the outlet notification is QUEUED (outbox row) …
+      expect(mockNotifications.notifyUserWithChannels).not.toHaveBeenCalled();
+      expect(res.notifications).toEqual({ queued: 1, pointsCredited: 1, pointsDeducted: 0 });
+      // … and sent by the drain.
+      await flushOutbox();
 
       expect(res.pointsCredited).toBe(1);
       expect(res.pointsCreditedTotal).toBe(50);
@@ -1172,7 +1259,7 @@ describe('CreditsService', () => {
       expect(opts).toMatchObject({ timeout: 180000, maxWait: 20000 });
     });
 
-    it('sends the deoleo_points_credit WhatsApp POST-COMMIT with the right ordered bodyValues', async () => {
+    it('queues the deoleo_points_credit WhatsApp (sent by the drain, not the request) with the right ordered bodyValues', async () => {
       jest.useFakeTimers();
       jest.setSystemTime(new Date('2026-07-06T10:00:00.000Z'));
       try {
@@ -1189,11 +1276,20 @@ describe('CreditsService', () => {
           ],
         });
         mockTx.outlet.findFirst.mockResolvedValue({ partnerId: 'p1' });
-        // Owner resolved for the WhatsApp; wallet redeemable balance AFTER the credit.
-        mockPrisma.channelPartner.findFirst.mockResolvedValue({ userId: 'u1', ownerName: 'Ravi Traders', phone: '9900000041' });
-        mockPrisma.wallet.findFirst.mockResolvedValue({ redeemablePoints: 500 });
+        // Owner resolved for the WhatsApp; wallet redeemable balance AFTER the credit (read inside the confirm tx).
+        partnerFixture = { userId: 'u1', ownerName: 'Ravi Traders', phone: '9900000041' };
+        balanceFixture = 500;
 
         await service.confirmBatch(admin, 'b1');
+        // The request sent nothing; one durable row per partner, written in the confirm transaction.
+        expect(mockNotifications.notifyUserWithChannels).not.toHaveBeenCalled();
+        expect(mockOutbox.enqueueMany).toHaveBeenCalledTimes(1);
+        expect(mockOutbox.enqueueMany.mock.calls[0][0]).toBe(mockTx);
+        expect(outboxRows[0]).toMatchObject({
+          clientId: 'deoleo', sourceType: 'CREDIT_BATCH', sourceId: 'b1', kind: 'POINTS_CREDITED', dedupeKey: 'p1',
+          recipientLabel: 'O1', recipientPhone: '9900000041',
+        });
+        await flushOutbox();
 
         // Config-driven POINTS_CREDITED fan-out to the owner; the mapped vars reproduce the
         // deoleo_points_credit body order [ownerName, points, redeemableBalance, month, date].
@@ -1208,10 +1304,15 @@ describe('CreditsService', () => {
           monthYear: 'July 2026',
           dateCredited: '06 Jul 2026',
         });
-        // Balance is read scoped to the credited partner.
-        expect(mockPrisma.wallet.findFirst).toHaveBeenCalledWith(
-          expect.objectContaining({ where: { partnerId: 'p1' } }),
+        // Balance is read scoped to the credited partner(s), inside the confirm transaction.
+        expect(mockTx.wallet.findMany).toHaveBeenCalledWith(
+          expect.objectContaining({ where: { partnerId: { in: ['p1'] } } }),
         );
+        // Identical call shape to the pre-outbox inline send (same subject/body/url/event/free-channel rule).
+        expect(call).toMatchObject({
+          clientId: 'deoleo', userId: 'u1', includeFreeChannels: true,
+          subject: 'Points credited', body: 'You earned 50 points.', url: '/partner/wallet', event: 'WALLET_POINTS_EARNED',
+        });
       } finally {
         jest.useRealTimers();
       }
@@ -1252,19 +1353,17 @@ describe('CreditsService', () => {
         ],
       });
       mockTx.outlet.findFirst.mockResolvedValue({ partnerId: 'p1' });
-      mockPrisma.channelPartner.findFirst.mockResolvedValue({ userId: 'u1', ownerName: 'Ravi', phone: null });
+      partnerFixture = { userId: 'u1', ownerName: 'Ravi', phone: null };
 
       await service.confirmBatch(admin, 'b1');
+      await flushOutbox();
       // The fan-out is still invoked, but with a null recipient phone → the resolver skips paid channels.
       const call = mockNotifications.notifyUserWithChannels.mock.calls[0][0];
       expect(call.eventKey).toBe('POINTS_CREDITED');
       expect(call.recipientPhone).toBeNull();
     });
 
-    it('a mid-batch partner LOOKUP failure isolates to that partner — the rest are still notified', async () => {
-      // Two credited partners; the per-partner channelPartner.findFirst THROWS for the first.
-      // Without the per-iteration try/catch that throw would abort the whole loop and starve the
-      // second partner of its notification. It must skip only the failing partner.
+    it('one partner read for the whole batch; a partner the read does not return still gets a row (the drain records it SKIPPED, never silently dropped)', async () => {
       mockPrisma.creditBatch.findFirst.mockResolvedValue({
         id: 'b1',
         status: 'PENDING_CONFIRM',
@@ -1278,22 +1377,56 @@ describe('CreditsService', () => {
           { outletId: 'O2', outletName: 'B', fieldId: 'f1', fieldName: 'Sales', amount: 50, narration: '', awardType: 'POINTS', status: 'OK' },
         ],
       });
-      // Each row resolves to a DISTINCT partner so creditedByPartner has two entries.
       mockTx.outlet.findFirst
         .mockResolvedValueOnce({ partnerId: 'p1' })
         .mockResolvedValueOnce({ partnerId: 'p2' });
-      // First partner lookup throws; second succeeds.
-      mockPrisma.channelPartner.findFirst
-        .mockRejectedValueOnce(new Error('lookup boom'))
-        .mockResolvedValueOnce({ userId: 'u2', ownerName: 'Second Trader', phone: '9900000002' });
+      // Only p2 comes back from the partner read.
+      mockTx.channelPartner.findMany.mockImplementation(async (a?: { select?: { ownerName?: boolean } }) =>
+        a?.select?.ownerName ? [{ id: 'p2', userId: 'u2', ownerName: 'Second Trader', phone: '9900000002' }] : [],
+      );
 
       const res = await service.confirmBatch(admin, 'b1');
 
-      // Batch still fully confirmed (notifications are post-commit + best-effort).
       expect(res.pointsCredited).toBe(2);
-      // Exactly ONE partner (the survivor) was notified — the failing partner was skipped, not fatal.
-      expect(mockNotifications.notifyUserWithChannels).toHaveBeenCalledTimes(1);
-      expect(mockNotifications.notifyUserWithChannels.mock.calls[0][0].vars.ownerName).toBe('Second Trader');
+      // ONE read for every partner (no per-partner round trip inside the money transaction).
+      expect(mockTx.channelPartner.findMany.mock.calls.filter((c) => (c[0] as { select?: { ownerName?: boolean } })?.select?.ownerName)).toHaveLength(1);
+      expect(outboxRows.map((r) => r.dedupeKey).sort()).toEqual(['p1', 'p2']);
+      const p1 = outboxRows.find((r) => r.dedupeKey === 'p1')!;
+      // p1: no identity → no phone, no free channels, fallback owner name — the drain's outcome is SKIPPED with a reason.
+      expect(p1.recipientPhone).toBeNull();
+      expect(p1.payload).toMatchObject({ method: 'notifyUserWithChannels', params: { recipientPhone: null, includeFreeChannels: false, vars: { ownerName: 'Partner' } } });
+      await flushOutbox();
+      expect(mockNotifications.notifyUserWithChannels).toHaveBeenCalledTimes(2);
+    });
+
+    it('deduction notices are queued too (bell + push only, partners with a login user) — same text as before', async () => {
+      partnerFixture = { userId: 'u1', ownerName: 'Ravi', phone: '9900000041' };
+      const enqueue = (service as unknown as {
+        enqueueConfirmNotifications: (tx: unknown, a: unknown) => Promise<{ queued: number; pointsCredited: number; pointsDeducted: number }>;
+      }).enqueueConfirmNotifications.bind(service);
+      const res = await enqueue(mockTx, {
+        clientId: 'deoleo', batchId: 'b1', period: '2026-07',
+        creditedByPartner: new Map(),
+        deductedByPartner: new Map([['p1', { points: -30, fields: ['Sales'], reasons: ['Return'], balanceAfter: -10 }]]),
+        outletCodesByPartner: new Map([['p1', ['O1']]]),
+      });
+      expect(res).toEqual({ queued: 1, pointsCredited: 0, pointsDeducted: 1 });
+      expect(outboxRows[0]).toMatchObject({ kind: 'POINTS_DEDUCTED', dedupeKey: 'p1', recipientLabel: 'O1' });
+      await flushOutbox();
+      expect(mockNotifications.notifyUser).toHaveBeenCalledWith({
+        userId: 'u1', subject: 'Points deducted', url: '/partner/wallet', event: 'WALLET_POINTS_DEDUCTED',
+        body: '−30 points were deducted from your wallet — Sales, July 2026 (Return). Your balance is now −10 points. You can redeem again once your balance is 0 or more.',
+        variables: { pointsDeducted: '-30', redeemableBalance: '-10', period: '2026-07' },
+      });
+      // A partner with no login user gets no bell/push row (unchanged).
+      outboxRows.length = 0;
+      partnerFixture = { userId: null, ownerName: 'Ravi', phone: null };
+      const none = await enqueue(mockTx, {
+        clientId: 'deoleo', batchId: 'b2', period: '2026-07', creditedByPartner: new Map(),
+        deductedByPartner: new Map([['p1', { points: -30, fields: ['Sales'], reasons: [], balanceAfter: 0 }]]),
+        outletCodesByPartner: new Map(),
+      });
+      expect(none).toEqual({ queued: 0, pointsCredited: 0, pointsDeducted: 0 });
     });
   });
 

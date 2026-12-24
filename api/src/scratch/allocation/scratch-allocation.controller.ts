@@ -18,7 +18,7 @@ const READER_ROLES = [...MOVER_ROLES, ...SCRATCH_MIS_ROLES] as const;
 /**
  * /v1/scratch/campaigns/:campaignId — allocate / retrieve / team balances / removed holders (WP-W4, design §4.6, §5.2).
  * ScratchFeatureGuard: tenant flag on (404 otherwise), un-assumed Gifsy ⇒ 400. Tenant = JWT clientId only.
- * Allocation + retrieval refuse after switch-off / end (OQ-14) with a 409 naming the reason. No GET changes state (M6).
+ * Allocation + retrieval refuse after end, and for the sales team also while switched off / not started (OQ-14) with a 409 naming the reason. No GET changes state (M6).
  */
 @Controller('scratch/campaigns/:campaignId')
 @UseGuards(ScratchFeatureGuard)

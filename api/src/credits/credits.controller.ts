@@ -165,6 +165,40 @@ export class CreditsController {
     return this.credits.getBatch(user, id);
   }
 
+  /**
+   * GET /v1/admin/credits/batches/:id/notifications — progress of the outlet notifications a confirm queued (sent /
+   * failed / skipped / pending + failed & skipped recipients with reasons). Polled by the upload screen after confirm
+   * and shown on Payout Status. Same read access as the batch itself.
+   */
+  @Get('batches/:id/notifications')
+  @Roles('CLIENT_ADMIN', 'GIFSY_ADMIN')
+  @RequirePermission('credits:read')
+  batchNotifications(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
+    return this.credits.batchNotifications(user, id);
+  }
+
+  /** GET …/notifications/items?cursor=&take= — the FULL failed / not-sent list, keyset-paged (for the download). */
+  @Get('batches/:id/notifications/items')
+  @Roles('CLIENT_ADMIN', 'GIFSY_ADMIN')
+  @RequirePermission('credits:read')
+  batchNotificationItems(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Query('cursor') cursor?: string,
+    @Query('take') take?: string,
+  ) {
+    const n = Number(take);
+    return this.credits.batchNotificationItems(user, id, cursor?.trim() || null, Number.isFinite(n) && n > 0 ? n : undefined);
+  }
+
+  /** POST …/notifications/resend — re-queue the messages that certainly did not go out (never "may have been sent"). */
+  @Post('batches/:id/notifications/resend')
+  @Roles('CLIENT_ADMIN', 'GIFSY_ADMIN')
+  @RequirePermission('credits:confirm_payout')
+  resendBatchNotifications(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
+    return this.credits.resendBatchNotifications(user, id);
+  }
+
   @Post('batches/:id/confirm')
   @Roles('CLIENT_ADMIN', 'GIFSY_ADMIN')
   @RequirePermission('credits:confirm_payout')

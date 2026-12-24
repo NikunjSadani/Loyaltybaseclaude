@@ -57,6 +57,8 @@ function Dashboard({ me, campaign, picker }: { me: ScratchMe; campaign: ScratchM
   useEffect(() => {
     void load();
   }, [load]);
+  // The API names the switch first, so an ended AND switched-off campaign needs the end date checked here.
+  const ended = campaign.liveState === 'ENDED' || Date.now() > Date.parse(campaign.endsAt);
 
   return (
     <div className="space-y-5">
@@ -71,7 +73,17 @@ function Dashboard({ me, campaign, picker }: { me: ScratchMe; campaign: ScratchM
         </div>
         <div className="w-full min-w-0 sm:ml-auto sm:w-auto">{picker}</div>
       </div>
-      {!campaign.live && <ClosedBanner reason={campaign.closedReason} what="Redemption, allocation and new links are closed; figures below stay available." />}
+      {!campaign.live && (
+        <ClosedBanner
+          reason={ended ? 'This campaign has ended.' : campaign.closedReason}
+          what={
+            // Same rule as the Allocate page: head office / Gifsy may move cards while it is off / not started, never after the end date.
+            me.kind !== 'SALES' && campaign.liveState !== 'MODULE_OFF' && !ended
+              ? 'Redemption and new links are closed; head office and Gifsy can still allocate and retrieve cards. Figures below stay available.'
+              : 'Redemption, allocation and new links are closed; figures below stay available.'
+          }
+        />
+      )}
       {state.status === 'loading' && <Loading label="Loading the dashboard…" />}
       {state.status === 'error' && <ErrorBox message={state.message} onRetry={load} />}
       {state.status === 'ready' && <DashboardBody me={me} d={state.data} />}

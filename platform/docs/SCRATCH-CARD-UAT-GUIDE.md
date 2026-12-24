@@ -59,7 +59,7 @@ Gifsy console (`uat-app.gifsy.in`) → **Clients** → **Pladis India** → **Sc
 
 | Screen | What to check |
 |---|---|
-| Campaign page | **Redemption switch** is ON and says "Everything needed to switch on is in place." Switching it OFF stops new redemptions, allocations and every outlet link at once; approvals and payouts carry on. |
+| Campaign page | **Redemption switch** is ON and says "Everything needed to switch on is in place." Switching it OFF stops new redemptions, card moves by the sales team and every outlet link at once; head office and Gifsy can still allocate and retrieve; approvals and payouts carry on. |
 | **Clubs & bands** | Club "Classic": **Minimum cases** 5, **Cap per outlet (1–6)** 3. Bands = how many cards each case count earns. |
 | **Cards** (card stock) | Create cards: **Denomination (₹)** + **Number of cards** → "Create these cards?". A batch can be cancelled only while none of its cards are given out. |
 | **Templates & look** | Message template IDs, **DLT-registered link prefix**, colours, **Payout promise text**, **Terms & conditions link**. Pladis's real template IDs go here when they arrive. |
@@ -201,7 +201,7 @@ Menu **Card history**. For HO, Gifsy, MIS (view only) and sales managers with a 
 
 ## 9. HO / Gifsy — allocate to many people at once (Bulk allocate with Excel)
 
-On **Allocate**, head office and Gifsy see a card **Bulk allocate with Excel** (only while the campaign is live).
+On **Allocate**, head office and Gifsy see a card **Bulk allocate with Excel** (also while the campaign is switched off or not started; not after it has ended).
 
 1. **Download template**. It has three sheets: **Allocations** (Employee ID, optional name, Club, Number of cards), **How to fill**, and **Clubs**. Delete the example row.
 2. Choose the file under **Filled-in file (.xlsx)** → **Preview**. Nothing moves yet. The preview shows:
@@ -227,7 +227,7 @@ On **Allocate**, head office and Gifsy see a card **Bulk allocate with Excel** (
 
 ## 10. HO — the outlet list (Outlet list)
 
-Head office menu **Outlet list** — the same screen Gifsy has under Setup → outlets. Pick the campaign, **download the template**, fill it, upload, check the preview, confirm. Nothing is saved before confirm. Below it: **Upload history** and the list of outlets (search by outlet ID, name or mobile).
+Head office menu **Outlet list** — the same screen Gifsy has under Setup → outlets. Pick the campaign, **download the template**, fill it, upload, check the preview, confirm. Nothing is saved before confirm. **Confirm sits at the top of the preview**; below it each group of rows is one closed line with its count — not applied (red), rows to check and new mobiles (amber), updates, new outlets. Click a line to open it; Download sits on the red and amber lines (2026-12-23). Below it: **Upload history** (also a closed line) and the list of outlets (search by outlet ID, name or mobile).
 
 ---
 

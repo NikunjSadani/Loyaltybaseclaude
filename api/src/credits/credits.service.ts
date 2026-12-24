@@ -1,10 +1,11 @@
-import { BadRequestException, ConflictException, HttpException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, HttpException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { prepareHeldBeforeCredit } from '../wallet/held-opening-balances/held-balance-apply';
 import { CreditEntryStatus, Prisma, TdsMethodology, TdsSection } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { fullRowsEcho, problemRowsEcho } from '../common/upload-echo';
 import { NotificationsService } from '../notifications/notifications.service';
 import { Msg91Service } from '../notifications/msg91.service';
+import { NotificationOutboxService, type OutboxItem, type OutboxRowInput, type OutboxSummary } from '../notifications/notification-outbox.service';
 import { UPLOAD_DEDUCTION_UNDO_KIND, WalletService } from '../wallet/wallet.service';
 import { UPLOAD_ACK_CATEGORIES, UPLOAD_ACK_LABELS, UploadAckCategory, uploadAckScope } from './upload-ack-scope';
 export { UPLOAD_ACK_CATEGORIES, UPLOAD_ACK_LABELS, type UploadAckCategory } from './upload-ack-scope';
@@ -460,6 +461,9 @@ export class CreditsService {
     private readonly tenantSettings: TenantSettingsService,
     private readonly invoicesService: InvoicesService,
     private readonly statutory: TdsStatutoryConfigService,
+    // Durable notification outbox (incident 2026-12-23). Always provided by the @Global NotificationsModule in the app;
+    // @Optional only so the many positional `new CreditsService(…)` unit fixtures keep compiling.
+    @Optional() private readonly outbox?: NotificationOutboxService,
   ) {}
 
   // ─── Visibility-payout TDS constants + helpers (Stream B) ──────────────────
@@ -1797,58 +1801,178 @@ export class CreditsService {
     return written;
   }
 
-  /**
-   * Full points-credit notification fan-out for ONE partner: the bell feed (IN_APP) + PUSH to the
-   * partner's login user, PLUS the config-driven SMS/WhatsApp to the OUTLET OWNER — through the
-   * single canonical NotificationsService.notifyUserWithChannels path (no direct MSG91 call).
-   *
-   * Fire-and-forget + POST-COMMIT: the batch is CONFIRMED before this runs, so it MUST NEVER throw
-   * into — or roll back — the money path (wrapped + swallowed). For a WHATSAPP_KYC tenant the
-   * WhatsApp default reproduces today's `deoleo_points_credit` send with the same body values:
-   *   {{1}} ownerName · {{2}} points credited · {{3}} redeemable balance AFTER the credit
-   *   {{4}} month-year credited ("July 2026") · {{5}} date credited ("06 Jul 2026")
-   * `includeFreeChannels` follows whether the partner has a login user (no user → paid channels
-   * only, matching the prior IN_APP/PUSH gate on partner.userId).
-   */
-  private async notifyPointsCredited(data: {
-    userId: string | null;
-    clientId: string;
-    partnerId: string;
-    ownerName?: string | null;
-    phone?: string | null;
-    totalPoints: number;
-    period: string;
-  }): Promise<void> {
-    try {
-      // Redeemable balance AFTER the credit — read the partner's wallet (missing → 0; never throws).
-      const wallet = await this.prisma.wallet.findFirst({
-        where: { partnerId: data.partnerId },
-        select: { redeemablePoints: true },
-      });
-      const redeemableBalance = wallet?.redeemablePoints ?? 0;
+  /** Source type of the credit-batch confirm's outbox rows (progress is counted per batch). */
+  static readonly CONFIRM_NOTIFY_SOURCE = 'CREDIT_BATCH';
 
-      await this.notifications.notifyUserWithChannels({
-        clientId: data.clientId,
-        userId: data.userId ?? '',
-        eventKey: 'POINTS_CREDITED',
-        recipientPhone: data.phone ?? null,
-        includeFreeChannels: !!data.userId,
-        vars: {
-          ownerName: data.ownerName?.trim() || 'Partner',
-          pointsCredited: data.totalPoints,
-          redeemableBalance,
-          monthYear: monthYearIST(data.period),
-          dateCredited: formatDateIST(new Date()),
+  /**
+   * The confirm's per-partner notifications as durable OUTBOX rows, written INSIDE the confirm transaction (incident
+   * 2026-12-23: the old post-commit loop sent WhatsApp one outlet at a time inside the request → Cloudflare 524 on a
+   * 1,300-outlet batch). The push-drain scheduler sends them afterwards through the SAME NotificationsService calls
+   * with the SAME params the inline loop used, so every tenant (Deoleo's `deoleo_points_credit`, Bajaj's configured
+   * template) receives exactly the same messages — only no longer inside the request.
+   *
+   *   - POINTS_CREDITED (one per credited partner): notifyUserWithChannels — bell + push to the partner's login user
+   *     (when it has one) + the config-driven SMS / WhatsApp to the owner:
+   *     {{1}} ownerName · {{2}} points credited · {{3}} redeemable balance AFTER this confirm (read here, under the
+   *     wallet locks) · {{4}} month-year credited · {{5}} date credited.
+   *   - POINTS_DEDUCTED (one per charged partner with a login user): notifyUser — bell + push only (no approved paid
+   *     template; UPLOAD-NEGATIVE-DEDUCTIONS-DESIGN.md §7). Same text as before.
+   */
+  private async enqueueConfirmNotifications(
+    tx: Prisma.TransactionClient,
+    a: {
+      clientId: string;
+      batchId: string;
+      period: string;
+      creditedByPartner: Map<string, number>;
+      deductedByPartner: Map<string, { points: number; fields: string[]; reasons: string[]; balanceAfter: number }>;
+      outletCodesByPartner: Map<string, string[]>;
+    },
+  ): Promise<{ queued: number; pointsCredited: number; pointsDeducted: number }> {
+    const partnerIds = [...new Set([...a.creditedByPartner.keys(), ...a.deductedByPartner.keys()])];
+    if (partnerIds.length === 0) return { queued: 0, pointsCredited: 0, pointsDeducted: 0 };
+    if (!this.outbox) throw new Error('Notification outbox unavailable — confirm refused before any money write is committed');
+    const partners = await tx.channelPartner.findMany({
+      where: { id: { in: partnerIds } },
+      select: { id: true, userId: true, ownerName: true, phone: true },
+    });
+    const byId = new Map(partners.map((p) => [p.id, p]));
+    const creditedIds = [...a.creditedByPartner.keys()];
+    const wallets = creditedIds.length
+      ? await tx.wallet.findMany({ where: { partnerId: { in: creditedIds } }, select: { partnerId: true, redeemablePoints: true } })
+      : [];
+    const balance = new Map(wallets.map((w) => [w.partnerId, w.redeemablePoints]));
+    const monthYear = monthYearIST(a.period);
+    const dateCredited = formatDateIST(new Date());
+    // Outlet code(s) only — the label is shown in lists and kept after the row settles, so no personal name in it.
+    const labelOf = (partnerId: string) => (a.outletCodesByPartner.get(partnerId) ?? []).join(', ') || null;
+    const base = { clientId: a.clientId, sourceType: CreditsService.CONFIRM_NOTIFY_SOURCE, sourceId: a.batchId };
+
+    const rows: OutboxRowInput[] = [];
+    for (const [partnerId, totalPoints] of a.creditedByPartner) {
+      const p = byId.get(partnerId);
+      rows.push({
+        ...base,
+        kind: 'POINTS_CREDITED',
+        dedupeKey: partnerId,
+        recipientLabel: labelOf(partnerId),
+        recipientPhone: p?.phone ?? null,
+        payload: {
+          method: 'notifyUserWithChannels',
+          params: {
+            clientId: a.clientId,
+            userId: p?.userId ?? '',
+            eventKey: 'POINTS_CREDITED',
+            recipientPhone: p?.phone ?? null,
+            includeFreeChannels: !!p?.userId,
+            vars: {
+              ownerName: p?.ownerName?.trim() || 'Partner',
+              pointsCredited: totalPoints,
+              redeemableBalance: balance.get(partnerId) ?? 0,
+              monthYear,
+              dateCredited,
+            },
+            subject: 'Points credited',
+            body: `You earned ${totalPoints} points.`,
+            url: '/partner/wallet',
+            event: 'WALLET_POINTS_EARNED',
+          },
+          // {{3}} is re-read when the message is actually sent (the old inline send read it seconds after the commit);
+          // the value above is the fallback if that read fails.
+          refresh: { redeemableBalanceOfPartner: partnerId },
         },
-        subject: 'Points credited',
-        body: `You earned ${data.totalPoints} points.`,
-        url: '/partner/wallet',
-        event: 'WALLET_POINTS_EARNED',
       });
-    } catch (e) {
-      // Non-critical: a notification failure must NEVER fail the credit batch.
-      this.logger.warn(`[credit-notify] points-credit fan-out failed (client ${data.clientId}): ${e}`);
     }
+    let pointsDeducted = 0;
+    const fmt = (n: number) => `${n < 0 ? '−' : ''}${new Intl.NumberFormat('en-IN').format(Math.abs(n))}`;
+    for (const [partnerId, d] of a.deductedByPartner) {
+      const userId = byId.get(partnerId)?.userId;
+      if (!userId) continue; // bell + push need a login user (unchanged)
+      pointsDeducted += 1;
+      rows.push({
+        ...base,
+        kind: 'POINTS_DEDUCTED',
+        dedupeKey: partnerId,
+        recipientLabel: labelOf(partnerId),
+        recipientPhone: null,
+        payload: {
+          method: 'notifyUser',
+          params: {
+            userId,
+            subject: 'Points deducted',
+            body:
+              `${fmt(d.points)} points were deducted from your wallet — ${d.fields.join(', ')}, ${monthYear}` +
+              `${d.reasons.length ? ` (${d.reasons.join('; ')})` : ''}. Your balance is now ${fmt(d.balanceAfter)} points.` +
+              (d.balanceAfter < 0 ? ' You can redeem again once your balance is 0 or more.' : ''),
+            url: '/partner/wallet',
+            event: 'WALLET_POINTS_DEDUCTED',
+            variables: { pointsDeducted: String(d.points), redeemableBalance: String(d.balanceAfter), period: a.period },
+          },
+        },
+      });
+    }
+    const queued = await this.outbox.enqueueMany(tx, rows);
+    return { queued, pointsCredited: a.creditedByPartner.size, pointsDeducted };
+  }
+
+  // ─── GET /v1/admin/credits/batches/:id/notifications ───────────────────────
+  /**
+   * Progress of a confirmed batch's outlet notifications (counts per kind + the first 20 failed / not-sent recipients;
+   * the full list is `batchNotificationItems`), tenant-scoped. `channels` = the paid channels the tenant's
+   * POINTS_CREDITED config uses now. A batch confirmed before the outbox existed has no rows → `tracked: false`.
+   */
+  async batchNotifications(user: JwtPayload, id: string): Promise<OutboxSummary & { batchId: string; status: string; tracked: boolean; channels: ('WHATSAPP' | 'SMS')[] }> {
+    const batch = await this.assertBatchOf(user, id);
+    const outbox = this.requireOutbox();
+    const [summary, paid] = await Promise.all([
+      outbox.summary(user.clientId, CreditsService.CONFIRM_NOTIFY_SOURCE, id, 20),
+      this.notifications.paidChannelsFor(user.clientId, 'POINTS_CREDITED'),
+    ]);
+    return { ...summary, batchId: id, status: batch.status, tracked: summary.total > 0, channels: paid.channels };
+  }
+
+  // ─── GET /v1/admin/credits/batches/:id/notifications/items ─────────────────
+  /** The FULL failed / not-sent list, keyset-paged (no cap) — the "Download list" button walks the pages. */
+  async batchNotificationItems(user: JwtPayload, id: string, cursor: string | null, take?: number): Promise<{ items: OutboxItem[]; nextCursor: string | null }> {
+    await this.assertBatchOf(user, id);
+    return this.requireOutbox().itemsPage(user.clientId, CreditsService.CONFIRM_NOTIFY_SOURCE, id, cursor, take);
+  }
+
+  // ─── POST /v1/admin/credits/batches/:id/notifications/resend ───────────────
+  /**
+   * "Resend failed": puts back in the queue ONLY the messages that certainly did not go out (provider rejected, refused
+   * connection, settings unreadable …). A failure that may have been delivered (timeout / broken connection / send
+   * started then lost) or a partial send is never resent — no duplicate WhatsApp. Audited.
+   */
+  async resendBatchNotifications(user: JwtPayload, id: string): Promise<{ requeued: number }> {
+    await this.assertBatchOf(user, id);
+    const outbox = this.requireOutbox();
+    // The re-queue and its audit row commit together (or neither).
+    const requeued = await this.prisma.$transaction(async (tx) => {
+      const n = await outbox.resendDefiniteFailures(tx, user.clientId, CreditsService.CONFIRM_NOTIFY_SOURCE, id);
+      await tx.auditLog.create({
+        data: {
+          action: 'UPDATE',
+          entityType: 'CREDIT_BATCH',
+          entityId: id,
+          actorId: user.sub,
+          metadata: { event: 'CREDIT_BATCH_NOTIFICATIONS_RESENT', clientId: user.clientId, requeued: n },
+        },
+      });
+      return n;
+    });
+    return { requeued };
+  }
+
+  private async assertBatchOf(user: JwtPayload, id: string) {
+    const batch = await this.prisma.creditBatch.findFirst({ where: { id, clientId: user.clientId }, select: { id: true, status: true } });
+    if (!batch) throw new NotFoundException('Batch not found');
+    return batch;
+  }
+
+  private requireOutbox(): NotificationOutboxService {
+    if (!this.outbox) throw new Error('Notification outbox unavailable');
+    return this.outbox;
   }
 
   // ─── Settings-enforcement helpers (Stream MONEY-CREDITS) ──────────────────
@@ -2691,9 +2815,35 @@ export class CreditsService {
     const deductionLines = hasNegative ? await this.walletService.uploadDeductionLinesOfBatch(this.prisma, id) : null;
     return {
       ...batch,
+      // A waiting batch: is its confirm transaction running right now (true / false / null = couldn't tell), and the
+      // status read under that same probe (fresher than the row above; null when the row was locked).
+      ...(batch.status === 'PENDING_CONFIRM' ? await this.confirmProbe(id) : {}),
       ...(m ? { notApplied: Array.isArray(m.notApplied) ? m.notApplied : [], acknowledged: Array.isArray(m.acknowledged) ? m.acknowledged : [] } : {}),
+      // What the confirm actually applied (confirm audit row) — lets the upload screen show a confirmed result after a
+      // dropped confirm response (it re-checks the batch instead of showing "couldn't confirm").
+      ...(m && typeof m.pointsCreditedTotal === 'number' ? { pointsCreditedTotal: m.pointsCreditedTotal } : {}),
+      ...(m && typeof m.pointsDeductedTotal === 'number' ? { pointsDeductedTotal: m.pointsDeductedTotal } : {}),
       ...(deductionLines ? { deductionLines } : {}),
     };
+  }
+
+  /**
+   * Is a confirm transaction holding this batch's row right now? A read-only, NEVER-blocking probe: `FOR SHARE NOWAIT`
+   * conflicts with the confirm's guarded status claim (a row UPDATE held to commit) and fails at once instead of waiting
+   * (same technique as discardBatch). true = in progress · false = no confirm transaction running · null = couldn't tell.
+   * Note: a confirm still in its pre-transaction checks (held balances, wallet readiness) is not yet visible here.
+   */
+  private async confirmProbe(id: string): Promise<{ confirmInProgress: boolean | null; probeStatus: string | null }> {
+    try {
+      const rows = await this.prisma.$transaction(async (tx) =>
+        tx.$queryRaw<Array<{ status: string }>>`SELECT status::text AS status FROM "credit_batches" WHERE id = ${id} FOR SHARE NOWAIT`,
+      );
+      return { confirmInProgress: false, probeStatus: rows?.[0]?.status ?? null };
+    } catch (e) {
+      if (isLockNotAvailable(e)) return { confirmInProgress: true, probeStatus: null };
+      this.logger.warn(`confirm-in-progress probe failed for ${id}: ${(e as Error)?.message}`);
+      return { confirmInProgress: null, probeStatus: null };
+    }
   }
 
   // ─── POST /v1/admin/credits/batches/:id/discard ────────────────────────────
@@ -2883,6 +3033,14 @@ export class CreditsService {
     // Collected for the best-effort PUSH "points earned" trigger AFTER commit. We
     // sum per partner so a partner credited under several fields gets one push.
     const creditedByPartner = new Map<string, number>();
+    // Outlet code(s) per partner — the recipient label on the notification progress / failure list.
+    const outletCodesByPartner = new Map<string, string[]>();
+    const noteOutlet = (partnerId: string, code: string) => {
+      const list = outletCodesByPartner.get(partnerId) ?? [];
+      if (!list.includes(code)) list.push(code);
+      outletCodesByPartner.set(partnerId, list);
+    };
+    let notificationsQueued = { queued: 0, pointsCredited: 0, pointsDeducted: 0 };
 
     // HELD OPENING BALANCES (client migration): BEFORE this confirm's transaction, a held vendor balance for a target
     // outlet whose wallet is missing or still EMPTY is applied in its OWN transaction (the wallet is created first if
@@ -3175,6 +3333,7 @@ export class CreditsService {
           outlet.partnerId,
           (creditedByPartner.get(outlet.partnerId) ?? 0) + r.amount,
         );
+        noteOutlet(outlet.partnerId, r.outletId);
       }
 
       // ── Upload DEDUCTIONS → wallet debit that may go below zero (UPLOAD-NEGATIVE-DEDUCTIONS-DESIGN.md §3–4) ──
@@ -3226,7 +3385,20 @@ export class CreditsService {
         if (reason && !agg.reasons.includes(reason)) agg.reasons.push(reason);
         agg.balanceAfter = moved.balanceAfter;
         deductedByPartner.set(outlet.partnerId, agg);
+        noteOutlet(outlet.partnerId, r.outletId);
       }
+
+      // ── Per-outlet notifications → durable OUTBOX rows, in THIS transaction (incident 2026-12-23) ──
+      // Atomic with the credit: committed together, so an instance restart right after the commit loses nothing. The
+      // request no longer sends anything per outlet — the push-drain scheduler does, with bounded concurrency.
+      notificationsQueued = await this.enqueueConfirmNotifications(tx, {
+        clientId: user.clientId,
+        batchId: id,
+        period: batch.period,
+        creditedByPartner,
+        deductedByPartner,
+        outletCodesByPartner,
+      });
 
       // Owner rule (no silent failure): what the admin acknowledged + what was NOT applied, recorded with the money
       // writes (Payout Status reads it back — getBatch.notApplied / acknowledged).
@@ -3263,60 +3435,8 @@ export class CreditsService {
       throw e;
     });
 
-    // Post-commit "points deducted" notice per charged partner — FREE channels only (bell + push): there is no approved
-    // SMS / WhatsApp template for it (UPLOAD-NEGATIVE-DEDUCTIONS-DESIGN.md §7). Never affects the confirmed batch.
-    for (const [partnerId, d] of deductedByPartner) {
-      try {
-        const partner = await this.prisma.channelPartner.findFirst({ where: { id: partnerId }, select: { userId: true } });
-        if (!partner?.userId) continue;
-        const fmt = (n: number) => `${n < 0 ? '−' : ''}${new Intl.NumberFormat('en-IN').format(Math.abs(n))}`;
-        await this.notifications.notifyUser({
-          userId: partner.userId,
-          subject: 'Points deducted',
-          body:
-            `${fmt(d.points)} points were deducted from your wallet — ${d.fields.join(', ')}, ${monthYearIST(batch.period)}` +
-            `${d.reasons.length ? ` (${d.reasons.join('; ')})` : ''}. Your balance is now ${fmt(d.balanceAfter)} points.` +
-            (d.balanceAfter < 0 ? ' You can redeem again once your balance is 0 or more.' : ''),
-          url: '/partner/wallet',
-          event: 'WALLET_POINTS_DEDUCTED',
-          variables: { pointsDeducted: String(d.points), redeemableBalance: String(d.balanceAfter), period: batch.period },
-        });
-      } catch (e) {
-        this.logger.warn(`[credit-notify] deduction notice failed for ${partnerId}: ${e}`);
-      }
-    }
-
-    // Post-commit "points earned" notification per credited partner: IN_APP + PUSH to the
-    // partner's login user, plus config-driven SMS/WhatsApp to the owner. Resolved AFTER commit
-    // and wrapped so a notification failure can NEVER break the confirmed money path.
-    try {
-      for (const [partnerId, totalPoints] of creditedByPartner) {
-        // Per-partner try/catch: the partner lookup lives OUTSIDE notifyPointsCredited's own guard,
-        // so one partner's lookup (or notify) failure must skip ONLY that partner — never abort the
-        // loop and silently starve every partner after it of their credit notification.
-        try {
-          // Owner identity for BOTH the free channels (userId) and the paid channels (ownerName + phone).
-          const partner = await this.prisma.channelPartner.findFirst({
-            where: { id: partnerId },
-            select: { userId: true, ownerName: true, phone: true },
-          });
-          await this.notifyPointsCredited({
-            userId: partner?.userId ?? null,
-            clientId: user.clientId,
-            partnerId,
-            ownerName: partner?.ownerName ?? null,
-            phone: partner?.phone ?? null,
-            totalPoints,
-            period: batch.period,
-          });
-        } catch (e) {
-          // One partner's failure is isolated; the rest still get notified.
-          this.logger.warn(`[credit-notify] per-partner fan-out failed for ${partnerId}: ${e}`);
-        }
-      }
-    } catch {
-      // Best-effort belt-and-suspenders: a notification failure must never affect a confirmed batch.
-    }
+    // Per-outlet notifications (points credited / deducted) were written to the notification OUTBOX inside the
+    // transaction above and are sent by the push-drain scheduler — never from this request (incident 2026-12-23).
 
     // Notify the team (fire-and-forget; don't block confirm on failure).
     // Recipients come from the tenant's creditsPayouts.notifyEmails; if that list is
@@ -3368,6 +3488,8 @@ export class CreditsService {
         : {}),
       // §14-3: only when a visibility invoice went out without GST although the outlet is grouped.
       ...(invoiceGstFlags.length > 0 ? { invoiceGstFlags } : {}),
+      // Outlet notifications queued for the background sender (progress: GET …/batches/:id/notifications).
+      notifications: notificationsQueued,
     };
   }
 

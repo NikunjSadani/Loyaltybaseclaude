@@ -93,6 +93,8 @@ export interface SetVisibilityConfigInput {
   subPrograms?: string[];
   /** Sales photo view (optional): levels that see team photos in the sales app; empty = OFF; ABSENT = carried over. */
   salesPhotoViewLevels?: string[];
+  /** Approve-override (optional, tenant-scoped): reviewers may approve over a rejection; ABSENT = carried over. */
+  allowApproveOverride?: boolean;
 }
 
 /** PUT /form — replace the versioned capture form. */
@@ -142,11 +144,21 @@ export interface RejectCaptureInput {
  * A REJECTED decision carries a controlled reason code + optional detail; the backend
  * recomputes the derived capture status after each decision.
  */
-export interface PhotoReviewInput {
+export interface PhotoReviewInput extends Partial<OverrideView> {
   fieldId: string;
   decision: VisibilityPhotoDecision;
   reasonCode?: VisibilityRejectReasonCode;
   reason?: string;
+}
+
+/**
+ * Approve-override: exactly what the reviewer was looking at — the server refuses (409 "This capture changed — reload
+ * and review again") when the capture moved since (another review, a re-take). Sent only with an override.
+ */
+export interface OverrideView {
+  expectedVersion: number;
+  expectedUpdatedAt: string;
+  expectedRejectedFieldIds: string[];
 }
 
 /* ─── Response payload shapes (§6) ───────────────────────────────────────────── */
@@ -291,8 +303,16 @@ export const visibilityApi = {
   getCapture(captureId: string) {
     return api.get<{ capture: VisibilityCaptureDetail }>(`${BASE}/captures/${captureId}`);
   },
-  approveCapture(captureId: string) {
-    return api.post<{ capture: VisibilityCapture }>(`${BASE}/captures/${captureId}/approve`, {});
+  /**
+   * Approve-all. With `override` (tenant approve-override switch ON only — the backend refuses it otherwise) the capture
+   * is approved over its rejected photo(s); `expectedVersion` = the version on screen (stale-page guard). Without it the
+   * body is today's `{}`.
+   */
+  approveCapture(captureId: string, override?: OverrideView) {
+    return api.post<{ capture: VisibilityCapture }>(
+      `${BASE}/captures/${captureId}/approve`,
+      override ? { overrideRejected: true, ...override } : {},
+    );
   },
   rejectCapture(captureId: string, input: RejectCaptureInput) {
     return api.post<{ capture: VisibilityCapture }>(

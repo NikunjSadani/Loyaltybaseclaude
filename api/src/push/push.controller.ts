@@ -20,6 +20,7 @@ import { PwaAdoptionService, AdoptionReport } from './pwa-adoption.service';
 import { SubscribeDto, UnsubscribeDto, ReportInstallDto, InstalledUsersQueryDto } from './dto/push.dto';
 import { ExportsService } from '../exports/exports.service';
 import { ScratchOnlyAllowed } from '../scratch/scratch-only/scratch-only-allowed.decorator';
+import { NotificationOutboxService } from '../notifications/notification-outbox.service';
 
 /**
  * Web Push (PWA) API — re-homed onto /v1/push. Auth (JWT) + tenant scope come from
@@ -37,6 +38,8 @@ export class PushController {
     private readonly worker: PushDeliveryWorker,
     private readonly adoption: PwaAdoptionService,
     private readonly exports: ExportsService,
+    // The deferred per-recipient fan-outs (credit-batch confirm) ride THIS existing every-minute scheduler — no new job.
+    private readonly outbox?: NotificationOutboxService,
   ) {}
 
   /**
@@ -102,8 +105,10 @@ export class PushController {
    * @Public (Cloud Scheduler carries no JWT) but gated by a shared secret in the
    * `x-drain-secret` header matched against PUSH_DRAIN_SECRET. FAIL-CLOSED: if the
    * env secret is unset the endpoint refuses, so it is never an open trigger. The
-   * worst case of a leaked secret is an early drain (identical to the timer firing),
-   * never data exposure — the body has no user input and reads only QUEUED rows.
+   * worst case of a leaked secret is extra drain passes — never data exposure (the body
+   * has no user input and reads only QUEUED rows) and never a send burst or a double
+   * send: the notification-outbox pass is serialised platform-wide by an advisory lock
+   * with a fixed per-pass claim cap, and every row is claimed exactly once.
    */
   @Public()
   @Post('drain')
@@ -116,7 +121,9 @@ export class PushController {
     if (got.length !== want.length || !timingSafeEqual(got, want)) {
       throw new ForbiddenException('Invalid drain secret');
     }
-    await this.worker.drain();
+    // Both drains in parallel within the one request (the scheduler's attempt deadline is 30s; the outbox pass stops
+    // claiming new rows after its own budget). Each is gated on PUSH_WORKER_ENABLED and never throws.
+    await Promise.all([this.worker.drain(), this.outbox?.drain()]);
     return { ok: true };
   }
 

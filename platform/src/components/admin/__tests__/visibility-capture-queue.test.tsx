@@ -273,17 +273,15 @@ describe('VISQ — VisibilityCaptureQueue', () => {
     expect(screen.queryByTestId('capture-retake-remarks')).toBeNull();
   });
 
-  it('VISQ6: per-photo Approve/Reject calls reviewPhoto with the field id + decision', async () => {
+  it('VISQ6: per-photo Reject calls reviewPhoto; a rejected photo has no Approve (switch OFF)', async () => {
     getCapture.mockResolvedValue({ success: true, data: { capture: MULTI_DETAIL } });
     render(<VisibilityCaptureQueue />);
     fireEvent.click(await screen.findByRole('button', { name: /review/i }));
 
-    // The rejected photo card (ph2) exposes an "Approve" control (to flip its decision).
+    // Owner 2026-12-23 (switch OFF — the default): a REJECTED photo can no longer be approved, so its card has NO
+    // Approve control (it used to flip the decision on every tenant).
     const rejectedCard = await screen.findByTestId('photo-card-ph2');
-    fireEvent.click(within(rejectedCard).getByRole('button', { name: /^Approve$/i }));
-    await waitFor(() =>
-      expect(reviewPhoto).toHaveBeenCalledWith('cap-1', expect.objectContaining({ fieldId: 'ph2', decision: 'APPROVED' })),
-    );
+    expect(within(rejectedCard).queryByRole('button', { name: /Approve/i })).toBeNull();
 
     // The approved photo card (ph1) exposes a Reject control → reason picker → confirm.
     const approvedCard = await screen.findByTestId('photo-card-ph1');
@@ -844,5 +842,201 @@ describe('VISQ — VisibilityCaptureQueue', () => {
     const prog = await screen.findByTestId('capture-review-program');
     expect(within(prog).getByText('Program').className).toMatch(/text-indigo-700/);
     expect(within(prog).getByText('Sub-Program').className).toMatch(/text-violet-700/);
+  });
+
+  // ── Approve-override (tenant switch visibilityConfig.allowApproveOverride — Bajaj) ─────────────────────────────
+  describe('approve-override', () => {
+    const rej = { status: 'REJECTED', reasonCode: 'BLURRY', reviewedAt: 'x', reviewedByUserId: 'g1' };
+    const UPDATED_AT = '2026-07-21T10:00:00.000Z';
+    // Single-photo capture in Needs re-take (the staging ZZDEMO05 shape), version 2.
+    const SINGLE_REJECTED = {
+      ...DETAIL, status: 'CHANGES_REQUESTED' as const, currentVersion: 2, duplicateMatches: [], updatedAt: UPDATED_AT,
+      photoReviews: { ph: rej },
+      media: DETAIL.media.map((m) => ({ ...m, review: rej })),
+    };
+    const MULTI_ON = { ...MULTI_DETAIL, currentVersion: 2, updatedAt: UPDATED_AT, allowApproveOverride: true };
+    const CLOSED_TEXT = 'This window has closed — a rejected photo can no longer be approved by override.';
+
+    it('switch OFF (no allowApproveOverride on the detail) → no override button; Approve stays disabled', async () => {
+      getCapture.mockResolvedValue({ success: true, data: { capture: SINGLE_REJECTED } });
+      render(<VisibilityCaptureQueue />);
+      fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+      expect(await screen.findByRole('button', { name: /^Approve$/i })).toBeDisabled();
+      expect(screen.queryByTestId('capture-approve-override')).toBeNull();
+      expect(screen.queryByText(/Approve anyway/i)).toBeNull();
+    });
+
+    it('switch ON but NO rejected photo → no override button', async () => {
+      getCapture.mockResolvedValue({ success: true, data: { capture: { ...DETAIL, allowApproveOverride: true } } });
+      render(<VisibilityCaptureQueue />);
+      fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+      expect(await screen.findByRole('button', { name: /^Approve$/i })).not.toBeDisabled();
+      expect(screen.queryByTestId('capture-approve-override')).toBeNull();
+    });
+
+    it('switch ON + rejected photo → "Approve anyway"; the confirm NAMES the photo; confirm sends the full view', async () => {
+      getCapture.mockResolvedValue({ success: true, data: { capture: { ...SINGLE_REJECTED, allowApproveOverride: true } } });
+      render(<VisibilityCaptureQueue />);
+      fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+      fireEvent.click(await screen.findByRole('button', { name: /Approve anyway \(override rejection\)/i }));
+      const confirm = await screen.findByTestId('capture-override-confirm');
+      expect(confirm).toHaveTextContent(
+        '"Cooler photo" was rejected. Approving it now overrides that rejection and counts the visibility (payout follows as normal). Continue?',
+      );
+      expect(approveCapture).not.toHaveBeenCalled();
+      fireEvent.click(within(confirm).getByRole('button', { name: /Confirm/i }));
+      await waitFor(() => expect(approveCapture).toHaveBeenCalledWith('cap-1', {
+        expectedVersion: 2, expectedUpdatedAt: UPDATED_AT, expectedRejectedFieldIds: ['ph'],
+      }));
+      expect(approveCapture).toHaveBeenCalledTimes(1);
+    });
+
+    it('whole-capture confirm with 2 rejected photos says "2 photos were rejected"', async () => {
+      const both = { ...MULTI_ON, photoReviews: { ph1: rej, ph2: rej }, media: MULTI_DETAIL.media.map((m) => ({ ...m, review: rej })) };
+      getCapture.mockResolvedValue({ success: true, data: { capture: both } });
+      render(<VisibilityCaptureQueue />);
+      fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+      fireEvent.click(await screen.findByTestId('capture-approve-override'));
+      expect(await screen.findByTestId('capture-override-confirm')).toHaveTextContent(
+        '2 photos were rejected (Front photo, Shelf photo). Approving now overrides those rejections',
+      );
+    });
+
+    it('Cancel closes the confirm step without calling the API', async () => {
+      getCapture.mockResolvedValue({ success: true, data: { capture: { ...SINGLE_REJECTED, allowApproveOverride: true } } });
+      render(<VisibilityCaptureQueue />);
+      fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+      fireEvent.click(await screen.findByTestId('capture-approve-override'));
+      fireEvent.click(within(await screen.findByTestId('capture-override-confirm')).getByRole('button', { name: /Cancel/i }));
+      expect(screen.queryByTestId('capture-override-confirm')).toBeNull();
+      expect(await screen.findByTestId('capture-approve-override')).toBeInTheDocument();
+      expect(approveCapture).not.toHaveBeenCalled();
+    });
+
+    it('a refused (non-409) override shows the error and keeps the confirm open; no double submit while in flight', async () => {
+      getCapture.mockResolvedValue({ success: true, data: { capture: { ...SINGLE_REJECTED, allowApproveOverride: true } } });
+      let resolve!: (v: unknown) => void;
+      approveCapture.mockReturnValue(new Promise((r) => { resolve = r; }));
+      render(<VisibilityCaptureQueue />);
+      fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+      fireEvent.click(await screen.findByTestId('capture-approve-override'));
+      const confirmBtn = within(await screen.findByTestId('capture-override-confirm')).getByRole('button', { name: /Confirm/i });
+      fireEvent.click(confirmBtn);
+      fireEvent.click(confirmBtn);
+      await waitFor(() => expect(confirmBtn).toBeDisabled());
+      expect(approveCapture).toHaveBeenCalledTimes(1);
+      resolve({ success: false, error: 'A required photo is missing — the rep must add it before this can be approved.', status: 400 });
+      expect(await screen.findByRole('alert')).toHaveTextContent('A required photo is missing');
+      expect(screen.getByTestId('capture-override-confirm')).toBeInTheDocument();
+    });
+
+    it('audit #7: a 409 closes the confirm, RELOADS the detail and shows the message', async () => {
+      getCapture.mockResolvedValue({ success: true, data: { capture: { ...SINGLE_REJECTED, allowApproveOverride: true } } });
+      approveCapture.mockResolvedValue({ success: false, error: 'This capture changed — reload and review again', status: 409 });
+      render(<VisibilityCaptureQueue />);
+      fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+      fireEvent.click(await screen.findByTestId('capture-approve-override'));
+      const loadsBefore = getCapture.mock.calls.length;
+      fireEvent.click(within(await screen.findByTestId('capture-override-confirm')).getByRole('button', { name: /Confirm/i }));
+      expect(await screen.findByRole('alert')).toHaveTextContent('This capture changed — reload and review again');
+      expect(screen.queryByTestId('capture-override-confirm')).toBeNull();
+      expect(getCapture.mock.calls.length).toBeGreaterThan(loadsBefore);
+    });
+
+    it('multi-photo footer also offers it (switch ON); a whole-capture REJECTED capture too', async () => {
+      getCapture.mockResolvedValue({ success: true, data: { capture: MULTI_ON } });
+      const { unmount } = render(<VisibilityCaptureQueue />);
+      fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+      expect(await screen.findByTestId('capture-approve-override')).toBeInTheDocument();
+      unmount();
+      getCapture.mockResolvedValue({ success: true, data: { capture: {
+        ...MULTI_ON, status: 'REJECTED', photoReviews: { ph1: rej, ph2: rej },
+        media: MULTI_DETAIL.media.map((m) => ({ ...m, review: rej })),
+      } } });
+      render(<VisibilityCaptureQueue />);
+      fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+      expect(await screen.findByTestId('capture-approve-override')).toBeInTheDocument();
+    });
+
+    // ── Finding 1 (owner 2026-12-23): per-photo approve of a REJECTED photo ─────────────────────────────────────
+    it('switch OFF (Deoleo-like default): a rejected photo has NO per-photo Approve — badge + reason only', async () => {
+      getCapture.mockResolvedValue({ success: true, data: { capture: MULTI_DETAIL } });
+      render(<VisibilityCaptureQueue />);
+      fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+      const card = await screen.findByTestId('photo-card-ph2');
+      expect(within(card).queryByRole('button', { name: /Approve/i })).toBeNull();
+      expect(within(card).getByTestId('photo-review-ph2')).toHaveTextContent('Needs re-take');
+      // The approved photo still has its Reject; the pending/approved flow is unchanged.
+      expect(within(await screen.findByTestId('photo-card-ph1')).getByRole('button', { name: /^Reject$/i })).toBeInTheDocument();
+    });
+
+    it('switch ON, window open: the rejected photo\'s "Approve anyway" opens the confirm and sends reviewPhoto with the view', async () => {
+      getCapture.mockResolvedValue({ success: true, data: { capture: { ...MULTI_ON, windowClosed: false } } });
+      render(<VisibilityCaptureQueue />);
+      fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+      fireEvent.click(await screen.findByTestId('photo-approve-override-ph2'));
+      const confirm = await screen.findByTestId('capture-override-confirm');
+      expect(confirm).toHaveTextContent('"Shelf photo" was rejected.');
+      expect(reviewPhoto).not.toHaveBeenCalled();
+      fireEvent.click(within(confirm).getByRole('button', { name: /Confirm/i }));
+      await waitFor(() => expect(reviewPhoto).toHaveBeenCalledWith('cap-1', {
+        fieldId: 'ph2', decision: 'APPROVED', expectedVersion: 2, expectedUpdatedAt: UPDATED_AT, expectedRejectedFieldIds: ['ph2'],
+      }));
+    });
+
+    // ── Owner 2026-12-23: override only while the window is open ────────────────────────────────────────────────
+    it('open window (windowClosed false) → "Approve anyway" enabled, no closed reason', async () => {
+      getCapture.mockResolvedValue({ success: true, data: { capture: { ...SINGLE_REJECTED, allowApproveOverride: true, windowClosed: false } } });
+      render(<VisibilityCaptureQueue />);
+      fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+      expect(await screen.findByTestId('capture-approve-override')).not.toBeDisabled();
+      expect(screen.queryByTestId('capture-override-closed')).toBeNull();
+    });
+
+    it('closed window → "Approve anyway" disabled with the reason; clicking never opens the confirm or calls the API', async () => {
+      getCapture.mockResolvedValue({ success: true, data: { capture: { ...SINGLE_REJECTED, allowApproveOverride: true, windowClosed: true } } });
+      render(<VisibilityCaptureQueue />);
+      fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+      const btn = await screen.findByTestId('capture-approve-override');
+      expect(btn).toBeDisabled();
+      expect(screen.getByTestId('capture-override-closed')).toHaveTextContent(CLOSED_TEXT);
+      expect(btn).toHaveAttribute('title', CLOSED_TEXT);
+      fireEvent.click(btn);
+      expect(screen.queryByTestId('capture-override-confirm')).toBeNull();
+      expect(approveCapture).not.toHaveBeenCalled();
+    });
+
+    it('multi-photo, switch ON + closed window → the rejected photo\'s per-photo Approve is disabled with the reason', async () => {
+      getCapture.mockResolvedValue({ success: true, data: { capture: { ...MULTI_ON, windowClosed: true } } });
+      render(<VisibilityCaptureQueue />);
+      fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+      const card = await screen.findByTestId('photo-card-ph2');
+      expect(within(card).getByRole('button', { name: /Approve anyway/i })).toBeDisabled();
+      expect(within(card).getByTestId('photo-override-closed-ph2')).toHaveTextContent(CLOSED_TEXT);
+    });
+
+    it('switch OFF + closed window → still no per-photo Approve on the rejected photo, no override anywhere', async () => {
+      getCapture.mockResolvedValue({ success: true, data: { capture: { ...MULTI_DETAIL, windowClosed: true } } });
+      render(<VisibilityCaptureQueue />);
+      fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+      const card = await screen.findByTestId('photo-card-ph2');
+      expect(within(card).queryByRole('button', { name: /Approve/i })).toBeNull();
+      expect(screen.queryByTestId('photo-override-closed-ph2')).toBeNull();
+      expect(screen.queryByTestId('capture-approve-override')).toBeNull();
+    });
+
+    it('review history shows the override event in plain words (no raw marker code)', async () => {
+      getCapture.mockResolvedValue({ success: true, data: { capture: {
+        ...DETAIL, status: 'APPROVED',
+        reviewHistory: [{ id: 'o1', version: 2, action: 'CAPTURE_APPROVED_ALL', statusAfter: 'APPROVED', fieldId: null, fieldLabel: null,
+          reasonCode: 'APPROVE_OVERRIDE', reason: 'Approved over an earlier rejection of: Cooler photo', actorUserId: 'g1', actorName: 'Asha Reviewer', backfilled: false, createdAt: '2026-07-21T09:00:00.000Z' }],
+      } } });
+      render(<VisibilityCaptureQueue />);
+      fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+      const ev = within(await screen.findByTestId('capture-review-history')).getByTestId('history-o1');
+      expect(ev).toHaveTextContent('Approved (overriding an earlier rejection)');
+      expect(ev).toHaveTextContent('Approved over an earlier rejection of: Cooler photo');
+      expect(ev).not.toHaveTextContent('APPROVE_OVERRIDE');
+    });
   });
 });

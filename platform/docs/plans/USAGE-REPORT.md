@@ -195,14 +195,33 @@ Name · Mobile · Role order, so the new columns sit after Role, right before La
 - **Level-ID columns** = exactly the App Adoption installed-users Excel's columns: `UserAreaResolver.resolveIds` /
   `idLevels` (reports/area/user-area.ts) — the tenant's levels ranked 1–5, headers = tenant level name + " ID" (Bajaj
   ISR · SO · ASM · SM · ZH; Deoleo XSR · SO · ASM · RSM · ZNM), headers de-duplicated by `installedUsersIdHeaders`
-  (also against the Session Report's own headers + month labels). The resolver is the per-tenant cached one
-  (`cachedUserAreaResolver`, 60 s, shared with the Usage report) — 4 tenant-wide reads, never per row.
+  (also against the Session Report's own headers + month labels). The resolver is read FRESH per request
+  (`loadUserAreaResolver`, not the Usage page's 60 s cache, so it matches the installed-users Excel right after a
+  hierarchy upload) — 4 tenant-wide reads, never per row.
 - The Excel gains an **About** sheet: the App Installed note, the installed-users level-ID notes (same wording, via
   `levelIdAboutRows`), and the active-days note.
 - JSON adds `idHeaders` (top level) and per row `appInstalled`, `appPlatforms`, `levelIds`. The page has no paging /
   sorting (it renders every row, as before); a caller with no tenant gets empty new columns and no extra reads.
 - Tests: `api/src/reports/reports.service.spec.ts` (sessionReport → App Installed + level-ID columns),
   `platform/src/app/admin/reports/session/__tests__/session-page.test.tsx`.
+
+**Outlet ID + Outlet Name columns (⚠️ PLATFORM-WIDE, owner-approved 2026-12-23 for all clients incl. Deoleo; branch
+`feat/session-outlets`).** Both sit right after Mobile — Excel: S.No · Name · Mobile · **Outlet ID** · **Outlet Name** ·
+Role · …; screen: User · Role · Mobile · **Outlet ID** · **Outlet Name** · App Installed · ….
+- Which outlets = the User Accounts page's "Outlet ID +N more" rule (`admin-core/user-outlet-ids.helper.ts`): the
+  login's OWN live non-parent partner's non-deleted outlets (primary first, then oldest, then id), then each login-less
+  sibling partner of the same `groupId` whose phone ends with the login's last-10 digits (oldest partner first) with
+  its ACTIVE outlets. Both screens go through one `assemble` function, so they never disagree; the users page's
+  "+N" is now derived from the same list.
+- Values = `Outlet.outletCode` and `Outlet.name`, joined with **"; "** (owner 2026-12-23 — not a comma, because outlet
+  names can contain commas, e.g. "Shree Traders, Pune") in the SAME order in both columns (Nth ID = Nth name) — on
+  screen, in the Excel and in the JSON strings (`SESSION_REPORT_OUTLET_SEPARATOR`). A ";" inside an outlet NAME is
+  shown as "," (`sessionReportOutletNameEntry`, audit B F7) so the split always lines up. Blank (Excel) / "—"
+  (screen) for staff, sales, admin and vendor logins, and for parent (group-owner) logins (parents are excluded
+  from the read). The on-screen info note carries one line about these columns.
+- ONE tenant-wide `channelPartner` read (`resolveTenantLoginOutletLists` — no per-row query, no 10k-id `IN` list);
+  tenant re-checked in memory too. The About sheet gains an "Outlet ID / Outlet Name" note. JSON adds per row
+  `outletIds` + `outletNames` (strings, '' when none).
 
 Also: the notification bell's unread count no longer polls while the tab is hidden; it refreshes once when the tab
 becomes visible again (then every 60 s while visible).

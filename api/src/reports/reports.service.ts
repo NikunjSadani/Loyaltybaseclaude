@@ -28,11 +28,44 @@ import {
   platformLabels,
 } from '../exports/kinds/batch2/app-installed-users.kind';
 import { displayablePhone } from '../admin-core/hierarchy-persistence';
+import { resolveTenantLoginOutletLists, type LoginOutletList } from '../admin-core/user-outlet-ids.helper';
 
+/** Session Report outlet columns (owner 2026-12-23, all tenants) — right after Mobile. */
+export const SESSION_REPORT_OUTLET_ID_HEADER = 'Outlet ID';
+export const SESSION_REPORT_OUTLET_NAME_HEADER = 'Outlet Name';
+/**
+ * Separator for a multi-outlet login's lists (owner 2026-12-23: "; ", both columns, screen + Excel + JSON). Not a comma:
+ * outlet names can contain commas ("Shree Traders, Pune"), which would make the two columns look misaligned.
+ */
+export const SESSION_REPORT_OUTLET_SEPARATOR = '; ';
+
+/**
+ * One outlet NAME as a list entry: any ";" inside the name becomes "," (audit B F7), so splitting the joined
+ * Outlet Name cell on "; " always yields exactly as many entries as the Outlet ID cell — the Nth ID is the Nth name.
+ * (Outlet CODES never contain ";"; names are free text, e.g. "Shree Traders; Pune".)
+ */
+export function sessionReportOutletNameEntry(name: string | null | undefined): string {
+  return String(name ?? '').replace(/\s*;\s*/g, ', ');
+}
 /** Session Report fixed headers (Excel). The App Installed + level-ID columns sit between Role and Last Login. */
-export const SESSION_REPORT_LEAD_HEADERS = ['S.No', 'Name', 'Mobile', 'Role'] as const;
+export const SESSION_REPORT_LEAD_HEADERS = [
+  'S.No',
+  'Name',
+  'Mobile',
+  SESSION_REPORT_OUTLET_ID_HEADER,
+  SESSION_REPORT_OUTLET_NAME_HEADER,
+  'Role',
+] as const;
 export const SESSION_REPORT_APP_HEADER = 'App Installed';
 export const SESSION_REPORT_LAST_LOGIN_HEADER = 'Last Login';
+
+/** About-sheet note for the Outlet ID / Outlet Name columns. */
+export const SESSION_REPORT_OUTLET_NOTE =
+  'The outlet(s) this login operates — its own outlets (primary first) then any linked outlets of its multi-outlet ' +
+  'group, the same outlets the User Accounts page counts as "Outlet ID +N more". Several outlets are separated by "; " ' +
+  '(semicolon — outlet names may contain commas; a semicolon inside an outlet name is shown as a comma), in the same ' +
+  'order in both columns: the Nth ID is the Nth name. Blank for staff / sales / admin logins (no outlet) and for ' +
+  'parent (group-owner) logins, which operate no outlet themselves.';
 
 /** "Yes — Android, iOS" / "No" — the Session Report's App Installed cell (screen + Excel). */
 export function appInstalledCell(platforms: readonly string[]): string {
@@ -330,6 +363,7 @@ export class ReportsService {
     const clientId = (user.clientId ?? '').trim();
     const platformsByUser = new Map<string, Set<string>>();
     let area: UserAreaResolver | null = null;
+    let outletsByUser = new Map<string, LoginOutletList>();
     if (clientId && users.length > 0) {
       const installs = await this.prisma.pwaInstall.findMany({
         where: tenantInstallWhere(clientId),
@@ -343,6 +377,9 @@ export class ReportsService {
       // Fresh read (not the 60 s usage-page cache): the level IDs must match the App Adoption installed-users
       // Excel, which also reads fresh — right after a hierarchy upload the two files must never disagree.
       area = await loadUserAreaResolver(this.prisma as unknown as AreaPrisma, clientId);
+      // 6b. Outlet ID / Outlet Name (owner 2026-12-23): ONE tenant-wide channelPartner read, the SAME operable-outlet
+      //     rule as the User Accounts page's "Outlet ID +N" (admin-core/user-outlet-ids.helper) — never per row.
+      outletsByUser = await resolveTenantLoginOutletLists(this.prisma, clientId, users);
     }
     const monthLabels = months.map((m) => m.label);
     const idHeaders = area
@@ -362,10 +399,16 @@ export class ReportsService {
         for (const [ym, n] of byMonth) activeDays[ym] = n;
       }
       const appPlatforms = platformLabels(platformsByUser.get(u.id) ?? []);
+      const outlets = outletsByUser.get(u.id)?.outlets ?? [];
       return {
         userId: u.id,
         name: u.name,
         phone: displayablePhone(u.phone),
+        // "; "-joined in ONE order (own primary first, then group outlets) — index i of both is the same outlet.
+        // '' = no outlet (staff / sales / admin login).
+        outletIds: outlets.map((o) => o.outletCode).join(SESSION_REPORT_OUTLET_SEPARATOR),
+        // A ";" inside a name is shown as "," so the Nth name always lines up with the Nth ID (audit B F7).
+        outletNames: outlets.map((o) => sessionReportOutletNameEntry(o.name)).join(SESSION_REPORT_OUTLET_SEPARATOR),
         role: u.role,
         appInstalled: appPlatforms.length > 0,
         appPlatforms,
@@ -376,13 +419,16 @@ export class ReportsService {
       };
     });
 
-    // 8. XLSX — one row per user: S.No · Name · Mobile · Role · App Installed · <level> ID × ≤5 · Last Login · months.
+    // 8. XLSX — one row per user: S.No · Name · Mobile · Outlet ID · Outlet Name · Role · App Installed ·
+    //    <level> ID × ≤5 · Last Login · months.
     if (q.format === ReportFormat.XLSX) {
       const sheetRows = rows.map((r, i) => {
         const out: Record<string, unknown> = {
           'S.No': i + 1,
           Name: r.name,
           Mobile: r.phone,
+          [SESSION_REPORT_OUTLET_ID_HEADER]: r.outletIds,
+          [SESSION_REPORT_OUTLET_NAME_HEADER]: r.outletNames,
           Role: r.role,
           [SESSION_REPORT_APP_HEADER]: appInstalledCell(r.appPlatforms),
         };
@@ -397,6 +443,7 @@ export class ReportsService {
       });
       // "About" — how to read the App Installed + level-ID columns (same level-ID wording as the installed-users Excel).
       const aboutRows: [string, string][] = [
+        [`${SESSION_REPORT_OUTLET_ID_HEADER} / ${SESSION_REPORT_OUTLET_NAME_HEADER}`, SESSION_REPORT_OUTLET_NOTE],
         [SESSION_REPORT_APP_HEADER, SESSION_REPORT_APP_NOTE],
         ...(area ? levelIdAboutRows(area, idHeaders) : []),
         ['Month columns', SESSION_REPORT_ACTIVE_NOTE],
