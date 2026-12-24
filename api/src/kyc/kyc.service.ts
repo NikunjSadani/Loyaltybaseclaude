@@ -2252,6 +2252,8 @@ export class KycService {
     text: Record<string, unknown>;
     /** The outlet's re-KYC flags (scope of the "nothing on file" rule). */
     reKycFlags?: ReKycFlags;
+    /** The submission is under the Sub-Stockist KYC policy (audit F2 — a changed GSTIN opens the registration slot). */
+    substockist?: boolean;
   }): Promise<{ plan: GovRegPlan; text: Record<string, unknown> }> {
     const { user, dto, isSoDeclaration, partnerId, canProvide: E } = args;
     let text = args.text;
@@ -2315,7 +2317,16 @@ export class KycService {
     const flaggedOrOpen = E('gstCertificate');
     const openedNotOnFile =
       !flaggedOrOpen && !!partnerId && !carriedDoc && isNotOnFileRuleInScope('gstCertificate', args.reKycFlags ?? null);
-    const editable = flaggedOrOpen || openedNotOnFile;
+    // Sub-Stockist (audit F2): a flagged GSTIN that CHANGED needs a certificate for the new GSTIN, so the registration
+    // slot opens even when the registration document itself is not flagged (else the S7 "upload required" refusal could
+    // never be satisfied). Unchanged GSTIN → nothing opens (the prior document keeps carrying). STANDARD: never.
+    const ssGstChanged =
+      args.substockist === true &&
+      !!partnerId &&
+      hasReKycFlags(args.reKycFlags ?? null) &&
+      isReKycFlagSet(args.reKycFlags ?? null, 'gstNumber') &&
+      normalizeIdentityValue('gst', (text.gstNumber as string | null | undefined) ?? null) !== storedGstNumber;
+    const editable = flaggedOrOpen || openedNotOnFile || ssGstChanged;
     // Stale outlets list: the wizard opened the registration slot by the rule, but a document is now on file.
     if (!editable && (dto.reKycOpenedDocTypes ?? []).some((t) => isGovRegType(t))) {
       const sent = (dto.documents ?? []).filter((d) => isGovRegType(d?.type)).map((d) => d.type as string);
@@ -2952,6 +2963,7 @@ export class KycService {
         canProvide,
         text,
         reKycFlags,
+        substockist: isSubstockist,
       });
       govRegPlan = planned.plan;
       text = planned.text;

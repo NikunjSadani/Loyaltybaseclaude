@@ -945,6 +945,55 @@ describe('KycService — Government Registration Document (Lane B)', () => {
   });
 
   // ─── §6.2 re-KYC flag mapping ───────────────────────────────────────────────
+  // ── Sub-Stockist KYC (audit F2): a flagged + CHANGED GSTIN opens the registration slot on a flag-ON tenant ──
+  describe('Sub-Stockist re-KYC — GSTIN flagged and changed (registration-document setting ON)', () => {
+    const NEW_GSTIN = '27ABCDE1234F2Z5'; // same embedded PAN, a different GSTIN
+    const ssPolicy = () => {
+      mockPrisma.outletTypeClientConfig.findFirst.mockResolvedValue({ kycPolicy: 'SUBSTOCKIST' });
+      mockPrisma.salesUser.findFirst.mockResolvedValueOnce({ hierarchyLevel: { code: 'XSR', level: 1 } }); // S1
+    };
+    const dtoWith = (gstNumber: string, documents: unknown[]) => ({
+      ...baseDto, panNumber: 'ABCDE1234F', gstNumber, govRegistration: { type: 'GST_CERTIFICATE' }, documents,
+    });
+
+    it('a NEW GST certificate is ACCEPTED (stored), the prior one is not carried', async () => {
+      primeReKyc({ flags: { gstNumber: true }, priorDocs: [{ documentType: 'GST_CERTIFICATE', fileKey: KEY('old-gst') }] });
+      ssPolicy();
+      await expect(service.create(isr, dtoWith(NEW_GSTIN, [regDoc('GST_CERTIFICATE', 'new-gst')]) as never))
+        .resolves.toMatchObject({ submissionId: 'sub-2' });
+      const gst = [...txDocCalls(), ...postTxDocCalls()].filter((d) => d.documentType === 'GST_CERTIFICATE');
+      expect(gst.map((d) => d.fileKey)).toEqual([KEY('new-gst')]);
+    });
+
+    it('changed GSTIN with NO new certificate → refused (never a silent carry of the old one)', async () => {
+      primeReKyc({ flags: { gstNumber: true }, priorDocs: [{ documentType: 'GST_CERTIFICATE', fileKey: KEY('old-gst') }] });
+      ssPolicy();
+      await expect(service.create(isr, dtoWith(NEW_GSTIN, []) as never)).rejects.toBeInstanceOf(BadRequestException);
+      expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+    });
+
+    it('changed GSTIN with the OLD certificate file re-sent → refused', async () => {
+      primeReKyc({ flags: { gstNumber: true }, priorDocs: [{ documentType: 'GST_CERTIFICATE', fileKey: KEY('old-gst') }] });
+      ssPolicy();
+      await expect(service.create(isr, dtoWith(NEW_GSTIN, [regDoc('GST_CERTIFICATE', 'old-gst')]) as never))
+        .rejects.toThrow('GST certificate upload is required when a GSTIN is entered.');
+    });
+
+    it('UNCHANGED GSTIN, nothing sent → the slot stays locked and the prior certificate is carried (no regression)', async () => {
+      primeReKyc({ flags: { gstNumber: true }, priorDocs: [{ documentType: 'GST_CERTIFICATE', fileKey: KEY('old-gst') }] });
+      ssPolicy();
+      await expect(service.create(isr, dtoWith(GSTIN, []) as never)).resolves.toMatchObject({ submissionId: 'sub-2' });
+      expect(txDocCalls()).toEqual([expect.objectContaining({ documentType: 'GST_CERTIFICATE', fileKey: KEY('old-gst') })]);
+    });
+
+    it('STANDARD control: the same flagged + changed GSTIN does NOT open the registration slot (unchanged)', async () => {
+      primeReKyc({ flags: { gstNumber: true }, priorDocs: [{ documentType: 'GST_CERTIFICATE', fileKey: KEY('old-gst') }] });
+      await service.create(isr, dtoWith(NEW_GSTIN, [regDoc('GST_CERTIFICATE', 'new-gst')]) as never);
+      const gst = [...txDocCalls(), ...postTxDocCalls()].filter((d) => d.documentType === 'GST_CERTIFICATE');
+      expect(gst.map((d) => d.fileKey)).toEqual([KEY('old-gst')]); // locked → the prior one carried, the upload ignored
+    });
+  });
+
   describe('re-KYC flag mapping for GST_DOCUMENT (§6.2)', () => {
     const seedReKyc = () => {
       mockTx.kycSubmission.findFirst.mockResolvedValueOnce({

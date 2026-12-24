@@ -1032,9 +1032,12 @@ export default function NewKYCPage() {
     || (wizardKey === 'panCard'
       ? substockistPanCardOpen(selectedOutlet?.reKycFlags, reKycOnFile?.docTypes ?? null)
       : isWizardFieldEditable(selectedOutlet?.reKycFlags, wizardKey) || isMissingOnFile(wizardKey))
-    // Sub-Stockist (audit F2, mirror of the server's allowed set): a flagged GSTIN opens the GST certificate upload
-    // (a changed GSTIN needs its own certificate). Registration-document tenants keep the picker's own rules.
-    || (isSS && !govRegOn && wizardKey === 'businessDoc' && isWizardFieldFlagged(selectedOutlet?.reKycFlags, 'gstNumber'))
+    // Sub-Stockist (audit F2, mirror of the server): a flagged GSTIN opens the GST certificate upload (a changed GSTIN
+    // needs its own certificate). Registration-document tenants: the registration slot opens once the GSTIN actually
+    // CHANGED (server planGovRegistration ssGstChanged) — an unchanged one keeps carrying the document on file.
+    || (isSS && wizardKey === 'businessDoc' && isWizardFieldFlagged(selectedOutlet?.reKycFlags, 'gstNumber')
+      && (!govRegOn
+        || form.gstNumber.trim().toUpperCase() !== (selectedOutlet?.existingKyc?.gstNumber ?? '').trim().toUpperCase()))
     // Sub-Stockist (audit F4): an unflagged PAN EMPTY / INVALID on file is opened (and demanded). The server reports it in
     // onFileTextIssues (isMissingOnFile above); this also covers an older server that doesn't.
     || (isSS && wizardKey === 'panNumber' && !SS_PAN_REGEX.test((selectedOutlet?.existingKyc?.panNumber ?? '').trim().toUpperCase()));
