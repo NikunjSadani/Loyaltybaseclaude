@@ -123,6 +123,8 @@ describe('SSK — Sub-Stockist KYC wizard rules', () => {
     expect(gateItems()).toContain('PAN');
     expect(gateItems()).not.toContain('GST Number');
     expect(screen.getByText('(optional)')).toBeInTheDocument();
+    // UI-2, registration-document setting OFF: optional → no asterisk.
+    expect(screen.getByText(/^GST Number/, { selector: 'label' }).textContent).toBe('GST Number (optional)');
 
     fireEvent.change(pan, { target: { value: 'abcd12345f' } });
     expect(pan).toHaveValue('ABCD12345F');
@@ -157,6 +159,7 @@ describe('SSK — Sub-Stockist KYC wizard rules', () => {
     expect(gateItems()).toContain('GST Number');
     expect(gateItems()).toContain('GST Certificate');
     expect(gateItems()).not.toContain('PAN card');
+    expect(screen.getByText(/^GST Number/, { selector: 'label' }).textContent).toBe('GST Number *'); // UI-2 control (OFF)
   });
 
   it('SSK7: no separate policy request — STANDARD and Sub-Stockist alike', async () => {
@@ -298,6 +301,35 @@ describe('SSK — Sub-Stockist KYC wizard rules', () => {
     await screen.findByPlaceholderText('AAPFU0939F');
     expect(gateItems()).toContain('Government Registration Document');
     expect(screen.queryByTestId('ss-pan-card-slot')).not.toBeInTheDocument();
+  });
+
+  // UI-1 / UI-2 (staging real-login run): registration-document tenant, default "GST Certificate", BLANK GSTIN.
+  const gstLabel = () => screen.getByText(/^GST Number/, { selector: 'label' });
+  it('SSK16 (UI-1/UI-2): registration-document tenant, GST Certificate picked + blank GSTIN → "GST Number" is NOT demanded; label has no asterisk', async () => {
+    storedRole.role = 'SALES_ISR';
+    installFetch(SS_ROW, { kycGovRegistrationDoc: true });
+    render(<NewKYCPage />);
+    await gotoDetails();
+    const pan = await screen.findByPlaceholderText('AAPFU0939F');
+    fireEvent.change(pan, { target: { value: 'ABCDE1234F' } });
+    await waitFor(() => expect(gateItems()).not.toContain('PAN'));
+    expect(screen.getByPlaceholderText('27AAPFU0939F1Z5')).toHaveValue('');
+    expect(gateItems()).not.toContain('GST Number');
+    expect(gateItems()).not.toContain('A valid 15-character GSTIN');
+    expect(gateItems()).not.toContain('Government Registration Document');
+    expect(gateItems()).toContain('PAN card'); // S8: the PAN card is what a blank GSTIN needs
+    expect(gstLabel().textContent).toBe('GST Number (optional)');
+    expect(within(gstLabel()).queryByText('*')).not.toBeInTheDocument();
+  });
+
+  it('SSK17 (UI-1/UI-2 STANDARD control): same tenant, STANDARD outlet → blank GSTIN still demanded, label keeps the asterisk', async () => {
+    storedRole.role = 'SALES_ISR';
+    installFetch(STD_ROW, { kycGovRegistrationDoc: true });
+    render(<NewKYCPage />);
+    await gotoDetails();
+    await screen.findByPlaceholderText('AAPFU0939F');
+    expect(gateItems()).toContain('GST Number');
+    expect(gstLabel().textContent).toBe('GST Number *');
   });
 
   it('SSK11 (F5): a group-pinned PAN that differs from the GSTIN\'s PAN is flagged inline and blocks Continue', async () => {

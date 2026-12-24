@@ -1087,8 +1087,11 @@ export default function NewKYCPage() {
   // SO-variant makes GSTIN optional (plain field on the Declaration step); STANDARD unchanged.
   // Government Registration Document tenants: the flag REPLACES kycGstinRequired — GST is compulsory exactly when a
   // GST Certificate is picked (STANDARD). Flag OFF → today's expression, untouched.
+  // Sub-Stockist (S6, both branches): GSTIN optional — mirrors the server, which never demands a GSTIN for a
+  // Sub-Stockist (planGovRegistration: ssNoGstin → no registration type → no "GSTIN required"; the flag-OFF
+  // kycGstinRequired guard skips isSubstockist). No GSTIN → the PAN card is demanded instead (S8).
   const gstinRequired = govRegOn
-    ? govRegType === 'GST_CERTIFICATE' && !isSoVariant
+    ? govRegType === 'GST_CERTIFICATE' && !isSoVariant && !isSS
     : getGifsySettings().kycGstinRequired !== false && !isSoVariant && !isSS; // Sub-Stockist: GSTIN optional (S6)
   /* ── Payout rail: allowed rails, lock + default (lib/payout-rail — mirrors the backend) ──
    *   permitted = the rails the tenant UPI gate + the outlet MANDATE allow (allowedPaymentModes;
