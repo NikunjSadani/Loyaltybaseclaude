@@ -43,10 +43,11 @@ export interface ScratchTeamPerson {
 }
 
 export interface ScratchTeamView {
-  campaign: { id: string; name: string; code: string; liveState: ScratchLiveState; live: boolean; closedMessage: string | null };
+  campaign: { id: string; name: string; code: string; liveState: ScratchLiveState; live: boolean; closedMessage: string | null; /** Not live but open to head office / Gifsy (sent to them and MIS); absent from an older server. */ openNote?: string | null };
   clubs: { id: string; name: string; sortOrder: number }[];
   actor: {
     kind: 'SALES' | 'ZONAL' | 'POOL' | 'READ';
+    /** THE gate for every move on the page (role + campaign state) — not `campaign.live`: head office / Gifsy may move before launch. */
     canMove: boolean;
     me: ScratchTeamPerson | null;
     /** ZONAL only (null / absent for everyone else): the zone the zonal admin works in. */
@@ -432,3 +433,6 @@ export function confirmFailure(r: { status?: number; message: string }): { kind:
   if (/since your preview|already allocated by an earlier run/i.test(m)) return { kind: 'CHANGED', message: m, clearPreview: true };
   return { kind: 'OTHER', message: m, clearPreview: false };
 }
+
+/** Start of every "campaign closed" refusal (api ALLOCATION_CLOSED_PREFIX) — the page then reloads the campaign's state. */
+export const ALLOCATION_CLOSED_PREFIX = 'Allocation and retrieval are closed';

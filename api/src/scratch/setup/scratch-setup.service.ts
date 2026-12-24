@@ -537,11 +537,15 @@ export class ScratchSetupService {
   async deleteClub(user: JwtPayload, clubId: string) {
     return this.prisma.$transaction(async (tx) => {
       const old = await this.lockClub(tx, user.clientId, clubId);
-      const [cards, outlets] = await Promise.all([
+      const [cards, moves, outlets] = await Promise.all([
         tx.scratchCard.count({ where: { clientId: user.clientId, clubId } }),
+        // Head office can allocate before launch (2026-12-24): after a batch cancel the club has no cards but its allocation
+        // history stays (FK RESTRICT) — say so instead of a database error.
+        tx.scratchAllocation.count({ where: { clientId: user.clientId, clubId } }),
         tx.scratchOutlet.count({ where: { clientId: user.clientId, clubId } }),
       ]);
       if (old.hasCards || cards > 0) throw new ConflictException(`Club "${old.name}" has cards, so it cannot be deleted.`);
+      if (moves > 0) throw new ConflictException(`Cards of club "${old.name}" were allocated before, so it cannot be deleted (the allocation history is kept).`);
       if (outlets > 0) throw new ConflictException(`Club "${old.name}" already has ${outlets} outlet(s) in it, so it cannot be deleted.`);
       await tx.scratchClub.delete({ where: { id: old.id } });
       await this.audit(tx, user, AuditAction.DELETE, 'ScratchClub', old.id, this.clubView(old, 0), null, { campaignId: old.campaignId });

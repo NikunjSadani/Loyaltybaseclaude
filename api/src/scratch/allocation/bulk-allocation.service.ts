@@ -55,7 +55,7 @@ import { ExportsService } from '../../exports/exports.service';
 import { ExportRefusedException } from '../../exports/export-kinds';
 import { EXPORT_SELF_HEAL_AFTER_MS, EXPORT_SELF_HEAL_MIN_INTERVAL_MS, EXPORT_STALE_HEARTBEAT_MINUTES } from '../../exports/exports-engine.constants';
 import { ExportsRunnerService } from '../../exports/exports-runner.service';
-import { CAMPAIGN_LIVE_MESSAGES, campaignLiveState, CampaignLiveState, scratchFlagsOf } from '../campaign-live';
+import { allocationClosedState, CAMPAIGN_LIVE_MESSAGES, campaignLiveState, CampaignLiveState, scratchFlagsOf } from '../campaign-live';
 import { SCRATCH_MODULE_OFF_MESSAGE } from '../scratch-feature.guard';
 import { installScratchApplyStopListener, scratchApplyStopRequested } from '../payouts/scratch-apply-stop';
 import { ALLOCATION_CLOSED_PREFIX, ScratchAllocationService } from './scratch-allocation.service';
@@ -178,6 +178,8 @@ interface Analysis {
   clubs: { id: string; name: string }[];
   inPool: Map<string, number>;
   liveState: CampaignLiveState;
+  /** Why pool operators cannot allocate now (null = open, also before launch) — the single-allocation rule. */
+  closed: ReturnType<typeof allocationClosedState>;
 }
 
 interface RunRef {
@@ -263,9 +265,10 @@ export class ScratchBulkAllocationService {
     return c;
   }
 
-  private async liveState(clientId: string, c: CampaignRow, db: Db = this.prisma): Promise<CampaignLiveState> {
+  private async stateOfCampaign(clientId: string, c: CampaignRow, db: Db = this.prisma): Promise<Pick<Analysis, 'liveState' | 'closed'>> {
     const row = await db.client.findUnique({ where: { id: clientId }, select: { features: true } });
-    return campaignLiveState(c, row?.features ?? null);
+    const features = row?.features ?? null;
+    return { liveState: campaignLiveState(c, features), closed: allocationClosedState('POOL', c, features) };
   }
 
   private async clubs(clientId: string, campaignId: string, db: Db = this.prisma) {
@@ -312,12 +315,12 @@ export class ScratchBulkAllocationService {
   /** `db` = a transaction when called under the confirm lock (one consistent session — also single-connection safe). */
   private async analyse(clientId: string, c: CampaignRow, rows: ParsedBulkRow[], db: Db = this.prisma): Promise<Analysis> {
     const clubs = await this.clubs(clientId, c.id, db);
-    const liveState = await this.liveState(clientId, c, db);
+    const state = await this.stateOfCampaign(clientId, c, db);
     if (clubs.length === 0) throw new UnprocessableEntityException('This campaign has no clubs yet — there is nothing to allocate.');
     const people = await this.peopleFor(clientId, rows.map((r) => r.employeeCode), db);
     const edges = await loadSalesHierarchy(db, clientId);
     const inPool = await this.inPool(clientId, c.id, db);
-    return { rows: classifyBulkRows({ rows, people, edges, clubs }), clubs, inPool, liveState };
+    return { rows: classifyBulkRows({ rows, people, edges, clubs }), clubs, inPool, ...state };
   }
 
   /** Is this export request still open (queued, or running — beating or reclaimable)? */
@@ -442,9 +445,9 @@ export class ScratchBulkAllocationService {
 
   // ── Preview ─────────────────────────────────────────────────────────────────────────────────
 
-  private static blockers(toAllocate: BulkRowResult[], totals: ClubTotal[], liveState: CampaignLiveState): string[] {
+  private static blockers(toAllocate: BulkRowResult[], totals: ClubTotal[], closed: Analysis['closed']): string[] {
     const out: string[] = [];
-    if (liveState !== 'LIVE') out.push(`${ALLOCATION_CLOSED_PREFIX}: ${CAMPAIGN_LIVE_MESSAGES[liveState]}`);
+    if (closed) out.push(`${ALLOCATION_CLOSED_PREFIX}: ${CAMPAIGN_LIVE_MESSAGES[closed]}`);
     const short = shortageMessage(totals);
     if (short) out.push(short);
     if (toAllocate.length === 0) {
@@ -488,13 +491,13 @@ export class ScratchBulkAllocationService {
     // Continue mode (default): rows this file already allocated in its latest generation are skipped.
     const remaining = okRows.filter((r) => !hist.doneRows.has(r.rowNumber));
     const totals = clubTotals(remaining, a.clubs, a.inPool);
-    const blockers = ScratchBulkAllocationService.blockers(remaining, totals, a.liveState);
+    const blockers = ScratchBulkAllocationService.blockers(remaining, totals, a.closed);
     if (hist.active) blockers.unshift('A run of this exact file is queued or running right now — wait for it to finish, then preview again.');
     // Re-apply mode (explicit token): a NEW generation — every OK row allocated again.
     let repeat: { token: string; clubTotals: ClubTotal[]; canConfirm: boolean; blockers: string[]; cards: number } | null = null;
     if (hist.maxGeneration != null && hist.doneRows.size > 0 && !hist.active) {
       const rt = clubTotals(okRows, a.clubs, a.inPool);
-      const rb = ScratchBulkAllocationService.blockers(okRows, rt, a.liveState);
+      const rb = ScratchBulkAllocationService.blockers(okRows, rt, a.closed);
       repeat = { token: `g${hist.maxGeneration + 1}.${randomBytes(8).toString('hex')}`, clubTotals: rt, canConfirm: rb.length === 0, blockers: rb, cards: okRows.reduce((n, r) => n + r.count!, 0) };
     }
     const earlierRunsWarning = ScratchBulkAllocationService.earlierWarning(hist, remaining.length);
@@ -650,7 +653,7 @@ export class ScratchBulkAllocationService {
       const cur = hist.maxGeneration;
       if (repeat ? cur !== generation - 1 : cur != null && cur !== generation) throw new ConflictException(BULK_REPEAT_STALE_MESSAGE);
       const plan = await this.planFor(clientId, c, v, fileKey, generation, tx);
-      if (plan.a.liveState !== 'LIVE') throw new ConflictException(`${ALLOCATION_CLOSED_PREFIX}: ${CAMPAIGN_LIVE_MESSAGES[plan.a.liveState]} Nothing was allocated.`);
+      if (plan.a.closed) throw new ConflictException(`${ALLOCATION_CLOSED_PREFIX}: ${CAMPAIGN_LIVE_MESSAGES[plan.a.closed]} Nothing was allocated.`);
       const short = shortageMessage(clubTotals(plan.apply, plan.a.clubs, plan.a.inPool));
       if (short) throw new ConflictException(short);
       if (plan.apply.length === 0) {
@@ -875,7 +878,7 @@ export class ScratchBulkAllocationService {
     const notApplied: NotAppliedRow[] = [...plan.notApplied];
     const na = (r: BulkRowResult, reason: string) =>
       notApplied.push({ rowNumber: r.rowNumber, employeeCode: r.employeeCode, employeeName: r.employeeName, clubName: r.clubName, count: r.count, reason });
-    let stoppedReason: string | null = plan.a.liveState !== 'LIVE' ? `${ALLOCATION_CLOSED_PREFIX}: ${CAMPAIGN_LIVE_MESSAGES[plan.a.liveState]}` : null;
+    let stoppedReason: string | null = plan.a.closed ? `${ALLOCATION_CLOSED_PREFIX}: ${CAMPAIGN_LIVE_MESSAGES[plan.a.closed]}` : null;
     let allocatedNow = 0;
     let cardsAllocatedNow = 0;
     let mine = true;

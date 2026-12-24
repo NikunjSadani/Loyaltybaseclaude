@@ -226,8 +226,19 @@ d(`Scratch allocation × real Postgres (W4) [${MODE ?? 'skipped'}]`, () => {
     await prisma.scratchCampaign.update({ where: { id: w.campaignId }, data: { redemptionOn: false } });
     await expect(svc.allocate(w.jwt.A, w.campaignId, { idempotencyKey: key(), clubId: w.clubId, toSalesUserId: w.ids.X, count: 1 })).rejects.toThrow(/closed: This campaign is switched off/);
     await expect(svc.retrieve(w.jwt.N, w.campaignId, { idempotencyKey: key(), clubId: w.clubId, fromSalesUserId: w.ids.A, count: 1 })).rejects.toThrow(/closed/);
+    const salesView = await svc.team(w.jwt.A, w.campaignId);
+    expect(salesView.actor.canMove).toBe(false);
+    expect(salesView.campaign.closedMessage).toMatch(/switched off/);
+    expect(salesView.campaign.openNote).toBeNull();
+    // head office moves cards while it is off (owner 2026-12-24): out of A, back into the pool, and out again
+    await svc.retrieve(w.admin, w.campaignId, { idempotencyKey: key(), clubId: w.clubId, fromSalesUserId: w.ids.A, count: 1 });
+    expect(await heldBy(w, w.ids.A)).toBe(2);
+    await svc.allocate(w.admin, w.campaignId, { idempotencyKey: key(), clubId: w.clubId, toSalesUserId: w.ids.A, count: 1 });
+    expect(await heldBy(w, w.ids.A)).toBe(3);
     await prisma.scratchCampaign.update({ where: { id: w.campaignId }, data: { redemptionOn: true, endsAt: new Date(Date.now() - 1000) } });
     await expect(svc.allocate(w.jwt.A, w.campaignId, { idempotencyKey: key(), clubId: w.clubId, toSalesUserId: w.ids.X, count: 1 })).rejects.toThrow(/ended/);
+    await prisma.scratchCampaign.update({ where: { id: w.campaignId }, data: { redemptionOn: false } });
+    await expect(svc.retrieve(w.admin, w.campaignId, { idempotencyKey: key(), clubId: w.clubId, fromSalesUserId: w.ids.A, count: 1 })).rejects.toThrow(/ended/);
     expect(await heldBy(w, w.ids.A)).toBe(3);
   });
 

@@ -112,19 +112,60 @@ describe('ScratchAllocationService — access', () => {
 });
 
 describe('ScratchAllocationService — OQ-14 (closed campaign)', () => {
+  const OFF = { ...LIVE, redemptionOn: false };
+  const ENDED = { ...LIVE, endsAt: new Date(NOW - 1000) };
+  const SOON = { ...LIVE, startsAt: new Date(NOW + 60_000) };
+  const move = (svc: ScratchAllocationService, op: string, user: JwtPayload) =>
+    op === 'allocate' ? svc.allocate(user, 'camp1', ALLOC) : svc.retrieve(user, 'camp1', { ...ALLOC, fromSalesUserId: 'su-so' } as never);
+
   it.each([
-    ['switched off', { ...LIVE, redemptionOn: false }, /switched off/],
-    ['ended', { ...LIVE, endsAt: new Date(NOW - 1000) }, /ended/],
-    ['not started', { ...LIVE, startsAt: new Date(NOW + 60_000) }, /not started/],
-  ])('%s ⇒ 409 naming the reason; no card is touched', async (_n, campaign, re) => {
+    ['allocate', 'SALES_ASM', 'switched off', OFF, /switched off/],
+    ['retrieve', 'SALES_ASM', 'switched off', OFF, /switched off/],
+    ['allocate', 'SALES_ASM', 'not started', SOON, /not started/],
+    ['allocate', 'SALES_ASM', 'ended', ENDED, /ended/],
+    ['allocate', 'CLIENT_ADMIN', 'ended', ENDED, /ended/],
+    ['retrieve', 'CLIENT_ADMIN', 'ended', ENDED, /ended/],
+    ['allocate', 'CLIENT_ADMIN', 'ended AND switched off', { ...ENDED, redemptionOn: false }, /ended/],
+    ['retrieve', 'GIFSY_ADMIN', 'ended AND switched off', { ...ENDED, redemptionOn: false }, /ended/],
+  ])('%s by %s, %s ⇒ 409 naming the reason; no card is touched', async (op, role, _n, campaign, re) => {
     const prisma = makePrisma(campaign);
     const svc = new ScratchAllocationService(prisma);
-    const err = await svc.allocate(u('CLIENT_ADMIN'), 'camp1', ALLOC).catch((e) => e);
+    const err = await move(svc, op, u(role, role === 'GIFSY_ADMIN' ? { assumed: true } : {})).catch((e) => e);
     expect(err).toBeInstanceOf(ConflictException);
     expect(err.message).toMatch(/Allocation and retrieval are closed/);
     expect(err.message).toMatch(re);
     expectNoCardWrite(prisma);
     expect(prisma.$queryRaw).toHaveBeenCalledTimes(1); // only the campaign FOR SHARE read
+  });
+
+  it.each([
+    ['allocate', 'CLIENT_ADMIN', OFF],
+    ['retrieve', 'CLIENT_ADMIN', OFF],
+    ['allocate', 'GIFSY_ADMIN', SOON],
+    ['retrieve', 'GIFSY_ADMIN', SOON],
+  ])('owner 2026-12-24: %s by %s gets past the closed check before launch', async (op, role, campaign) => {
+    const prisma = makePrisma(campaign);
+    const err = await move(new ScratchAllocationService(prisma), op, u(role, role === 'GIFSY_ADMIN' ? { assumed: true } : {})).catch((e) => e);
+    expect(prisma.scratchClub.findFirst).toHaveBeenCalled(); // the step right after the campaign check
+    expect(String(err?.message)).not.toMatch(/are closed/);
+  });
+
+  it('module switched off for the brand ⇒ closed for head office too', async () => {
+    const prisma = makePrisma(OFF);
+    prisma.client.findUnique = jest.fn(async () => ({ features: {} }));
+    await expect(move(new ScratchAllocationService(prisma), 'allocate', u('CLIENT_ADMIN'))).rejects.toThrow(/switched off for this brand/);
+  });
+
+  it('team view: canMove + message per viewer', async () => {
+    const see = async (role: string, campaign: typeof LIVE) => {
+      const v = await new ScratchAllocationService(makePrisma(campaign)).team(u(role), 'camp1');
+      return { canMove: v.actor.canMove, closed: v.campaign.closedMessage, note: v.campaign.openNote, live: v.campaign.live };
+    };
+    expect(await see('CLIENT_ADMIN', OFF)).toEqual({ canMove: true, closed: null, note: expect.stringMatching(/switched off\. Head office and Gifsy can still allocate/), live: false });
+    expect(await see('CLIENT_ADMIN', { ...ENDED, redemptionOn: false })).toEqual({ canMove: false, closed: expect.stringMatching(/ended/), note: null, live: false });
+    expect(await see('MIS_USER', OFF)).toEqual({ canMove: false, closed: null, note: expect.stringMatching(/Head office and Gifsy can still/), live: false });
+    expect(await see('MIS_USER', ENDED)).toMatchObject({ canMove: false, closed: expect.stringMatching(/ended/), note: null });
+    expect(await see('CLIENT_ADMIN', LIVE)).toEqual({ canMove: true, closed: null, note: null, live: true });
   });
 });
 
@@ -398,7 +439,7 @@ describe('ScratchAllocationService — bulk-allocation row keys are campaign-wid
     });
     prisma.$queryRaw = jest.fn(async (strings: TemplateStringsArray) => {
       order.push(strings.join('?').includes('scratch_campaigns') ? 'campaign' : 'query');
-      return strings.join('?').includes('scratch_campaigns') ? [{ redemptionOn: false, startsAt: LIVE.startsAt, endsAt: LIVE.endsAt }] : [];
+      return strings.join('?').includes('scratch_campaigns') ? [{ redemptionOn: false, startsAt: LIVE.startsAt, endsAt: new Date(NOW - 1000) }] : [];
     });
     const svc = new ScratchAllocationService(prisma);
     await expect(svc.allocate(u('CLIENT_ADMIN'), 'camp1', { ...ALLOC, idempotencyKey: KEY })).rejects.toThrow(/closed/);
