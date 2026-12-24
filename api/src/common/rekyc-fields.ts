@@ -192,6 +192,10 @@ export function allowedDocTypes(
   }
   for (const t of notOnFileDocTypes(flags, onFileDocTypes, ctx)) out.add(t);
   if (substockistPanCardOpen(flags, onFileDocTypes, ctx)) out.add('PAN_CARD');
+  // Sub-Stockist (audit F2): a flagged GSTIN may change, and a changed GSTIN needs its own certificate — so the GST
+  // certificate upload opens whenever the GSTIN is flagged (the caller keeps the prior one when the rep sends none and
+  // the GSTIN is unchanged, and refuses a carried one when it changed).
+  if (ctx?.substockistPolicy === true && isReKycFlagSet(flags, 'gstNumber')) out.add('GST_CERTIFICATE');
   return out;
 }
 

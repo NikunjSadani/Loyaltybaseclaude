@@ -45,7 +45,9 @@ import {
 } from '../common/gov-registration';
 import { hasReKycFlags, reKycTextIssues, type ReKycFlags } from '../common/rekyc-fields';
 import { loadGovRegistrationDocs } from '../kyc/gov-registration-scope';
-import { SS_SUBMITTER_MESSAGE, SUBSTOCKIST_POLICY, isSubstockistSubmitterLevel } from '../kyc/substockist-kyc.helper';
+import {
+  SS_SUBMITTER_MESSAGE, SUBSTOCKIST_POLICY, isSubstockistSubmitterLevel, substockistPanIssueOnFile,
+} from '../kyc/substockist-kyc.helper';
 import { resolveEffectiveKycStatus, type KycSubmissionCandidate } from '../kyc/kyc-eligibility';
 import { outletPayability } from '../points-engine/points-compute-kyc';
 import { govRegAcceptedSubmissionWhere } from '../kyc/gov-registration-uniqueness';
@@ -1972,7 +1974,7 @@ export class SalesService {
    * so a STANDARD tenant (live Deoleo) gets a byte-identical payload; the wizard reads an absent key as STANDARD. A
    * failed read is logged and leaves the rows untouched (the server still enforces every rule at submit).
    */
-  private async withSubstockistKycPolicy<T extends { type: string }>(rows: T[], user: JwtPayload) {
+  private async withSubstockistKycPolicy<T extends { type: string; partnerId?: string | null }>(rows: T[], user: JwtPayload) {
     type WithPolicy = T & { kycPolicy?: 'SUBSTOCKIST'; kycCanSubmit?: boolean; kycCannotSubmitReason?: string | null };
     if (rows.length === 0) return rows as WithPolicy[];
     let ssTypes: Set<string>;
@@ -1986,17 +1988,48 @@ export class SalesService {
       this.logger.warn(`KYC policy read unavailable for the outlets list: ${(err as Error)?.message ?? err}`);
       return rows as WithPolicy[];
     }
-    if (ssTypes.size === 0 || !rows.some((r) => ssTypes.has(r.type))) return rows as WithPolicy[];
+    if (ssTypes.size === 0) return rows as WithPolicy[];
+    // PARTNER level (audit F3 — mirrors KycService.kycPolicyForOutletId): an owner's KYC is one record, so a row is
+    // Sub-Stockist when ITS type is, or when ANY live outlet of the same partner is of a Sub-Stockist type. ONE batched
+    // read for all the rows' partners (only on a tenant that has the switch on somewhere — never for Deoleo).
+    const partnerIds = [...new Set(rows.map((r) => r.partnerId).filter((id): id is string => !!id))];
+    let ssPartners = new Set<string>();
+    if (partnerIds.length > 0) {
+      try {
+        const owned = await this.prisma.outlet.findMany({
+          where: { clientId: user.clientId, deletedAt: null, partnerId: { in: partnerIds }, outletType: { code: { in: [...ssTypes] } } },
+          select: { partnerId: true },
+          distinct: ['partnerId'],
+        });
+        ssPartners = new Set((owned ?? []).map((o) => o.partnerId).filter((id): id is string => !!id));
+      } catch (err) {
+        this.logger.warn(`KYC policy partner read unavailable for the outlets list: ${(err as Error)?.message ?? err}`);
+      }
+    }
+    const isSsRow = (r: T) => ssTypes.has(r.type) || (!!r.partnerId && ssPartners.has(r.partnerId));
+    if (!rows.some(isSsRow)) return rows as WithPolicy[];
     const me = await this.prisma.salesUser.findFirst({
       where: { userId: user.sub, clientId: user.clientId, deletedAt: null, isActive: true },
-      select: { hierarchyLevel: { select: { code: true } } },
+      select: { hierarchyLevel: { select: { code: true, level: true } } },
     });
-    const canSubmit = !!user.role?.startsWith('SALES') && isSubstockistSubmitterLevel(me?.hierarchyLevel?.code);
-    return rows.map((r): WithPolicy =>
-      ssTypes.has(r.type)
-        ? { ...r, kycPolicy: SUBSTOCKIST_POLICY, kycCanSubmit: canSubmit, kycCannotSubmitReason: canSubmit ? null : SS_SUBMITTER_MESSAGE }
-        : r,
-    );
+    const canSubmit =
+      !!user.role?.startsWith('SALES') && isSubstockistSubmitterLevel(me?.hierarchyLevel?.code, me?.hierarchyLevel?.level);
+    return rows.map((r): WithPolicy => {
+      if (!isSsRow(r)) return r;
+      // Audit F4 (mirror of KycService.create): on a field-flagged re-KYC an unflagged PAN EMPTY / INVALID on file is
+      // reported in existingKyc.onFileTextIssues, so the wizard opens + demands it (it never re-judges).
+      const row = r as T & { reKycFlags?: unknown; existingKyc?: { panNumber?: unknown; onFileTextIssues?: Record<string, string> } | null };
+      const panIssue = row.existingKyc ? substockistPanIssueOnFile(row.reKycFlags as ReKycFlags, row.existingKyc.panNumber) : null;
+      return {
+        ...r,
+        ...(panIssue && row.existingKyc
+          ? { existingKyc: { ...row.existingKyc, onFileTextIssues: { ...(row.existingKyc.onFileTextIssues ?? {}), panNumber: panIssue } } }
+          : {}),
+        kycPolicy: SUBSTOCKIST_POLICY,
+        kycCanSubmit: canSubmit,
+        kycCannotSubmitReason: canSubmit ? null : SS_SUBMITTER_MESSAGE,
+      };
+    });
   }
 
   /**

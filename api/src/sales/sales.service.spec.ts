@@ -608,6 +608,36 @@ describe('SalesService', () => {
         expect(res.outlets.some((o: Record<string, unknown>) => 'kycPolicy' in o)).toBe(false);
       });
 
+      it('F3: a retailer outlet of a partner that ALSO owns a Sub-Stockist outlet is Sub-Stockist too (one batched read)', async () => {
+        const partner = (id: string) => ({ id, phone: null, isParent: false, deletedAt: null, wallets: [], _count: { kycSubmissions: 0 }, kycSubmissions: [] });
+        mockPrisma.salesUser.findFirst.mockResolvedValueOnce({ id: 'caller-su', subordinates: [] });
+        mockPrisma.salesUser.findMany.mockResolvedValue([{ id: 'caller-su', reportingToId: null }]);
+        mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+          { outlet: { ...row('ret1', 'SSS').outlet, partner: partner('p-shared') } },
+          { outlet: { ...row('ret2', 'SSS').outlet, partner: partner('p-other') } },
+        ]);
+        mockPrisma.outletTypeClientConfig.findMany.mockResolvedValue([{ outletType: { code: 'SUB_STOCKIST' } }]);
+        mockPrisma.outlet.findMany.mockResolvedValue([{ partnerId: 'p-shared' }]); // p-shared owns a SUB_STOCKIST outlet
+        mockPrisma.salesUser.findFirst.mockResolvedValueOnce({ hierarchyLevel: { code: 'SO', level: 2 } });
+        const res = await service.getMyOutlets(bajaj);
+        const byId = Object.fromEntries(res.outlets.map((o: Record<string, unknown>) => [o.id, o]));
+        expect(byId.ret1).toMatchObject({ kycPolicy: 'SUBSTOCKIST', kycCanSubmit: true });
+        expect('kycPolicy' in byId.ret2).toBe(false);
+        const ownedCalls = mockPrisma.outlet.findMany.mock.calls.filter((c) => c[0]?.distinct);
+        expect(ownedCalls).toHaveLength(1);
+        expect(ownedCalls[0][0].where).toEqual({
+          clientId: 'bajaj', deletedAt: null, partnerId: { in: ['p-shared', 'p-other'] }, outletType: { code: { in: ['SUB_STOCKIST'] } },
+        });
+      });
+
+      it('F6: a tenant level code the ladder does not know (ISR) uses the numeric level → can submit', async () => {
+        prime();
+        mockPrisma.outletTypeClientConfig.findMany.mockResolvedValue([{ outletType: { code: 'SUB_STOCKIST' } }]);
+        mockPrisma.salesUser.findFirst.mockResolvedValueOnce({ hierarchyLevel: { code: 'ISR', level: 1 } });
+        const res = await service.getMyOutlets(bajaj);
+        expect(res.outlets.find((o: { id: string }) => o.id === 'ss1')).toMatchObject({ kycCanSubmit: true });
+      });
+
       it('an empty list makes no config read', async () => {
         mockPrisma.salesUser.findFirst.mockResolvedValueOnce({ id: 'caller-su', subordinates: [] });
         mockPrisma.salesUser.findMany.mockResolvedValue([{ id: 'caller-su', reportingToId: null }]);

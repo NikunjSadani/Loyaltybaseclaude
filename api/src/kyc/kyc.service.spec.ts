@@ -2940,6 +2940,7 @@ describe('KycService', () => {
       reKycFlags: Record<string, unknown> | null,
       priorDocs: Array<Record<string, unknown>> | null = null,
       outletOverride: Record<string, unknown> = {},
+      storedOverride: Record<string, unknown> = {},
     ) => {
       mockPrisma.outlet.findFirst.mockResolvedValueOnce({
         id: 'outlet-1',
@@ -2960,7 +2961,7 @@ describe('KycService', () => {
       mockPrisma.channelPartner.findFirst.mockResolvedValueOnce(null);
       mockPrisma.salesUser.findFirst.mockResolvedValueOnce(null); // employee-clash
       // The re-KYC lock loads the currently-stored partner (only when flags present).
-      mockPrisma.channelPartner.findUnique.mockResolvedValueOnce(STORED_PARTNER);
+      mockPrisma.channelPartner.findUnique.mockResolvedValueOnce({ ...STORED_PARTNER, ...storedOverride });
       // The doc lock loads the PRIOR submission to carry forward non-flagged docs (only when
       // flags present). Default: no prior → nothing carried.
       mockPrisma.kycSubmission.findFirst.mockResolvedValueOnce(
@@ -3112,6 +3113,63 @@ describe('KycService', () => {
         await expect(service.create(so, { ...baseDto, gstNumber: '', documents: [] } as never))
           .resolves.toMatchObject({ submissionId: 'sub-1' });
         expect(panCards().map((d) => d.fileKey)).toEqual(['kyc/deoleo/PRIOR/pan.jpg']);
+      });
+
+      const gstCerts = () =>
+        mockPrisma.kycDocument.create.mock.calls.map((c) => c[0].data).filter((d) => d.documentType === 'GST_CERTIFICATE');
+      const NEW_GSTIN = '27ABCDE1234F2ZK'; // same embedded PAN, a different GSTIN
+
+      it('F2: GSTIN flagged + CHANGED, nothing sent → the carried GST certificate does NOT count (400)', async () => {
+        ssPolicy();
+        primeReentry({ gstNumber: true }, [GST_PRIOR]);
+        await expect(service.create(so, { ...baseDto, gstNumber: NEW_GSTIN, documents: [] } as never))
+          .rejects.toThrow('GST certificate upload is required when a GSTIN is entered.');
+        expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+      });
+
+      it('F2: GSTIN changed + the PRIOR certificate file re-sent (wizard pre-fill) → still refused', async () => {
+        ssPolicy();
+        primeReentry({ gstNumber: true }, [GST_PRIOR]);
+        await expect(service.create(so, {
+          ...baseDto, gstNumber: NEW_GSTIN, documents: [{ type: 'GST_CERTIFICATE', fileKey: 'kyc/deoleo/PRIOR/gst.pdf' }],
+        } as never)).rejects.toThrow('GST certificate upload is required when a GSTIN is entered.');
+      });
+
+      it('F2: GSTIN changed + a NEW certificate uploaded (the slot is open) → accepted and stored', async () => {
+        ssPolicy();
+        primeReentry({ gstNumber: true }, [GST_PRIOR]);
+        await expect(service.create(so, {
+          ...baseDto, gstNumber: NEW_GSTIN, documents: [{ type: 'GST_CERTIFICATE', fileKey: 'kyc/deoleo/2026-12/gst-new.pdf' }],
+        } as never)).resolves.toMatchObject({ submissionId: 'sub-1' });
+        expect(gstCerts().map((d) => d.fileKey)).toEqual(['kyc/deoleo/2026-12/gst-new.pdf']);
+      });
+
+      it('F2: GSTIN flagged but UNCHANGED, nothing sent → the prior certificate is carried (no regression)', async () => {
+        ssPolicy();
+        primeReentry({ gstNumber: true }, [GST_PRIOR]);
+        await expect(service.create(so, { ...baseDto, documents: [] } as never)).resolves.toMatchObject({ submissionId: 'sub-1' });
+        expect(gstCerts().map((d) => d.fileKey)).toEqual(['kyc/deoleo/PRIOR/gst.pdf']);
+      });
+
+      it('F2: PAN flagged + CHANGED (no GSTIN) → the carried PAN card does NOT count (400)', async () => {
+        ssPolicy();
+        primeReentry({ gstNumber: true, panNumber: true }, [GST_PRIOR, PAN_PRIOR]);
+        await expect(service.create(so, { ...baseDto, gstNumber: '', panNumber: 'ZZZZZ9999Z', documents: [] } as never))
+          .rejects.toThrow('PAN card upload is required when there is no GSTIN.');
+      });
+
+      it('F4: an unflagged PAN EMPTY on file is opened and DEMANDED (never approved without one)', async () => {
+        ssPolicy();
+        primeReentry({ mobileNumber: true }, [GST_PRIOR], {}, { panNumber: '' });
+        await expect(service.create(so, { ...baseDto, panNumber: '' } as never)).rejects.toThrow('PAN is required for a Sub-Stockist KYC.');
+      });
+
+      it('F4: …and the PAN the rep enters is taken (not pinned back to the invalid stored value)', async () => {
+        ssPolicy();
+        primeReentry({ mobileNumber: true }, [GST_PRIOR], {}, { panNumber: 'BAD' });
+        await expect(service.create(so, { ...baseDto, panNumber: 'ABCDE1234F', documents: [] } as never))
+          .resolves.toMatchObject({ submissionId: 'sub-1' });
+        expect(mockTx.kycSubmission.create.mock.calls[0][0].data.proposedPartner.panNumber).toBe('ABCDE1234F');
       });
 
       it('STANDARD control: the same flagged re-KYC still IGNORES an incoming PAN card (unchanged)', async () => {
@@ -11016,6 +11074,52 @@ describe('KycService', () => {
         primeRest();
         await expect(service.create(bIsr, { ...dto, documents: [doc('PAN_CARD')] } as never)).resolves.toMatchObject({ submissionId: 'sub-1' });
         expect(mockTx.kycSubmission.create.mock.calls[0][0].data.kycPolicy).toBe(SS);
+      });
+
+      it.each([
+        ['type only', { type: 'PAN_CARD' }],
+        ['junk data URL', { type: 'PAN_CARD', dataUrl: 'x' }],
+        ['foreign key', { type: 'PAN_CARD', fileKey: 'kyc/other-tenant/pan.jpg' }],
+      ])('F1: a PAN card entry with no real file (%s) → a clear 400, nothing written', async (_n, d) => {
+        policy(SS);
+        ssSubmitter('XSR');
+        primeRest();
+        await expect(service.create(bIsr, { ...dto, documents: [d] } as never))
+          .rejects.toThrow('The PAN card upload has no file — upload it again.');
+        expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+      });
+
+      it('F1: a real data URL counts', async () => {
+        policy(SS);
+        ssSubmitter('XSR');
+        primeRest();
+        await expect(service.create(bIsr, {
+          ...dto, documents: [{ type: 'PAN_CARD', dataUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD' }],
+        } as never)).resolves.toMatchObject({ submissionId: 'sub-1' });
+      });
+
+      it('F3: the policy is resolved at the PARTNER level — a retailer outlet of a partner that owns a Sub-Stockist outlet', async () => {
+        // The config read matches SUBSTOCKIST only via the partner clause (this outlet itself is a retailer).
+        mockPrisma.outletTypeClientConfig.findFirst.mockImplementation((args: { where: Record<string, any> }) => {
+          const or = args?.where?.outletType?.outlets?.some?.OR ?? [];
+          const viaPartner = or.some((c: Record<string, any>) => c?.partner?.outlets?.some?.id === 'outlet-1');
+          return Promise.resolve(args?.where?.kycPolicy === 'SUBSTOCKIST' && viaPartner ? { kycPolicy: 'SUBSTOCKIST' } : null);
+        });
+        ssSubmitter('ASM');
+        await expect(service.create(bAsm, dto as never)).rejects.toThrow('Only an XSR or SO can submit a Sub-Stockist KYC.');
+        const where = mockPrisma.outletTypeClientConfig.findFirst.mock.calls[0][0].where;
+        expect(where).toMatchObject({ clientId: 'bajaj', kycPolicy: 'SUBSTOCKIST' });
+        expect(where.outletType.outlets.some.OR).toEqual([
+          { id: 'outlet-1' },
+          { deletedAt: null, partner: { outlets: { some: { id: 'outlet-1', clientId: 'bajaj' } } } },
+        ]);
+      });
+
+      it('F6: an XSR whose tenant level code is "ISR" (numeric level 1) may submit', async () => {
+        policy(SS);
+        mockPrisma.salesUser.findFirst.mockResolvedValueOnce({ hierarchyLevel: { code: 'ISR', level: 1 } });
+        primeRest();
+        await expect(service.create(bIsr, { ...dto, documents: [doc('PAN_CARD')] } as never)).resolves.toMatchObject({ submissionId: 'sub-1' });
       });
 
       it('S6: the tenant GSTIN-compulsory switch does NOT apply (GSTIN optional)', async () => {

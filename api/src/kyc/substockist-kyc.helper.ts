@@ -5,6 +5,7 @@
  */
 import { PAN_REGEX } from '../common/gov-registration';
 import { levelRank } from './kyc-live-approver';
+import { hasReKycFlags, isReKycFlagSet, type ReKycFlags } from '../common/rekyc-fields';
 
 export const SUBSTOCKIST_POLICY = 'SUBSTOCKIST' as const;
 export const KYC_POLICIES = ['STANDARD', SUBSTOCKIST_POLICY] as const;
@@ -24,8 +25,13 @@ export const KYC_POLICY_OWNER_ONLY_MESSAGE = 'Only a Gifsy Admin can change the 
 export const KYC_POLICY_INVALID_MESSAGE = 'kycPolicy must be STANDARD or SUBSTOCKIST';
 
 /** Contract §4 S1: XSR (rank 1) or SO (rank 2) on the canonical ladder — by level CODE rank, not role names. */
-export function isSubstockistSubmitterLevel(levelCode: string | null | undefined): boolean {
-  const r = levelRank(levelCode);
+export function isSubstockistSubmitterLevel(
+  levelCode: string | null | undefined,
+  levelNumber?: number | null,
+): boolean {
+  // The canonical code first; a tenant-specific code (e.g. 'ISR') falls back to the level's numeric position on the
+  // ladder (SalesHierarchyLevel.level: 1 = the bottom (XSR), 2 = the next (SO)) — never a role-name guess.
+  const r = levelRank(levelCode) ?? (levelNumber === 1 || levelNumber === 2 ? levelNumber : null);
   return r === 1 || r === 2;
 }
 
@@ -57,4 +63,37 @@ export function substockistSubmissionError(args: {
     return SS_PAN_CARD_REQUIRED_MESSAGE;
   }
   return null;
+}
+
+/** Audit F1: the identity-document entries whose upload carries no real file. */
+export const ssFilelessDocMessage = (types: string[]): string =>
+  `The ${types.map((t) => (t === 'PAN_CARD' ? 'PAN card' : 'GST certificate')).join(' and ')} upload has no file — upload it again.`;
+
+/** A real `data:` URL (mime + base64 payload of meaningful length) — never a stub like "x". */
+const REAL_DATA_URL = /^data:[a-z]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/]{16,}={0,2}$/i;
+
+/**
+ * Audit F1: does this `documents[]` entry carry a REAL file — a storage key under `kyc/<clientId>/` (the same rule as
+ * the post-create document loop) or a real data URL? A type-only placeholder (`{ type: 'PAN_CARD' }`) or a junk
+ * data URL is not a document and must never satisfy the Sub-Stockist rule.
+ */
+export function hasRealDocumentFile(
+  d: { fileKey?: string | null; dataUrl?: string | null } | null | undefined,
+  clientId: string,
+): boolean {
+  if (!d) return false;
+  if (typeof d.fileKey === 'string' && d.fileKey.startsWith(`kyc/${clientId}/`) && d.fileKey.length > `kyc/${clientId}/`.length) return true;
+  return typeof d.dataUrl === 'string' && REAL_DATA_URL.test(d.dataUrl.trim());
+}
+
+/**
+ * Audit F4: on a FIELD-FLAGGED Sub-Stockist re-KYC an unflagged PAN that is EMPTY / INVALID on file is OPENED (and
+ * then demanded — S3) like a nothing-on-file text field; else the KYC could be approved with no valid PAN.
+ * Returns the issue, or null (flagged / valid / no field flags).
+ */
+export function substockistPanIssueOnFile(flags: ReKycFlags, storedPan: unknown): 'MISSING' | 'INVALID' | null {
+  if (!hasReKycFlags(flags) || isReKycFlagSet(flags, 'panNumber')) return null;
+  const v = storedPan === null || storedPan === undefined ? '' : String(storedPan).trim().toUpperCase();
+  if (v === '') return 'MISSING';
+  return PAN_REGEX.test(v) ? null : 'INVALID';
 }

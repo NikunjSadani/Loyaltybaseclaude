@@ -1031,7 +1031,13 @@ export default function NewKYCPage() {
     // Sub-Stockist PAN card: open when its document rule could require it (mirror of the server's allowed set).
     || (wizardKey === 'panCard'
       ? substockistPanCardOpen(selectedOutlet?.reKycFlags, reKycOnFile?.docTypes ?? null)
-      : isWizardFieldEditable(selectedOutlet?.reKycFlags, wizardKey) || isMissingOnFile(wizardKey));
+      : isWizardFieldEditable(selectedOutlet?.reKycFlags, wizardKey) || isMissingOnFile(wizardKey))
+    // Sub-Stockist (audit F2, mirror of the server's allowed set): a flagged GSTIN opens the GST certificate upload
+    // (a changed GSTIN needs its own certificate). Registration-document tenants keep the picker's own rules.
+    || (isSS && !govRegOn && wizardKey === 'businessDoc' && isWizardFieldFlagged(selectedOutlet?.reKycFlags, 'gstNumber'))
+    // Sub-Stockist (audit F4): an unflagged PAN EMPTY / INVALID on file is opened (and demanded). The server reports it in
+    // onFileTextIssues (isMissingOnFile above); this also covers an older server that doesn't.
+    || (isSS && wizardKey === 'panNumber' && !SS_PAN_REGEX.test((selectedOutlet?.existingKyc?.panNumber ?? '').trim().toUpperCase()));
   const isFieldLocked = (wizardKey: string) => isSubmitted || !isSlotEditable(wizardKey);
   /** A LOCKED document slot whose document IS on file (server list): the server carries it forward, so the step
    *  gates never demand it here — even when its preview could not be loaded (pending:// / foreign / too large /
@@ -1255,10 +1261,29 @@ export default function NewKYCPage() {
   // A field-flagged re-KYC locks the PAN card slot only when the policy can't need a new one (nothing GST/PAN-side
   // flagged AND one is on file — see isSlotEditable); the server then carries the one on file.
   const ssPanCardLocked = isFieldLocked('panCard');
-  const ssPanCardSatisfied = !!docs.panCard || (ssPanCardLocked && (ssPanCardOnFile || !reKycOnFile?.docTypes));
   /** The GST certificate slot shows (and travels) — always, except a Sub-Stockist KYC with no GSTIN (non-registration
    *  tenants; with the registration-document flag ON the picker's own rules govern the slot, unchanged). */
   const ssShowGstCertSlot = !isSS || govRegOn || ssDocReq.gstCertificate === 'required';
+  /* Audit F2 (mirror of the server): on a re-KYC a CHANGED GSTIN / PAN needs a fresh document — the pre-filled prior
+   * file (carriedOver) no longer proves the new number, so it doesn't satisfy the rule and is not sent. */
+  const sameId = (a?: string | null, b?: string | null) => (a ?? '').trim().toUpperCase() === (b ?? '').trim().toUpperCase();
+  const ssStored = selectedOutlet?.existingKyc;
+  const ssGstChanged = isSS && !!ssStored && isWizardFieldFlagged(selectedOutlet?.reKycFlags, 'gstNumber')
+    && !sameId(ssGstin, ssStored.gstNumber);
+  // Field-flagged re-KYC only, like the server (flagged or opened PAN = editable here); a blanket re-KYC carries as before.
+  const ssPanChanged = isSS && !!ssStored && hasReKycFlags(selectedOutlet?.reKycFlags) && !isFieldLocked('panNumber')
+    && !sameId(ssPanValue, ssStored.panNumber);
+  const ssGstCertStale = ssGstChanged && !!docs.businessDoc?.carriedOver;
+  const ssPanCardStale = ssPanChanged && !!docs.panCard?.carriedOver;
+  /* Audit F5: the PAN must equal the PAN inside a valid GSTIN — checked for a Sub-Stockist whatever the registration
+   * flag (the PAN may be locked / pinned to the group PAN and so not derived from the GSTIN). */
+  const ssPanGstMismatchMsg =
+    isSS && !panGstMismatchMsg && !govRegNonGst && isValidGstin(form.gstNumber) && SS_PAN_REGEX.test(ssPanValue)
+      && ssPanValue !== panFromGstin(form.gstNumber.trim().toUpperCase())
+      ? `PAN must match the PAN inside the GSTIN (${panFromGstin(form.gstNumber.trim().toUpperCase())}).`
+      : null;
+  const ssPanCardSatisfied = (!!docs.panCard && !ssPanCardStale)
+    || (ssPanCardLocked && !ssPanChanged && (ssPanCardOnFile || !reKycOnFile?.docTypes));
 
   /* Keep the PAN FORM value pinned to the group PAN whenever locked, so submit always
    * sends the group's canonical PAN — even on a re-entry whose existingKyc PAN differs,
@@ -2185,7 +2210,8 @@ export default function NewKYCPage() {
       };
       const documents: DocPayload[] = [];
       // Sub-Stockist KYC with no GSTIN: the (hidden) GST certificate slot never travels.
-      if (docs.businessDoc && ssShowGstCertSlot) documents.push(buildDocPayload('businessDoc', docs.businessDoc));
+      // …and a carried GST certificate whose GSTIN changed (audit F2) is the OLD document — never re-sent.
+      if (docs.businessDoc && ssShowGstCertSlot && !ssGstCertStale) documents.push(buildDocPayload('businessDoc', docs.businessDoc));
       if (docs.ownerPhoto)     documents.push(buildDocPayload('ownerPhoto',     docs.ownerPhoto));
       if (docs.shopAddressDoc) documents.push(buildDocPayload('shopAddressDoc', docs.shopAddressDoc));
       if (docs.storeBoardPhoto)documents.push(buildDocPayload('storeBoardPhoto',docs.storeBoardPhoto));
@@ -2193,7 +2219,7 @@ export default function NewKYCPage() {
       if (docs.cheque && paymentMode === 'bank') documents.push(buildDocPayload('cheque', docs.cheque));
       if (docs.selfDeclaration)documents.push(buildDocPayload('selfDeclaration',docs.selfDeclaration));
       // Sub-Stockist KYC only: the PAN card (required without a GSTIN, optional with one). Never sent otherwise.
-      if (isSS && docs.panCard) documents.push(buildDocPayload('panCard', docs.panCard));
+      if (isSS && docs.panCard && !ssPanCardStale) documents.push(buildDocPayload('panCard', docs.panCard));
 
       // Capture the owner signature: the live pad when it is mounted (Bank step), composited over opaque white so the PNG
       // is self-visible on any background (lib/signature-canvas.ts); otherwise — the SO Declaration flow submits from
@@ -2974,7 +3000,7 @@ export default function NewKYCPage() {
     basicMissing.push('A different, available mobile number');
   // GST Certificate is OPTIONAL in the SO-Declaration variant (owner won't share documents).
   if (!govRegOn) {
-    if (!docSatisfied('businessDoc') && !gstCertInherited && !isSoVariant && ssShowGstCertSlot) basicMissing.push('GST Certificate');
+    if ((!docSatisfied('businessDoc') || ssGstCertStale) && !gstCertInherited && !isSoVariant && ssShowGstCertSlot) basicMissing.push('GST Certificate');
   } else {
     // Government Registration Document (flag ON): the upload is compulsory in STANDARD unless the slot is locked on
     // this re-KYC (the server carries the previous one forward) or the group's GST certificate is inherited.
@@ -2994,6 +3020,8 @@ export default function NewKYCPage() {
     if (ssPanMissing) { if (!basicMissing.includes('PAN')) basicMissing.push('PAN'); }
     else if (ssPanInvalid && !basicMissing.includes('A valid PAN')) basicMissing.push('A valid PAN');
     if (ssGstinInvalid) basicMissing.push('A valid 15-character GSTIN (or leave it blank)');
+    if (ssPanGstMismatchMsg) basicMissing.push(`PAN matching the GSTIN (${panFromGstin(form.gstNumber.trim().toUpperCase())})`);
+    if (govRegOn && ssGstCertStale) basicMissing.push('A new GST certificate (the GSTIN changed)');
     if (ssDocReq.panCard === 'required' && !ssPanCardSatisfied) basicMissing.push('PAN card');
   }
   // Settings unreadable: hold the Details step (never a silent fallback to the flag-OFF form).
@@ -3790,6 +3818,9 @@ export default function NewKYCPage() {
               {panGstMismatchMsg && (
                 <p role="alert" className="text-[11px] text-red-600 mt-1 flex items-center gap-1"><AlertCircle className="h-3 w-3 shrink-0" /> {panGstMismatchMsg}</p>
               )}
+              {ssPanGstMismatchMsg && (
+                <p role="alert" data-testid="ss-pan-gst-mismatch" className="text-[11px] text-red-600 mt-1 flex items-center gap-1"><AlertCircle className="h-3 w-3 shrink-0" /> {ssPanGstMismatchMsg}</p>
+              )}
             </div>
             </>)}
 
@@ -3834,6 +3865,11 @@ export default function NewKYCPage() {
               {/* Wrap flagged / nothing-on-file docs in an amber outline (docSlotFrame) */}
               {ssShowGstCertSlot && (
               <div>
+                {ssGstCertStale && (
+                  <p role="alert" data-testid="ss-gst-cert-stale" className="text-[11px] text-amber-700 mb-1">
+                    The GSTIN changed — upload the GST certificate for the new GSTIN (the one on file is not used).
+                  </p>
+                )}
                 {docSlotFrame('businessDoc', <>
                 <FileUploadCard docKey="businessDoc"
                   label={govRegOn ? `${GOV_REG_HEADING} (${govRegDisplayLabel(govRegType, govRegName)})` : 'GST Certificate'}
@@ -3849,6 +3885,11 @@ export default function NewKYCPage() {
                   is typed / cleared). Locked on a field-flagged re-KYC → the one on file is kept (server carry-forward). */}
               {isSS && (
                 <div data-testid="ss-pan-card-slot" data-required={ssDocReq.panCard === 'required' ? 'true' : 'false'}>
+                  {ssPanCardStale && ssDocReq.panCard === 'required' && (
+                    <p role="alert" data-testid="ss-pan-card-stale" className="text-[11px] text-amber-700 mb-1">
+                      The PAN changed — upload the PAN card for the new PAN (the one on file is not used).
+                    </p>
+                  )}
                   {ssPanCardLocked && !docs.panCard && ssPanCardOnFile ? (
                     <div>
                       <label className={labelCls}>PAN Card</label>

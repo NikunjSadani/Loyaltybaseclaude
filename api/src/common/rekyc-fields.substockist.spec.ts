@@ -41,3 +41,16 @@ describe('allowedDocTypes — Sub-Stockist PAN card', () => {
     expect(allowedDocTypes({}, onFileNoPan, { substockistPolicy: true })).toBeNull();
   });
 });
+
+describe('allowedDocTypes — Sub-Stockist GST certificate (audit F2)', () => {
+  const onFile = ['SELFIE', 'GST_CERTIFICATE', 'PAN_CARD'];
+  it('a flagged GSTIN opens the GST certificate upload (a changed GSTIN needs its own certificate)', () => {
+    expect(allowedDocTypes({ gstNumber: true }, onFile, { substockistPolicy: true })!.has('GST_CERTIFICATE')).toBe(true);
+  });
+  it('an unrelated flag keeps it locked (carried)', () => {
+    expect(allowedDocTypes({ bankName: true }, onFile, { substockistPolicy: true })!.has('GST_CERTIFICATE')).toBe(false);
+  });
+  it('STANDARD is unchanged (a flagged GSTIN alone does not open the certificate)', () => {
+    expect(allowedDocTypes({ gstNumber: true }, onFile)!.has('GST_CERTIFICATE')).toBe(false);
+  });
+});

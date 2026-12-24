@@ -23,6 +23,16 @@ describe('substockist-kyc.helper', () => {
         expect(isSubstockistSubmitterLevel(c as string | null | undefined)).toBe(false);
       }
     });
+
+    it('F6: an unknown code (e.g. ISR) falls back to the numeric ladder level — 1 or 2 only', () => {
+      expect(isSubstockistSubmitterLevel('ISR', 1)).toBe(true);
+      expect(isSubstockistSubmitterLevel('TSO', 2)).toBe(true);
+      expect(isSubstockistSubmitterLevel('ISR', 3)).toBe(false);
+      expect(isSubstockistSubmitterLevel('ISR')).toBe(false); // no level → refused (fail closed)
+      expect(isSubstockistSubmitterLevel('ISR', null)).toBe(false);
+      // A KNOWN code wins over a contradictory number (the canonical ladder is the authority).
+      expect(isSubstockistSubmitterLevel('ASM', 1)).toBe(false);
+    });
   });
 
   describe('substockistSubmissionError — every branch', () => {

@@ -1550,7 +1550,6 @@ export class GifsyService {
     // ── Sub-Stockist KYC policy (SUBSTOCKIST-KYC.md §2) — GIFSY_ADMIN ONLY (strict role: a GIFSY_STAFF never changes
     // it, whatever its permissions). Validated before any write; a change is audit-logged old → new below.
     const policyTouched = body.kycPolicy !== undefined;
-    let policyBefore: string | null = null;
     if (policyTouched) {
       if (user.role !== 'GIFSY_ADMIN') throw new ForbiddenException(KYC_POLICY_OWNER_ONLY_MESSAGE);
       if (!(KYC_POLICIES as readonly string[]).includes(String(body.kycPolicy))) {
@@ -1558,36 +1557,34 @@ export class GifsyService {
       }
       createData.kycPolicy = body.kycPolicy;
       updateData.kycPolicy = body.kycPolicy;
-      const prev = await this.prisma.outletTypeClientConfig.findUnique({
-        where: { clientId_outletTypeId: { clientId: slug, outletTypeId: outletType.id } },
-        select: { kycPolicy: true },
-      });
-      policyBefore = prev?.kycPolicy ?? 'STANDARD';
     }
+    const where = { clientId_outletTypeId: { clientId: slug, outletTypeId: outletType.id } };
+    const create = { clientId: slug, outletTypeId: outletType.id, ...createData };
 
-    const row = await this.prisma.outletTypeClientConfig.upsert({
-      where: {
-        clientId_outletTypeId: {
-          clientId: slug,
-          outletTypeId: outletType.id,
-        },
-      },
-      create: { clientId: slug, outletTypeId: outletType.id, ...createData },
-      update: updateData,
-    });
-    if (policyTouched && policyBefore !== row.kycPolicy) {
-      await this.prisma.auditLog.create({
-        data: {
-          action: 'UPDATE',
-          entityType: 'OUTLET_TYPE_CLIENT_CONFIG',
-          entityId: row.id,
-          actorId: user.sub,
-          oldValues: { kycPolicy: policyBefore } as Prisma.InputJsonValue,
-          newValues: { kycPolicy: row.kycPolicy } as Prisma.InputJsonValue,
-          metadata: { clientId: slug, outletTypeCode: outletType.code, change: 'kyc-policy' },
-        },
-      });
-    }
+    // A policy change is ATOMIC: the old-value read, the upsert and the audit row commit together (a concurrent change
+    // can never leave an audit row whose old value is wrong, nor a change without its audit row). Every other config
+    // write keeps the single upsert exactly as before.
+    const row = policyTouched
+      ? await this.prisma.$transaction(async (tx) => {
+          const prev = await tx.outletTypeClientConfig.findUnique({ where, select: { kycPolicy: true } });
+          const policyBefore = prev?.kycPolicy ?? 'STANDARD';
+          const saved = await tx.outletTypeClientConfig.upsert({ where, create, update: updateData });
+          if (policyBefore !== saved.kycPolicy) {
+            await tx.auditLog.create({
+              data: {
+                action: 'UPDATE',
+                entityType: 'OUTLET_TYPE_CLIENT_CONFIG',
+                entityId: saved.id,
+                actorId: user.sub,
+                oldValues: { kycPolicy: policyBefore } as Prisma.InputJsonValue,
+                newValues: { kycPolicy: saved.kycPolicy } as Prisma.InputJsonValue,
+                metadata: { clientId: slug, outletTypeCode: outletType.code, change: 'kyc-policy' },
+              },
+            });
+          }
+          return saved;
+        })
+      : await this.prisma.outletTypeClientConfig.upsert({ where, create, update: updateData });
 
     return {
       clientId: row.clientId,

@@ -305,6 +305,8 @@ export const NOT_ON_FILE_FIELD_LABELS: Readonly<Record<string, string>> = {
   city: 'City',
   state: 'State',
   pincode: 'Pincode',
+  // Sub-Stockist KYC only (audit F4): a PAN empty / invalid on file, opened and re-entered on a re-KYC.
+  panNumber: 'PAN',
 };
 export const NOT_ON_FILE_DOC_LABELS: Readonly<Record<string, string>> = {
   SELFIE: 'Owner photo',

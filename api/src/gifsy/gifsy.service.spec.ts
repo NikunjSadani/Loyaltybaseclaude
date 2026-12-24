@@ -1597,12 +1597,37 @@ describe('GifsyService', () => {
         });
       });
 
+      it('F7: the policy read + upsert + audit row run in ONE transaction (all on the tx handle)', async () => {
+        const tx = {
+          outletTypeClientConfig: { findUnique: jest.fn().mockResolvedValue({ kycPolicy: 'STANDARD' }), upsert: jest.fn().mockResolvedValue(row({ kycPolicy: 'SUBSTOCKIST' })) },
+          auditLog: { create: jest.fn().mockResolvedValue({}) },
+        };
+        mockPrisma.$transaction.mockImplementationOnce(async (cb: (t: typeof tx) => unknown) => cb(tx));
+        await service.updateOutletTypeConfig(gifsy, 'bajaj', 'SUB_STOCKIST', { kycPolicy: 'SUBSTOCKIST' });
+        expect(mockPrisma.$transaction).toHaveBeenCalledTimes(1);
+        expect(tx.outletTypeClientConfig.findUnique).toHaveBeenCalledTimes(1);
+        expect(tx.outletTypeClientConfig.upsert).toHaveBeenCalledTimes(1);
+        expect(tx.auditLog.create).toHaveBeenCalledTimes(1);
+        // Nothing went through the non-transactional client.
+        expect(mockPrisma.outletTypeClientConfig.upsert).not.toHaveBeenCalled();
+        expect(mockPrisma.auditLog.create).not.toHaveBeenCalled();
+      });
+
+      it('F7: an unchanged policy writes no audit row (still inside the transaction)', async () => {
+        mockPrisma.outletTypeClientConfig.findUnique.mockResolvedValue({ kycPolicy: 'SUBSTOCKIST' });
+        mockPrisma.outletTypeClientConfig.upsert.mockResolvedValue(row({ kycPolicy: 'SUBSTOCKIST' }));
+        await service.updateOutletTypeConfig(gifsy, 'bajaj', 'SUB_STOCKIST', { kycPolicy: 'SUBSTOCKIST' });
+        expect(mockPrisma.$transaction).toHaveBeenCalledTimes(1);
+        expect(mockPrisma.auditLog.create).not.toHaveBeenCalled();
+      });
+
       it("other fields' updates stay byte-identical (any Gifsy operator, no policy read, no audit row)", async () => {
         mockPrisma.outletTypeClientConfig.upsert.mockResolvedValue(row());
         await service.updateOutletTypeConfig(staff, 'bajaj', 'SUB_STOCKIST', { loyaltyEnabled: false });
         expect(mockPrisma.outletTypeClientConfig.upsert.mock.calls[0][0].update).toEqual({ loyaltyEnabled: false });
         expect(mockPrisma.auditLog.create).not.toHaveBeenCalled();
         expect(mockPrisma.outletTypeClientConfig.findUnique).not.toHaveBeenCalled();
+        expect(mockPrisma.$transaction).not.toHaveBeenCalled();
       });
     });
   });

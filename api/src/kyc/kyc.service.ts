@@ -237,11 +237,14 @@ import {
   type LiveApprovalSubmission,
 } from './kyc-live-approver';
 import {
+  hasRealDocumentFile,
   isSubstockistPolicy,
   isSubstockistSubmitterLevel,
   SS_NO_SO_DECLARATION_MESSAGE,
   SS_SUBMITTER_MESSAGE,
+  ssFilelessDocMessage,
   SUBSTOCKIST_POLICY,
+  substockistPanIssueOnFile,
   substockistSubmissionError,
 } from './substockist-kyc.helper';
 
@@ -2483,9 +2486,9 @@ export class KycService {
       // S1: only an XSR or SO (by the caller's own live hierarchy level RANK — see isSubstockistSubmitterLevel).
       const me = await this.prisma.salesUser.findFirst({
         where: { userId: user.sub, clientId: user.clientId, deletedAt: null, isActive: true },
-        select: { hierarchyLevel: { select: { code: true } } },
+        select: { hierarchyLevel: { select: { code: true, level: true } } },
       });
-      if (!user.role?.startsWith('SALES') || !isSubstockistSubmitterLevel(me?.hierarchyLevel?.code)) {
+      if (!user.role?.startsWith('SALES') || !isSubstockistSubmitterLevel(me?.hierarchyLevel?.code, me?.hierarchyLevel?.level)) {
         throw new BadRequestException(SS_SUBMITTER_MESSAGE);
       }
       // S2: the SO-Declaration variant is not available for this policy.
@@ -2726,6 +2729,10 @@ export class KycService {
     // whether the bank rail is reachable (gates opening an empty cheque slot). Recorded for reviewers below.
     let openedTextFields: string[] = [];
     let bankRailReachable = false;
+    // Sub-Stockist re-KYC (field-flagged): the STORED GSTIN / PAN (audit F2 — a changed one needs a fresh document) and
+    // whether an empty / invalid stored PAN was OPENED (audit F4 — then demanded, never approved without one).
+    let ssStoredIdentity: { gstNumber: string | null; panNumber: string | null } | null = null;
+    let ssPanOpened = false;
     const isFilledText = (v: unknown): boolean => typeof v === 'string' && v.trim() !== '';
     if (outlet.partnerId && hasReKycFlags(reKycFlags)) {
       // Load the CURRENTLY-PERSISTED values, keyed by the SAME dtoField names. Stored
@@ -2773,6 +2780,15 @@ export class KycService {
       const lock = applyReKycTextLock(reKycFlags, incomingText, stored);
       text = lock.effective;
       openedTextFields = lock.opened.filter((f) => isFilledText(incomingText[f]));
+      if (isSubstockist) {
+        ssStoredIdentity = { gstNumber: storedPartner?.gstNumber ?? null, panNumber: storedPartner?.panNumber ?? null };
+        // Audit F4: an unflagged PAN that is EMPTY / INVALID on file opens (the rep's value is taken) and S3 demands it.
+        if (substockistPanIssueOnFile(reKycFlags, storedPartner?.panNumber)) {
+          ssPanOpened = true;
+          text = { ...text, panNumber: incomingText.panNumber };
+          if (isFilledText(incomingText.panNumber)) openedTextFields.push('panNumber');
+        }
+      }
       // Stale outlets list: the wizard OPENED a field by the "nothing on file" rule, but a valid value is now on
       // file (so it would be pinned). Never drop what the rep typed silently — refuse with a reason they can act on.
       const staleText = (dto.reKycOpenedFields ?? []).filter((f) => lock.blocked.includes(f));
@@ -3327,26 +3343,60 @@ export class KycService {
     // ── SUB-STOCKIST KYC identity + document rule (SUBSTOCKIST-KYC.md §4 S3–S8) — after every carry-forward decision
     //    above (group GST certificate, registration-document plan, re-KYC allowed/carried set), still before any write.
     if (isSubstockist) {
+      // Audit F1: a GST certificate / PAN card entry must carry a REAL file (a kyc/<client>/ key or a real data URL) —
+      // a type-only placeholder never counts as the document and is refused outright.
+      const fileless = [
+        ...new Set(
+          (dto.documents ?? [])
+            .filter((d) => (d?.type === 'GST_CERTIFICATE' || d?.type === 'PAN_CARD') && !hasRealDocumentFile(d, user.clientId))
+            .map((d) => d.type as string),
+        ),
+      ];
+      if (fileless.length) throw new BadRequestException(ssFilelessDocMessage(fileless));
+      // Audit F2: on a field-flagged re-KYC a CHANGED GSTIN / PAN needs a fresh document — the one on file (carried, or
+      // the prior file re-sent by the wizard's pre-fill) no longer proves the new number.
+      const sameId = (a: unknown, b: unknown) =>
+        String(a ?? '').trim().toUpperCase() === String(b ?? '').trim().toUpperCase();
+      const gstChanged =
+        !!ssStoredIdentity && isReKycFlagSet(reKycFlags, 'gstNumber') && !sameId(text.gstNumber, ssStoredIdentity.gstNumber);
+      const panChanged =
+        !!ssStoredIdentity &&
+        (isReKycFlagSet(reKycFlags, 'panNumber') || ssPanOpened) &&
+        !sameId(text.panNumber, ssStoredIdentity.panNumber);
+      const staleOnFile = (type: KycDocumentType): boolean =>
+        (type === 'GST_CERTIFICATE' && gstChanged) || (type === 'PAN_CARD' && panChanged);
+      const priorKeys = (type: KycDocumentType) =>
+        new Set((priorForCarry?.documents ?? []).filter((d) => d.documentType === type).map((d) => d.fileKey));
       const willHaveDoc = (type: KycDocumentType): boolean => {
         // Uploaded now AND accepted by the post-tx loop (a field-flagged re-KYC drops a non-allowed type; a flag-ON
         // tenant accepts a registration document only through the plan).
         const regType = govRegOn && isGovRegType(type);
+        const stale = staleOnFile(type);
         const incoming = regType
-          ? govRegPlan?.incomingDoc?.type === type
-          : (dto.documents ?? []).some((d) => d?.type === type) && (!allowedDocs || allowedDocs.has(type));
+          ? govRegPlan?.incomingDoc?.type === type &&
+            !(stale && govRegPlan.incomingDoc.fileKey && priorKeys(type).has(govRegPlan.incomingDoc.fileKey))
+          : (dto.documents ?? []).some(
+              (d) =>
+                d?.type === type &&
+                hasRealDocumentFile(d, user.clientId) &&
+                // F2: the prior file re-sent unchanged is still the OLD document.
+                !(stale && !!d.fileKey && priorKeys(type).has(d.fileKey)),
+            ) && (!allowedDocs || allowedDocs.has(type));
         if (incoming) return true;
         if (type === 'GST_CERTIFICATE' && groupCarryGstCert) return true;
+        if (stale) return false; // F2: a carried document never proves a changed number
         if (regType) return govRegPlan?.carriedDoc?.documentType === type;
         // Re-KYC carry-forward: a locked (non-allowed) type already on the prior submission is copied below — and the
-        // Sub-Stockist PAN card, which is open-but-optional, is carried when the rep sends none (see the carry loop).
-        const carriedType = !!allowedDocs && (!allowedDocs.has(type) || type === 'PAN_CARD');
+        // Sub-Stockist PAN card / GST certificate, opened-but-optional by the policy, are carried when the rep sends
+        // none (see the carry loop).
+        const carriedType = !!allowedDocs && (!allowedDocs.has(type) || type === 'PAN_CARD' || type === 'GST_CERTIFICATE');
         return carriedType && (priorForCarry?.documents ?? []).some((d) => d.documentType === type);
       };
       const ssError = substockistSubmissionError({
         pan: text.panNumber as string | null | undefined,
         gstin: text.gstNumber as string | null | undefined,
         // A locked PAN is never demanded (would deadlock the re-KYC) — editable = first submit or flagged.
-        panEditable: canProvide('panNumber'),
+        panEditable: canProvide('panNumber') || ssPanOpened,
         hasGstCertificate: willHaveDoc('GST_CERTIFICATE'),
         hasPanCard: willHaveDoc('PAN_CARD'),
       });
@@ -3838,7 +3888,12 @@ export class KycService {
         // Sub-Stockist PAN card: opened by the policy (not flagged) → the prior one is kept unless the rep sent a new one.
         const keepSsPanCard =
           isSubstockist && d.documentType === 'PAN_CARD' && !(dto.documents ?? []).some((x) => x.type === 'PAN_CARD');
-        if (allowed.has(d.documentType) && !keepGroupCheque && !keepSsPanCard) continue; // flagged → the rep provides a new one
+        // Sub-Stockist GST certificate opened by a flagged GSTIN (not itself flagged) → kept when the rep sends none
+        // (an unchanged GSTIN; a changed one was refused above without a fresh certificate).
+        const keepSsGstCert =
+          isSubstockist && d.documentType === 'GST_CERTIFICATE' && !isReKycFlagSet(reKycFlags, 'gstCertificate') &&
+          !(dto.documents ?? []).some((x) => x.type === 'GST_CERTIFICATE');
+        if (allowed.has(d.documentType) && !keepGroupCheque && !keepSsPanCard && !keepSsGstCert) continue; // flagged → the rep provides a new one
         // Flag ON: registration documents are carried inside the create transaction from the ACCEPTED prior
         // (planGovRegistration / audit #5–#6), never from this latest-any-status submission.
         if (govRegOn && isGovRegType(d.documentType)) continue;
@@ -5131,18 +5186,35 @@ export class KycService {
   // ─── Sub-Stockist KYC policy (platform/docs/plans/SUBSTOCKIST-KYC.md) ─────────────────────────────────────────
 
   /**
-   * The KYC policy of an outlet's type for this client (UNCACHED — a switch flip takes effect on the next create).
-   * Unknown outlet / no config row → STANDARD (the create path 404s an unknown outlet itself right after).
+   * The KYC policy for a KYC filed through this outlet (UNCACHED — a switch flip takes effect on the next create).
+   * Resolved at the PARTNER level (audit F3): an owner's KYC is one record whichever of its outlets it is filed
+   * through, so it is SUBSTOCKIST when THIS outlet's type — or the type of ANY live outlet of the same partner — has
+   * the switch on for this client. (Filing through a sibling retailer outlet can't dodge the Sub-Stockist rules.)
+   * Unknown outlet / no SUBSTOCKIST config row → STANDARD (the create path 404s an unknown outlet itself right after).
    */
   private async kycPolicyForOutletId(clientId: string, outletId: string | null | undefined): Promise<string> {
     if (!outletId) return 'STANDARD';
-    // ONE query on the config table, joined through the outlet's type (the (clientId, outletTypeId) row of THIS
-    // tenant whose type owns this tenant's outlet). No row / no type → STANDARD.
+    // ONE query on the config table: a SUBSTOCKIST (clientId, outletType) row whose type owns this outlet, or owns a
+    // live outlet of this outlet's partner.
     const cfg = await this.prisma.outletTypeClientConfig.findFirst({
-      where: { clientId, outletType: { outlets: { some: { id: outletId, clientId } } } },
+      where: {
+        clientId,
+        kycPolicy: SUBSTOCKIST_POLICY,
+        outletType: {
+          outlets: {
+            some: {
+              clientId,
+              OR: [
+                { id: outletId },
+                { deletedAt: null, partner: { outlets: { some: { id: outletId, clientId } } } },
+              ],
+            },
+          },
+        },
+      },
       select: { kycPolicy: true },
     });
-    return cfg?.kycPolicy ?? 'STANDARD';
+    return cfg?.kycPolicy === SUBSTOCKIST_POLICY ? SUBSTOCKIST_POLICY : 'STANDARD';
   }
 
   // ─── POST /v1/kyc/:id/first-approve ──────────────────────────────────────────

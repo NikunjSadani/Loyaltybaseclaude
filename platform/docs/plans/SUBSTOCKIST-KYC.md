@@ -67,19 +67,23 @@ When the switch is ON for an outlet's type, its KYC:
 
 These are server-enforced on create, resubmit and re-KYC, which all go through `POST /v1/kyc`.
 
-The rules apply when the outlet's `(clientId, outletTypeId)` config has `kycPolicy = SUBSTOCKIST`. The policy is
-resolved at create **uncached** and stored as `KycSubmission.kycPolicy`. Every check runs before any write.
+The rules apply when the policy resolves to `SUBSTOCKIST` **at the PARTNER level** (audit F3): the outlet's own
+`(clientId, outletTypeId)` config has `kycPolicy = SUBSTOCKIST`, **or any live outlet of the same partner** is of such a
+type. An owner's KYC is one record whichever outlet it is filed through, so filing via a sibling retailer outlet can't
+dodge the rules (the `/sales/outlets` rows apply the same partner rule, batched). The policy is resolved at create
+**uncached** and stored as `KycSubmission.kycPolicy`. Every check runs before any write.
 
 | # | Rule | Error (all `400`) |
 |---|---|---|
-| S1 | Submitter must be an **XSR or SO**. The check uses the caller's own live `SalesUser` hierarchy level code: it must have rank 1 or 2 on the canonical ladder `XSR=1, SO=2, ASM=3, RSM=4, ZNM=5, NSM=6` (`levelRank()` in `kyc-live-approver.ts`). Refused: ASM and above, CLIENT_ADMIN, Gifsy, outlet-owner self-enrolment, non-sales callers. It runs **before** Bajaj's existing manager gate. | `"Only an XSR or SO can submit a Sub-Stockist KYC."` |
+| S1 | Submitter must be an **XSR or SO**. The check uses the caller's own live `SalesUser` hierarchy level code: it must have rank 1 or 2 on the canonical ladder `XSR=1, SO=2, ASM=3, RSM=4, ZNM=5, NSM=6` (`levelRank()` in `kyc-live-approver.ts`); a tenant-specific code that isn't on the ladder (e.g. `ISR`) falls back to the level's numeric position `SalesHierarchyLevel.level` 1 or 2 (audit F6). Refused: ASM and above, CLIENT_ADMIN, Gifsy, outlet-owner self-enrolment, non-sales callers. It runs **before** Bajaj's existing manager gate. | `"Only an XSR or SO can submit a Sub-Stockist KYC."` |
 | S2 | `kycVariant: 'SO_DECLARATION'` is refused. | `"The SO Declaration flow is not available for Sub-Stockist KYC."` |
-| S3 | PAN is required whenever it is editable this submission: always on first submit; on a field-flagged re-KYC, when PAN is flagged. A locked PAN is never demanded, so the re-KYC cannot deadlock. | `"PAN is required for a Sub-Stockist KYC."` |
+| S3 | PAN is required whenever it is editable this submission: always on first submit; on a field-flagged re-KYC, when PAN is flagged **or when the PAN on file is EMPTY / INVALID** (audit F4 — it is then opened like a nothing-on-file text field, reported in `existingKyc.onFileTextIssues.panNumber`, and demanded). A valid locked PAN is never demanded, so the re-KYC cannot deadlock. | `"PAN is required for a Sub-Stockist KYC."` |
 | S4 | PAN format `^[A-Z]{5}[0-9]{4}[A-Z]$` after trim and upper-casing. This is the same `PAN_REGEX` as standard KYC. | `"PAN must be 5 letters, 4 digits and 1 letter (e.g. ABCDE1234F)."` |
 | S5 | GSTIN is optional. When one is given: it must pass the DTO's 15-character GSTIN format check (unchanged), and the PAN must equal characters 3–12 of the GSTIN. | `"gstNumber must be a valid 15-character GSTIN"` / `"PAN must match the PAN inside the GSTIN (ABCDE1234F)."` |
 | S6 | The tenant's "GSTIN compulsory" setting (`kycGstinRequired`) is **not applied**. | — |
-| S7 | GSTIN given → a **GST certificate** must be on the submission. It can be uploaded now, or carried over from the group or, on a re-KYC, from the prior KYC. The PAN card upload is optional. | `"GST certificate upload is required when a GSTIN is entered."` |
-| S8 | No GSTIN → a **PAN card** must be on the submission, uploaded now or carried over from the prior KYC on a re-KYC. | `"PAN card upload is required when there is no GSTIN."` |
+| S7 | GSTIN given → a **GST certificate** must be on the submission. It can be uploaded now, or carried over from the group or, on a re-KYC, from the prior KYC — **except** when the GSTIN is flagged and CHANGED: then only a NEW upload counts (the prior file, carried or re-sent, does not) (audit F2). The PAN card upload is optional. | `"GST certificate upload is required when a GSTIN is entered."` |
+| S8 | No GSTIN → a **PAN card** must be on the submission, uploaded now or carried over from the prior KYC on a re-KYC — **except** when the PAN is flagged (or opened) and CHANGED: then only a NEW upload counts (audit F2). |
+| S9 | A GST certificate / PAN card entry must carry a **real file**: a storage key under `kyc/<clientId>/` or a real `data:` URL. A type-only or junk entry is refused (audit F1). | `"The PAN card upload has no file — upload it again."` (or GST certificate) | `"PAN card upload is required when there is no GSTIN."` |
 
 **Re-KYC: the PAN card slot (S8, `common/rekyc-fields.ts substockistPanCardOpen`).** No re-KYC flag governs the PAN
 card. A field-flagged Sub-Stockist re-KYC therefore **opens** the PAN card slot whenever the document rule could
@@ -88,6 +92,11 @@ need it:
 - no PAN card is on file.
 
 When the slot is open, the rep may upload a new PAN card. If they send none, the prior PAN card is carried forward.
+
+**Re-KYC: the GST certificate slot (S7, audit F2).** A flagged GSTIN also **opens** the GST certificate upload (a
+changed GSTIN needs its own certificate). When the GSTIN is unchanged and nothing is sent, the prior certificate is
+carried forward as before.
+
 STANDARD re-KYC is unchanged.
 
 **Unchanged from today:** bank/UPI and the cancelled cheque, photos, address, owner signature, owner consent OTP,

@@ -193,4 +193,71 @@ describe('SSK — Sub-Stockist KYC wizard rules', () => {
     expect(slot).toHaveAttribute('data-required', 'true');
     expect(within(slot).getByText(/tap to upload/i).closest('button')).not.toBeDisabled();
   });
+
+  const reentryRow = (flags: Json, existing: Json = {}) => ({
+    ...SS_ROW, kycStatus: 'RE_KYC_REQUIRED', kycId: 'K9', mobile: '9812345678', reKycFlags: flags,
+    existingKyc: {
+      partnerName: 'Anil', mobile: '9812345678', gstNumber: '27ABCDE1234F1Z5', panNumber: 'ABCDE1234F',
+      address: '12 MG Road', city: 'Pune', state: 'Maharashtra', pincode: '411001',
+      bankName: 'HDFC', accountHolderName: 'Anil', accountNumber: '501', ifscCode: 'HDFC0004832', upiId: '',
+      onFileDocTypes: ['GST_CERTIFICATE', 'PAN_CARD', 'SELFIE', 'STORE_BOARD_PHOTO'],
+      ...existing,
+    },
+  });
+  const priorSubmission = { success: true, data: { submission: { id: 'K9', status: 'REJECTED', documents: [
+    { documentType: 'GST_CERTIFICATE', fileKey: 'kyc/bajaj/PRIOR/gst.pdf', fileUrl: 'https://storage.googleapis.com/b/gst.pdf',
+      viewUrl: 'data:image/jpeg;base64,AAAA', fileName: 'gst.jpg', mimeType: 'image/jpeg', fileSizeBytes: 10 },
+  ] } } };
+  function installReentry(row: Json) {
+    const posted: Json[] = [];
+    vi.stubGlobal('fetch', vi.fn((url: string) => {
+      const u = String(url);
+      if (u.includes('/api/sales/outlets')) return ok({ success: true, data: { outlets: [row] } });
+      if (u.includes('/api/sales/me')) return ok({ success: true, data: { features: {} } });
+      if (u === '/api/kyc/K9') return ok(priorSubmission);
+      return ok({ success: true, data: {} });
+    }));
+    return posted;
+  }
+
+  it('SSK9 (F2): GSTIN flagged + CHANGED → the pre-filled certificate no longer counts; a new one is asked for', async () => {
+    storedRole.role = 'SALES_ISR';
+    installReentry(reentryRow({ gstNumber: true }));
+    window.history.replaceState({}, '', '/sales/kyc/new?outletId=OUT1');
+    render(<NewKYCPage />);
+    const gst = await screen.findByPlaceholderText('27AAPFU0939F1Z5', {}, { timeout: 5000 });
+    await screen.findByText('gst.jpg'); // the prior certificate pre-filled into the slot
+    expect(gateItems()).not.toContain('GST Certificate');
+    fireEvent.change(gst, { target: { value: '27ABCDE1234F2Z5' } });
+    expect(await screen.findByTestId('ss-gst-cert-stale')).toBeInTheDocument();
+    expect(gateItems()).toContain('GST Certificate');
+    // Back to the stored GSTIN → the certificate on file counts again.
+    fireEvent.change(gst, { target: { value: '27ABCDE1234F1Z5' } });
+    await waitFor(() => expect(screen.queryByTestId('ss-gst-cert-stale')).not.toBeInTheDocument());
+    expect(gateItems()).not.toContain('GST Certificate');
+  });
+
+  it('SSK10 (F4): an unflagged PAN INVALID on file is opened and demanded on a Sub-Stockist re-KYC', async () => {
+    storedRole.role = 'SALES_ISR';
+    installReentry(reentryRow({ mobileNumber: true }, { panNumber: 'BAD', gstNumber: '', onFileTextIssues: { panNumber: 'INVALID' } }));
+    window.history.replaceState({}, '', '/sales/kyc/new?outletId=OUT1');
+    render(<NewKYCPage />);
+    const pan = await screen.findByPlaceholderText('AAPFU0939F', {}, { timeout: 5000 });
+    await waitFor(() => expect(pan).not.toBeDisabled());
+    expect(gateItems()).toContain('A valid PAN');
+    fireEvent.change(pan, { target: { value: 'ABCDE1234F' } });
+    await waitFor(() => expect(gateItems()).not.toContain('A valid PAN'));
+  });
+
+  it('SSK11 (F5): a group-pinned PAN that differs from the GSTIN\'s PAN is flagged inline and blocks Continue', async () => {
+    storedRole.role = 'SALES_ISR';
+    installFetch({ ...SS_ROW, parentPrefill: { ownerName: 'Anil', groupPan: 'ZZZZZ9999Z' } }, {});
+    render(<NewKYCPage />);
+    await gotoDetails();
+    const gst = await screen.findByPlaceholderText('27AAPFU0939F1Z5');
+    fireEvent.change(gst, { target: { value: '27ABCDE1234F1Z5' } });
+    expect(await screen.findByTestId('ss-pan-gst-mismatch')).toHaveTextContent('PAN must match the PAN inside the GSTIN (ABCDE1234F).');
+    expect(gateItems()).toContain('PAN matching the GSTIN (ABCDE1234F)');
+    expect(screen.getAllByRole('button', { name: /continue/i }).at(-1)).toBeDisabled();
+  });
 });
