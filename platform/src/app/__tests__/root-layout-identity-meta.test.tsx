@@ -7,11 +7,13 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 let reqHeaders = new Headers();
+let scratchOnly = false;
 vi.mock('next/headers', () => ({ headers: async () => reqHeaders }));
 vi.mock('next/font/google', () => ({ Inter: () => ({ variable: 'font-inter' }) }));
 vi.mock('@/lib/platform/server', () => ({
   getTenantConfig: async () => ({ slug: 'bajaj', branding: { displayName: 'Bajaj', primaryColor: '#123456', faviconUrl: null } }),
   getBrandStyle: () => ':root{}',
+  isScratchOnlyTenant: async () => scratchOnly,
 }));
 vi.mock('@/components/ui/toast', () => ({ ToastProvider: ({ children }: { children: React.ReactNode }) => children }));
 vi.mock('@/lib/platform/client-config-context', () => ({ ClientConfigProvider: ({ children }: { children: React.ReactNode }) => children }));
@@ -32,7 +34,7 @@ async function html(h: Record<string, string>): Promise<string> {
   return renderToStaticMarkup(await RootLayout({ children: null }));
 }
 
-beforeEach(() => { reqHeaders = new Headers(); });
+beforeEach(() => { reqHeaders = new Headers(); scratchOnly = false; });
 
 describe('root layout — expected-identity meta', () => {
   it('staff page: session-user + session-tenant, no partner', async () => {
@@ -53,5 +55,19 @@ describe('root layout — expected-identity meta', () => {
     const out = await html({ 'x-pathname': '/sc/tok' });
     expect(out).not.toContain('session-user');
     expect(out).not.toContain('session-tenant');
+  });
+});
+
+describe('root layout — iPhone home-screen icon', () => {
+  const TAG = 'rel="apple-touch-icon"';
+  it('a scratch-only client gets its own icon; every other client is unchanged', async () => {
+    expect(await html({ 'x-pathname': '/scratch/home' })).not.toContain(TAG);
+    scratchOnly = true;
+    expect(await html({ 'x-pathname': '/scratch/home' })).toContain('/icons/bajaj/apple-touch-icon-180.png');
+  });
+
+  it('is not repeated where the sales / partner app head already adds it', async () => {
+    scratchOnly = true;
+    expect(await html({ 'x-pathname': '/sales/dashboard' })).not.toContain(TAG);
   });
 });

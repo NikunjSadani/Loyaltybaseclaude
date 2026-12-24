@@ -11,6 +11,8 @@
 import type { Metadata } from 'next';
 import { headers } from 'next/headers';
 import { notFound } from 'next/navigation';
+import { appDisplayName } from '@/lib/platform/app-display-name';
+import { getTenantConfig } from '@/lib/platform/server';
 import { ScratchMicrosite } from '@/components/scratch/ScratchMicrosite';
 import type { MicrositeInitial } from '@/components/scratch/scratch-public-api';
 import { loadInitialView } from './load-initial-view';
@@ -28,5 +30,10 @@ export default async function ScratchOutletPage({ params }: { params: Promise<{ 
   const hostSlug = (await headers()).get('x-tenant-slug') ?? '';
   const initial: MicrositeInitial | 'NOT_FOUND' = await loadInitialView(token, hostSlug);
   if (initial === 'NOT_FOUND') notFound();
-  return <ScratchMicrosite token={token} initial={initial} />;
+  // The client's uploaded colour wordmark. Only when the config really is this host's client (an unknown slug resolves
+  // to the neutral default) — an outlet must never see another brand's logo.
+  const config = await getTenantConfig();
+  const src = config.slug === hostSlug ? config.branding.wordmarkColorUrl : undefined;
+  const logo = src ? { src, alt: appDisplayName(config.branding) } : undefined;
+  return <ScratchMicrosite token={token} initial={initial} logo={logo} />;
 }

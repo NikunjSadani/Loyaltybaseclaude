@@ -47,6 +47,7 @@ import { SiteFooter } from '@/components/layout/site-footer';
 import { RequireAuth } from '@/components/auth/require-auth';
 import { SessionChangeGate } from '@/components/auth/session-changed-notice';
 import { PORTAL_ROLES, getAssumedBrand, getRoleHome, getStoredUser, logout } from '@/lib/auth-client';
+import { BrandWordmark } from '@/components/scratch/BrandWordmark';
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { appDisplayName } from '@/lib/platform/app-display-name';
 import { useScratchLanding, ScratchLandingFailed } from '@/lib/scratch-landing';
@@ -233,7 +234,15 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
           <div className="st-header border-b border-gray-200 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 min-w-0">
             <div className="min-w-0">
               <p className="st-brand-ink text-base font-bold leading-tight truncate">Scratch cards</p>
-              <p className="text-xs text-gray-500 leading-tight truncate">{clientName}</p>
+              {/* Below lg the side menu (with its logo) is hidden, so the colour wordmark takes the name's place here.
+                  Same rule as the side menu: never the host's logo while working inside an assumed brand. */}
+              <BrandWordmark
+                src={assumedBrand ? undefined : clientConfig.branding.wordmarkColorUrl}
+                alt={clientName}
+                className="mt-1 h-6 w-auto max-w-full object-contain object-left lg:hidden"
+                fallback={<p className="text-xs text-gray-500 leading-tight truncate lg:hidden">{clientName}</p>}
+              />
+              <p className="hidden lg:block text-xs text-gray-500 leading-tight truncate">{clientName}</p>
             </div>
             {headerCampaigns && headerCampaigns.length > 0 && (
               <div data-testid="scratch-header-campaign" className="order-last w-full min-w-0 sm:order-none sm:w-auto sm:flex-1">
