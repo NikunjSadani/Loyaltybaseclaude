@@ -56,7 +56,8 @@ import {
 } from '@/components/kyc/gov-registration-picker';
 import { PendingKycPanel, PendingKycUnavailableWarning, asPendingKyc, type PendingKyc } from '@/components/kyc/pending-kyc-panel';
 import {
-  isSubstockistPolicy, substockistDocRequirement, SS_PAN_REGEX, SS_PAN_FORMAT_MESSAGE, type KycPolicyResponse,
+  isSubstockistPolicy, substockistDocRequirement, substockistPanCardOpen, SS_PAN_REGEX, SS_PAN_FORMAT_MESSAGE,
+  type KycPolicyResponse,
 } from '@/lib/substockist-kyc';
 
 import type { GeoCapture } from '@/types';
@@ -280,7 +281,7 @@ async function compressFile(file: File): Promise<{ dataUrl: string; size: number
 /* ─── KYC document type mapping ──────────────────────────────────────────────── */
 
 // `panCard` = the Sub-Stockist KYC PAN card upload (SUBSTOCKIST-KYC.md §4 S8). Rendered + sent ONLY for an outlet whose
-// type uses SUBSTOCKIST_ASM_DECLARATION; every other outlet never shows or sends it (request unchanged).
+// type uses SUBSTOCKIST; every other outlet never shows or sends it (request unchanged).
 type DocKey = 'businessDoc' | 'ownerPhoto' | 'shopAddressDoc' | 'storeBoardPhoto' | 'cheque' | 'selfDeclaration' | 'panCard';
 
 const DOC_TYPE_MAP: Record<DocKey, string> = {
@@ -700,12 +701,12 @@ export default function NewKYCPage() {
   // normal document flow and never sees the chooser. Mirrors the server-side gate in KycService.create.
   /* ── Sub-Stockist KYC policy (SUBSTOCKIST-KYC.md §3) ──
    * GET /v1/kyc/policy?outletId= for the selected outlet. STANDARD (every tenant/outlet type unless Gifsy turned the
-   * switch on, incl. Deoleo) → nothing below changes the form. SUBSTOCKIST_ASM_DECLARATION → no SO Declaration, PAN
+   * switch on, incl. Deoleo) → nothing below changes the form. SUBSTOCKIST → no SO Declaration, PAN
    * required, GSTIN optional, GST certificate when a GSTIN is given else a PAN card; XSR/SO only. The SERVER enforces
-   * every rule; a failed read shows a note and the form stays as for STANDARD (the server then refuses loudly). */
-  // State is written ONLY when the answer changes what renders (a Sub-Stockist policy, or a failed read). A STANDARD
-  // answer causes NO re-render (React bails out on the unchanged value) — so every STANDARD outlet (incl. Deoleo)
-  // renders exactly as before this feature: no extra paint, no remount of the inline document cards mid-interaction.
+   * every rule; a failed read BLOCKS the flow with Retry (never a silent STANDARD fallback). */
+  // Every answer is recorded per outlet (STANDARD too). Until it arrives the Details step HOLDS its document cards
+  // ("Checking this outlet's KYC rules…"), so the answer never re-renders mounted document / camera cards mid-tap
+  // (they are inline components — a re-render remounts them). A failed read BLOCKS (never a silent STANDARD fallback).
   const [kycPolicyRead, setKycPolicyRead] = useState<
     { outletId: string; state: 'ok' | 'failed'; data: KycPolicyResponse | null } | null
   >(null);
@@ -714,7 +715,8 @@ export default function NewKYCPage() {
     const oid = selectedOutlet?.outletId;
     if (!oid) return;
     let cancelled = false;
-    const clearForOutlet = () => setKycPolicyRead((prev) => (prev && prev.outletId === oid ? null : prev));
+    // Retry after a failure → back to "checking" (pending) until the new answer lands.
+    setKycPolicyRead((prev) => (prev && prev.outletId === oid && prev.state === 'failed' ? null : prev));
     (async () => {
       try {
         const r = await fetch(`/api/kyc/policy?outletId=${encodeURIComponent(oid)}`, { cache: 'no-store' });
@@ -724,10 +726,8 @@ export default function NewKYCPage() {
         if (cancelled) return;
         if (!r?.ok || !data || typeof data !== 'object') {
           setKycPolicyRead({ outletId: oid, state: 'failed', data: null });
-        } else if (isSubstockistPolicy(data.kycPolicy)) {
-          setKycPolicyRead({ outletId: oid, state: 'ok', data });
         } else {
-          clearForOutlet(); // STANDARD → nothing to show (no-op unless a failed read for this outlet was showing)
+          setKycPolicyRead({ outletId: oid, state: 'ok', data });
         }
       } catch {
         if (!cancelled) setKycPolicyRead({ outletId: oid, state: 'failed', data: null });
@@ -745,6 +745,17 @@ export default function NewKYCPage() {
       ? (kycPolicyForOutlet.data.cannotSubmitReason || 'Only an XSR or SO can submit a Sub-Stockist KYC.')
       : null;
   const kycPolicyReadFailed = kycPolicyForOutlet?.state === 'failed';
+  /** An outlet is selected but its policy answer hasn't arrived yet (first read, or a Retry in flight). */
+  const kycPolicyPending = !!selectedOutlet && !kycPolicyForOutlet;
+  const KYC_POLICY_FAILED_MSG = 'Couldn’t check this outlet’s KYC rules — Retry';
+  const kycPolicyFailedNotice = (
+    <div data-testid="kyc-policy-read-failed" role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 flex items-start gap-2">
+      <AlertCircle className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
+      <p className="text-xs font-medium text-red-700 flex-1">Couldn&apos;t check this outlet&apos;s KYC rules.</p>
+      <button type="button" onClick={() => setKycPolicyRetry((n) => n + 1)}
+        className="text-xs font-semibold text-red-700 underline shrink-0">Retry</button>
+    </div>
+  );
 
   // Sub-Stockist KYC: the SO Declaration flow is not available (S2) → no chooser, never the variant.
   const soFlag = features.soDeclarationKyc && getStoredUser()?.role === 'SALES_SO' && !isSS;
@@ -1057,7 +1068,11 @@ export default function NewKYCPage() {
   const reKycFieldLockApplies = !!selectedOutlet?.existingKyc;
   /** THE editability rule for a mapped field / document slot (flagged, blanket / first-time, or nothing on file). */
   const isSlotEditable = (wizardKey: string): boolean =>
-    !reKycFieldLockApplies || isWizardFieldEditable(selectedOutlet?.reKycFlags, wizardKey) || isMissingOnFile(wizardKey);
+    !reKycFieldLockApplies
+    // Sub-Stockist PAN card: open when its document rule could require it (mirror of the server's allowed set).
+    || (wizardKey === 'panCard'
+      ? substockistPanCardOpen(selectedOutlet?.reKycFlags, reKycOnFile?.docTypes ?? null)
+      : isWizardFieldEditable(selectedOutlet?.reKycFlags, wizardKey) || isMissingOnFile(wizardKey));
   const isFieldLocked = (wizardKey: string) => isSubmitted || !isSlotEditable(wizardKey);
   /** A LOCKED document slot whose document IS on file (server list): the server carries it forward, so the step
    *  gates never demand it here — even when its preview could not be loaded (pending:// / foreign / too large /
@@ -1278,13 +1293,10 @@ export default function NewKYCPage() {
   const ssGstinInvalid =
     isSS && !govRegNonGst && !isFieldLocked('gstNumber') && form.gstNumber.trim() !== '' && !isValidGstin(form.gstNumber);
   const ssPanCardOnFile = (reKycOnFile?.docTypes ?? []).includes('PAN_CARD');
-  // A field-flagged re-KYC LOCKS the PAN card slot (no re-KYC flag governs PAN_CARD — the server drops an upload there
-  // and carries the one on file), exactly like the server's allowed-document set.
+  // A field-flagged re-KYC locks the PAN card slot only when the policy can't need a new one (nothing GST/PAN-side
+  // flagged AND one is on file — see isSlotEditable); the server then carries the one on file.
   const ssPanCardLocked = isFieldLocked('panCard');
-  const ssPanCardSatisfied = !!docs.panCard || (ssPanCardLocked && ssPanCardOnFile);
-  /** Required, locked, and NOTHING on file: this re-KYC can't satisfy the rule — said loudly, never a dead slot. */
-  const ssPanCardBlocked =
-    isSS && ssDocReq.panCard === 'required' && !docs.panCard && ssPanCardLocked && !ssPanCardOnFile && !isSubmitted;
+  const ssPanCardSatisfied = !!docs.panCard || (ssPanCardLocked && (ssPanCardOnFile || !reKycOnFile?.docTypes));
   /** The GST certificate slot shows (and travels) — always, except a Sub-Stockist KYC with no GSTIN (non-registration
    *  tenants; with the registration-document flag ON the picker's own rules govern the slot, unchanged). */
   const ssShowGstCertSlot = !isSS || govRegOn || ssDocReq.gstCertificate === 'required';
@@ -2123,6 +2135,11 @@ export default function NewKYCPage() {
     // server, caught before the round-trip (belt-and-braces — the Details step already blocks on them).
     if (featuresUnavailableBlocks) {
       setSubmitError(SETTINGS_UNAVAILABLE_MSG);
+      return;
+    }
+    // The outlet's KYC rules are unknown (pending / failed read) — never submit against a guessed policy.
+    if (kycPolicyPending || kycPolicyReadFailed) {
+      setSubmitError(kycPolicyReadFailed ? KYC_POLICY_FAILED_MSG : 'Still checking this outlet’s KYC rules — try again in a moment.');
       return;
     }
     // Sub-Stockist KYC: the server already told us this caller can't submit it (S1) — say so, send nothing.
@@ -3023,11 +3040,11 @@ export default function NewKYCPage() {
     if (ssPanMissing) { if (!basicMissing.includes('PAN')) basicMissing.push('PAN'); }
     else if (ssPanInvalid && !basicMissing.includes('A valid PAN')) basicMissing.push('A valid PAN');
     if (ssGstinInvalid) basicMissing.push('A valid 15-character GSTIN (or leave it blank)');
-    if (ssDocReq.panCard === 'required') {
-      if (ssPanCardBlocked) basicMissing.push('PAN card (none on file, and it can’t be added in this re-KYC — ask your admin)');
-      else if (!ssPanCardSatisfied) basicMissing.push('PAN card');
-    }
+    if (ssDocReq.panCard === 'required' && !ssPanCardSatisfied) basicMissing.push('PAN card');
   }
+  // KYC policy not known yet / unreadable: the documents are held (never a silent STANDARD fallback).
+  if (kycPolicyPending) basicMissing.push('KYC rules (checking…)');
+  else if (kycPolicyReadFailed) basicMissing.push('KYC rules (tap Retry)');
   // Settings unreadable: hold the Details step (never a silent fallback to the flag-OFF form).
   if (featuresUnavailableBlocks) basicMissing.push(onFileReadFailed ? 'Documents on file (tap Retry above)' : 'KYC settings (tap Retry above)');
   // SO-Declaration variant: the S/o (father's name) field is collected on this step. The owner's
@@ -3493,16 +3510,7 @@ export default function NewKYCPage() {
             </div>
             </div>{/* /dropRef wrapper — only covers the dropdown trigger + popup */}
 
-            {kycPolicyReadFailed && (
-              <div data-testid="kyc-policy-read-failed" className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 flex items-start gap-2">
-                <AlertCircle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
-                <p className="text-xs text-amber-800 flex-1">
-                  Couldn&apos;t check this outlet&apos;s KYC rules. You can continue — if a rule applies, it is checked when you submit.
-                </p>
-                <button type="button" onClick={() => setKycPolicyRetry((n) => n + 1)}
-                  className="text-xs font-semibold text-amber-800 underline shrink-0">Retry</button>
-              </div>
-            )}
+            {kycPolicyReadFailed && kycPolicyFailedNotice}
             {ssCannotSubmitReason ? (
               <div data-testid="ss-cannot-submit" role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5">
                 <p className="text-xs font-medium text-red-700">{ssCannotSubmitReason}</p>
@@ -3511,7 +3519,7 @@ export default function NewKYCPage() {
             <Button
               variant="primary"
               className="w-full font-bold"
-              disabled={!selectedOutlet}
+              disabled={!selectedOutlet || kycPolicyReadFailed}
               onClick={() => setStep(soFlag && flowVariant === null ? 'choose' : 'basic')}
             >
               {selectedOutlet?.kycStatus === 'RE_KYC_REQUIRED' ? 'Begin Re-KYC →' : 'Continue →'}
@@ -3868,7 +3876,17 @@ export default function NewKYCPage() {
               </div>
             )}
 
-            {/* KYC Documents */}
+            {/* KYC Documents — HELD until this outlet's KYC policy is known (a late answer must never remount these
+                cards mid-tap), and blocked with Retry when it couldn't be read. */}
+            {(kycPolicyPending || kycPolicyReadFailed) ? (
+              <div className="pt-1">
+                {kycPolicyReadFailed ? kycPolicyFailedNotice : (
+                  <p data-testid="kyc-policy-pending" className="text-xs text-gray-500 flex items-center gap-1.5">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" /> Checking this outlet&apos;s KYC rules…
+                  </p>
+                )}
+              </div>
+            ) : (
             <div className="pt-1 space-y-4">
               <p className="text-xs font-semibold text-gray-700 flex items-center gap-1.5">
                 <FileText className="h-3.5 w-3.5 text-[var(--brand-primary)]" /> KYC Documents
@@ -3891,17 +3909,7 @@ export default function NewKYCPage() {
                   is typed / cleared). Locked on a field-flagged re-KYC → the one on file is kept (server carry-forward). */}
               {isSS && (
                 <div data-testid="ss-pan-card-slot" data-required={ssDocReq.panCard === 'required' ? 'true' : 'false'}>
-                  {ssPanCardBlocked ? (
-                    <div>
-                      <label className={labelCls}>PAN Card <span className="text-[var(--brand-primary)]">*</span></label>
-                      <div role="alert" data-testid="ss-pan-card-blocked" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5">
-                        <p className="text-xs text-red-700">
-                          A PAN card is needed when there is no GSTIN, but none is on file and it can&apos;t be added in this re-KYC.
-                          Ask your admin to reopen this KYC (or enter the GSTIN if the outlet has one).
-                        </p>
-                      </div>
-                    </div>
-                  ) : ssPanCardLocked && !docs.panCard && ssPanCardOnFile ? (
+                  {ssPanCardLocked && !docs.panCard && ssPanCardOnFile ? (
                     <div>
                       <label className={labelCls}>PAN Card</label>
                       <div data-testid="kept-on-file-panCard" className="w-full border border-gray-200 bg-gray-50 rounded-xl p-4 flex items-center gap-3 text-left">
@@ -3926,6 +3934,7 @@ export default function NewKYCPage() {
                     hint="Front-facing camera · Auto-compressed to JPEG" facing="user" />)}
               </div>
             </div>
+            )}
 
             <StepGate missing={basicMissing} busy={basicBusy} />
             <div className="flex gap-3">

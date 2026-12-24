@@ -35,8 +35,7 @@ import { UpiCaptureMethodBadge, effectiveUpiCaptureMethod } from '@/components/k
 import type { UpiCaptureMethod } from '@/components/bank-or-upi-section';
 import { REMOVED_RAIL_NOTICE, asPayoutRail, isRemovalConsistent, type PayoutRail } from '@/lib/payout-rail';
 import { FAST_TRACK_HEADLINE, fastTrackPreviousText, parseFastTrack, type KycFastTrack } from '@/lib/kyc-fast-track';
-import { HIERARCHY_FIX_HREF, noActiveApproverText } from '@/lib/kyc-live-approver';
-import { ApproverDeclarationRecord, parseApproverDeclarationAdmin, type ApproverDeclarationAdminView } from '@/components/kyc/approver-declaration-record';
+import { HIERARCHY_FIX_HREF, NO_ACTIVE_APPROVER_TEXT } from '@/lib/kyc-live-approver';
 
 import { usePermissions } from '@/lib/use-permissions';
 
@@ -197,11 +196,6 @@ interface ApiKycDetail {
   fastTrack?: { previousSubmissionId: string; previousRejectedAt: string } | null;
   /** Live hierarchy (2026-12-22): nobody live is left above the submitting rep. */
   noActiveApprover?: boolean;
-  awaitingMessage?: string | null;
-  // Sub-Stockist KYC (SUBSTOCKIST-KYC.md §5.6): the stored policy + the declaration block (restricted keys for Gifsy /
-  // CLIENT_ADMIN). Absent / null for STANDARD.
-  kycPolicy?: string;
-  approverDeclaration?: unknown;
   // Government Registration Document summary — present ONLY when the record's tenant has kycGovRegistrationDoc ON
   // (absent → every label / control below renders exactly as before).
   govRegistration?: unknown;
@@ -301,12 +295,6 @@ type KycDetailShape = {
   // GIFSY-reject fast-track (null for every normal submission → nothing rendered).
   fastTrack: KycFastTrack | null;
   noActiveApprover: boolean;
-  /** The no-approver line (Sub-Stockist: "Waiting for an ASM …"; else the one existing text). */
-  noActiveApproverText: string;
-  /** Sub-Stockist KYC only (null for STANDARD → nothing rendered). */
-  approverDeclaration: ApproverDeclarationAdminView | null;
-  /** The ASM_DECLARATION document's view URL (null = none / not viewable). */
-  asmDeclarationPdfUrl: string | null;
   // Government Registration Document summary (flag-ON tenants only; null → today's rendering).
   govRegistration: GovRegistrationView | null;
   // A re-KYC staged a GST Registration Type change (applied at approval), e.g. UNREGISTERED on a GST→FSSAI switch.
@@ -684,10 +672,6 @@ function mapApiKycDetail(s: ApiKycDetail): KycDetailShape {
     asmSignatureViewUrl: s.asmSignatureViewUrl ?? null,
     fastTrack:        parseFastTrack(s.fastTrack),
     noActiveApprover: s.noActiveApprover === true,
-    noActiveApproverText: noActiveApproverText(s),
-    approverDeclaration: parseApproverDeclarationAdmin(s.approverDeclaration),
-    asmDeclarationPdfUrl:
-      (s.documents ?? []).find((d) => d.documentType === 'ASM_DECLARATION')?.viewUrl ?? null,
     govRegistration:  parseGovRegistration(s.govRegistration),
     groupGstinExists: typeof s.govRegClassification?.groupGstinExists === 'boolean'
       ? s.govRegClassification.groupGstinExists
@@ -1382,7 +1366,7 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
       {/* Live hierarchy (2026-12-22): nobody live above the rep — nobody in the field can approve; fix it in Hierarchy. */}
       {kyc.noActiveApprover && (
         <div role="status" data-testid="admin-kyc-no-active-approver" className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-sm text-red-800">
-          <p className="font-semibold">{kyc.noActiveApproverText}</p>
+          <p className="font-semibold">{NO_ACTIVE_APPROVER_TEXT}</p>
           <Link href={HIERARCHY_FIX_HREF} className="mt-1 inline-block text-xs font-semibold underline">Open Employee Hierarchy</Link>
         </div>
       )}
@@ -1894,11 +1878,6 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
                 </span>
               </div>
             </div>
-          )}
-
-          {/* ── Sub-Stockist KYC: the signed ASM-level declaration (Gifsy / CLIENT_ADMIN only — server-filtered) ── */}
-          {kyc.approverDeclaration && (
-            <ApproverDeclarationRecord decl={kyc.approverDeclaration} pdfUrl={kyc.asmDeclarationPdfUrl} />
           )}
 
           <div className="bg-white rounded-xl border border-gray-200 p-4">

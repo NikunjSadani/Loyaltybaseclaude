@@ -14,7 +14,7 @@ import {
 import Link from 'next/link';
 import { Spinner } from '@/components/ui/spinner';
 import { authHeader } from '@/lib/api-client';
-import { HIERARCHY_FIX_HREF, NO_ACTIVE_APPROVER_TEXT, noActiveApproverText } from '@/lib/kyc-live-approver';
+import { HIERARCHY_FIX_HREF, NO_ACTIVE_APPROVER_TEXT } from '@/lib/kyc-live-approver';
 import { useAdminSession } from '@/lib/admin-session';
 import { fetchKycSlaTargets } from '@/lib/kyc-sla';
 import {
@@ -48,8 +48,6 @@ interface KYCEntry {
   awaitingGifsy: boolean;
   // Live hierarchy (2026-12-22): a field-stage KYC with nobody live above the rep — admin action needed.
   noActiveApprover: boolean;
-  /** The row's no-approver line (Sub-Stockist: "Waiting for an ASM …"; else the one existing text). */
-  noActiveApproverText: string;
 }
 
 /* ─── API mapping ────────────────────────────────────────────────────────────── */
@@ -74,9 +72,6 @@ interface ApiKycSub {
   } | null;
   documents?: { id: string; documentType: string; status: string }[];
   noActiveApprover?: boolean;
-  awaitingMessage?: string | null;
-  /** Sub-Stockist KYC rows only: { signed, signedAt } (null otherwise). */
-  approverDeclaration?: { signed?: boolean; signedAt?: string | null } | null;
 }
 
 const DB_STATUS_MAP: Record<string, KYCStatusType> = {
@@ -118,7 +113,6 @@ function mapApiKyc(s: ApiKycSub, targets: KycSlaTargets, holidays: Set<string>):
     sla,
     awaitingGifsy: s.status === 'PENDING_GIFSY',
     noActiveApprover: s.noActiveApprover === true,
-    noActiveApproverText: noActiveApproverText(s),
   };
 }
 
@@ -440,7 +434,7 @@ export default function KYCPage() {
                         {STATUS_LABELS[k.status]}
                       </span>
                       {k.noActiveApprover && (
-                        <span data-testid="kyc-row-no-approver" className="mt-1 block max-w-xs text-xs font-semibold text-red-700">{k.noActiveApproverText}</span>
+                        <span data-testid="kyc-row-no-approver" className="mt-1 block max-w-xs text-xs font-semibold text-red-700">{NO_ACTIVE_APPROVER_TEXT}</span>
                       )}
                     </td>
                     <td className="px-4 py-3 text-sm text-gray-600">{k.submittedDate}</td>

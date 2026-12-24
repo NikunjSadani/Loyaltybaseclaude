@@ -1,7 +1,7 @@
 /**
  * SSK — Sales New-KYC: Sub-Stockist KYC policy (platform/docs/plans/SUBSTOCKIST-KYC.md §3–§4).
  *
- * GET /api/kyc/policy?outletId= drives the wizard. STANDARD → the form is unchanged. SUBSTOCKIST_ASM_DECLARATION →
+ * GET /api/kyc/policy?outletId= drives the wizard. STANDARD → the form is unchanged. SUBSTOCKIST →
  *   SSK1  the SO-Declaration chooser is never offered (an SO with the Bajaj flag goes straight to Details)
  *   SSK2  STANDARD control: the same SO still gets the chooser
  *   SSK3  no GSTIN → "PAN Card" REQUIRED, no GST certificate slot; typing a GSTIN → GST certificate required + PAN card
@@ -40,9 +40,9 @@ const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: () 
 const OUTLET: Json = { id: 'OUT1', outletCode: 'SS-1', name: 'Ganesh Sub Stockist', mobile: '', type: 'SUB_STOCKIST', kycStatus: 'NOT_STARTED', kycId: '' };
 
 const SS_POLICY = {
-  outletId: 'OUT1', outletTypeCode: 'SUB_STOCKIST', kycPolicy: 'SUBSTOCKIST_ASM_DECLARATION',
+  outletId: 'OUT1', outletTypeCode: 'SUB_STOCKIST', kycPolicy: 'SUBSTOCKIST',
   rules: { soDeclarationAllowed: false, panRequired: true, gstinRequired: false, gstCertificateRequiredWithGstin: true,
-    panCardRequiredWithoutGstin: true, submitterLevels: ['XSR', 'SO'], approverDeclarationAtAsmStep: true },
+    panCardRequiredWithoutGstin: true, submitterLevels: ['XSR', 'SO'] },
   canSubmit: true, cannotSubmitReason: null,
 };
 const STD_POLICY = { outletId: 'OUT1', outletTypeCode: 'SSS', kycPolicy: 'STANDARD', rules: null, canSubmit: true, cannotSubmitReason: null };
@@ -178,18 +178,76 @@ describe('SSK — Sub-Stockist KYC wizard rules', () => {
     expect(gateItems()).not.toContain('PAN card');
   });
 
-  it('SSK7: a failed policy read is said (amber note + Retry), and the form falls back to STANDARD', async () => {
+  it('SSK7: a failed policy read BLOCKS (no silent STANDARD fallback) until Retry loads it', async () => {
     storedRole.role = 'SALES_ISR';
+    let fail = true;
     vi.stubGlobal('fetch', vi.fn((url: string) => {
       const u = String(url);
       if (u.includes('/api/sales/outlets')) return ok({ success: true, data: { outlets: [OUTLET] } });
       if (u.includes('/api/sales/me')) return ok({ success: true, data: { features: {} } });
-      if (u.startsWith('/api/kyc/policy')) return Promise.resolve({ ok: false, status: 503, json: () => Promise.resolve({ success: false }) });
+      if (u.startsWith('/api/kyc/policy')) {
+        return fail
+          ? Promise.resolve({ ok: false, status: 503, json: () => Promise.resolve({ success: false }) })
+          : ok({ success: true, data: STD_POLICY });
+      }
       return ok({ success: true, data: {} });
     }));
     render(<NewKYCPage />);
     await selectOutlet();
-    expect(await screen.findByTestId('kyc-policy-read-failed')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /continue/i })).toBeInTheDocument();
+    expect(await screen.findByTestId('kyc-policy-read-failed')).toHaveTextContent("Couldn't check this outlet's KYC rules");
+    expect(screen.getByRole('button', { name: /continue/i })).toBeDisabled();
+    fail = false;
+    fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+    await waitFor(() => expect(screen.queryByTestId('kyc-policy-read-failed')).not.toBeInTheDocument());
+    expect(screen.getByRole('button', { name: /continue/i })).not.toBeDisabled();
+  });
+
+  it('SSK8: the documents are HELD until the policy answer arrives (no late remount of the cards)', async () => {
+    storedRole.role = 'SALES_ISR';
+    let release: () => void = () => {};
+    vi.stubGlobal('fetch', vi.fn((url: string) => {
+      const u = String(url);
+      if (u.includes('/api/sales/outlets')) return ok({ success: true, data: { outlets: [OUTLET] } });
+      if (u.includes('/api/sales/me')) return ok({ success: true, data: { features: {} } });
+      if (u.startsWith('/api/kyc/policy')) return new Promise((r) => { release = () => r({ ok: true, status: 200, json: () => Promise.resolve({ success: true, data: SS_POLICY }) }); });
+      return ok({ success: true, data: {} });
+    }));
+    render(<NewKYCPage />);
+    await selectOutlet();
+    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+    expect(await screen.findByTestId('kyc-policy-pending')).toBeInTheDocument();
+    expect(screen.queryByText(/tap to open camera/i)).not.toBeInTheDocument();
+    expect(gateItems()).toContain('KYC rules (checking…)');
+    release();
+    expect(await screen.findByTestId('ss-pan-card-slot')).toBeInTheDocument();
+    expect(screen.queryByTestId('kyc-policy-pending')).not.toBeInTheDocument();
+  });
+
+  it('SSK9: field-flagged re-KYC with the GSTIN flagged → the PAN card upload is OFFERED (no up-front block)', async () => {
+    storedRole.role = 'SALES_ISR';
+    const reentry = {
+      ...OUTLET, kycStatus: 'RE_KYC_REQUIRED', kycId: 'K9', mobile: '9812345678',
+      reKycFlags: { gstNumber: true },
+      existingKyc: {
+        partnerName: 'Anil', mobile: '9812345678', gstNumber: '27ABCDE1234F1Z5', panNumber: 'ABCDE1234F',
+        address: '12 MG Road', city: 'Pune', state: 'Maharashtra', pincode: '411001',
+        bankName: 'HDFC', accountHolderName: 'Anil', accountNumber: '501', ifscCode: 'HDFC0004832', upiId: '',
+        onFileDocTypes: ['GST_CERTIFICATE', 'SELFIE', 'STORE_BOARD_PHOTO'],
+      },
+    };
+    vi.stubGlobal('fetch', vi.fn((url: string) => {
+      const u = String(url);
+      if (u.includes('/api/sales/outlets')) return ok({ success: true, data: { outlets: [reentry] } });
+      if (u.includes('/api/sales/me')) return ok({ success: true, data: { features: {} } });
+      if (u.startsWith('/api/kyc/policy')) return ok({ success: true, data: SS_POLICY });
+      return ok({ success: true, data: {} });
+    }));
+    window.history.replaceState({}, '', '/sales/kyc/new?outletId=OUT1');
+    render(<NewKYCPage />);
+    const gst = await screen.findByPlaceholderText('27AAPFU0939F1Z5', {}, { timeout: 5000 });
+    fireEvent.change(gst, { target: { value: '' } });
+    const slot = await screen.findByTestId('ss-pan-card-slot');
+    expect(slot).toHaveAttribute('data-required', 'true');
+    expect(within(slot).getByText(/tap to upload/i).closest('button')).not.toBeDisabled();
   });
 });

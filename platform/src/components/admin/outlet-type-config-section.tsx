@@ -11,7 +11,8 @@ import {
   type OutletTypeFeatureFlag,
 } from '@/lib/platform/outlet-types';
 import { useIsGifsyAdmin } from '@/lib/use-is-gifsy-admin';
-import { OutletKycPolicyEditor, type KycPolicyState } from './outlet-kyc-policy-editor';
+import { OutletKycPolicyEditor } from './outlet-kyc-policy-editor';
+import { SUBSTOCKIST_POLICY, type KycPolicy } from '@/lib/substockist-kyc';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -47,9 +48,9 @@ export function OutletTypeConfigSection({ clientId, initialConfigs = [] }: Props
   const [loadError,    setLoadError]      = useState<string | null>(null);
   const [savingCode,   setSavingCode]     = useState<string | null>(null);
   const [saveError,    setSaveError]      = useState<string | null>(null);
-  // Sub-Stockist KYC (SUBSTOCKIST-KYC.md §2) — kept beside the boolean flags (not in OutletTypeClientConfig,
-  // whose keys double as the feature-flag type). Absent until the API answers → the editor is not shown.
-  const [kycByCode,    setKycByCode]      = useState<Record<string, KycPolicyState>>({});
+  // Sub-Stockist KYC policy (SUBSTOCKIST-KYC.md §2) — kept beside the boolean flags (not in OutletTypeClientConfig,
+  // whose keys double as the feature-flag type). Absent until the API answers → the selector is not shown.
+  const [kycByCode,    setKycByCode]      = useState<Record<string, KycPolicy>>({});
   const isOwner = useIsGifsyAdmin();
 
   // ── Load from API on mount ──────────────────────────────────────────────────
@@ -83,13 +84,9 @@ export function OutletTypeConfigSection({ clientId, initialConfigs = [] }: Props
               salesAssistedRedeemEnabled: item.salesAssistedRedeemEnabled,
             })),
           );
-          const kyc: Record<string, KycPolicyState> = {};
+          const kyc: Record<string, KycPolicy> = {};
           for (const item of data as any[]) {
-            kyc[item.outletTypeCode] = {
-              kycPolicy: item.kycPolicy === 'SUBSTOCKIST_ASM_DECLARATION' ? 'SUBSTOCKIST_ASM_DECLARATION' : 'STANDARD',
-              approverDeclarationTemplate: typeof item.approverDeclarationTemplate === 'string' ? item.approverDeclarationTemplate : null,
-              placeholders: Array.isArray(item.approverDeclarationPlaceholders) ? item.approverDeclarationPlaceholders : undefined,
-            };
+            kyc[item.outletTypeCode] = item.kycPolicy === SUBSTOCKIST_POLICY ? SUBSTOCKIST_POLICY : 'STANDARD';
           }
           setKycByCode(kyc);
         }
