@@ -14,6 +14,10 @@
  * A reply that is not exactly two booleans counts as a failure — never as a guessed "not scratch-only".
  *
  * Tenants without the flags get `false / false` → the layouts behave exactly as before once the call returns.
+ *
+ * Spin the Wheel (SPIN-WHEEL-MODULE-PLAN §14.6): the same reply may carry `spinWheel` + `spinOnly`. They are read
+ * leniently (missing = false, lib/wheel-landing.tsx), so an older API still counts as a good answer. A wheel-only
+ * tenant's staff are sent to /wheel (`redirectToWheel`).
  */
 
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
@@ -21,6 +25,7 @@ import Link from 'next/link';
 import { AlertTriangle } from 'lucide-react';
 import { api } from '@/lib/api-client';
 import { getStoredUser, logout } from '@/lib/auth-client';
+import { parseWheelLanding, type WheelLandingFlags } from '@/lib/wheel-landing';
 // Plain path constants (no hooks) — safe from any module.
 import {
   ADMIN_DOWNLOADS_PATH,
@@ -109,9 +114,11 @@ export interface ScratchLandingFlags {
 }
 
 export type ScratchLandingState =
-  | { status: 'pending'; redirectToScratch: false }
-  | ({ status: 'ready'; redirectToScratch: boolean } & ScratchLandingFlags)
-  | { status: 'failed'; redirectToScratch: false; error: string };
+  | { status: 'pending'; redirectToScratch: false; redirectToWheel: false }
+  | ({ status: 'ready'; redirectToScratch: boolean; redirectToWheel: boolean } & ScratchLandingFlags & WheelLandingFlags)
+  | { status: 'failed'; redirectToScratch: false; redirectToWheel: false; error: string };
+
+const PENDING: ScratchLandingState = { status: 'pending', redirectToScratch: false, redirectToWheel: false };
 
 /** Strict: exactly two booleans, else null (unknown). Pure. */
 export function parseScratchLanding(raw: unknown): ScratchLandingFlags | null {
@@ -129,7 +136,7 @@ export function parseScratchLanding(raw: unknown): ScratchLandingFlags | null {
 export function useScratchLanding(
   opts: { exemptRoles?: readonly string[] } = {},
 ): ScratchLandingState & { retry: () => void } {
-  const [state, setState] = useState<ScratchLandingState>({ status: 'pending', redirectToScratch: false });
+  const [state, setState] = useState<ScratchLandingState>(PENDING);
   const [attempt, setAttempt] = useState(0);
   const retry = useCallback(() => setAttempt((a) => a + 1), []);
   const exemptKey = (opts.exemptRoles ?? SCRATCH_LANDING_EXEMPT_ROLES).join(',');
@@ -141,19 +148,30 @@ export function useScratchLanding(
     // and does a FULL page load, so this layout mounts again with the user present (or it sends the user to sign in).
     if (!role) return;
     if (exemptKey && exemptKey.split(',').includes(role)) {
-      setState({ status: 'ready', scratchCards: false, scratchOnly: false, redirectToScratch: false });
+      setState({
+        status: 'ready', scratchCards: false, scratchOnly: false, redirectToScratch: false,
+        spinWheel: false, spinOnly: false, redirectToWheel: false,
+      });
       return;
     }
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
-    setState({ status: 'pending', redirectToScratch: false });
+    setState(PENDING);
 
     const tryOnce = async (n: number) => {
       const res = await api.get<unknown>(SCRATCH_LANDING_URL, { background: true });
       if (cancelled) return;
       const flags = res.success ? parseScratchLanding(res.data) : null;
       if (flags) {
-        setState({ status: 'ready', ...flags, redirectToScratch: flags.scratchOnly });
+        const wheel = parseWheelLanding(res.success ? res.data : null);
+        setState({
+          status: 'ready',
+          ...flags,
+          ...wheel,
+          redirectToScratch: flags.scratchOnly,
+          // Never both: the console refuses the two "only" switches together, and scratch-only wins as on the API.
+          redirectToWheel: wheel.spinOnly && !flags.scratchOnly,
+        });
         return;
       }
       if (n < SCRATCH_LANDING_RETRY_DELAYS_MS.length) {
@@ -163,6 +181,7 @@ export function useScratchLanding(
       setState({
         status: 'failed',
         redirectToScratch: false,
+        redirectToWheel: false,
         error: res.success ? 'The server sent an unexpected reply' : res.error || 'Network error',
       });
     };

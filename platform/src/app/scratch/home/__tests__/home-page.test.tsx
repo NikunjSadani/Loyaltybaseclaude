@@ -103,6 +103,16 @@ describe('/scratch/home', () => {
     expect(document.body.textContent).not.toMatch(/Gold|Silver/);
   });
 
+  it('client also has the wheel: one more tile, last, linking to /wheel; every other tile unchanged', async () => {
+    const { WheelTileContext } = await import('@/lib/wheel-landing');
+    userRef.current = { role: 'SALES_ISR', name: 'Ravi Kumar' };
+    render(<WheelTileContext.Provider value={true}>{page({ status: 'ready', me: rep() })}</WheelTileContext.Provider>);
+    expect(await tileLabels()).toEqual([
+      '/scratch/redeem', '/scratch/allocate', '/scratch/dashboard', '/scratch/transactions', '/scratch/unclaimed', '/scratch/reports', '/wheel',
+    ]);
+    expect(screen.getByTestId('tile-wheel')).toHaveTextContent('Spin the Wheel');
+  });
+
   it('a tile is never shown when /me denies the screen (rep with nobody below: no Allocate; no Excel rung: no Reports)', async () => {
     userRef.current = { role: 'SALES_ISR' };
     render(page({ status: 'ready', me: rep({ nav: { ...ALL, setup: false, allocate: false, reports: false } }) }));

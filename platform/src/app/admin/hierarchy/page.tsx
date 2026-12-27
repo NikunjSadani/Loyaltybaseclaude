@@ -40,6 +40,7 @@ function maskPhoneTail(phone: string | null | undefined): string {
 }
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { SCRATCH_PORTAL_HOME, useScratchOnlyAdminPage } from '@/lib/scratch-landing';
+import { WHEEL_PORTAL_PATH, useWheelOnlyAdminPage } from '@/lib/wheel-landing';
 import { useAuthClientId } from '@/lib/platform/use-auth-tenant';
 import { isSideLevel } from '@/lib/zonal';
 import { ZonalPanel, type ZnmOption } from './_components/zonal-panel';
@@ -281,12 +282,13 @@ export default function HierarchyPage() {
   // tenant, where clientId is the assumed tenant), falling back to the SSR slug until it resolves.
   const clientConfig = useClientConfig();
   const scratchOnly = useScratchOnlyAdminPage();
+  const wheelOnly = useWheelOnlyAdminPage();
   const slug = useAuthClientId() ?? clientConfig.slug;
   const config = useMemo(() => hierarchyConfigForTenant(slug), [slug]);
 
   const [employees, setEmployees] = useState<HierarchyEmployee[]>([]);
-  // ZTMSE (owner 2026-12-10): the zonal admin panel — only when the API sends it (role on / scratch-card tenant /
-  // Gifsy operator). Zonal admins are never chain rows: never in `employees`, the export or the upload.
+  // ZTMSE (owner 2026-12-10): the zonal admin panel — only when the API sends it (role on, or the client has
+  // scratch cards or Spin the Wheel). Zonal admins are never chain rows: never in `employees`, the export or the upload.
   const [zonal, setZonal] = useState<HierarchyZonalPanel | null>(null);
   const [search, setSearch] = useState('');
   // Phase 1: chain parse result (cross-row conflicts, missing IDs, etc.)
@@ -616,10 +618,10 @@ export default function HierarchyPage() {
       {/* Header */}
       <div className="flex items-center gap-3">
         {/* Scratch-only tenant (owner 2026-12-07): the admin layout shows this page without the loyalty menus, so the
-            arrow goes back to the scratch portal; everyone else keeps /admin/dashboard. */}
+            arrow goes back to the scratch portal (wheel-only: the wheel portal); everyone else keeps /admin/dashboard. */}
         <Link
-          href={scratchOnly ? SCRATCH_PORTAL_HOME : '/admin/dashboard'}
-          aria-label={scratchOnly ? 'Back to scratch cards' : undefined}
+          href={scratchOnly ? SCRATCH_PORTAL_HOME : wheelOnly ? WHEEL_PORTAL_PATH : '/admin/dashboard'}
+          aria-label={scratchOnly ? 'Back to scratch cards' : wheelOnly ? 'Back to Spin the Wheel' : undefined}
           data-testid="hierarchy-back"
           className="p-2 rounded-lg hover:bg-gray-100 transition-colors"
         >

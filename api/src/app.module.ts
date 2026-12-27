@@ -64,6 +64,7 @@ import { ProgramTermsModule } from './program-terms/program-terms.module';
 import { ScratchModule }      from './scratch/scratch.module';
 import { ScratchOnlyModule }  from './scratch/scratch-only/scratch-only.module';
 import { ScratchOnlyGuard }   from './scratch/scratch-only/scratch-only.guard';
+import { SpinModule }         from './spin/spin.module';
 // Phase S (S1): World-A domain modules deleted. The real domain (users, partners,
 // kyc, outlets, sales, wallet, payouts, schemes/campaigns, targets, admin, visibility,
 // leaderboard, notifications) is rebuilt from platform/lib as services in S3/S4.
@@ -149,6 +150,8 @@ import { ScratchOnlyGuard }   from './scratch/scratch-only/scratch-only.guard';
     ScratchModule,
     // ⚠️ PLATFORM-WIDE (owner-approved 2026-12-09): the scratch-only brand set read by the global ScratchOnlyGuard below.
     ScratchOnlyModule,
+    // Spin the Wheel (tenant-scoped; inert unless features.spinWheel) — platform/docs/plans/SPIN-WHEEL-MODULE-PLAN.md.
+    SpinModule,
   ],
   controllers: [AppController],
   providers: [
@@ -174,6 +177,7 @@ import { ScratchOnlyGuard }   from './scratch/scratch-only/scratch-only.guard';
     { provide: APP_GUARD, useClass: TenantGuard },
     // ⚠️ PLATFORM-WIDE (owner-approved 2026-12-09): a scratch-only brand's own (non-Gifsy) staff may call only the
     // scratch module + the shared handlers on its pinned allow-list, else 403 SCRATCH_ONLY_BLOCKED. Every other brand passes.
+    // Spin the Wheel (§14.6): also the wheel module when that brand has it on; a wheel-only brand gets the wheel instead.
     { provide: APP_GUARD, useClass: ScratchOnlyGuard },
     // RBAC permission enforcement — flag-gated, no-op unless @RequirePermission + flags on
     { provide: APP_GUARD, useClass: PermissionGuard },

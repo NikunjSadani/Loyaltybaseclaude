@@ -128,7 +128,7 @@ import {
   zoneStatusOf,
   type ZoneStatus,
 } from '../sales/zonal';
-import { scratchFlagsOf } from '../scratch/campaign-live';
+import { scratchFlagsOf, spinFlagsOf } from '../scratch/campaign-live';
 
 /** One zonal admin on the Employee hierarchy page's panel (GET /admin/hierarchy-config → `zonal.rows`). */
 export interface ZonalPanelRow {
@@ -150,6 +150,8 @@ export interface ZonalPanel {
   rows: ZonalPanelRow[];
   /** IDs of REMOVED zonal admins (enabled panel only) — the chain upload refuses them ("use a new ID"). */
   removedCodes?: string[];
+  /** What the role is used for — sent ONLY when Spin the Wheel is on, so a scratch-card client's response is unchanged. */
+  usedFor?: Array<'SCRATCH_CARDS' | 'SPIN_WHEEL'>;
 }
 import { UpdateEmployeeDto } from './dto/sales-users.dto';
 import {
@@ -2394,7 +2396,7 @@ export class AdminCoreService {
     });
     const snapshot = (setting?.settingValue as HierarchyEmployeeSnapshot[]) ?? [];
     // ZTMSE: the additive zonal panel — absent (response unchanged) for a tenant that has not turned the level on
-    // and is neither a scratch-card tenant nor viewed by a Gifsy operator (Deoleo / Bajaj client admins).
+    // and has neither scratch cards nor Spin the Wheel (Deoleo / Bajaj).
     const zonal = await this.zonalPanel(user);
     const withZonal = <T extends { employees: unknown[] }>(r: T) => (zonal ? { ...r, zonal } : r);
     if (snapshot.length === 0) return withZonal({ employees: snapshot });
@@ -2548,26 +2550,34 @@ export class AdminCoreService {
     });
   }
 
-  private async scratchCardsOn(clientId: string): Promise<boolean> {
+  /**
+   * The modules a zonal admin can work with: scratch cards, or Spin the Wheel (⚠️ PLATFORM-WIDE rule, owner-approved
+   * 2026-12-25). Fails closed: a client that cannot be resolved has neither.
+   */
+  private async zonalModules(clientId: string): Promise<{ scratchCards: boolean; spinWheel: boolean }> {
     try {
-      const config = await this.tenant.resolveClient(clientId);
-      return scratchFlagsOf((config as { features?: unknown } | undefined)?.features).scratchCards;
+      const features = ((await this.tenant.resolveClient(clientId)) as { features?: unknown } | undefined)?.features;
+      return { scratchCards: scratchFlagsOf(features).scratchCards, spinWheel: spinFlagsOf(features).spinWheel };
     } catch {
-      return false;
+      return { scratchCards: false, spinWheel: false };
     }
   }
 
   /**
-   * The Employee hierarchy page's zonal panel. null (key omitted) when the level is off AND the tenant has no
-   * scratch cards AND the caller is not a Gifsy operator — so every existing tenant's page is unchanged.
+   * The Employee hierarchy page's zonal panel. null (key omitted) when the level is off AND the tenant has neither
+   * scratch cards nor Spin the Wheel — so every other tenant's page is unchanged.
    */
   private async zonalPanel(user: JwtPayload): Promise<ZonalPanel | null> {
     const clientId = user.clientId;
     const level = await this.loadZonalLevelRow(clientId);
+    const modules = await this.zonalModules(clientId);
+    const usedFor: Pick<ZonalPanel, 'usedFor'> = modules.spinWheel
+      ? { usedFor: modules.scratchCards ? ['SCRATCH_CARDS', 'SPIN_WHEEL'] : ['SPIN_WHEEL'] }
+      : {};
     if (!level) {
-      // Offered only where it can be used: a scratch-card tenant (phase 1 = scratch cards). Deoleo / Bajaj (no
-      // scratch cards) get exactly `{ employees }` — for Gifsy operators too.
-      return (await this.scratchCardsOn(clientId)) ? { enabled: false, label: ZONAL_DEFAULT_LABEL, rows: [] } : null;
+      // Offered only where it can be used. Deoleo / Bajaj (neither module) get exactly `{ employees }` — for Gifsy
+      // operators too.
+      return modules.scratchCards || modules.spinWheel ? { enabled: false, label: ZONAL_DEFAULT_LABEL, rows: [], ...usedFor } : null;
     }
     const label = zonalLabelOf(level);
     const removedCodes = (
@@ -2589,7 +2599,7 @@ export class AdminCoreService {
       },
       orderBy: { employeeCode: 'asc' },
     });
-    if (people.length === 0) return { enabled: true, label, rows: [], removedCodes };
+    if (people.length === 0) return { enabled: true, label, rows: [], removedCodes, ...usedFor };
     const znmIds = [...new Set(people.map((p) => p.zoneZnmId).filter((x): x is string => !!x))];
     const [znms, held] = await Promise.all([
       this.prisma.salesUser.findMany({
@@ -2632,7 +2642,7 @@ export class AdminCoreService {
         cardsHeld: heldBy.get(p.id) ?? 0,
       };
     });
-    return { enabled: true, label, rows, removedCodes };
+    return { enabled: true, label, rows, removedCodes, ...usedFor };
   }
 
   /** Validate a ZNM pick for a zone: a live (non-removed) ZNM-level position of THIS tenant. */
@@ -2659,10 +2669,13 @@ export class AdminCoreService {
     const clientId = user.clientId;
     const label = (dto?.label ?? '').trim() || ZONAL_DEFAULT_LABEL;
     const existing = await this.loadZonalLevelRow(clientId);
-    if (!existing && !(await this.scratchCardsOn(clientId))) {
-      throw new ConflictException(
-        'Zonal admins work with scratch cards, which are not switched on for this client. Switch on scratch cards first.',
-      );
+    if (!existing) {
+      const modules = await this.zonalModules(clientId);
+      if (!modules.scratchCards && !modules.spinWheel) {
+        throw new ConflictException(
+          'Zonal admins work with scratch cards, which are not switched on for this client. Switch on scratch cards first.',
+        );
+      }
     }
     let level: { id: string; name: string };
     try {
@@ -2707,8 +2720,10 @@ export class AdminCoreService {
       throw new ConflictException(`${live} ${label}${live === 1 ? '' : 's'} still hold${live === 1 ? 's' : ''} this role — remove them first.`);
     }
     if (removed > 0) {
+      const modules = await this.zonalModules(clientId);
+      const history = modules.spinWheel && !modules.scratchCards ? 'history' : 'card history';
       throw new ConflictException(
-        `The ${label} role can't be turned off: ${removed} removed ${label}${removed === 1 ? '' : 's'} still keep${removed === 1 ? 's' : ''} their card history under it.`,
+        `The ${label} role can't be turned off: ${removed} removed ${label}${removed === 1 ? '' : 's'} still keep${removed === 1 ? 's' : ''} their ${history} under it.`,
       );
     }
     await this.prisma.salesHierarchyLevel.delete({ where: { id: level.id } });

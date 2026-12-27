@@ -1,0 +1,433 @@
+# Spin-the-Wheel Module — Plan, Decisions & Design (LIVING DOCUMENT)
+
+> Read this first for any wheel work in Loyaltybase. The owner decides every trade-off; anything marked **OPEN** or
+> **DEFAULT** is not final. ⚠️ = PLATFORM-WIDE (shared code reaching every client) — needs the owner's explicit
+> in-session approval before it is built, and again before it is pushed.
+>
+> Branch / worktree: `feat/spin-wheel` at `.claude/worktrees/spin-wheel` (from `develop` `6d0e0650`, 2026-12-24).
+> Source of the experience: repo `NikunjSadani/Spin-the-wheel`, `main` `182abde` (screens, sounds, draw rules).
+> Closest precedent: `SCRATCH-CARD-MODULE-DESIGN.md` / `-PLAN.md`.
+
+## 1. Status
+
+| Item | State |
+|---|---|
+| Approach (module inside Loyaltybase, own backend, same screens) | Approved by owner 2026-12-25 |
+| Design | v4, 2026-12-25: owner's answers applied; v1 and v3 independently reviewed (§13). **§14 build rules win over any looser wording above them** |
+| Shared-code changes (§9) | Approved for building 2026-12-25. Pushing needs a separate OK |
+| Code | Phase 1 started 2026-12-25 (owner: "Start phase 1"). Nothing committed or pushed |
+| Waiting on others | O1: CA / legal answer. Does not block phase 1 |
+
+## 2. Decisions
+
+| # | Decision | By |
+|---|---|---|
+| S1 | Build as a Loyaltybase module, switched on per client. Copy the screens closely; do not reuse Firebase | Owner 2026-12-25 |
+| S2 | Must serve every client type and mix: loyalty, scratch-only, wheel-only | Owner 2026-12-25 |
+| S3 | **Physical gifts only for now.** Vouchers, cash and points are out; Voucher Dispersal is not touched | Owner 2026-12-25 (replaces the earlier gifts + vouchers + cash answer) |
+| S4 | Gifsy sets up and runs campaigns. No client approval of winners; Gifsy checks PAN/address, then sends | Owner 2026-12-25 |
+| S5 | Client sales team: view only | Owner 2026-12-25 |
+| S6 | Spins are uploaded, not calculated from sales or targets | Claude's recommendation, taken under the owner's "go with it" 2026-12-25 |
+| S7 | A winner chooses a gift from their tier; the wheel lands on Prize / Try Again | As S6 |
+| S8 | Spins belong to the OUTLET, not the mobile | As S6 |
+| S9 | One common campaign link for outside outlets; mobile + OTP; only listed numbers | As S6 |
+| S10 | Bajaj's current Firebase wheel stays; no data moved | Owner 2026-12-25 |
+| S11 | After a win, remaining spins always lose and the outlet is NOT told, as today (Claude recommended telling them) | Owner 2026-12-25 |
+| S12 | Spinning AND gift selection close when the campaign stops. A winner who has not chosen by then loses the gift | Owner 2026-12-25 |
+| S13 | Nothing is open to the outlet after the campaign stops, including address / PAN and corrections. Gifsy collects missing details outside the system and enters them | Owner 2026-12-25 |
+| S14 | Every winner gives PAN number + photo, except registered outlets whose PAN is already approved | Owner 2026-12-25 |
+| S15 | An unlisted number is told at once; no OTP is sent | Owner 2026-12-25 |
+| S16 | Zonal admins (ZTMSE) see wheel results for their zone in the first version ⚠️ | Owner 2026-12-25 |
+| S17 | A Gifsy admin can edit anything a winner submitted: address, PAN number, PAN card photo and any other uploaded image, before or after the campaign stops | Owner 2026-12-25 |
+
+### Open / defaults
+
+| # | Item | Default used |
+|---|---|---|
+| O1 | Tax rule for chance prizes (old 194B / new s.393, vs 194R), and whether the draw is legally fine. **CA / legal answer needed** | No real gift is sent until recorded (§8.2) |
+| O2 | PAN photo retention | 365 days, as in the current wheel |
+| O3 | Closing date and time shown on the wheel page, because S12 forfeits unchosen gifts | Shown |
+| O4 | PAN consent wording on the claim form; owner / CA to approve before a real event | "By submitting this form, you agree to your PAN number and PAN card photo being used to check and deliver your prize and to meet tax rules." |
+| O5 | Side-by-side check of the ported screens against the running old app (§5 acceptance) | Not done; the port was made from the old app's code |
+
+## 3. Who sees what
+
+| Role | Access |
+|---|---|
+| Gifsy admin (working in the client) | Everything |
+| Client admin, MIS | Read-only results and reports. Win chances are NOT shown |
+| Sales team | Read-only: unused spins, wins, unfinished claims for outlets in their own team. No PAN or win chances |
+| Zonal admin | Same view as sales, for their zone |
+| Outlet | Its own spins, gift and claim |
+
+Sales visibility = the outlet's Loyaltybase sales assignment when linked, else the "Employee code" in the upload, applied
+with the shared downline helper `descendantSalesUserIds`. A zonal admin's zone is the manager's downline from
+`api/src/sales/zonal.ts`; the wheel list's free-text zone is never used for access. Outlets with neither mapping are shown
+to client admin, MIS and Gifsy, and counted in a visible "not mapped to anyone" figure.
+
+## 4. How an outlet gets in
+
+### 4.1 Building the list
+1. **Pick from Loyaltybase:** filter by type, zone, state or outlet ID, then set tier, zone and spins.
+2. **Excel:** mobile, name, tier, zone, spins; optional outlet ID, state, cases purchased, email, employee code, win chance.
+
+Scratch-only and wheel-only clients normally have no Loyaltybase outlets to pick, so they use Excel with employee codes.
+
+### 4.2 One outlet, one entry
+Every row is checked against the file AND the existing entries, by outlet ID and by mobile.
+
+| Case | Result |
+|---|---|
+| Outlet ID matches a Loyaltybase outlet (ignoring case and repeated spaces) | Linked |
+| No outlet ID, and the mobile is known (below) | Held: "same outlet", give it its own outlet ID, or leave out |
+| Outlet ID matches nothing registered or listed, and the mobile is known (for example an ID that lost its leading zeros in Excel) | Held: "same outlet", "really a different outlet", or leave out |
+| A number ID that matches nothing, but equals a listed or registered ID, or another row of the file, apart from leading zeros | Held, whatever its mobile; every match is shown |
+| New rows of one file share a mobile and not every ID is registered | The unregistered ones are held; the other rows are named |
+| The outlet is blocked (4.3) | Rejected with the plain reason |
+| Same mobile on several outlets | Each needs its own outlet ID. No question when every ID is registered; otherwise the uploader must say they are different |
+| Row with a registered outlet's own ID, mobile differs from the registered one | Rejected with the reason |
+| "Same outlet" chosen for a registered outlet that signs in with another number than the row's (its second number, or an ID that lost its zeros) | Listed and linked under its Loyaltybase ID with its CURRENT number; a note says that the row's number is not used |
+| "Same outlet" that could not be saved (already won, tier frozen, needs "Link to outlet") | Said beside that outlet (`cannotSave`) before anything is chosen; those that can be saved are shown first. A fault that stops the row whatever is chosen, such as an unknown tier, is said once on the row, which then offers only "leave out"; "different outlet" and "its own outlet ID" are offered only when they could be saved |
+| Mobile belongs to active client staff | Warning the uploader must accept |
+
+A held row shows at most 10 known outlets and 5 other rows of the file, with the true numbers beside them. Everything is decided
+on all of them, and a decision counts only while the whole set is the same. "Same outlet for all" decides exactly the rows where
+one outlet matches in all and that answer can be saved. The work grows with the rows, never with their square: one odd file would
+otherwise hold the slot for long work (§14.2) and freeze the server for every client.
+
+A mobile is **known** when it is an entry's current mobile, one it had before ("Change mobile", "Link to outlet", or an uploaded
+number that Loyaltybase has since replaced), or ANY number of a registered outlet: the outlet's, its partner's and the login's.
+Only the current one (4.3) signs in. When an entry's ID was registered later but is not linked yet, the registered numbers count as
+that entry's. Preview, confirm, "Change mobile" and "Link to outlet" all use this one check (`api/src/spin/list/known-mobile.ts`).
+
+"Change mobile" is refused when an outlet without an ID would share a number that another outlet holds now. A number another outlet
+only had earlier gives a warning Gifsy can accept. "Link to outlet" is refused, naming the other entry, when it would move this
+entry onto a mobile another entry holds, unless each has its own registered outlet ID. When the two already share that mobile,
+linking is allowed after a warning that names the other entry. Linking always asks first, naming the registered outlet, its ID and
+its current mobile, because a link cannot be removed.
+
+"Change mobile" and "Link to outlet" are separate actions that keep the same entry and its spins; an upload never does
+either silently. Spins change by "add N" or "set total to N" (never below spins used). Added spins are refused for an entry
+that has already won. Tier and zone are frozen after the first spin.
+
+An upload shows the spins of the whole list before and after it, and the most for one outlet of the file. Rows still waiting for a
+choice are not counted. A saved upload keeps its own numbers.
+
+### 4.3 The two doors
+| | Portal door | Link door |
+|---|---|---|
+| Who | Linked outlet with a partner login | Any listed outlet, linked or not |
+| Path | `/partner/spin` | `/spin/<campaign code>` on the client's domain |
+| Identity | Partner session via the existing `resolveActivePartnerId`; the header alone is never trusted | OTP to the listed mobile, then a wheel-only session |
+| More than one listed outlet | "Choose your outlet" step | Same step |
+
+The portal selects a partner, not an outlet, and one partner can own several outlets; hence the step on both doors. Both
+doors reach the same entry, so spins can never be used twice.
+
+Each outlet in the list carries `step`, from the same function as its own page (`play/spin-step.ts`): `SPIN`, `FINISHED`,
+`CHOOSE_GIFT`, `CLAIM`, `THANK_YOU` or `CLOSED`. So an owner of several shops sees where a gift still waits. The list never
+names the gift, the win, a chance or a loss reason. The portal also lists outlets of paused and not yet started campaigns:
+there `step` is where the outlet stands, but its page opens only while the campaign is live.
+
+**Which mobile:** linked with a login → login `User.phone`; else `ChannelPartner.phone`; else `Outlet.phone`; else the
+uploaded mobile. One helper (`api/src/spin/core/current-mobile.ts`) decides this for matching, OTP, session checks and
+messages, with three outcomes: a number held in Loyaltybase; none held, so the uploaded mobile is used; or **blocked**, with a
+plain reason for staff. Only an empty number moves on to the next one. If the number that counts cannot be used (login switched
+off or removed, partner or outlet removed, not a valid mobile), the outlet is blocked and no older number is used, because it
+may belong to someone else by now.
+
+**Wheel-only session:** random token in an httpOnly cookie, stored hashed, bound to client + campaign + mobile, 12 hours,
+revocable. Every write re-checks that the mobile is still the outlet's current one. No other API accepts it.
+
+## 5. Outlet experience
+
+Ported from the current wheel: login → access check → wheel → gift carousel → claim form → thank you.
+
+| Item | Treatment |
+|---|---|
+| Wheel, timing, sounds, confetti, carousel, forfeiture warning, "Cases purchased / Eligible" card | Kept (card hidden when no cases are uploaded) |
+| Popups, including "complete your remaining spins to claim" after a win | Kept word for word (S11) |
+| Logo, colours, tier names and colours, zones | Set per campaign |
+| Login and access check | Skipped at the portal door |
+| Claim form | Name, address, PAN, PAN photo. Prefilled from KYC when linked; PAN + photo skipped when already approved |
+| Consent line for using PAN | Added |
+| Closing date and time | Added (O3) |
+| Spin history after a refresh or new sign-in | Kept: the outlet answer lists its own spins (number and result only) |
+| WhatsApp on claim submission | Kept. The answer does not wait for older unsent messages; those are sent by the next claim, by any opened outlet page (at most once a minute) or by the timer |
+| Email and cases in the admin table and Excel | Kept |
+| SM / ASM / SO HQ export columns | Replaced by the sales mapping |
+| "Start a new event" roster archive | Replaced by creating a new campaign; old ones stay readable |
+
+**Gift selection opens** when the outlet's spins reach zero, as today, and only while the campaign is live. A winner with
+unused spins when the campaign stops loses the gift (S12).
+
+The current app uses `framer-motion`, React 18 and Tailwind 3; Loyaltybase has React 19, Tailwind 4 and no
+`framer-motion`. Plan: add `framer-motion` (wheel pages only) and port styles into a wheel-scoped stylesheet.
+Acceptance = side-by-side screenshots against the current app at 360 px and desktop.
+
+## 6. Data model (new tables, all carry `clientId`)
+
+| Table | Holds |
+|---|---|
+| `SpinCampaign` | code, name, start / end, status DRAFT / LIVE / PAUSED / CLOSED, look, templates, terms, tax setting |
+| `SpinTier` | name, colours, order |
+| `SpinRule` | per tier + zone: win chance (basis points), cap, winners so far |
+| `SpinPrize` | tier, name, image, value (paise), stock, reserved, retired |
+| `SpinEntry` | outlet ID, name, mobile, tier, zone, cases, spins total / used, own win chance, links to outlet / partner / employee |
+| `SpinPlay` | one row per spin: result, request key, forced loss, time |
+| `SpinWin` | at most one per entry: tier + zone snapshot, gift + value snapshot, claim status, fulfilment status, details, who entered them |
+| `SpinDispatch` | delivery attempts: courier, tracking, proof, outcome |
+| `SpinListUpload`, `SpinSession`, `SpinMessage`, `SpinChange` | uploads, sessions, messages, audited changes with before / after + reason |
+
+Database guards: unique `(campaignId, outletKey)`, `(entryId, requestKey)`, `SpinWin.entryId`; one open dispatch per win;
+checks `spinsUsed <= spinsTotal`, `winners <= cap`, `reserved <= stock`. A later prize type can be added as a new column.
+
+## 7. Rules
+
+**Lock order everywhere:** campaign → entry → rule → the tier's prize rows sorted by ID (detail in §14.2). Counts are read after the locks are held.
+Lock conflicts are retried, never shown to the outlet.
+
+### 7.1 The spin (server only, one transaction)
+1. Same request key seen before → return the earlier result.
+2. Campaign LIVE and within dates; spins remain.
+3. Already won → forced loss; cap and stock untouched. Recorded as forced, visible to Gifsy only.
+4. No win when the cap is full, or when `free stock in tier <= winners who have not chosen`.
+5. Draw with a cryptographic random number. Chance = the outlet's own, else tier + zone. 0 is respected.
+6. Save the play and spins used; on a win, also the win and the winner count.
+
+The browser never receives chances, caps or stock. The wheel animates to the server's answer.
+
+### 7.2 The gift guarantee
+Invariant while the campaign is not closed: **free stock in a tier >= winners in that tier who have not chosen.** It is
+checked by the spin, by choosing, and by every stock or gift edit, under the same locks. Gifts are retired, never deleted.
+Choosing reserves one unit; a change before submission swaps it.
+
+### 7.3 Edits
+| Edit | Rule |
+|---|---|
+| Switch on / resume | Blocked, listing every gap: gifts in stock for every tier with listed outlets or a cap above 0, chance + cap for every tier + zone in the list, caps <= stock in every tier, dates, terms, templates, trusted visitor IP available |
+| Lower a cap | Not below winners so far |
+| Raise a cap | The tier's caps must stay <= the tier's stock |
+| Lower stock / retire a gift | Must keep §7.2 and the tier's caps <= the tier's stock |
+| Upload with a new tier + zone | Rejected until that pair has a chance and cap |
+| Remove a tier | Any time before the stop, while it has no outlets, gifts, wins or spins |
+| Outlet chance of 100% | Allowed after an explicit warning |
+
+Screens say "winner limit" for the cap. The campaign page also gives facts that never block (`setup/run-facts.ts`): how many more
+outlets could still win (caps, gifts not kept for winners, outlets with a chance and a spin left), the tier + zone groups where nobody
+can win and why, and the winners who chose a gift but sent no details. The full outlet link uses the client's primary address, as ticket
+and scratch-card links do; without one, and on a local machine, there is none (`setup/spin-public-url.ts`).
+
+### 7.4 Pause and stop
+- **Paused (temporary):** the outlet can do nothing. Nothing is forfeited; everything resumes when switched back on, within
+  the campaign dates. If the end date passes while paused, the campaign stops.
+- **Stopped (end date reached, or closed by Gifsy):** final. Spins, gift selection and claim details all close at once for
+  the outlet. Before closing early, Gifsy sees how many winners would lose their gift and must confirm. It also sees how many chose
+  a gift but have not sent their details.
+- Winners who have not chosen are FORFEITED and listed for Gifsy. They never held a reserved unit, so stock counts do not change.
+- Winners who HAVE chosen keep the gift. Gifsy can enter or correct their details (§8.0).
+- A request that reaches the server after the stop is refused even if the page was opened before it.
+
+## 8. Checking and sending gifts
+
+- **Claim:** `WON → CHOSEN → SUBMITTED → CHECKED`; also `SENT_BACK` (outlet corrects, only while live), `FORFEITED`, and
+  `CANCELLED` by Gifsy with a reason when details never arrive (stock rule: §14.4).
+- **Fulfilment:** `NOT_SENT → DISPATCHED → DELIVERED`; also `FAILED`, which can be sent again.
+
+### 8.0 Gifsy edits of submitted details (S17)
+- Gifsy admin only, at any time, whether the outlet submitted the details or Gifsy entered them: name, address, PAN number,
+  PAN card photo, any other uploaded image.
+- Every edit needs a reason and records who, when, old and new values. A replaced image is kept in the history until the
+  normal retention date.
+- Editing the name, PAN number or an image after CHECKED returns the claim to SUBMITTED, so it is checked again.
+- Editing the address after dispatch warns that the parcel already sent is unaffected; it applies to a re-send.
+- For a linked outlet the edit changes this claim only, never the outlet's Loyaltybase KYC record.
+- If the outlet and Gifsy save at the same time, the later save is refused with "details have changed, reload".
+
+### 8.1 Delivery tracker
+Own tracker: courier, tracking number, dispatched / delivered, proof; single or Excel. `RedemptionOrder` is not used: it
+requires a registered partner, a catalogue item and points. Messages: claim submitted (phase 1); sent back, dispatched
+(phase 2).
+
+### 8.2 Tax (O1)
+Loyaltybase knows only 194R and 194C. A chance prize may instead fall under the lottery rule (30% above ₹10,000, with tax
+settled before an in-kind prize is released). The module therefore stores each gift's value and the winner's PAN from day
+one, blocks dispatch until the campaign's tax setting is recorded, and writes nothing to the shared TDS registers until the
+CA has answered. Recording is then designed with the central TDS work. If tax must be collected first, a step is added
+between CHECKED and dispatch.
+
+## 9. Shared code touched — ⚠️ PLATFORM-WIDE, approved for building by the owner 2026-12-25 (not for pushing)
+
+| # | Change |
+|---|---|
+| P1 | Client switches `spinWheel`, `spinOnly` in the Gifsy console. `spinOnly` needs `spinWheel`; `scratchOnly` and `spinOnly` cannot both be on |
+| P2 | Public paths `/spin/` and `/api/public/spin/` in the edge proxy, plus the `/spin/` exemption in `SessionExpiryGuard`. Campaign images get their own public route that can never serve PAN photos |
+| P3 | Staff area `/wheel`: portal roles, return-to list, landing for wheel-only clients |
+| P4 | **Replace the scratch-only server block with a "modules only" block:** per client, the set of allowed modules; per module, its own routes; wording that fits the client. Today's guard decides before looking at the client, and pinned tests fix its exact list, so those tests change too. Scratch-only behaviour must stay identical |
+| P5 | "Spin the Wheel" item in partner, admin and sales menus, only when switched on |
+| P6 | New OTP purpose `SPIN_OUTLET` |
+| P7 | `framer-motion` package, loaded on wheel pages only |
+| P8 | Sign-in wording for wheel-only clients |
+| P9 | **Zonal admin access to wheel results** (S16): that login is refused everywhere except scratch today, in the server block, the edge proxy and pinned role tests |
+
+| P10 | **Creating zonal admins** (Employee Hierarchy): allowed when the client has scratch cards OR the wheel; before, scratch cards only. Clients with neither see no change. Approved by the owner separately, 2026-12-25 |
+
+P4, P9 and P10 change live code paths; the rest are inactive while a client's wheel switch is off. Voucher Dispersal: no change.
+
+**Not approved, do not build (owner, 2026-12-26):** masking the full mobile number that the shared `notifications/msg91.service.ts` logs when an OTP send fails. It stays as it is for every client, wheel outlets included. Do not raise it again.
+
+Mixes: loyalty + wheel = `spinWheel`; scratch-only + wheel = `scratchOnly` + `spinWheel` (scratch home gets a wheel tile);
+wheel-only = `spinOnly` + `spinWheel`.
+
+## 10. Security
+- Client comes from the host (link door) or login (portal door), never the request body.
+- OTP sends: limits per mobile, per campaign and per visitor IP (edge-stamped address only), and 30 seconds between two sends
+  to one mobile from one network, also across counting windows. The limits are taken before anything is written.
+- **Limits confirmed by the owner, 2026-12-26:** kept as built, because outlets mostly spin from their own shops. For an event with
+  many outlets on one Wi-Fi, raise the per-network limits (60 OTP sends, 30 unlisted numbers in 10 minutes) first.
+- OTP guesses: 5 per code, 10 in 30 minutes per mobile and network, 60 in 30 minutes per network. There is NO total per mobile,
+  because a stranger could use it up and lock the outlet out. A guess with an unknown `otpRef`, or one of another mobile, uses up
+  nothing of the outlet and is answered exactly like a wrong code.
+- **Most guesses possible at one mobile:** 10 codes in 10 minutes x 5 tries = 150 in 30 minutes, of 900,000 codes: 1 in 6,000.
+  Kept up for 24 hours that is 7,200 guesses, about 0.8%; it needs at least 15 networks and sends the outlet 1,440 OTPs. Over a
+  whole campaign the send limit allows 30,000 guesses in 30 minutes, about 3% for some listed mobile, from at least 500 networks.
+- Unlisted-number checks have their own per-campaign and per-IP limits stored in the database. Without a trusted visitor IP
+  the campaign cannot be switched on. When the campaign limit is passed, listed outlets cannot sign in at the link door until the
+  10 minutes are over; the server logs one error starting with `ALERT LOOKUP_CAMPAIGN`, without any mobile or IP.
+- Consent: the campaign answer carries `consentHash` with the text; a claim sends it back and is refused (`CONSENT_CHANGED`)
+  when the text is no longer the same.
+- PAN photos: private storage, short-lived signed links, Gifsy admin only, every view logged. When the database does not say
+  whether a claim was saved, the photo is kept. If the claim does not use it, a history row names it (`replacedFileKeys`,
+  `filesDeleteAfter`). **Clean-up must still skip any file a win uses.** Every edit row has `filesDeleteAfter`, also without a
+  file, because it may hold an old PAN number.
+- Wheel responses are `no-store`. PAN is never written to application logs; the edit history (§8.0) is visible to Gifsy
+  admins only and is cleaned up with the same retention as PAN photos.
+
+## 11. Work packages and hours (Claude's working time; rough)
+
+| Phase | Contents | Hours |
+|---|---|---|
+| 1 | Tables; switches and access for all client types (P4, P9); setup; list; both doors; wheel and claim; draw; results; sales and zonal view; staging | 16–21 |
+| 2 | Claim checking; Gifsy entry and editing of details and images, with history; delivery tracker; messages | 7–10 |
+| 3 | Tax recording once O1 is answered; extra reports; clean-up of old claim files | 4–8 |
+
+Excludes owner approvals, client testing, message-template approval and the CA's answer. Phase 1 alone can run a test
+event on staging. **No real event should start before phase 2 and O1 are done**, or winners could not be sent their gifts.
+
+## 12. Tests that must pass
+- Real Postgres: 50 parallel spins never exceed cap or stock; the same request key spins once; both doors at once never
+  overspend; two winners choosing the last unit → one gets it; stock edits racing spins keep §7.2.
+- Stop: a spin, choice or submission racing the stop is either fully saved or fully refused; unchosen wins are forfeited
+  once; chosen gifts survive; pausing forfeits nothing.
+- Gifsy edits: each field and image, before and after the stop; history correct; PAN edit forces a re-check; every other
+  role refused; KYC record unchanged.
+- An outlet that won never wins again and the cap is unchanged.
+- Every double-entry case in §4.2; mobile changed mid-session → next write refused.
+- Role matrix and cross-client isolation for every endpoint; the wheel session is refused by every other API; a zonal admin
+  sees only their zone and still nothing outside scratch and wheel.
+- Deoleo, Bajaj and scratch-only clients unchanged.
+- Real screens on staging: both doors, winner and non-winner, phone size, all client types.
+- Independent dual audit (draw, access) plus a UI/UX review against the current wheel.
+
+## 13. Review log
+
+**2026-12-25, independent review of v1 (code reading only, nothing run): 5 blockers, 11 major, 4 minor; all addressed in v2.**
+Blockers were: voucher sent twice across runs; winner stuck on pause or added spins; gift guarantee lost by later edits;
+one outlet getting two entries; voucher runs editable outside the wheel. The voucher and cash findings no longer apply (S3).
+**v3:** owner's answers applied; S12 replaces v2's "claims stay open after the end".
+**2026-12-25, independent review of v3 (code reading only): 3 blockers, 10 high, 2 medium; all resolved as the build rules in §14 (v4).**
+Not checked by anyone yet: runtime behaviour, KYC "PAN approved" detail, tax.
+
+## 14. Build rules (binding for every builder)
+
+### 14.1 When a campaign is stopped
+- `stopped = closedAt IS NOT NULL OR (status is not DRAFT AND clock >= endAt)`. The end instant itself is stopped (scratch
+  counts it as still live). LIVE / PAUSED matter only when not stopped. Nothing depends on a scheduled job.
+- A DRAFT was never live, so a passed end date does not stop it: its dates can be edited and it can be switched on later,
+  but only with an end date in the future. A campaign never returns to DRAFT, as that would revive forfeited wins.
+- Effective claim status: a stored `WON` in a stopped campaign IS `FORFEITED` in every read, count, filter, export and
+  write check. One shared helper and one shared SQL expression decide this; no other code may compare dates or raw `WON`.
+  Storing `FORFEITED` is idempotent bookkeeping, done by Close or the next Gifsy write.
+- Switching the client's wheel off acts as a pause; the end date still applies.
+- A new end date must be in the future. Shortening it shows the same warning and count as Close. After the stop, date
+  changes, resume and re-open are refused.
+- After the stop both doors show a closed page: no OTP is sent and nothing can be saved.
+
+### 14.2 Locks
+- Order: campaign → entry → rule → prizes by ID → win. Outlet writes take the campaign row `FOR SHARE`; close, pause, resume,
+  uploads and every date, cap, stock or gift edit take it `FOR UPDATE`. READ COMMITTED.
+- After all locks are held, re-check state with `clock_timestamp()` (never `now()`, which is the transaction's start).
+- A repeated request key returns its saved result even after the stop, and writes nothing.
+- Before the campaign row comes the **campaign queue**: a transaction-level advisory lock, shared for outlet writes, exclusive for
+  every write that takes the campaign `FOR UPDATE`. Postgres lets new `FOR SHARE` locks pass a waiting `FOR UPDATE`, so without the
+  queue Close and Pause had to wait until the traffic ended. With it they wait only for the writes already running, and later
+  spins wait behind them and are then refused. It adds fairness only; the row locks protect the data. `lockSpinRows` takes it, so
+  every campaign lock must go through that function, once and first.
+- **Database slots** (`core/spin-gate.ts`). A server has 10 database connections for all clients: the default of the `pg` library,
+  as `prisma.service.ts` sets none. A write waiting for a lock keeps its connection, so work that may wait for the campaign takes
+  a slot first; without one it waits in memory and holds no connection. Per server: outlets 3, at most 2 per client, clients
+  in turn; staff 2, at most 1 for long work (list uploads and choices, results pages, Excel), so Close and Pause wait neither for
+  outlets nor for one long upload. One client writes in one staff slot at a time, so its edits, also those waiting behind its own
+  confirm, leave the other slot to other clients.
+  Up to 200 outlets per client (400 in all) wait up to 10 s, then the answer is BUSY and nothing was started.
+  - `withSpinTx` takes the slot. Outlet code passes `outletOf: clientId`; without it the work counts as staff work.
+  - A single insert that names a campaign waits for a staff lock too, through its foreign key. In outlet code outside
+    `withSpinTx` it goes through `withOutletSlot` (sign-in counters, OTP message rows).
+  - Never take a slot while holding one. Plain reads take none: they never wait for these locks.
+  - Staff code uses `spinWrite` and `spinRead` (`setup/spin-write.ts`), which name the client. `spinRead` is one REPEATABLE READ
+    snapshot, counts as long work and never as a write. The PAN photo view is recorded through `spinWrite` before the link exists.
+- Close returns the count actually forfeited, not the count shown in the warning.
+- Gifsy edit, check, dispatch and cancel lock the win row before reading its status.
+
+### 14.3 Stock
+- `stock` = units ever supplied. `free = sum(stock - reserved)` over the tier's active gifts. `unchosen` = wins whose effective
+  status is `WON`. A winning spin needs `free > unchosen`.
+- `reserved` changes only on choose, swap, a permitted cancel, or a replacement for a lost parcel. Forfeiting changes neither
+  `reserved` nor the winner count.
+
+### 14.4 Claims and delivery
+- Gift choice can change until the first submission, never after.
+- Edits by Gifsy: allowed on CHOSEN, SENT_BACK, SUBMITTED, CHECKED; never FORFEITED or CANCELLED. Saving complete details on
+  CHOSEN or SENT_BACK moves the claim to SUBMITTED. After the stop those two keep their status, are never forfeited, and
+  "Send back" is disabled.
+- Dispatch and re-send need CHECKED. If a claim already dispatched or delivered falls back to SUBMITTED, delivery status is
+  untouched and it shows "Re-check needed".
+- Cancel is allowed at NOT_SENT, or at FAILED when the parcel came back; it releases the unit. A FAILED parcel is marked
+  Returned or Lost. Lost keeps its unit used up, and a re-send takes another free unit or is refused with a clear message.
+- PAN is skipped only when the outlet's latest KYC is APPROVED, has a PAN number AND a PAN card file. The number and a separate
+  copy of the file go on the claim. Clean-up deletes wheel-owned files only, never KYC files.
+
+### 14.5 Outlet key
+- `outletKey` is NOT NULL: `ID:<id trimmed, repeated spaces made one, upper case>`, or `M:<10 digits>` with no ID. Also unique `(campaignId, outletId)` on the
+  Loyaltybase link.
+- One function (`outletIdKey`) makes the key from uploaded and registered IDs alike. Number cells in Excel are read as displayed.
+- An ID row whose ID is unknown but whose mobile is known (4.2) is held for the uploader; "same outlet" on an `M:` entry updates
+  that entry's key.
+  "Link to outlet" is refused when that outlet already has an entry. No ID + unknown mobile = a new entry.
+- Confirming an upload checks everything on one snapshot before the campaign lock. Under the lock it checks that nothing changed,
+  brings spins and wins up to date, or loads and checks everything again. A choice changed in between is refused.
+
+### 14.6 Access
+| Client | Scratch routes | Wheel routes | Shared allowed routes | Everything else |
+|---|---|---|---|---|
+| Neither "only" switch | as today | wheel feature guard decides | as today | as today |
+| `scratchOnly` | yes | only if `spinWheel` | yes | refused, today's exact text and code |
+| `spinOnly` | landing only | yes | yes | refused, wheel wording |
+
+- Ordinary clients cause no extra database query. Both switches are cached per client from one query, fail-open as today; each
+  module's feature guard is the second check.
+- Switch rules, checked on the merged result at create and update: `spinOnly` needs `spinWheel`; `spinOnly` is refused with
+  `scratchCards` or `scratchOnly`. Scratch + wheel only = `scratchOnly` + `spinWheel`.
+- `GET scratch/landing` stays open to every client and adds `spinWheel`, `spinOnly`. The web app keeps its strict check on the
+  two scratch values and reads MISSING wheel values as false, so an older API never locks staff out.
+- Clients with an "only" switch use the link door only. GIFSY_STAFF has no wheel access, as with scratch.
+- Zonal admin: reads only, on individually pinned routes, no exports. Landing: `scratchCards` on → `/scratch/home` (wheel tile
+  if on); else `spinWheel` on → `/wheel`; else a "nothing is switched on" page with sign-out.
+- Zonal zone = `zoneMembers(...)`. An entry is visible when its linked outlet has an active assignment to a member; when it is
+  not linked, or linked but unassigned, when its uploaded employee is a member. An unusable zone shows an empty list with the
+  reason. An upload refuses a zonal admin's employee code. The sales view uses the same linked-then-employee order.
+
+### 14.7 Database
+- Rules across tables (caps vs stock, unchosen vs free) are enforced in code under §14.2's locks. Row checks and partial unique
+  indexes are hand-written in the migration, noted in `schema.prisma`, and pinned by a spin schema-guard test.
+- Open dispatch = unique `(winId) WHERE outcome IS NULL`. The new `OtpPurpose` value has its own migration.

@@ -121,7 +121,9 @@ describe('normalizeFeatures', () => {
     // + scratchOutletMapping ("Outlet beats + ISR mapping", owner 2026-12-07) — OFF unless stored exactly true.
     // + scratchOneRedemptionPerOutlet ("One redemption per outlet per campaign", owner 2026-12-15) — OFF unless stored exactly true.
     // + scratchFreeOutletName ("Outlet name is free text", owner 2026-12-16) — OFF unless stored exactly true.
-    expect(Object.keys(out).sort()).toEqual([...PRE_SCRATCH_KEYS, 'scratchCards', 'scratchOnly', 'scratchHideTier', 'scratchOutletMapping', 'scratchOneRedemptionPerOutlet', 'scratchFreeOutletName'].sort());
+    // + spinWheel / spinOnly (Spin the Wheel, owner 2026-12-25) — OFF unless stored exactly true.
+    expect(Object.keys(out).sort()).toEqual([...PRE_SCRATCH_KEYS, 'scratchCards', 'scratchOnly', 'scratchHideTier', 'scratchOutletMapping', 'scratchOneRedemptionPerOutlet', 'scratchFreeOutletName', 'spinWheel', 'spinOnly'].sort());
+    expect(out).toMatchObject({ spinWheel: false, spinOnly: false });
     expect(out).toMatchObject({ scratchCards: false, scratchOnly: false, scratchHideTier: false, scratchOutletMapping: false, scratchOneRedemptionPerOutlet: false, scratchFreeOutletName: false });
     expect(normalizeFeatures({ ...existing, scratchFreeOutletName: 'true' }).scratchFreeOutletName).toBe(false);
     expect(normalizeFeatures({ ...existing, scratchFreeOutletName: true }).scratchFreeOutletName).toBe(true);
@@ -137,6 +139,14 @@ describe('normalizeFeatures', () => {
     // And every existing key still reads the stored value (spot-check across module, behaviour and nested flags).
     expect(out).toMatchObject({ visibilityInvoiceModule: true, captureBankAtRedemption: true, kycGovRegistrationDoc: true });
     expect(out.partnerApp.showLeaderboard).toBe(true);
+  });
+
+  it('spinWheel / spinOnly: DEFAULT OFF, on only for an explicit boolean true', () => {
+    for (const blob of [undefined, null, {}, { spinWheel: 'true', spinOnly: 1 }]) {
+      expect(normalizeFeatures(blob)).toMatchObject({ spinWheel: false, spinOnly: false });
+    }
+    expect(normalizeFeatures({ spinWheel: true })).toMatchObject({ spinWheel: true, spinOnly: false });
+    expect(normalizeFeatures({ spinWheel: true, spinOnly: true })).toMatchObject({ spinWheel: true, spinOnly: true });
   });
 
   it('isLocationRequired (the ONE FE read): absent → ON, true → ON, explicit false → OFF', () => {

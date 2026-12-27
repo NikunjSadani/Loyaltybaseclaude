@@ -56,6 +56,8 @@ const FEATURE_META: Record<FeatureKey, { label: string; description: string }> =
   scratchOutletMapping:     { label: 'Outlet beats + ISR mapping', description: 'Scratch cards: the outlet list gets Beat ID, Beat Name and ISR ID. An outlet mapped to an ISR can get cards only from that ISR or their managers (unmapped outlets: anyone in the sales team). Reps pick the outlet from a search list, and can add a new outlet with just its name and beat — its outlet ID stays blank until head office adds it in the outlet list.' },
   scratchOneRedemptionPerOutlet: { label: 'One redemption per outlet per campaign', description: 'An outlet (by outlet ID, or by name + beat when it has no ID) can be given cards only once in each campaign.' },
   scratchFreeOutletName:    { label: 'Outlet name is free text (no character rules)', description: 'Scratch cards: an outlet name can contain any characters (brackets, #, @, digits, web addresses, emoji, any language). Line breaks, tabs and invisible characters are still removed and extra spaces collapsed. Up to 100 characters.' },
+  spinWheel:                { label: 'Spin the Wheel module', description: 'Turns on Spin the Wheel for this client: the staff wheel pages, the partner app page and the campaign links. When off, none of them work.' },
+  spinOnly:                 { label: 'Wheel-only client', description: 'Staff can use only Spin the Wheel; every other screen and API is blocked (Gifsy is never blocked). Needs the Spin the Wheel module ON first, and Scratch cards and Scratch-only OFF; turn this off before turning the module off.' },
 };
 
 /**
@@ -70,6 +72,9 @@ const FEATURE_KEYS = Object.keys(FEATURE_META) as FeatureKey[];
 /** Confirm copy before switching `scratchOnly` ON (the backend ScratchOnlyGuard then refuses everything else). */
 const SCRATCH_ONLY_CONFIRM_TEXT =
   "Scratch-only blocks every non-scratch screen and API for this brand's staff (Gifsy is never blocked). Turn it on?";
+/** The same question for `spinOnly` (the same backend guard). */
+const SPIN_ONLY_CONFIRM_TEXT =
+  "Wheel-only blocks every screen and API except Spin the Wheel for this brand's staff (Gifsy is never blocked). Turn it on?";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Platform self-bill invoicing identity — PLATFORM-FIXED (no per-tenant store).
@@ -1224,6 +1229,7 @@ function FeatureFlagsSection({
   // Switching scratchOnly ON blocks this brand's staff on every non-scratch screen AND API (ScratchOnlyGuard) —
   // ask first. Switching it OFF, and every other flag, saves at once as before.
   const [confirmScratchOnly, setConfirmScratchOnly] = useState(false);
+  const [confirmSpinOnly, setConfirmSpinOnly] = useState(false);
 
   const toggle = async (key: FeatureKey, next: boolean) => {
     if (saving) return;
@@ -1271,6 +1277,7 @@ function FeatureFlagsSection({
               disabled={saving}
               onClick={() => {
                 if (key === 'scratchOnly' && !enabled) setConfirmScratchOnly(true);
+                else if (key === 'spinOnly' && !enabled) setConfirmSpinOnly(true);
                 else void toggle(key, !enabled);
               }}
               className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
@@ -1313,6 +1320,37 @@ function FeatureFlagsSection({
               className="px-4 py-2 rounded-lg text-sm font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-50"
             >
               Turn on scratch-only
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        open={confirmSpinOnly}
+        onOpenChange={(open) => { if (!open) setConfirmSpinOnly(false); }}
+        title="Turn on wheel-only?"
+        description={`Tenant: ${config.internalName}`}
+      >
+        <div data-testid="spin-only-confirm" className="space-y-4">
+          <p className="text-sm text-gray-700">{SPIN_ONLY_CONFIRM_TEXT}</p>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmSpinOnly(false)}
+              className="px-4 py-2 rounded-lg text-sm font-medium text-gray-700 bg-gray-100 hover:bg-gray-200"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => {
+                setConfirmSpinOnly(false);
+                void toggle('spinOnly', true);
+              }}
+              className="px-4 py-2 rounded-lg text-sm font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-50"
+            >
+              Turn on wheel-only
             </button>
           </div>
         </div>

@@ -33,10 +33,15 @@ export const SCRATCH_LANDING_ROLES = [
   'GIFSY_STAFF',
 ] as const;
 
-/** §5.0 landing response — EXACTLY these two keys, nothing else. */
+/**
+ * §5.0 landing response — EXACTLY these four keys, nothing else. The two wheel keys were added by
+ * SPIN-WHEEL-MODULE-PLAN.md §14.6; a web app that does not know them ignores them.
+ */
 export interface ScratchLandingResponse {
   scratchCards: boolean;
   scratchOnly: boolean;
+  spinWheel: boolean;
+  spinOnly: boolean;
 }
 
 /**

@@ -34,11 +34,13 @@ describe('GET /v1/scratch/landing (§5.0, M1)', () => {
     expect([...onClass, ...onMethod]).not.toContain(ScratchFeatureGuard);
   });
 
-  it('returns exactly {scratchCards, scratchOnly} for the JWT tenant', async () => {
+  it('returns exactly {scratchCards, scratchOnly, spinWheel, spinOnly} for the JWT tenant', async () => {
     const { c, resolveClient } = ctl({ scratchCards: true, scratchOnly: true, rbacEnforcement: true });
     await expect(c.landing({ sub: 'u', role: 'MIS_USER', clientId: 'pladisindia', phone: '', name: '' })).resolves.toEqual({
       scratchCards: true,
       scratchOnly: true,
+      spinWheel: false,
+      spinOnly: false,
     });
     expect(resolveClient).toHaveBeenCalledWith('pladisindia');
   });
@@ -47,10 +49,21 @@ describe('GET /v1/scratch/landing (§5.0, M1)', () => {
     await expect(ctl({}).c.landing({ sub: 'u', role: 'CLIENT_ADMIN', clientId: 'deoleo', phone: '', name: '' })).resolves.toEqual({
       scratchCards: false,
       scratchOnly: false,
+      spinWheel: false,
+      spinOnly: false,
     });
     await expect(
-      ctl({ scratchCards: 'yes', scratchOnly: 1 }).c.landing({ sub: 'u', role: 'SALES_SO', clientId: 'bajaj', phone: '', name: '' }),
-    ).resolves.toEqual({ scratchCards: false, scratchOnly: false });
+      ctl({ scratchCards: 'yes', scratchOnly: 1, spinWheel: 'true', spinOnly: 1 }).c.landing({ sub: 'u', role: 'SALES_SO', clientId: 'bajaj', phone: '', name: '' }),
+    ).resolves.toEqual({ scratchCards: false, scratchOnly: false, spinWheel: false, spinOnly: false });
+  });
+
+  it.each([
+    ['loyalty + wheel', { spinWheel: true }],
+    ['scratch-only + wheel', { scratchCards: true, scratchOnly: true, spinWheel: true }],
+    ['wheel-only', { spinWheel: true, spinOnly: true }],
+  ])('wheel switches are returned as stored: %s', async (_l, features) => {
+    const off = { scratchCards: false, scratchOnly: false, spinWheel: false, spinOnly: false };
+    await expect(ctl(features).c.landing({ sub: 'u', role: 'ZONAL_ADMIN', clientId: 'acme', phone: '', name: '' })).resolves.toEqual({ ...off, ...features });
   });
 
   it('a resolve error PROPAGATES (the FE fails closed on error — never a silent false/false)', async () => {

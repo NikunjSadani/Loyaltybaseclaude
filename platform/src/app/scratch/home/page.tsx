@@ -20,9 +20,10 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import { AlertTriangle } from 'lucide-react';
+import { AlertTriangle, LoaderPinwheel } from 'lucide-react';
 import { Card } from '@/components/ui/card';
 import { getStoredUser } from '@/lib/auth-client';
+import { useWheelTile, WHEEL_PORTAL_PATH } from '@/lib/wheel-landing';
 import { LIVE_STATE_LABEL } from '@/lib/scratch/setup';
 import { scratchRoleLabel, zonalZoneText, zoneIsSet, usePortalCampaign, useRefreshScratchMe, useScratchMe, type ScratchMe, type ScratchMeCampaign } from '@/lib/scratch/me';
 import { scratchApprovalsApi } from '@/lib/scratch/approvals';
@@ -117,6 +118,8 @@ export default function ScratchHomePage() {
 
 function Home({ me, role, userName }: { me: ScratchMe | null; role: string; userName: string }) {
   const tiles = useMemo(() => scratchHomeTiles(role, me), [role, me]);
+  // Client also has Spin the Wheel (SPIN-WHEEL-MODULE-PLAN §9 P5): one more tile, last. Every role here may open /wheel.
+  const wheelTile = useWheelTile();
   const kind = me?.kind ?? scratchKindOf(role);
   const sales = kind === 'SALES';
   const readOnly = me?.readOnly ?? kind === 'MIS';
@@ -223,6 +226,28 @@ function Home({ me, role, userName }: { me: ScratchMe | null; role: string; user
             </li>
           );
         })}
+        {wheelTile && (
+          <li>
+            <Link
+              href={WHEEL_PORTAL_PATH}
+              data-testid="tile-wheel"
+              className="group block h-full rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)] focus-visible:ring-offset-2"
+            >
+              <Card className="flex h-full min-h-[44px] items-start gap-4 p-4 transition-colors group-hover:border-gray-300 group-hover:shadow-md">
+                <span
+                  className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-[var(--brand-primary)]/10 text-[var(--brand-primary)]"
+                  aria-hidden="true"
+                >
+                  <LoaderPinwheel className="h-5 w-5" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-base font-semibold text-gray-900">Spin the Wheel</span>
+                  <span className="mt-0.5 block text-sm text-gray-600">Open the Spin the Wheel pages.</span>
+                </span>
+              </Card>
+            </Link>
+          </li>
+        )}
       </ul>
 
       {failed.length > 0 && (

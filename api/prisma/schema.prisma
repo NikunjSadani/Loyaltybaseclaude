@@ -59,6 +59,9 @@ enum OtpPurpose {
   // OtpCode.referenceId scopes it to the ScratchOutlet / redemption attempt. Isolated migration
   // 20261130100100_otp_purpose_scratch_outlet (ADD VALUE alone). See SCRATCH-CARD-MODULE-DESIGN.md §2.1.
   SCRATCH_OUTLET
+  // Spin-the-Wheel (P6, owner-approved platform-wide 2026-12-25): OTP to a listed mobile at the wheel's link door.
+  // Isolated migration 20261225100000_otp_purpose_spin_outlet (ADD VALUE alone). See SPIN-WHEEL-MODULE-PLAN.md §9.
+  SPIN_OUTLET
 }
 
 enum AuditAction {
@@ -897,6 +900,8 @@ model SalesUser {
   // back-relations (FKs live on the scratch tables), no DDL on sales_users.
   scratchCardsHeld      ScratchCard[]       @relation("ScratchCardHolder")
   scratchRedemptions    ScratchRedemption[] @relation("ScratchRedemptionSalesUser")
+  // Spin-the-Wheel: list entries whose uploaded employee code is this person. Prisma-only back-relation, no DDL here.
+  spinEntries           SpinEntry[]
 
   @@unique([clientId, employeeCode])
   @@index([clientId])
@@ -1005,6 +1010,8 @@ model ChannelPartner {
   schemeRosterEntries   SchemeOutlet[]         @relation("SchemeRosterPartner")
   // Persistent partner wishlist — this partner's bookmarked catalogue rewards (additive).
   wishlist              PartnerWishlist[]
+  // Spin-the-Wheel list entries linked to this partner. Prisma-only back-relation, no DDL here.
+  spinEntries           SpinEntry[]
 
   @@unique([clientId, partnerCode])
   // NOTE: the old `@@unique([clientId, gstNumber])` is REPLACED by a PARTIAL unique index
@@ -1371,6 +1378,8 @@ model Outlet {
   visibilityCaptures    VisibilityCapture[]
   // Wave-0 scheme data-collection: roster rows that matched (linked to) this outlet.
   schemeRosterEntries   SchemeOutlet[]         @relation("SchemeRosterOutlet")
+  // Spin-the-Wheel list entries linked to this outlet. Prisma-only back-relation, no DDL here.
+  spinEntries           SpinEntry[]
 
   @@unique([clientId, outletCode])
   @@index([clientId])
@@ -6147,4 +6156,701 @@ model ScratchTdsEvent {
   @@index([cardId])
   @@index([offPortalPaymentId])
   @@map("scratch_tds_events")
+}
+
+// ============================================================
+// MODULE: SPIN-THE-WHEEL (docs/plans/SPIN-WHEEL-MODULE-PLAN.md §6 + §14)
+// ============================================================
+// Physical gifts only (S3). Every table carries `clientId` (tenant slug, no FK to clients — repo convention) and is used
+// only while the tenant's `features.spinWheel` is on. Money = BigInt paise. Times are UTC.
+//
+// Tenant / campaign safety: children point at their parent with COMPOSITE foreign keys (campaignId + clientId,
+// tierId + campaignId, prizeId + tierId, …), so a row can never mix two clients, two campaigns or two tiers.
+// Pass plain ids (`campaignId`, `clientId`, `tierId`…) in `create`, not nested `connect`.
+//
+// The stop is a CLOCK decision, never a stored status: read it only through api/src/spin/core (campaign-state.ts,
+// claim-status.ts). A stored claimStatus = WON in a stopped campaign IS forfeited. Locks: api/src/spin/core/locks.ts.
+//
+// MIGRATION-ONLY constraints (Prisma cannot model them; DO NOT DROP — guarded by
+// api/src/spin/core/spin.schema-guard.spec.ts), all in 20261225100100_spin_wheel_core:
+//   CHECK spin_campaigns_code_format              (code = lower-case letters, digits, hyphens; 2..40)
+//   CHECK spin_campaigns_dates_order              (endAt > startAt)
+//   CHECK spin_campaigns_live_has_dates           (LIVE / PAUSED => both dates)
+//   CHECK spin_campaigns_closed_consistent        (status = CLOSED <=> closedAt set)
+//   CHECK spin_campaigns_tax_recorded             (taxTreatment set <=> taxRecordedAt set)
+//   CHECK spin_rules_chance_range                 (winChanceBp 0..10000)
+//   CHECK spin_rules_winners_range                (0 <= winners <= cap)
+//   CHECK spin_prizes_value_positive              (valuePaise > 0)
+//   CHECK spin_prizes_stock_range                 (0 <= lostUnits <= reserved <= stock)
+//   CHECK spin_entries_spins_range                (0 <= spinsUsed <= spinsTotal)
+//   CHECK spin_entries_chance_range               (winChanceBp null or 0..10000)
+//   CHECK spin_entries_mobile_format              (bare 10 digits, 6-9 first)
+//   CHECK spin_entries_cases_nonneg               (casesPurchased >= 0)
+//   CHECK spin_entries_outlet_key_format          (ID:<code> with outletCode, or M:<mobile> without)
+//   CHECK spin_entries_link_needs_id_key          (outletId set => ID: key)
+//   CHECK spin_plays_seq_positive                 (seq >= 1)
+//   CHECK spin_plays_loss_reason                  (WIN <=> no lossReason; forcedLoss <=> ALREADY_WON)
+//   CHECK spin_wins_gift_when_chosen              (no gift while WON / FORFEITED; gift + snapshot otherwise)
+//   CHECK spin_wins_details_when_submitted        (SUBMITTED / CHECKED => name, address, PAN, PAN photo, unless purged)
+//   CHECK spin_wins_pan_format                    (AAAAA9999A)
+//   CHECK spin_wins_fulfilment_needs_claim        (sent => SUBMITTED / CHECKED; FAILED may also be CANCELLED)
+//   CHECK spin_wins_cancel_has_reason             (CANCELLED => cancelledAt + reason)
+//   CHECK spin_dispatches_attempt_positive        (attemptNo >= 1)
+//   CHECK spin_dispatches_outcome_complete        (outcome set <=> outcomeAt set)
+//   CHECK spin_dispatches_parcel_only_failed      (failedParcel set => outcome = FAILED)
+//   CHECK spin_sessions_token_is_hash             (64 hex characters — never a raw token)
+//   CHECK spin_rate_limits_count_nonneg           (count >= 0)
+//   CHECK spin_changes_reason_required            (claim edit / cancel / send-back => reason)
+//   PARTIAL UNIQUE spin_dispatches_one_open       (winId) WHERE outcome IS NULL
+//   PARTIAL UNIQUE spin_plays_one_win_per_entry   (entryId) WHERE result = 'WIN'
+// Rules across rows (caps vs stock, free vs unchosen) are enforced in code under the locks, not here (§14.7).
+
+enum SpinCampaignStatus {
+  DRAFT
+  LIVE
+  PAUSED
+  CLOSED // closed early by Gifsy; a campaign that simply reached endAt keeps its stored LIVE / PAUSED
+}
+
+enum SpinPlayResult {
+  WIN
+  LOSE
+}
+
+/// Gifsy only — never sent to the outlet, the client or sales.
+enum SpinLossReason {
+  ALREADY_WON
+  CAP_FULL
+  NO_STOCK
+  CHANCE
+}
+
+enum SpinDoor {
+  PORTAL
+  LINK
+}
+
+enum SpinClaimStatus {
+  WON
+  CHOSEN
+  SUBMITTED
+  CHECKED
+  SENT_BACK
+  FORFEITED
+  CANCELLED
+}
+
+enum SpinFulfilmentStatus {
+  NOT_SENT
+  DISPATCHED
+  DELIVERED
+  FAILED
+}
+
+enum SpinDispatchOutcome {
+  DELIVERED
+  FAILED
+}
+
+/// What became of a FAILED parcel. NULL on the row = not known yet (no re-send, no cancel).
+enum SpinFailedParcel {
+  RETURNED
+  LOST
+}
+
+enum SpinDetailsSource {
+  OUTLET
+  GIFSY
+  KYC
+}
+
+enum SpinUploadKind {
+  LIST
+  DISPATCH
+}
+
+enum SpinUploadSource {
+  EXCEL
+  PICKER
+}
+
+enum SpinUploadStatus {
+  PREVIEWED
+  CONFIRMED
+  DISCARDED
+}
+
+enum SpinMessageKind {
+  OTP
+  CLAIM_SUBMITTED
+  SENT_BACK
+  DISPATCHED
+  TEST
+}
+
+enum SpinMessageChannel {
+  WHATSAPP
+  SMS
+}
+
+enum SpinMessageStatus {
+  QUEUED
+  SENT
+  FAILED
+  NOT_CONFIGURED
+  INVALID_RECIPIENT
+}
+
+/// One wheel event of one client.
+model SpinCampaign {
+  id              String             @id @default(cuid())
+  clientId        String
+  /// Lower-case; the public link is /spin/<code> on the client's own domain.
+  code            String
+  name            String
+  /// Null only while DRAFT.
+  startAt         DateTime?
+  /// First instant that is STOPPED (the end instant itself is closed). Does not stop a DRAFT, which was never live.
+  endAt           DateTime?
+  status          SpinCampaignStatus @default(DRAFT)
+  liveAt          DateTime?
+  liveById        String?
+  pausedAt        DateTime?
+  pausedById      String?
+  /// Closed early. Set together with status = CLOSED; never cleared.
+  closedAt        DateTime?
+  closedById      String?
+  closeReason     String?
+  /// How many unchosen wins Close actually forfeited (returned to Gifsy).
+  closedForfeited Int?
+  /// Logo key, colours, wheel labels.
+  look            Json               @default("{}")
+  /// SpinTemplates (api/src/spin/core/switch-on.ts).
+  templates       Json               @default("{}")
+  /// Anything else campaign-wide that is not a rule.
+  settings        Json               @default("{}")
+  terms           String?
+  /// The PAN-use consent line shown on the claim form.
+  consentText     String?
+  /// O1: free text code until the CA answers. No gift is dispatched while null.
+  taxTreatment    String?
+  taxDetails      Json?
+  taxRecordedAt   DateTime?
+  taxRecordedById String?
+  /// Optimistic lock for setup screens: +1 on every edit.
+  version         Int                @default(0)
+  createdById     String
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+
+  tiers      SpinTier[]
+  rules      SpinRule[]
+  prizes     SpinPrize[]
+  entries    SpinEntry[]
+  plays      SpinPlay[]
+  wins       SpinWin[]
+  dispatches SpinDispatch[]
+  uploads    SpinListUpload[]
+  sessions   SpinSession[]
+  messages   SpinMessage[]
+  changes    SpinChange[]
+  rateLimits SpinRateLimit[]
+
+  @@unique([clientId, code])
+  /// Target of the children's composite FK.
+  @@unique([id, clientId])
+  @@index([clientId, endAt])
+  @@map("spin_campaigns")
+}
+
+model SpinTier {
+  id         String   @id @default(cuid())
+  clientId   String
+  campaignId String
+  name       String
+  /// textKeyOf(name) — api/src/spin/core/keys.ts.
+  nameKey    String
+  sortOrder  Int      @default(0)
+  colours    Json     @default("{}")
+  version    Int      @default(0)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  campaign SpinCampaign @relation(fields: [campaignId, clientId], references: [id, clientId], onDelete: Cascade)
+  rules    SpinRule[]
+  prizes   SpinPrize[]
+  entries  SpinEntry[]
+  wins     SpinWin[]
+
+  @@unique([campaignId, nameKey])
+  @@unique([id, campaignId])
+  @@index([clientId])
+  @@map("spin_tiers")
+}
+
+/// Win chance + cap of one tier + zone.
+model SpinRule {
+  id          String   @id @default(cuid())
+  clientId    String
+  campaignId  String
+  tierId      String
+  zoneName    String
+  /// textKeyOf(zoneName).
+  zoneKey     String
+  /// Basis points: 10000 = 100%.
+  winChanceBp Int
+  cap         Int
+  /// Wins so far. Never goes down (a forfeit or cancel does not give the win back).
+  winners     Int      @default(0)
+  version     Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  campaign SpinCampaign @relation(fields: [campaignId, clientId], references: [id, clientId], onDelete: Cascade)
+  tier     SpinTier     @relation(fields: [tierId, campaignId], references: [id, campaignId], onDelete: Cascade)
+  wins     SpinWin[]
+
+  @@unique([tierId, zoneKey])
+  @@unique([id, tierId])
+  @@index([campaignId])
+  @@index([clientId])
+  @@map("spin_rules")
+}
+
+/// One gift of a tier. Retired, never deleted.
+model SpinPrize {
+  id          String    @id @default(cuid())
+  clientId    String
+  campaignId  String
+  tierId      String
+  name        String
+  description String?
+  imageKey    String?
+  valuePaise  BigInt
+  /// Units EVER supplied. Free = stock - reserved.
+  stock       Int
+  /// Units taken by winners, INCLUDING lostUnits.
+  reserved    Int       @default(0)
+  /// Of `reserved`: units lost in delivery (used up for good; a replacement reserves another unit).
+  lostUnits   Int       @default(0)
+  sortOrder   Int       @default(0)
+  retiredAt   DateTime?
+  retiredById String?
+  version     Int       @default(0)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  campaign   SpinCampaign   @relation(fields: [campaignId, clientId], references: [id, clientId], onDelete: Cascade)
+  tier       SpinTier       @relation(fields: [tierId, campaignId], references: [id, campaignId], onDelete: Cascade)
+  wins       SpinWin[]
+  dispatches SpinDispatch[]
+
+  @@unique([id, tierId])
+  @@unique([id, campaignId])
+  @@index([tierId])
+  @@index([campaignId])
+  @@index([clientId])
+  @@map("spin_prizes")
+}
+
+/// One listed outlet. Spins belong to the outlet, not the mobile (S8).
+model SpinEntry {
+  id                    String   @id @default(cuid())
+  clientId              String
+  campaignId            String
+  /// ID:<UPPER(TRIM(code))> or M:<10 digits> — api/src/spin/core/keys.ts.
+  outletKey             String
+  /// As uploaded. Null exactly when the key is M:.
+  outletCode            String?
+  name                  String
+  /// Uploaded mobile, bare 10 digits. A linked outlet's CURRENT mobile is resolved live (§4.3), not read here.
+  mobile                String
+  tierId                String
+  zoneName              String
+  zoneKey               String
+  state                 String?
+  email                 String?
+  casesPurchased        Decimal? @db.Decimal(12, 2)
+  spinsTotal            Int
+  spinsUsed             Int      @default(0)
+  /// The outlet's own chance; null = use the tier + zone rule. 0 is a real 0.
+  winChanceBp           Int?
+  outletId              String?
+  partnerId             String?
+  /// Uploaded employee link (§14.6). `employeeCode` keeps what was typed.
+  employeeCode          String?
+  salesUserId           String?
+  /// Uploader accepted "this mobile belongs to client staff" (§4.2).
+  staffMobileAcceptedAt DateTime?
+  staffMobileAcceptedBy String?
+  lastUploadId          String?
+  createdById           String
+  version               Int      @default(0)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  campaign   SpinCampaign    @relation(fields: [campaignId, clientId], references: [id, clientId], onDelete: Restrict)
+  tier       SpinTier        @relation(fields: [tierId, campaignId], references: [id, campaignId], onDelete: Restrict)
+  outlet     Outlet?         @relation(fields: [outletId], references: [id], onDelete: SetNull)
+  partner    ChannelPartner? @relation(fields: [partnerId], references: [id], onDelete: SetNull)
+  salesUser  SalesUser?      @relation(fields: [salesUserId], references: [id], onDelete: SetNull)
+  lastUpload SpinListUpload? @relation(fields: [lastUploadId, campaignId], references: [id, campaignId], onDelete: Restrict)
+  plays      SpinPlay[]
+  win        SpinWin?
+  messages   SpinMessage[]
+
+  @@unique([campaignId, outletKey])
+  /// NULLs are distinct: any number of unlinked entries.
+  @@unique([campaignId, outletId])
+  @@unique([id, campaignId])
+  @@index([campaignId, mobile])
+  @@index([campaignId, tierId, zoneKey])
+  @@index([tierId])
+  @@index([clientId])
+  @@index([outletId])
+  @@index([partnerId])
+  @@index([salesUserId])
+  @@index([lastUploadId])
+  @@map("spin_entries")
+}
+
+/// One spin.
+model SpinPlay {
+  id          String          @id @default(cuid())
+  clientId    String
+  campaignId  String
+  entryId     String
+  /// 1..spinsTotal = spinsUsed after this spin.
+  seq         Int
+  /// Browser's key: a repeat returns this row and writes nothing.
+  requestKey  String
+  result      SpinPlayResult
+  /// Spun after the outlet had already won (S11). Gifsy only.
+  forcedLoss  Boolean         @default(false)
+  lossReason  SpinLossReason?
+  /// Chance in force, for audit. Gifsy only.
+  chanceBp    Int
+  door        SpinDoor
+  /// Plain ids (no FK): the wheel session, or the partner login.
+  sessionId   String?
+  actorUserId String?
+  playedAt    DateTime        @default(now())
+
+  campaign SpinCampaign @relation(fields: [campaignId, clientId], references: [id, clientId], onDelete: Restrict)
+  entry    SpinEntry    @relation(fields: [entryId, campaignId], references: [id, campaignId], onDelete: Restrict)
+  win      SpinWin?
+
+  @@unique([entryId, requestKey])
+  @@unique([entryId, seq])
+  @@unique([id, entryId])
+  @@index([campaignId, playedAt])
+  @@index([clientId])
+  @@map("spin_plays")
+}
+
+/// At most one per entry, ever (a cancelled or forfeited win still counts as "has won").
+model SpinWin {
+  id                 String               @id @default(cuid())
+  clientId           String
+  campaignId         String
+  entryId            String               @unique
+  playId             String               @unique
+  wonAt              DateTime             @default(now())
+  // Snapshot at the win.
+  tierId             String
+  tierName           String
+  ruleId             String
+  zoneKey            String
+  zoneName           String
+  // Gift + snapshot at the choice.
+  prizeId            String?
+  prizeName          String?
+  prizeImageKey      String?
+  prizeValuePaise    BigInt?
+  chosenAt           DateTime?
+  /// ⚠️ STORED status. WON in a stopped campaign IS forfeited — read through spin/core/claim-status.ts only.
+  claimStatus        SpinClaimStatus      @default(WON)
+  fulfilmentStatus   SpinFulfilmentStatus @default(NOT_SENT)
+  // Details (S17: Gifsy may edit; history in SpinChange).
+  claimantName       String?
+  address            String?
+  city               String?
+  state              String?
+  pincode            String?
+  panNumber          String?
+  /// Wheel-owned private file (a KYC photo is COPIED, never referenced).
+  panImageKey        String?
+  /// Any other uploaded image: [{ key, label }].
+  otherImages        Json                 @default("[]")
+  panSource          SpinDetailsSource?
+  /// KycSubmission.id the PAN was copied from (no FK).
+  kycSubmissionId    String?
+  detailsSource      SpinDetailsSource?
+  detailsEnteredById String?
+  detailsUpdatedAt   DateTime?
+  consentAt          DateTime?
+  consentText        String?
+  submittedAt        DateTime?
+  checkedAt          DateTime?
+  checkedById        String?
+  sentBackAt         DateTime?
+  sentBackById       String?
+  sentBackReason     String?
+  forfeitedAt        DateTime?
+  cancelledAt        DateTime?
+  cancelledById      String?
+  cancelReason       String?
+  /// Retention clean-up (O2) removed PAN number + photos.
+  piiPurgedAt        DateTime?
+  /// "Details have changed, reload": +1 on every write.
+  version            Int                  @default(0)
+  createdAt          DateTime             @default(now())
+  updatedAt          DateTime             @updatedAt
+
+  campaign   SpinCampaign   @relation(fields: [campaignId, clientId], references: [id, clientId], onDelete: Restrict)
+  entry      SpinEntry      @relation(fields: [entryId, campaignId], references: [id, campaignId], onDelete: Restrict)
+  play       SpinPlay       @relation(fields: [playId, entryId], references: [id, entryId], onDelete: Restrict)
+  tier       SpinTier       @relation(fields: [tierId, campaignId], references: [id, campaignId], onDelete: Restrict)
+  rule       SpinRule       @relation(fields: [ruleId, tierId], references: [id, tierId], onDelete: Restrict)
+  prize      SpinPrize?     @relation(fields: [prizeId, tierId], references: [id, tierId], onDelete: Restrict)
+  dispatches SpinDispatch[]
+  messages   SpinMessage[]
+  changes    SpinChange[]
+
+  @@unique([entryId, campaignId])
+  @@unique([playId, entryId])
+  @@unique([id, campaignId])
+  @@index([campaignId, claimStatus])
+  @@index([campaignId, fulfilmentStatus])
+  @@index([tierId, claimStatus])
+  @@index([campaignId, wonAt])
+  @@index([ruleId])
+  @@index([prizeId])
+  @@index([clientId])
+  @@map("spin_wins")
+}
+
+/// One delivery attempt. At most one open (outcome IS NULL) per win.
+model SpinDispatch {
+  id                String               @id @default(cuid())
+  clientId          String
+  campaignId        String
+  winId             String
+  attemptNo         Int
+  prizeId           String
+  /// This attempt took another unit because the one before was lost.
+  isReplacement     Boolean              @default(false)
+  courier           String?
+  trackingNumber    String?
+  dispatchedAt      DateTime
+  dispatchedById    String
+  // Where THIS parcel went (later address edits do not change it).
+  recipientName     String
+  recipientMobile   String
+  recipientAddress  String
+  recipientCity     String?
+  recipientState    String?
+  recipientPincode  String?
+  proofKeys         String[]             @default([])
+  outcome           SpinDispatchOutcome?
+  outcomeAt         DateTime?
+  outcomeById       String?
+  outcomeNote       String?
+  failedParcel      SpinFailedParcel?
+  failedParcelAt    DateTime?
+  failedParcelById  String?
+  /// Bulk Excel that created / last updated it.
+  uploadId          String?
+  /// Repeat of the same save returns this row. NULLs are distinct.
+  requestKey        String?
+  piiPurgedAt       DateTime?
+  createdAt         DateTime             @default(now())
+  updatedAt         DateTime             @updatedAt
+
+  campaign SpinCampaign    @relation(fields: [campaignId, clientId], references: [id, clientId], onDelete: Restrict)
+  win      SpinWin         @relation(fields: [winId, campaignId], references: [id, campaignId], onDelete: Restrict)
+  prize    SpinPrize       @relation(fields: [prizeId, campaignId], references: [id, campaignId], onDelete: Restrict)
+  upload   SpinListUpload? @relation(fields: [uploadId, campaignId], references: [id, campaignId], onDelete: Restrict)
+
+  @@unique([winId, attemptNo])
+  @@unique([winId, requestKey])
+  @@index([campaignId, outcome])
+  @@index([campaignId, dispatchedAt])
+  @@index([campaignId, trackingNumber])
+  @@index([prizeId])
+  @@index([uploadId])
+  @@index([clientId])
+  @@map("spin_dispatches")
+}
+
+/// Preview -> confirm of an outlet list (Excel or picked from Loyaltybase) or a dispatch file.
+model SpinListUpload {
+  id               String           @id @default(cuid())
+  clientId         String
+  campaignId       String
+  kind             SpinUploadKind   @default(LIST)
+  source           SpinUploadSource @default(EXCEL)
+  fileName         String?
+  fileSha256       String?
+  fileKey          String?
+  /// PICKER: the filter used.
+  pickerFilter     Json?
+  previewId        String?          @unique
+  status           SpinUploadStatus @default(PREVIEWED)
+  rowsInFile       Int              @default(0)
+  createdCount     Int              @default(0)
+  updatedCount     Int              @default(0)
+  rejectedCount    Int              @default(0)
+  heldCount        Int              @default(0)
+  /// Parsed good rows, so Confirm applies exactly what was previewed.
+  rows             Json             @default("[]")
+  rejectedRows     Json             @default("[]")
+  /// Rows waiting for "same outlet" / another ID, and the choice made.
+  heldRows         Json             @default("[]")
+  /// Warnings shown, and who accepted them (staff mobile, 100% chance).
+  warnings         Json             @default("[]")
+  acceptedWarnings Json             @default("[]")
+  uploadedById     String
+  confirmedAt      DateTime?
+  confirmedById    String?
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+
+  campaign   SpinCampaign   @relation(fields: [campaignId, clientId], references: [id, clientId], onDelete: Restrict)
+  entries    SpinEntry[]
+  dispatches SpinDispatch[]
+
+  @@unique([id, campaignId])
+  @@index([campaignId, createdAt])
+  @@index([clientId])
+  @@map("spin_list_uploads")
+}
+
+/// Wheel-only login of the link door. The token itself is NEVER stored.
+model SpinSession {
+  id            String    @id @default(cuid())
+  clientId      String
+  campaignId    String
+  /// SHA-256 hex of the cookie token.
+  tokenHash     String    @unique
+  mobile        String
+  /// OtpCode.id: one verified OTP opens at most one session (no FK).
+  otpCodeId     String    @unique
+  expiresAt     DateTime
+  revokedAt     DateTime?
+  revokedReason String?
+  lastSeenAt    DateTime?
+  ipHash        String?
+  userAgent     String?
+  createdAt     DateTime  @default(now())
+
+  campaign SpinCampaign @relation(fields: [campaignId, clientId], references: [id, clientId], onDelete: Restrict)
+
+  @@index([campaignId, mobile])
+  @@index([expiresAt])
+  @@index([clientId])
+  @@map("spin_sessions")
+}
+
+/// Fixed-window counters for number look-ups, OTP sends and OTP guesses (§10). Upsert on the unique key with count + 1.
+model SpinRateLimit {
+  id           String    @id @default(cuid())
+  clientId     String
+  campaignId   String
+  /// SPIN_RATE_SCOPES in api/src/spin/core/keys.ts, e.g. LOOKUP_IP, OTP_SEND_MOBILE.
+  scope        String
+  /// SHA-256 of the IP / mobile; '*' for a campaign-wide counter. Never a raw IP or mobile.
+  subject      String
+  windowStart  DateTime
+  count        Int       @default(0)
+  /// Short cool-off.
+  blockedUntil DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  campaign SpinCampaign @relation(fields: [campaignId, clientId], references: [id, clientId], onDelete: Cascade)
+
+  @@unique([campaignId, scope, subject, windowStart])
+  @@index([windowStart])
+  @@index([clientId])
+  @@map("spin_rate_limits")
+}
+
+/// Every outbound message attempt (also the outbox — QUEUED rows).
+model SpinMessage {
+  id                String             @id @default(cuid())
+  clientId          String
+  campaignId        String
+  entryId           String?
+  winId             String?
+  kind              SpinMessageKind
+  channel           SpinMessageChannel
+  phoneMasked       String
+  phoneHash         String
+  templateRef       String?
+  /// Non-secret refs only — never an OTP, token or PAN.
+  bodyVarsRef       Json               @default("{}")
+  status            SpinMessageStatus  @default(QUEUED)
+  /// One message per event, e.g. CLAIM_SUBMITTED:<winId>:<version>. NULLs are distinct.
+  dedupeKey         String?
+  attempts          Int                @default(0)
+  attemptedAt       DateTime?
+  sentAt            DateTime?
+  providerRequestId String?
+  /// MessageDeliveryReceipt id (no FK).
+  receiptId         String?
+  error             String?
+  triggeredByUserId String?
+  createdAt         DateTime           @default(now())
+
+  campaign SpinCampaign @relation(fields: [campaignId, clientId], references: [id, clientId], onDelete: Restrict)
+  entry    SpinEntry?   @relation(fields: [entryId, campaignId], references: [id, campaignId], onDelete: Restrict)
+  win      SpinWin?     @relation(fields: [winId, campaignId], references: [id, campaignId], onDelete: Restrict)
+
+  @@unique([campaignId, dedupeKey])
+  @@index([campaignId, status, createdAt])
+  @@index([entryId])
+  @@index([winId])
+  @@index([providerRequestId])
+  @@index([clientId])
+  @@map("spin_messages")
+}
+
+/// Audited change (setup, list, claim, dispatch) and PAN-photo views. Gifsy admins only: may hold PAN values.
+model SpinChange {
+  id              String    @id @default(cuid())
+  clientId        String
+  campaignId      String
+  /// SPIN_CHANGE_ACTIONS in api/src/spin/core/keys.ts.
+  action          String
+  /// CAMPAIGN | TIER | RULE | PRIZE | ENTRY | WIN | DISPATCH | UPLOAD
+  entityType      String
+  entityId        String
+  winId           String?
+  reason          String?
+  before          Json?
+  after           Json?
+  /// Files this change replaced. Kept until filesDeleteAfter, then deleted and stamped.
+  replacedFileKeys String[] @default([])
+  filesDeleteAfter DateTime?
+  filesDeletedAt   DateTime?
+  /// Clean-up blanked PAN values in before / after.
+  piiPurgedAt     DateTime?
+  /// Null = done by the system or the outlet.
+  actorUserId     String?
+  actorRole       String?
+  /// Repeat of the same save returns this row. NULLs are distinct.
+  requestKey      String?
+  createdAt       DateTime  @default(now())
+
+  campaign SpinCampaign @relation(fields: [campaignId, clientId], references: [id, clientId], onDelete: Restrict)
+  win      SpinWin?     @relation(fields: [winId, campaignId], references: [id, campaignId], onDelete: Restrict)
+
+  @@unique([campaignId, requestKey])
+  @@index([entityType, entityId, createdAt])
+  @@index([campaignId, createdAt])
+  @@index([winId, createdAt])
+  @@index([filesDeleteAfter])
+  @@index([clientId])
+  @@map("spin_changes")
 }

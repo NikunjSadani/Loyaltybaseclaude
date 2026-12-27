@@ -103,6 +103,32 @@ describe('Sales layout — scratch landing', () => {
     expect(replaceSpy).not.toHaveBeenCalled();
   });
 
+  it('wheel on (loyalty + wheel) → the usual nav plus "Spin the Wheel" last; no redirect', async () => {
+    landing = { scratchCards: false, scratchOnly: false, spinWheel: true, spinOnly: false };
+    render(page());
+    await flush();
+    expect(screen.getByTestId('bottom-nav').textContent).toMatch(/^Dashboard,KYC,(Outlets|Team),Ranks,Support,Spin the Wheel$/);
+    expect(screen.getByTestId('page')).toBeInTheDocument();
+    expect(replaceSpy).not.toHaveBeenCalled();
+  });
+
+  it('wheel-only client → /wheel; never the loyalty nav or page', async () => {
+    landing = { scratchCards: false, scratchOnly: false, spinWheel: true, spinOnly: true };
+    render(page());
+    await flush();
+    expect(replaceSpy.mock.calls).toEqual([['/wheel']]);
+    expect(screen.queryByTestId('bottom-nav')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('page')).not.toBeInTheDocument();
+    expect(screen.getByTestId('wheel-redirecting')).toBeInTheDocument();
+  });
+
+  it('scratch-only + wheel → still /scratch/home only', async () => {
+    landing = { scratchCards: true, scratchOnly: true, spinWheel: true, spinOnly: false };
+    render(page());
+    await flush();
+    expect(replaceSpy.mock.calls).toEqual([['/scratch/home']]);
+  });
+
   it('landing read keeps failing → Retry screen instead of nav + page; Retry recovers', async () => {
     landing = 'fail';
     render(page());

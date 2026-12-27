@@ -68,6 +68,11 @@ const PUBLIC_PATHS = [
   // slashes keep the prefixes narrow — `/scratch` (staff portal) and `/api/scratch/*` (staff API) stay gated.
   SCRATCH_PUBLIC_PAGE_PREFIX,
   '/api/public/scratch/',
+  // Spin the Wheel (SPIN-WHEEL-MODULE-PLAN §9 P2): the campaign link page `/spin/<campaign code>` and its public API.
+  // The outlet proves its mobile number by OTP there and never has a Loyaltybase session. Keep the trailing slashes:
+  // `/spinner`, `/partner/spin`, `/wheel` (staff) and `/api/spin/*` (staff API) stay gated.
+  '/spin/',
+  '/api/public/spin/',
   '/_next',
   '/favicon.ico',
 ]
@@ -156,6 +161,9 @@ export const ROLE_ROUTES: Record<string, string[]> = {
   // public outlet pages live under `/sc/` (PUBLIC_PATHS), which this `/scratch` prefix never matches.
   // ZONAL_ADMIN (ZTMSE phase 1, owner-approved 2026-12-10): admitted here and NOWHERE else.
   '/scratch': ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN', 'ZONAL_ADMIN'],
+  // Spin the Wheel staff portal (SPIN-WHEEL-MODULE-PLAN §9 P3 / P9) — must match PORTAL_ROLES.wheel. No GIFSY_STAFF
+  // (§14.6). CLIENT_ADMIN, MIS_USER and ZONAL_ADMIN only read (the API enforces it).
+  '/wheel': ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN', 'ZONAL_ADMIN'],
   // (No entry for /visibility or /schemes — the photo viewers behind the Excel reports' "Open photo" links
   // (/visibility/photo, /schemes/photo) render for ANY
   // signed-in role so a person without access reads "You don't have access to this photo" instead of a silent bounce;

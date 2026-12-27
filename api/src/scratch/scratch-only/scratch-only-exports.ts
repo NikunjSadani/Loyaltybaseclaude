@@ -1,6 +1,7 @@
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
 import { SCRATCH_BULK_ALLOCATION_KIND } from '../allocation/bulk-allocation.contract';
 import { SCRATCH_PAYOUT_APPLY_KIND } from '../payouts/scratch-payout-apply.contract';
+import { SPIN_EXPORT_KINDS } from '../../spin/access/spin-access.constants';
 import type { ScratchOnlyClientsService } from './scratch-only-clients.service';
 import { SCRATCH_ONLY_EXEMPT_ROLES, SCRATCH_PORTAL_ONLY_ROLES } from './scratch-only.constants';
 
@@ -24,5 +25,9 @@ export async function scratchOnlyExportKinds(
   if (SCRATCH_ONLY_EXEMPT_ROLES.includes(user.role)) return undefined;
   // ZTMSE: a ZONAL_ADMIN is scratch-portal-only on every brand (SCRATCH_PORTAL_ONLY_ROLES).
   if (SCRATCH_PORTAL_ONLY_ROLES.includes(user.role)) return SCRATCH_ONLY_EXPORT_KINDS;
-  return (await clients.isScratchOnly(user.clientId)) ? SCRATCH_ONLY_EXPORT_KINDS : undefined;
+  const scratchOnly = await clients.isScratchOnly(user.clientId);
+  const { spinOnly, spinWheel } = clients.peek(user.clientId);
+  // Spin the Wheel (§14.6): a wheel-only client's staff see wheel kinds only; scratch-only with the wheel on sees both.
+  if (scratchOnly) return spinWheel && SPIN_EXPORT_KINDS.length > 0 ? [...SCRATCH_ONLY_EXPORT_KINDS, ...SPIN_EXPORT_KINDS] : SCRATCH_ONLY_EXPORT_KINDS;
+  return spinOnly ? SPIN_EXPORT_KINDS : undefined;
 }

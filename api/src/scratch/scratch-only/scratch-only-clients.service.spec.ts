@@ -72,13 +72,16 @@ describe('ScratchOnlyClientsService (scratch-only brand set, stale-while-revalid
     jest.useRealTimers();
   });
 
-  it('loads with ONE query filtering the JSON boolean features.scratchOnly = true, selecting only ids', async () => {
+  it('loads with ONE query filtering the JSON booleans features.scratchOnly / spinOnly = true', async () => {
     const { svc, findMany, queue } = harness();
     queue.push({ rows: ['pladis'] });
     await expect(svc.isScratchOnly('pladis')).resolves.toBe(true);
     await expect(svc.isScratchOnly('deoleo')).resolves.toBe(false);
     expect(findMany).toHaveBeenCalledTimes(1);
-    expect(findMany).toHaveBeenCalledWith({ where: { features: { path: ['scratchOnly'], equals: true } }, select: { id: true } });
+    expect(findMany).toHaveBeenCalledWith({
+      where: { OR: [{ features: { path: ['scratchOnly'], equals: true } }, { features: { path: ['spinOnly'], equals: true } }] },
+      select: { id: true, features: true },
+    });
   });
 
   it('M-a: each load runs SET LOCAL statement_timeout = 2s FIRST, in the SAME transaction as the id query (bounded tx options)', async () => {

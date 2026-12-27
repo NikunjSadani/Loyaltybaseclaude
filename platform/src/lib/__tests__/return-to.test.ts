@@ -58,6 +58,23 @@ describe('returnPathForRole', () => {
     expect(returnPathForRole('/scratchpad', 'CLIENT_ADMIN')).toBeNull();
     expect(returnPathForRole('//evil.example/scratch', 'CLIENT_ADMIN')).toBeNull();
   });
+  it('Spin the Wheel: staff return to /wheel, partners to /partner/spin, nobody to a look-alike', () => {
+    const PARTNERS = ['WHOLESALER', 'SSS', 'SUB_STOCKIST'];
+    const STAFF = ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN', 'ZONAL_ADMIN'];
+    for (const r of STAFF) {
+      expect(returnPathForRole('/wheel/home?c=1', r)).toBe('/wheel/home?c=1');
+      expect(returnPathForRole('/partner/spin', r)).toBeNull();
+    }
+    for (const r of PARTNERS) {
+      expect(returnPathForRole('/partner/spin', r)).toBe('/partner/spin');
+      expect(returnPathForRole('/partner/spin?c=1', r)).toBe('/partner/spin?c=1');
+      expect(returnPathForRole('/partner/spinner', r)).toBeNull();
+      expect(returnPathForRole('/partner/dashboard', r)).toBeNull();
+      expect(returnPathForRole('/wheel', r)).toBeNull();
+    }
+    for (const r of ['GIFSY_STAFF', 'VENDOR']) expect(returnPathForRole('/wheel', r)).toBeNull();
+    expect(returnPathForRole('/wheels', 'CLIENT_ADMIN')).toBeNull();
+  });
   it('the other portals are unchanged by the /scratch entry', () => {
     for (const r of ['CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN', 'GIFSY_STAFF']) {
       expect(returnPathForRole('/admin/x', r)).toBe('/admin/x');

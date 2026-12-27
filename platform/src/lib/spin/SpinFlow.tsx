@@ -1,0 +1,772 @@
+'use client';
+
+/**
+ * The wheel from the first page to the last, the same for the campaign link and the partner portal
+ * (SPIN-WHEEL-MODULE-PLAN.md §4.3, §5).
+ *
+ * The server's `step` always decides the screen. It is read again when the page opens, after every action, after every
+ * refusal that says something changed, and when the outlet comes back to this tab. The only thing kept in the address is
+ * the chosen outlet (`?outlet=`), so a refresh returns to it and the back button returns to the list.
+ */
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AuthorizationScreen,
+  ClaimScreen,
+  formatClaimAddress,
+  formatClosing,
+  LoginScreen,
+  PrizeSelectionScreen,
+  SpinHubScreen,
+  SpinRoot,
+  SpinScreenError,
+  ThankYouScreen,
+  useSpin,
+  useStartAtTop,
+  type ClaimDetails,
+  type ClaimDraft,
+  type DeliverySummary,
+  type SpinBrand,
+  type SpinGift,
+  type SpinInsets,
+  type SpinOutcome,
+} from '@/components/spin';
+import { LoadingPage, MessagePage, OutletListPage, type PageAction, type SiblingOutlet } from './FlowPages';
+import { pendingSpinKey, settlePendingSpin, spinResultArrived } from './pending-spin';
+import { campaignStateOf, campaignWords, explain, screenError, type Explanation, type SpinAction } from './refusals';
+import { codeOf, SpinApiError, type CampaignState, type CampaignView, type EntryApi, type EntryRow, type EntryState } from './spin-api';
+import { brandOf, spinImageUrl, tierLookOf } from './spin-look';
+import styles from './flow.module.css';
+
+const OUTLET_PARAM = 'outlet';
+const outletInAddress = () => new URLSearchParams(window.location.search).get(OUTLET_PARAM);
+
+function writeAddress(entryId: string | null, how: 'pushState' | 'replaceState'): void {
+  const url = new URL(window.location.href);
+  if (entryId) url.searchParams.set(OUTLET_PARAM, entryId);
+  else url.searchParams.delete(OUTLET_PARAM);
+  if (url.href !== window.location.href) window.history[how](null, '', `${url.pathname}${url.search}`);
+}
+
+/** What differs between the two ways in. */
+export interface SpinDoor {
+  api: EntryApi & { outlets: () => Promise<EntryRow[]> };
+  /** Campaign link only. */
+  link?: {
+    campaign: () => Promise<CampaignView>;
+    sendOtp: (mobile: string) => Promise<{ otpRef: string }>;
+    verifyOtp: (mobile: string, otpRef: string, otp: string) => Promise<void>;
+    logout: () => Promise<void>;
+  };
+  /** Portal only: outlets of the same login that must be switched to first. */
+  siblings: SiblingOutlet[];
+  switchTo?: (sibling: SiblingOutlet) => Promise<void>;
+  /** Portal only: the outlet chosen earlier is no longer allowed; go back to the login's own. */
+  resetOutlet?: () => Promise<void>;
+  /** Portal only: leave the wheel. The link signs out instead. */
+  leave?: () => void;
+  signIn?: () => void;
+}
+
+type View =
+  | { kind: 'loading' }
+  | { kind: 'login' }
+  /** After the OTP: "Verifying Access", "Access Granted!", then `then`. */
+  | { kind: 'access'; then: View }
+  | { kind: 'campaign'; campaign: CampaignView; state: Exclude<CampaignState, 'LIVE'> }
+  | { kind: 'message'; words: Explanation }
+  | { kind: 'list' }
+  | {
+      kind: 'entry';
+      entry: EntryRow;
+      state: EntryState;
+      /** Changes when the wheel page must start afresh from the server's numbers. */
+      serial: number;
+      /**
+       * A gift was chosen on this visit, so the claim form is open. A winner who comes back before sending the details
+       * starts at the gifts again, as in the original.
+       */
+      giftChosen: boolean;
+      /** The end was reached on this visit: thank-you page. An outlet that comes back later sees the wheel page, 0 left. */
+      ended: boolean;
+      delivery: DeliverySummary | null;
+    };
+
+/** Same screen with the same content: nothing on it needs to change. */
+function sameState(a: EntryState, b: EntryState): boolean {
+  const facts = (s: EntryState) =>
+    JSON.stringify([
+      s.entryId, s.step, s.spinsUsed, s.spinsTotal, s.claim?.version, s.claim?.status, s.claim?.panNumberNeeded, s.claim?.panPhotoNeeded,
+      s.gifts?.map((g) => [g.prizeId, g.name, g.imageKey]),
+    ]);
+  return facts(a) === facts(b);
+}
+
+const arrive = (entry: EntryRow, state: EntryState, serial: number): Extract<View, { kind: 'entry' }> => ({
+  kind: 'entry', entry, state, serial, giftChosen: false, ended: false, delivery: null,
+});
+
+const isClaiming = (step: EntryState['step']) => step === 'CHOOSE_GIFT' || step === 'CLAIM';
+
+/** Names the step on the screen. A new step starts at its top, without the messages of the one before. */
+function stepOf(v: View): string {
+  if (v.kind === 'campaign') return `campaign-${v.state}`;
+  if (v.kind === 'message') return `message-${v.words.title}`;
+  if (v.kind !== 'entry') return v.kind;
+  const { step, gifts } = v.state;
+  const wheel = step === 'SPIN' || ((step === 'THANK_YOU' || step === 'FINISHED') && !v.ended);
+  return `${v.entry.entryId}-${wheel ? 'WHEEL' : step === 'CLAIM' && gifts && !v.giftChosen ? 'CHOOSE_GIFT' : step}`;
+}
+
+/**
+ * The unfinished claim form, so that a page that takes its place for a while (a pause, a new sign-in) does not lose it.
+ * It holds PAN details: in this page's memory only, for one outlet, and gone when it can no longer be sent.
+ */
+function createDraftKeeper() {
+  let kept: { entryId: string; draft: ClaimDraft } | null = null;
+  return {
+    of: (entryId: string) => (kept?.entryId === entryId ? kept.draft : null),
+    keep: (entryId: string, draft: ClaimDraft) => {
+      kept = { entryId, draft };
+    },
+    clear: () => {
+      kept = null;
+    },
+    /** Called with every page that is shown. */
+    onPage: (v: View) => {
+      const over =
+        v.kind === 'list' ||
+        (v.kind === 'campaign' && v.state === 'STOPPED') ||
+        (v.kind === 'entry' && (v.entry.entryId !== kept?.entryId || ['THANK_YOU', 'FINISHED', 'CLOSED'].includes(v.state.step)));
+      if (over) kept = null;
+    },
+  };
+}
+
+const giftsOf = (state: EntryState): SpinGift[] =>
+  (state.gifts ?? []).map((g) => ({ id: g.prizeId, name: g.name, imageUrl: spinImageUrl(g.imageKey) }));
+
+export interface SpinFlowProps {
+  door: SpinDoor;
+  showFooter?: boolean;
+  insets?: SpinInsets | null;
+}
+
+export function SpinFlow({ door, showFooter = true, insets = null }: SpinFlowProps) {
+  const [brand, setBrand] = useState<SpinBrand>({});
+  return (
+    <SpinRoot brand={brand} showFooter={showFooter} insets={insets}>
+      <Flow door={door} onBrand={setBrand} />
+    </SpinRoot>
+  );
+}
+
+function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) => void }) {
+  const { notify, dismiss } = useSpin();
+  const [drafts] = useState(createDraftKeeper);
+  const [view, setView] = useState<View>({ kind: 'loading' });
+  const [entries, setEntries] = useState<EntryRow[]>([]);
+  const [campaign, setCampaign] = useState<CampaignView | null>(null);
+  const [switching, setSwitching] = useState(false);
+
+  /** Raised by everything that loads or changes something, so that an older answer can never overwrite a newer one. */
+  const run = useRef(0);
+  /** Something is being sent, or the wheel is still turning to a result: no reload may give it away or replace it. */
+  const busy = useRef(0);
+  const turning = useRef(false);
+  const serial = useRef(0);
+  const otpRef = useRef('');
+  /** The number of this visit's sign-in; an unfinished form is never carried over to another one. */
+  const signedInWith = useRef<string | null>(null);
+  /** The page behind "Event Not Active". */
+  const notActivePage = useRef<View | null>(null);
+  const shown = useRef<View>(view);
+  const doorRef = useRef(door);
+  useEffect(() => {
+    doorRef.current = door;
+  });
+
+  useStartAtTop(stepOf(view));
+
+  const show = useCallback(
+    (next: View) => {
+      if (stepOf(next) !== stepOf(shown.current)) dismiss();
+      drafts.onPage(next);
+      shown.current = next;
+      setView(next);
+    },
+    [dismiss, drafts],
+  );
+
+  /** The page for a failure that leaves nothing else to show. */
+  const pageFor = useCallback((err: unknown, action: SpinAction, known: CampaignView | null): View => {
+    const state = campaignStateOf(err);
+    if (state && known) return { kind: 'campaign', campaign: known, state };
+    const words = explain(err, action);
+    return words.go === 'login' && doorRef.current.link ? { kind: 'login' } : { kind: 'message', words };
+  }, []);
+
+  /** Works out from the server alone what to show. `autoOpen`: a single outlet needs no list. */
+  const find = useCallback(
+    async (id: number, wanted: string | null, autoOpen: boolean): Promise<View> => {
+      const d = doorRef.current;
+      let known: CampaignView | null = null;
+      const current = () => id === run.current;
+      try {
+        if (d.link) {
+          known = await d.link.campaign();
+          if (current()) {
+            setCampaign(known);
+            onBrand(brandOf(known));
+          }
+          if (known.state !== 'LIVE') return { kind: 'campaign', campaign: known, state: known.state };
+        }
+        let rows: EntryRow[];
+        try {
+          rows = await d.api.outlets();
+        } catch (err) {
+          if (codeOf(err) !== 'OUTLET_FORBIDDEN' || !d.resetOutlet) throw err;
+          await d.resetOutlet();
+          rows = await d.api.outlets();
+        }
+        if (current()) setEntries(rows);
+        const entry = rows.find((r) => r.entryId === wanted) ?? (autoOpen && rows.length === 1 ? rows[0] : null);
+        if (!entry) {
+          if (current() && !d.link) onBrand(brandOf(new Set(rows.map((r) => r.campaign.code)).size === 1 ? rows[0].campaign : null));
+          return { kind: 'list' };
+        }
+        known = entry.campaign;
+        if (current()) onBrand(brandOf(known));
+        if (known.state !== 'LIVE') return { kind: 'campaign', campaign: known, state: known.state };
+        const state = await d.api.state(entry.entryId);
+        settlePendingSpin(entry.entryId, state.spinsUsed);
+        // Someone who was filling in the form goes back to it, not to the gifts.
+        return { ...arrive(entry, state, ++serial.current), giftChosen: state.step === 'CLAIM' && drafts.of(entry.entryId) !== null };
+      } catch (err) {
+        return pageFor(err, 'load', known);
+      }
+    },
+    [drafts, onBrand, pageFor],
+  );
+
+  const load = useCallback(
+    async (wanted: string | null, options: { quiet?: boolean; autoOpen?: boolean } = {}) => {
+      const id = ++run.current;
+      turning.current = false;
+      if (!options.quiet) show({ kind: 'loading' });
+      const next = await find(id, wanted, options.autoOpen ?? doorRef.current.siblings.length === 0);
+      if (id === run.current) show(next);
+    },
+    [find, show],
+  );
+
+  /** Puts a newer state of the open outlet on the screen. */
+  const apply = useCallback(
+    (state: EntryState, more: { giftChosen?: boolean; ended?: boolean; delivery?: DeliverySummary } = {}) => {
+      const now = shown.current;
+      if (now.kind !== 'entry' || now.entry.entryId !== state.entryId) return;
+      settlePendingSpin(state.entryId, state.spinsUsed);
+      if (Object.keys(more).length === 0 && sameState(now.state, state)) return;
+      show({
+        ...now,
+        state,
+        serial: ++serial.current,
+        giftChosen: (more.giftChosen ?? now.giftChosen) && state.step === 'CLAIM',
+        // Also when another tab sent the details while this one had the gifts or the form open.
+        ended: (more.ended ?? now.ended) || (isClaiming(now.state.step) && state.step === 'THANK_YOU'),
+        delivery: more.delivery ?? now.delivery,
+      });
+    },
+    [show],
+  );
+
+  /** Reads the open outlet again. Without a connection the current screen stays as it is, and also when `keep` says so. */
+  const refresh = useCallback(async (keep?: (state: EntryState) => boolean) => {
+    const now = shown.current;
+    if (now.kind !== 'entry') return;
+    const id = ++run.current;
+    try {
+      const state = await doorRef.current.api.state(now.entry.entryId);
+      if (id === run.current && !keep?.(state)) apply(state);
+    } catch (err) {
+      const words = explain(err, 'load');
+      if (id !== run.current || words.go === 'stay') return;
+      const next = pageFor(err, 'load', now.entry.campaign);
+      show(next);
+      if (next.kind === 'login') notify({ title: words.title, description: words.text, problem: true });
+    }
+  }, [apply, notify, pageFor, show]);
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- the first read from the server; the page starts as "loading"
+    void load(outletInAddress());
+    const onBack = () => void load(outletInAddress());
+    // Another tab may have gone further, the campaign may have stopped, or the browser brought back an old page.
+    const onReturn = () => {
+      if (document.visibilityState !== 'visible' || busy.current > 0 || turning.current) return;
+      const now = shown.current;
+      if (now.kind === 'entry') void refresh();
+      else if (now.kind === 'campaign' || now.kind === 'list') void load(outletInAddress(), { quiet: true });
+    };
+    const onPageShow = (e: PageTransitionEvent) => e.persisted && onReturn();
+    window.addEventListener('popstate', onBack);
+    window.addEventListener('pageshow', onPageShow);
+    document.addEventListener('visibilitychange', onReturn);
+    return () => {
+      run.current += 1;
+      window.removeEventListener('popstate', onBack);
+      window.removeEventListener('pageshow', onPageShow);
+      document.removeEventListener('visibilitychange', onReturn);
+    };
+  }, [load, refresh]);
+
+  /** Sends one action. A refusal is turned into words for the current screen, and into the right screen if it changed. */
+  const act = async <T,>(action: SpinAction, known: CampaignView | null, work: () => Promise<T>): Promise<T> => {
+    const id = ++run.current;
+    busy.current += 1;
+    try {
+      return await work();
+    } catch (err) {
+      if (id === run.current) {
+        const { go } = explain(err, action);
+        if (action === 'spin' && campaignStateOf(err)) {
+          // "Event Not Active" on the wheel, as in the original. The campaign's own page follows when that is closed.
+          notActivePage.current = pageFor(err, action, known);
+        } else if (action === 'spin' && codeOf(err) === 'NO_SPINS') {
+          // "No Spins Left" on the wheel, unless a gift is waiting because another tab made the last spin.
+          await refresh((state) => !isClaiming(state.step));
+        } else if (go === 'page' || go === 'login') show(pageFor(err, action, known));
+        else if (go === 'refresh') await refresh();
+      }
+      // The page that replaced the screen already says why; a message on top would only repeat it.
+      if (shown.current.kind === 'campaign' || shown.current.kind === 'message') throw new SpinScreenError('page-shown');
+      throw screenError(err, action);
+    } finally {
+      busy.current -= 1;
+    }
+  };
+
+  // ── the campaign link's sign-in ─────────────────────────────────────────────────────────────────────────────────
+
+  const sendOtp = async (mobile: string) => {
+    const { link } = door;
+    if (!link) return;
+    await act('otp', campaign, async () => {
+      otpRef.current = (await link.sendOtp(mobile)).otpRef;
+    });
+  };
+
+  const verifyOtp = async (mobile: string, otp: string) => {
+    const { link } = door;
+    if (!link) return;
+    await act('verify', campaign, () => link.verifyOtp(mobile, otpRef.current, otp));
+    otpRef.current = '';
+    if (signedInWith.current !== null && signedInWith.current !== mobile) drafts.clear();
+    signedInWith.current = mobile;
+    const id = ++run.current;
+    // The OTP page says "Verifying..." until this is known, as in the original.
+    const then = await find(id, outletInAddress(), true);
+    if (id !== run.current) return;
+    // A winner who still has to choose or claim goes straight there; "Access Granted!" only before the wheel or the list.
+    const straight = then.kind === 'entry' ? isClaiming(then.state.step) : then.kind !== 'list';
+    show(straight ? then : { kind: 'access', then });
+  };
+
+  const signOut = async () => {
+    const { link } = door;
+    if (!link) return;
+    const id = ++run.current;
+    try {
+      await link.logout();
+    } catch (err) {
+      throw screenError(err, 'load');
+    }
+    drafts.clear();
+    signedInWith.current = null;
+    if (id !== run.current) return;
+    setEntries([]);
+    writeAddress(null, 'replaceState');
+    show({ kind: 'login' });
+  };
+
+  // ── moving between outlets ──────────────────────────────────────────────────────────────────────────────────────
+
+  const severalOutlets = entries.length + door.siblings.length > 1;
+
+  const open = (entry: EntryRow) => {
+    writeAddress(entry.entryId, 'pushState');
+    void load(entry.entryId);
+  };
+  const toList = () => {
+    writeAddress(null, 'replaceState');
+    void load(null, { autoOpen: false });
+  };
+  const switchTo = async (sibling: SiblingOutlet) => {
+    if (switching || !door.switchTo) return;
+    setSwitching(true);
+    try {
+      await door.switchTo(sibling);
+      writeAddress(null, 'replaceState');
+      await load(null, { autoOpen: true });
+      const now = shown.current;
+      if (now.kind === 'entry') writeAddress(now.entry.entryId, 'pushState');
+    } catch {
+      notify({ title: 'Could not switch', description: 'We could not switch to that outlet. Please try again.', problem: true });
+    } finally {
+      setSwitching(false);
+    }
+  };
+
+  /** "Exit": back to the other outlets if there are any, else out. */
+  const exit = async () => {
+    if (severalOutlets) toList();
+    else if (door.leave) door.leave();
+    else await signOut();
+  };
+
+  /** Runs a button's work and says so when it fails. */
+  const reportFailure = (work: Promise<void>) =>
+    void work.catch((err: unknown) =>
+      notify({ title: 'Error', description: err instanceof SpinScreenError && err.message ? err.message : 'Please try again.', problem: true }),
+    );
+
+  const reload: PageAction = { label: 'Try Again', onClick: () => void load(outletInAddress()) };
+  const leaveAction: PageAction = door.leave
+    ? { label: 'Back to Home', onClick: door.leave }
+    : { label: 'Sign Out', onClick: () => reportFailure(signOut()) };
+  const listAction: PageAction = { label: 'Choose Another Outlet', onClick: toList };
+
+  // ── pages ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  switch (view.kind) {
+    case 'loading':
+      return <LoadingPage />;
+
+    case 'login': {
+      if (!door.link) return <LoadingPage />;
+      return (
+        <LoginScreen
+          terms={{
+            title: 'Terms and Conditions (Lucky Draw)',
+            content: (
+              <p className={styles.terms}>
+                {campaign?.terms?.trim() || 'The terms of this campaign are not available here. Please ask your company representative for them.'}
+              </p>
+            ),
+          }}
+          onSendOtp={sendOtp}
+          onVerifyOtp={verifyOtp}
+        />
+      );
+    }
+
+    case 'access': {
+      const { then } = view;
+      return (
+        <AuthorizationScreen
+          status="authorized"
+          participantName={then.kind === 'entry' ? then.entry.outletName : undefined}
+          onContinue={() => show(then)}
+        />
+      );
+    }
+
+    case 'campaign': {
+      const words = campaignWords(view.state);
+      const opens = view.state === 'NOT_STARTED' ? formatClosing(view.campaign.startAt) : null;
+      return (
+        <MessagePage
+          title={words.title}
+          text={words.text}
+          detail={opens ? `${view.campaign.name} · Opens on ${opens}` : view.campaign.name}
+          actions={[
+            ...(view.state === 'STOPPED' ? [] : [{ label: 'Check Again', onClick: reload.onClick }]),
+            ...(severalOutlets && !door.link ? [listAction] : []),
+            ...(door.leave ? [leaveAction] : []),
+          ]}
+        />
+      );
+    }
+
+    case 'message': {
+      const { title, text, button } = view.words;
+      return (
+        <MessagePage
+          title={title}
+          text={text}
+          actions={[
+            ...(button === 'retry' ? [reload] : []),
+            ...(button === 'sign-in' && door.signIn ? [{ label: 'Sign In Again', onClick: door.signIn }] : []),
+            ...(button === 'retry' && severalOutlets ? [listAction] : []),
+            ...(door.leave ? [leaveAction] : []),
+          ]}
+        />
+      );
+    }
+
+    case 'list':
+      return (
+        <OutletListPage
+          entries={entries}
+          siblings={door.siblings}
+          busy={switching}
+          onOpen={open}
+          onSwitch={(s) => void switchTo(s)}
+          leave={leaveAction}
+        />
+      );
+
+    case 'entry':
+      return (
+        <div className={severalOutlets ? `${styles.stage} ${styles.withChange}` : styles.stage}>
+          {renderEntry(view)}
+          {severalOutlets && (
+            <button type="button" className={styles.change} onClick={toList}>
+              Change outlet
+            </button>
+          )}
+        </div>
+      );
+  }
+
+  function renderEntry(v: Extract<View, { kind: 'entry' }>) {
+    const { entry, state } = v;
+    const { entryId } = entry;
+    const tier = tierLookOf(state.tierName, state.tierColours);
+
+    /**
+     * Sends one change. When the API cannot say whether it was saved, the outlet is not asked to do anything until the
+     * state has been read again: `saved` gives the result if it was saved after all, else null.
+     */
+    const certain = async <T,>(send: () => Promise<T>, saved: (state: EntryState) => T | null | Promise<T>): Promise<T> => {
+      try {
+        return await send();
+      } catch (err) {
+        if (codeOf(err) !== 'MAYBE_SAVED') throw err;
+        const result = await saved(await door.api.state(entryId));
+        if (result === null) throw new SpinApiError('NOT_SAVED');
+        return result;
+      }
+    };
+
+    const onSpin = async ({ requestKey }: { requestKey: string }): Promise<SpinOutcome> => {
+      turning.current = true;
+      try {
+        return await act('spin', entry.campaign, async () => {
+          const open = shown.current;
+          const usedBefore = open.kind === 'entry' ? open.state.spinsUsed : state.spinsUsed;
+          const key = pendingSpinKey(entryId, requestKey, usedBefore);
+          const send = () => door.api.spin(entryId, key);
+          // Saved after all: the same key brings its result, so the wheel still turns to it.
+          const answer = await certain(send, (s) => (s.spinsUsed > usedBefore ? send() : null));
+          spinResultArrived(entryId, key);
+          const now = shown.current;
+          if (now.kind === 'entry' && now.serial === v.serial) {
+            // Remembered without drawing it: the wheel page counts for itself, after the wheel has stopped.
+            shown.current = {
+              ...now,
+              state: { ...now.state, spinsTotal: answer.spinsTotal, spinsUsed: answer.spinsTotal - answer.spinsRemaining, hasWon: answer.hasWon },
+            };
+          }
+          // After the last spin the screen says when it is done (`afterLastSpin`).
+          if (answer.spinsRemaining > 0) turning.current = false;
+          return { result: answer.result === 'WIN' ? 'win' : 'lose', spinsRemaining: answer.spinsRemaining, spinNumber: answer.spinNumber };
+        });
+      } catch (err) {
+        turning.current = false;
+        throw err;
+      }
+    };
+
+    /** The server knows about every earlier win, also after a refresh, so it decides between the gifts and the end page. */
+    const afterLastSpin = async () => {
+      const now = shown.current;
+      if (now.kind !== 'entry' || now.entry.entryId !== entryId) return;
+      turning.current = false;
+      const id = ++run.current;
+      try {
+        const next = await door.api.state(entryId);
+        if (id !== run.current) return;
+        apply(next, { ended: true });
+        if (next.step === 'CHOOSE_GIFT' && !next.gifts?.length) {
+          notify({
+            title: 'No prizes available',
+            description: "We couldn't find any prizes to show. You can retry from the next screen.",
+            problem: true,
+          });
+        }
+      } catch (err) {
+        if (id !== run.current) return;
+        if (explain(err, 'load').go !== 'stay') return show(pageFor(err, 'load', entry.campaign));
+        // As in the original: a winner goes on to the gift page, which has a Retry button; the others need nothing more.
+        const { hasWon } = now.state;
+        apply({ ...now.state, spinsRemaining: 0, step: hasWon ? 'CHOOSE_GIFT' : 'FINISHED', gifts: hasWon ? [] : null }, { ended: true });
+        if (hasWon) {
+          notify({
+            title: "Couldn't load prizes",
+            description: 'Something went wrong loading your prizes. Please retry.',
+            problem: true,
+          });
+        }
+      }
+    };
+
+    const chooseGift = async (prizeId: string) => {
+      const next = await act('gift', entry.campaign, () =>
+        certain(
+          () => door.api.chooseGift(entryId, prizeId),
+          (s) => (s.step === 'CLAIM' && s.claim?.prizeId === prizeId ? s : null),
+        ),
+      );
+      apply(next, { giftChosen: true });
+    };
+
+    const retryGifts = async (): Promise<SpinGift[]> => {
+      const next = await act('load', entry.campaign, () => door.api.state(entryId));
+      apply(next);
+      return giftsOf(next);
+    };
+
+    const submit = async (d: ClaimDetails) => {
+      const address = [d.addressLine1, d.addressLine2].filter(Boolean).join(', ');
+      if (address.length > 500) throw new SpinScreenError('other', 'The address is too long. Please keep it under 500 letters.');
+      const send = () =>
+        door.api.claim(entryId, {
+          version: state.claim?.version ?? 0,
+          name: d.fullName,
+          address,
+          city: d.city,
+          state: d.state,
+          pincode: d.pincode,
+          panNumber: d.pan,
+          panPhoto: d.panPhoto,
+          consentHash: entry.campaign.consentHash,
+        });
+      let refusal: unknown;
+      try {
+        const next = await act('claim', entry.campaign, () =>
+          certain(send, (s) => (s.step === 'THANK_YOU' ? s : null)).catch((err: unknown) => {
+            refusal = err;
+            throw err;
+          }),
+        );
+        apply(next, { ended: true, delivery: { name: d.fullName, address: formatClaimAddress(d) } });
+      } catch (err) {
+        const now = shown.current;
+        if (now.kind !== 'entry' || now.entry.entryId !== entryId) throw err;
+        if (codeOf(refusal) === 'CONSENT_CHANGED' && refusal instanceof SpinApiError) {
+          // The new wording takes the place of the old one; what was typed stays.
+          const { consentText, consentHash } = refusal.details;
+          if (typeof consentText === 'string' && typeof consentHash === 'string') {
+            show({ ...now, entry: { ...now.entry, campaign: { ...now.entry.campaign, consentText, consentHash } } });
+          }
+        }
+        // The PAN was approved in the outlet's registration meanwhile; it is used, and the fields for it are gone.
+        const typedPan = d.pan !== null || d.panPhoto !== null;
+        const { claim } = now.state;
+        if (codeOf(refusal) === 'DETAILS_CHANGED' && typedPan && claim && !claim.panNumberNeeded && !claim.panPhotoNeeded) {
+          throw new SpinScreenError(
+            'other',
+            'Your PAN is already approved in your registration, so that one will be used and not what you entered here. Please check your details and submit again.',
+          );
+        }
+        throw err;
+      }
+    };
+
+    const gifts = (
+      <PrizeSelectionScreen
+        key={`gifts-${entryId}`}
+        tier={tier}
+        gifts={giftsOf(state)}
+        onRetryLoad={retryGifts}
+        onClaim={chooseGift}
+      />
+    );
+
+    const wheel = (
+      <SpinHubScreen
+        key={`wheel-${v.serial}`}
+        participantName={state.outletName}
+        tier={tier}
+        spinsTotal={state.spinsTotal}
+        initialSpinsRemaining={state.spinsRemaining}
+        initialHistory={(state.spins ?? []).map((s) => ({ spinNumber: s.spinNumber, result: s.result === 'WIN' ? 'win' : 'lose' }))}
+        casesPurchased={state.casesPurchased}
+        closesAt={entry.campaign.endAt}
+        onSpin={onSpin}
+        onClaimReady={afterLastSpin}
+        onFinishedWithoutWin={() => void afterLastSpin()}
+        onNotActive={() => {
+          if (notActivePage.current) show(notActivePage.current);
+        }}
+        onExit={exit}
+      />
+    );
+
+    switch (state.step) {
+      case 'SPIN':
+        return wheel;
+
+      case 'CHOOSE_GIFT':
+        return gifts;
+
+      case 'CLAIM': {
+        const { claim } = state;
+        if (!claim) break;
+        if (state.gifts && !v.giftChosen) return gifts;
+        const sentBack = claim.status === 'SENT_BACK';
+        const ask = (needed: boolean) => (needed ? 'required' : sentBack ? 'optional' : 'no') as 'required' | 'optional' | 'no';
+        const { name, address, city, state: region, pincode } = claim.details ?? {};
+        return (
+          <ClaimScreen
+            // A new version may have other details in it: those are shown, and the rest of what was typed stays.
+            key={`claim-${entryId}-${claim.version}`}
+            prefill={{
+              fullName: name ?? '',
+              addressLine1: address ?? '',
+              city: city ?? '',
+              state: region ?? '',
+              pincode: pincode ?? '',
+            }}
+            panNumberAsk={ask(claim.panNumberNeeded)}
+            panPhotoAsk={ask(claim.panPhotoNeeded)}
+            askForPhone={false}
+            showConsent
+            panConsentText={entry.campaign.consentText}
+            draft={drafts.of(entryId)}
+            onDraft={(draft) => drafts.keep(entryId, draft)}
+            onSubmit={submit}
+            intro={
+              sentBack && (
+                <div className={`${styles.note} ${styles.sentBack}`} role="note">
+                  <p>
+                    <strong>Please correct your details</strong>
+                  </p>
+                  <p>{claim.sentBackReason || 'Some of your details need to be corrected.'}</p>
+                </div>
+              )
+            }
+          />
+        );
+      }
+
+      case 'THANK_YOU':
+        if (!v.ended) return wheel;
+        return <ThankYouScreen won participantName={state.outletName} delivery={v.delivery} onExit={exit} />;
+
+      case 'FINISHED':
+        if (!v.ended) return wheel;
+        return <ThankYouScreen won={false} participantName={state.outletName} onExit={exit} />;
+
+      case 'CLOSED':
+        return (
+          <MessagePage
+            title="Claim Closed"
+            text="Your prize claim is closed. Please contact support if you have a question."
+            actions={[{ label: 'Exit', onClick: () => reportFailure(exit()) }]}
+          />
+        );
+    }
+    return <MessagePage title="Something Went Wrong" text="We could not show this page. Please try again." actions={[reload]} />;
+  }
+}

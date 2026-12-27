@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
   Home, Wallet, Gift, User, HeadphonesIcon, Target, Medal,
-  Store, Users, ChevronDown, Check, ClipboardList,
+  Store, Users, ChevronDown, Check, ClipboardList, LoaderPinwheel,
 } from 'lucide-react';
 import { NotificationBell } from '@/components/notifications/notification-bell';
 import { NavBottom } from '@/components/layout/nav-bottom';
@@ -19,6 +19,7 @@ import { appDisplayName } from '@/lib/platform/app-display-name';
 import { RequireAuth } from '@/components/auth/require-auth';
 import { SessionChangeGate } from '@/components/auth/session-changed-notice';
 import { logout, PORTAL_ROLES } from '@/lib/auth-client';
+import { PARTNER_SPIN_PATH } from '@/app/wheel/wheel-paths';
 
 /* ── Outlet switcher (Wave 3) ───────────────────────────────────────────────────
    Compact header control shown ONLY to a login that operates more than one outlet.
@@ -185,6 +186,8 @@ function PartnerShell({ children }: { children: React.ReactNode }) {
   // Wave 3 — the read-only group overview nav entry (page built by FE-2), shown only
   // when this login belongs to an owner group.
   const groupOn       = identity.groupOverviewAvailable;
+  // Spin the Wheel (SPIN-WHEEL-MODULE-PLAN §9 P5) — only when the client's switch is on.
+  const wheelOn       = features.spinWheel === true;
 
   const mobileNavItems: NavItem[] = [
     { href: '/partner/dashboard',    label: 'Home',       icon: Home          },
@@ -193,6 +196,7 @@ function PartnerShell({ children }: { children: React.ReactNode }) {
     ...(leaderboardOn ? [{ href: '/partner/leaderboard', label: 'Ranking',    icon: Medal  } as NavItem] : []),
     { href: '/partner/support',      label: 'Support',    icon: HeadphonesIcon },
     ...(rewardsOn     ? [{ href: '/partner/rewards',     label: 'Redeem',     icon: Gift   } as NavItem] : []),
+    ...(wheelOn       ? [{ href: PARTNER_SPIN_PATH,      label: 'Spin the Wheel', icon: LoaderPinwheel } as NavItem] : []),
   ];
 
   const sidebarSections: SidebarSection[] = [
@@ -205,6 +209,7 @@ function PartnerShell({ children }: { children: React.ReactNode }) {
         { href: '/partner/targets',      label: 'Targets',      icon: Target        },
         ...(leaderboardOn ? [{ href: '/partner/leaderboard', label: 'Leaderboard', icon: Medal  }] : []),
         { href: '/partner/schemes',      label: 'Activations',  icon: ClipboardList },
+        ...(wheelOn       ? [{ href: PARTNER_SPIN_PATH,      label: 'Spin the Wheel', icon: LoaderPinwheel }] : []),
         { href: '/partner/support',      label: 'Support',      icon: HeadphonesIcon },
         { href: '/partner/profile',      label: 'Profile',      icon: User          },
       ],

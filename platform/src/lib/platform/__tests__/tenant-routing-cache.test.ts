@@ -16,6 +16,7 @@ import {
   invalidate,
   refreshOnMiss,
   isScratchOnlySlug,
+  isSpinOnlySlug,
   __resetRoutingCacheForTests,
 } from '../tenant-routing-cache';
 
@@ -139,6 +140,29 @@ describe('scratchOnly (login-page wording) — the only non-branding flag cached
     expect(isScratchOnlySlug('scratchco')).toBe(true);
     process.env.TENANT_ROUTING_SOURCE = 'registry';
     expect(isScratchOnlySlug('scratchco')).toBe(false);
+  });
+});
+
+describe('spinOnly (login-page wording)', () => {
+  it('records only spinOnly === true, apart from scratchOnly; false without a snapshot or under the kill switch', async () => {
+    expect(isSpinOnlySlug('wheelco')).toBe(false);
+    mockFetchResolving({
+      data: {
+        tenants: [
+          { slug: 'WheelCo', status: 'ACTIVE', domains: [], branding: {}, spinOnly: true },
+          { slug: 'scratchco', status: 'ACTIVE', domains: [], branding: {}, scratchOnly: true },
+          { slug: 'strco', status: 'ACTIVE', domains: [], branding: {}, spinOnly: 'true' },
+          { slug: 'deoleo', status: 'ACTIVE', domains: [], branding: {} },
+        ],
+      },
+    });
+    await refreshIfStale();
+    expect(isSpinOnlySlug('WHEELCO')).toBe(true);
+    for (const s of ['scratchco', 'strco', 'deoleo', 'ghost']) expect(isSpinOnlySlug(s)).toBe(false);
+    expect(isScratchOnlySlug('wheelco')).toBe(false);
+    expect(getRoutingSnapshot()!.slugToBranding.get('wheelco')).toEqual({});
+    process.env.TENANT_ROUTING_SOURCE = 'registry';
+    expect(isSpinOnlySlug('wheelco')).toBe(false);
   });
 });
 

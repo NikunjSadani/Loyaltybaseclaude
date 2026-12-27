@@ -23,7 +23,8 @@ import { SalesController } from '../../sales/sales.controller';
 import { ExportsController } from '../../exports/exports.controller';
 import { SCRATCH_ONLY_ALLOWED_KEY } from './scratch-only-allowed.decorator';
 import { ROLES_KEY } from '../../common/decorators/roles.decorator';
-import { SCRATCH_MODULE_CONTROLLERS, collectModuleControllers } from './scratch-only.guard';
+import { SPIN_ZONAL_ALLOWED } from '../../spin/access/spin-zonal-allowed';
+import { SCRATCH_MODULE_CONTROLLERS, SPIN_MODULE_CONTROLLERS, collectModuleControllers } from './scratch-only.guard';
 
 type Ctor = abstract new (...args: never[]) => unknown;
 
@@ -103,7 +104,11 @@ describe('Scratch-only shared allow-list — runtime metadata over the REAL app 
   // ZTMSE (owner-approved ⚠️ PLATFORM-WIDE 2026-12-10): the zonal admin login is never an admin / sales role. Outside
   // the scratch module it appears in NO @Roles list (class or handler), so RolesGuard refuses it on every admin / sales
   // route; the ScratchOnlyGuard refuses it on every role-open non-allow-listed route (SCRATCH_PORTAL_ONLY_ROLES).
+  // The one exception: the individually pinned Spin-the-Wheel reads (owner-approved 2026-12-25). Only those exact handlers of a
+  // registered wheel controller are skipped; any other wheel handler, or a class-level ZONAL_ADMIN, still fails here.
   it('ZONAL_ADMIN is in no @Roles list outside the scratch module', () => {
+    const wheelPinned = new Set(SPIN_ZONAL_ALLOWED.map((k) => k.split('#')[1]));
+    const skipped: string[] = [];
     const hits: string[] = [];
     for (const c of appControllers) {
       if (SCRATCH_MODULE_CONTROLLERS.has(c)) continue;
@@ -112,10 +117,13 @@ describe('Scratch-only shared allow-list — runtime metadata over the REAL app 
       const proto = (c as unknown as { prototype: Record<string, object> }).prototype;
       for (const h of handlerNames(c)) {
         const roles = (Reflect.getMetadata(ROLES_KEY, proto[h]) as string[] | undefined) ?? [];
-        if (roles.includes('ZONAL_ADMIN')) hits.push(`${c.name}.${h}`);
+        if (!roles.includes('ZONAL_ADMIN')) continue;
+        const name = `${c.name}.${h}`;
+        (SPIN_MODULE_CONTROLLERS.has(c) && wheelPinned.has(name) ? skipped : hits).push(name);
       }
     }
     expect(hits).toEqual([]);
+    expect(skipped.sort()).toEqual([...wheelPinned].sort()); // no stale entry in the pinned list
   });
 
   it('the zonal-admin hierarchy endpoints are admin-only (GIFSY_ADMIN + CLIENT_ADMIN, class-level)', () => {

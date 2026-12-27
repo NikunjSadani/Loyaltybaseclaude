@@ -16,7 +16,7 @@ vi.mock('next/headers', () => ({
   headers: async () => ({ get: (n: string) => (n === 'x-tenant-slug' ? slugHeader : null) }),
 }));
 
-import { getTenantConfig, isScratchOnlyTenant } from '../server';
+import { getTenantConfig, isScratchOnlyTenant, isSpinOnlyTenant } from '../server';
 import { __resetRoutingCacheForTests, getRoutingSnapshot, refreshIfStale } from '../tenant-routing-cache';
 import { DEFAULT_CLIENT_CONFIG } from '../default-client-config';
 import { CLIENT_REGISTRY } from '../client-registry';
@@ -151,6 +151,20 @@ describe('getTenantConfig — render-path freshness', () => {
     slugHeader = 'gifsy';
     expect(await getTenantConfig()).toBe(DEFAULT_CLIENT_CONFIG);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('isSpinOnlyTenant — sign-in wording switch', () => {
+  it('true only for the header slug of a wheel-only tenant; false with no slug', async () => {
+    fetchMock.mockResolvedValue(body([DEOLEO, BAJAJ, { slug: 'wheelco', status: 'ACTIVE', domains: [], branding: { displayName: 'WheelCo' }, spinOnly: true }] as never));
+    slugHeader = 'wheelco';
+    await getTenantConfig();
+    expect(await isSpinOnlyTenant()).toBe(true);
+    expect(await isScratchOnlyTenant()).toBe(false);
+    for (const s of ['deoleo', 'bajaj', 'ghost', null]) {
+      slugHeader = s;
+      expect(await isSpinOnlyTenant()).toBe(false);
+    }
   });
 });
 

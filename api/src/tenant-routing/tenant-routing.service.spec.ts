@@ -231,6 +231,28 @@ describe('TenantRoutingService', () => {
     });
   });
 
+  describe('spinOnly (wheel-only sign-in wording)', () => {
+    it('adds spinOnly: true only for features.spinOnly === true, and no other wheel or feature value', async () => {
+      const { prisma } = makePrisma(
+        [{ id: 'wheelco', status: 'ACTIVE', branding: { displayName: 'W', primaryColor: '#111111' },
+          features: { spinWheel: true, spinOnly: true, msg91AuthKey: 'SECRET' } } as any],
+        [],
+      );
+      const res = await new TenantRoutingService(prisma).getRouting();
+      expect(res.tenants[0]).toEqual({
+        slug: 'wheelco', status: 'ACTIVE', domains: [], branding: { displayName: 'W', primaryColor: '#111111' }, spinOnly: true,
+      });
+      expect(JSON.stringify(res)).not.toMatch(/spinWheel|SECRET|features/);
+    });
+
+    it('OMITS the key otherwise (loyalty + wheel, scratch-only + wheel, truthy-but-not-true)', async () => {
+      for (const features of [{}, { spinWheel: true }, { scratchCards: true, scratchOnly: true, spinWheel: true }, { spinOnly: 'true' }, { spinOnly: 1 }]) {
+        const { prisma } = makePrisma([{ id: 'a', status: 'ACTIVE', branding: {}, features } as any], []);
+        expect((await new TenantRoutingService(prisma).getRouting()).tenants[0]).not.toHaveProperty('spinOnly');
+      }
+    });
+  });
+
   it('skips the domain query entirely when there are no eligible tenants', async () => {
     const { prisma, domainFindMany } = makePrisma(
       [{ id: 'ghost', status: 'INACTIVE', branding: {} }],

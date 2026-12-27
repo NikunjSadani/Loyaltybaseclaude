@@ -1,0 +1,131 @@
+/*
+ * The parts the wheel screens do not have: outlet list, "Change outlet", and what stands above the claim form.
+ * Element names (button.row) make these win over the wheel's reset, whichever file is loaded first.
+ */
+
+.stage {
+  position: relative;
+}
+
+/* Room for the "Change outlet" button above the screen's own content. */
+.withChange > :first-child {
+  padding-top: 64px;
+}
+
+button.change {
+  position: absolute;
+  top: 14px;
+  right: 16px;
+  z-index: 20;
+  min-height: 40px;
+  padding: 8px 14px;
+  border-radius: 9999px;
+  background-color: rgba(255, 255, 255, 0.9);
+  color: var(--spin-text);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+}
+
+.change:focus-visible,
+.row:focus-visible {
+  outline: 3px solid var(--spin-text);
+  outline-offset: 2px;
+}
+
+ul.list {
+  width: 100%;
+  margin-top: 20px;
+  text-align: left;
+}
+
+.list li + li {
+  margin-top: 12px;
+}
+
+h2.heading {
+  width: 100%;
+  margin-top: 24px;
+  color: var(--spin-muted-text);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  text-align: left;
+}
+
+button.row {
+  display: block;
+  width: 100%;
+  padding: 14px 16px;
+  border: 2px solid var(--spin-border);
+  border-radius: 12px;
+  background-color: var(--spin-surface);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.row:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.name {
+  display: block;
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 700;
+}
+
+.detail {
+  display: block;
+  color: var(--spin-muted-text);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+/* A gift that still has to be chosen or claimed. */
+.waiting {
+  display: block;
+  margin: 6px 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background-color: #dcfce7;
+  color: #166534;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+
+.actions {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  margin-top: 24px;
+}
+
+.note {
+  padding: 16px;
+  border: 1px solid var(--spin-border);
+  border-radius: 12px;
+  background-color: var(--spin-surface);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.note p + p {
+  margin-top: 8px;
+}
+
+.note strong {
+  font-weight: 700;
+}
+
+.sentBack {
+  border-color: var(--spin-danger);
+}
+
+.terms {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
