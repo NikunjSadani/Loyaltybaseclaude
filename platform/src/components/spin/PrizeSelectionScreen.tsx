@@ -1,7 +1,7 @@
 'use client';
 
 /** The gift page: swipe through the tier's gifts, pick one, claim it. */
-import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import clsx from 'clsx';
 import { motion } from 'framer-motion';
 import {
@@ -25,6 +25,8 @@ export interface PrizeSelectionScreenProps {
   tier: SpinTierLook;
   /** Empty shows "Couldn't load prizes" with a Retry button. */
   gifts: SpinGift[];
+  /** The gift chosen earlier: marked from the start. Read once. */
+  initialGiftId?: string | null;
   /** Loads the gifts again, passes them down as `gifts`, and resolves to them. */
   onRetryLoad: () => Promise<SpinGift[]>;
   /** Saves the choice and shows the claim form. */
@@ -33,14 +35,15 @@ export interface PrizeSelectionScreenProps {
 
 const isImageAddress = (value: string) => /^(https?:|blob:|data:image\/|\/)/i.test(value);
 
-export function PrizeSelectionScreen({ tier, gifts, onRetryLoad, onClaim }: PrizeSelectionScreenProps) {
+export function PrizeSelectionScreen({ tier, gifts, initialGiftId = null, onRetryLoad, onClaim }: PrizeSelectionScreenProps) {
   const { palette } = tier;
   const { brand, notify } = useSpin();
   const [showConfetti, setShowConfetti] = useState(true);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialGiftId);
   const [isClaiming, setIsClaiming] = useState(false);
   const [isRetrying, setIsRetrying] = useState(false);
-  const [currentIndex, setCurrentIndex] = useState(0);
+  const [startIndex] = useState(() => Math.max(0, gifts.findIndex((g) => g.id === initialGiftId)));
+  const [currentIndex, setCurrentIndex] = useState(startIndex);
   const [brokenPictures, setBrokenPictures] = useState<string[]>([]);
   const track = useRef<HTMLDivElement>(null);
   const drag = useRef<{ x: number; scrollLeft: number } | null>(null);
@@ -61,6 +64,13 @@ export function PrizeSelectionScreen({ tier, gifts, onRetryLoad, onClaim }: Priz
     const first = box?.children[0] as HTMLElement | undefined;
     return card && first ? card.offsetLeft - first.offsetLeft : 0;
   };
+
+  // The marked gift is in view from the start.
+  useLayoutEffect(() => {
+    const box = track.current;
+    const card = box?.children[startIndex] as HTMLElement | undefined;
+    if (startIndex > 0 && box && card) box.scrollTo?.({ left: card.offsetLeft - (box.children[0] as HTMLElement).offsetLeft });
+  }, [startIndex]);
 
   const scrollToIndex = (index: number) => {
     track.current?.scrollTo({ left: scrollLeftOf(index), behavior: 'smooth' });

@@ -18,7 +18,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { StorageService } from '../../storage/storage.service';
 import { Readable } from 'node:stream';
 import { inSpinSlot } from '../core/spin-gate';
-import { consentTextOf, sha256, SPIN_LIMITS } from './play-rules';
+import { DEFAULT_CONSENT_TEXT, sha256, SPIN_LIMITS, termsOf } from './play-rules';
 import { SpinMessengerService } from './spin-messenger.service';
 import { SpinPlayModule } from './spin-play.module';
 import { SpinRateLimitService } from './spin-rate-limit.service';
@@ -77,6 +77,7 @@ beforeAll(async () => {
   const { rows: types } = await sql(`SELECT typname FROM pg_type WHERE typname LIKE 'Spin%' AND typtype = 'e'`);
   await sql(`DROP TYPE ${types.map((t: { typname: string }) => `"${t.typname}"`).join(', ')}`);
   await sql(migrationSql('20261225100100_spin_wheel_core'));
+  await sql(migrationSql('20261227100000_spin_entry_terms_acceptance'));
 
   for (const [id, features] of Object.entries({
     a: { spinWheel: true },
@@ -225,13 +226,15 @@ async function signIn(w: World, mobile: string): Promise<{ cookie: string }> {
   return { cookie: r.headers['set-cookie'][0].split(';')[0] };
 }
 
-const spin = (w: World, id: string, h: Record<string, string>, requestKey = key()) => post(`${base(w)}/outlets/${id}/spin`, w, { requestKey }, h);
+/** The terms of `w.c` as ticked on the page. */
+const ticked = (w: World): { termsHash?: string } => ({ termsHash: termsOf(w.c).termsHash });
+const spin = (w: World, id: string, h: Record<string, string>, requestKey = key(), terms = ticked(w)) => post(`${base(w)}/outlets/${id}/spin`, w, { requestKey, ...terms }, h);
 const choose = (w: World, id: string, h: Record<string, string>, prizeId = w.gift) => post(`${base(w)}/outlets/${id}/gift`, w, { prizeId }, h);
 const state = (w: World, id: string, h: Record<string, string>) => get(`${base(w)}/outlets/${id}`, w, h);
-const FORM = { name: 'Asha Rao', address: '1 Main Road', panNumber: PAN, consent: 'true' };
+const FORM = { name: 'Asha Rao', address: '1 Main Road', panNumber: PAN };
 function claim(w: World, id: string, h: Record<string, string>, version: number, fields: Record<string, string | undefined> = {}, photo: Buffer | null = JPG) {
   const r = request(http).post(`${base(w)}/outlets/${id}/claim`).set({ 'x-tenant-slug': w.c.clientId, ...h });
-  for (const [k, v] of Object.entries({ ...FORM, version: String(version), consentHash: sha256(consentTextOf(w.c)), ...fields })) if (v !== undefined) void r.field(k, v);
+  for (const [k, v] of Object.entries({ ...FORM, version: String(version), ...ticked(w), ...fields })) if (v !== undefined) void r.field(k, v);
   if (photo) void r.attach('panPhoto', photo, { filename: 'pan.html', contentType: 'text/html' });
   return r;
 }
@@ -272,7 +275,7 @@ describe('campaign look', () => {
     const r = await get(base(w), w);
     expect(r.status).toBe(200);
     expect(r.headers['cache-control']).toBe('private, no-store');
-    expect(Object.keys(r.body.data).sort()).toEqual(['code', 'consentHash', 'consentText', 'endAt', 'look', 'message', 'name', 'startAt', 'state', 'terms']);
+    expect(Object.keys(r.body.data).sort()).toEqual(['code', 'endAt', 'look', 'message', 'name', 'startAt', 'state', 'terms', 'termsHash']);
     expect(Object.keys(r.body.data.look).sort()).toEqual(['backgroundKey', 'colours', 'labels', 'logoKey']);
     expect(JSON.stringify(r.body)).not.toContain('chance');
   });
@@ -404,7 +407,7 @@ describe('campaign states', () => {
     expect(refused(await choose(w, entry.id, h))).toEqual(no);
     expect(refused(await claim(w, entry.id, h, 0))).toEqual(no);
     const portal = { 'x-test-user': JSON.stringify(login) };
-    expect(refused(await post(`/v1/spin/partner/outlets/${entry.id}/spin`, w, { requestKey: key() }, portal))).toEqual(no);
+    expect(refused(await post(`/v1/spin/partner/outlets/${entry.id}/spin`, w, { requestKey: key(), ...ticked(w) }, portal))).toEqual(no);
     const listed = (await get('/v1/spin/partner/outlets', w, portal)).body.data.outlets;
     expect(listed.map((x: { campaign: { state: string } }) => x.campaign.state)).toEqual(expected === 'STOPPED' ? [] : [expected]);
     expect(msg91.sendOtp).not.toHaveBeenCalled();
@@ -753,7 +756,7 @@ describe('wheel session', () => {
     const h = await signIn(w, mobile);
     const list = await get(`${base(w)}/outlets`, w, h);
     expect(list.body.data.outlets.map((o: { entryId: string }) => o.entryId)).toEqual([mine.id, mine2.id]);
-    expect(Object.keys(list.body.data.outlets[0]).sort()).toEqual(['entryId', 'outletCode', 'outletName', 'spinsRemaining', 'step', 'tierName']);
+    expect(Object.keys(list.body.data.outlets[0]).sort()).toEqual(['entryId', 'outletCode', 'outletName', 'spinsRemaining', 'step', 'termsAccepted', 'tierName']);
     for (const r of [await state(w, theirs.id, h), await spin(w, theirs.id, h), await choose(w, theirs.id, h), await claim(w, theirs.id, h, 0)]) {
       expect(refused(r)).toEqual({ status: 404, code: 'OUTLET_NOT_FOUND' });
     }
@@ -773,7 +776,7 @@ describe('portal door', () => {
     }
     // An assumed Gifsy admin passes the role check but may still not act as an outlet; without a brand it is a 400.
     const gifsy = { ...login, role: 'GIFSY_ADMIN' };
-    expect(refused(await post(url(entry.id, '/spin'), w, { requestKey: key() }, as({ ...gifsy, assumed: true })))).toEqual({ status: 403, code: 'PARTNER_ONLY' });
+    expect(refused(await post(url(entry.id, '/spin'), w, { requestKey: key(), ...ticked(w) }, as({ ...gifsy, assumed: true })))).toEqual({ status: 403, code: 'PARTNER_ONLY' });
     expect((await get(url(entry.id), w, as(gifsy))).status).toBe(400);
     // The same person's id at another client reaches nothing.
     expect(refused(await get(url(entry.id), w, as({ ...login, clientId: 'b' })))).toEqual({ status: 404, code: 'OUTLET_NOT_FOUND' });
@@ -784,9 +787,9 @@ describe('portal door', () => {
     const { entry, login } = await linked(w);
     const list = await get('/v1/spin/partner/outlets', w, as(login));
     expect(list.body.data.outlets.map((o: { entryId: string }) => o.entryId)).toEqual([entry.id]);
-    expect(Object.keys(list.body.data.outlets[0]).sort()).toEqual(['campaign', 'entryId', 'outletCode', 'outletName', 'spinsRemaining', 'step', 'tierName']);
+    expect(Object.keys(list.body.data.outlets[0]).sort()).toEqual(['campaign', 'entryId', 'outletCode', 'outletName', 'spinsRemaining', 'step', 'termsAccepted', 'tierName']);
     const k = key();
-    const first = await post(url(entry.id, '/spin'), w, { requestKey: k }, as(login));
+    const first = await post(url(entry.id, '/spin'), w, { requestKey: k, ...ticked(w) }, as(login));
     expect(first.body.data.result).toBe('WIN');
     const h = await signIn(w, entry.mobile);
     expect((await spin(w, entry.id, h, k)).body.data).toEqual(first.body.data);
@@ -802,9 +805,9 @@ describe('portal door', () => {
     const h = as(mine.login);
     const no = { status: 404, code: 'OUTLET_NOT_FOUND' };
     expect(refused(await get(url(theirs.entry.id), w, h))).toEqual(no);
-    expect(refused(await post(url(theirs.entry.id, '/spin'), w, { requestKey: key() }, h))).toEqual(no);
+    expect(refused(await post(url(theirs.entry.id, '/spin'), w, { requestKey: key(), ...ticked(w) }, h))).toEqual(no);
     expect(refused(await post(url(theirs.entry.id, '/gift'), w, { prizeId: w.gift }, h))).toEqual(no);
-    expect(refused(await request(http).post(url(theirs.entry.id, '/claim')).set(h).field({ ...FORM, version: '0', consentHash: sha256(consentTextOf(w.c)) }).attach('panPhoto', JPG, 'a.jpg'))).toEqual(no);
+    expect(refused(await request(http).post(url(theirs.entry.id, '/claim')).set(h).field({ ...FORM, version: '0', ...ticked(w) }).attach('panPhoto', JPG, 'a.jpg'))).toEqual(no);
     const forged = as(mine.login, { 'x-active-partner-id': theirs.partner.id });
     expect(refused(await get(url(theirs.entry.id), w, forged))).toEqual({ status: 403, code: 'OUTLET_FORBIDDEN' });
   });
@@ -813,11 +816,150 @@ describe('portal door', () => {
     const w = await world();
     const { entry, login } = await linked(w);
     const old = as({ ...login, phone: mobileNo() });
-    expect(refused(await post(url(entry.id, '/spin'), w, { requestKey: key() }, old))).toEqual({ status: 404, code: 'OUTLET_NOT_FOUND' });
+    expect(refused(await post(url(entry.id, '/spin'), w, { requestKey: key(), ...ticked(w) }, old))).toEqual({ status: 404, code: 'OUTLET_NOT_FOUND' });
     expect(refused(await get('/v1/spin/partner/outlets', w, old))).toEqual({ status: 403, code: 'MOBILE_CHANGED' });
     for (const clientId of ['only', 'scr']) {
       expect(refused(await get('/v1/spin/partner/outlets', w, as({ ...login, clientId })))).toEqual({ status: 403, code: 'LINK_ONLY' });
     }
+  });
+});
+
+describe("the owner's other shops in the portal list", () => {
+  const LIST = '/v1/spin/partner/outlets';
+  type Row = { entryId: string; step: string; campaign: { endAt: string } };
+  type Lists = { outlets: Row[]; others: { partnerId: string; entries: Row[] }[] };
+  const headers = (login: object, activePartner?: string) => ({ 'x-test-user': JSON.stringify(login), ...(activePartner ? { 'x-active-partner-id': activePartner } : {}) });
+
+  /** An owner with a login, and a maker of further shops: each has its own partner without a login, by default in the same group. */
+  async function owner(w: World, o: { grouped?: boolean } = {}) {
+    const own = await linked(w);
+    const parent = () => pg.prisma.channelPartner.create({ data: { clientId: 'a', partnerCode: `G${next()}`, businessName: 'Group', ownerName: 'Asha', phone: mobileNo(), isParent: true } });
+    const groupId = o.grouped === false ? null : (await parent()).id;
+    if (groupId) await pg.prisma.channelPartner.update({ where: { id: own.partner.id }, data: { groupId } });
+    const shop = async (partner: Partial<Prisma.ChannelPartnerUncheckedCreateInput> = {}, outlet: Partial<Prisma.OutletUncheckedCreateInput> = {}, entry: Partial<Prisma.SpinEntryUncheckedCreateInput> = {}) => {
+      const p = await pg.prisma.channelPartner.create({
+        data: { clientId: 'a', userId: null, partnerCode: `P${next()}`, businessName: 'Shop', ownerName: 'Asha', phone: own.phone, groupId, ...partner },
+      });
+      return { partner: p, ...(await outletOf(p.id, outlet, entry)) };
+    };
+    const outletOf = async (partnerId: string, outlet: Partial<Prisma.OutletUncheckedCreateInput> = {}, entry: Partial<Prisma.SpinEntryUncheckedCreateInput> = {}) => {
+      const code = `S${next()}`;
+      const out = await pg.prisma.outlet.create({ data: { clientId: 'a', outletTypeId: 'ot', outletCode: code, name: 'Shop', city: 'Pune', state: 'MH', partnerId, ...outlet } });
+      return { outletId: out.id, entry: await w.entry({ outletKey: `ID:${code}`, outletCode: code, outletId: out.id, mobile: own.phone, ...entry }) };
+    };
+    const lists = async (activePartner?: string): Promise<Lists> => {
+      const r = await get(LIST, w, headers(own.login, activePartner));
+      expect(r.status).toBe(200);
+      return r.body.data as Lists;
+    };
+    return { ...own, groupId, parent, shop, outletOf, lists };
+  }
+  const steps = (l: Lists) => Object.fromEntries(l.others.map((o) => [o.partnerId, o.entries.map((e) => [e.entryId, e.step])]));
+
+  it('shows each other shop with its step, in rows like the own ones, and switching swaps the lists', async () => {
+    const w = await world({ stock: 20, rule: { cap: 20 } });
+    const o = await owner(w);
+    const [choosing, claiming, spinning] = [await o.shop(), await o.shop(), await o.shop()];
+    const second = await o.outletOf(choosing.partner.id, {}, { name: 'Z second' });
+    // The owner plays there after switching.
+    for (const s of [choosing, claiming]) expect((await post(`${LIST}/${s.entry.id}/spin`, w, { requestKey: key(), ...ticked(w) }, headers(o.login, s.partner.id))).body.data.result).toBe('WIN');
+    expect((await post(`${LIST}/${claiming.entry.id}/gift`, w, { prizeId: w.gift }, headers(o.login, claiming.partner.id))).status).toBe(200);
+
+    const own = await o.lists();
+    expect(Object.keys(own).sort()).toEqual(['others', 'outlets']);
+    expect(own.outlets.map((r) => r.entryId)).toEqual([o.entry.id]);
+    expect(steps(own)).toEqual({
+      [choosing.partner.id]: [[choosing.entry.id, 'CHOOSE_GIFT'], [second.entry.id, 'SPIN']],
+      [claiming.partner.id]: [[claiming.entry.id, 'CLAIM']],
+      [spinning.partner.id]: [[spinning.entry.id, 'SPIN']],
+    });
+    for (const other of own.others) {
+      expect(Object.keys(other).sort()).toEqual(['entries', 'partnerId']);
+      for (const e of other.entries) {
+        expect(Object.keys(e).sort()).toEqual(Object.keys(own.outlets[0]).sort());
+        expect(e.campaign).toEqual(own.outlets[0].campaign);
+      }
+    }
+    const wins = await pg.prisma.spinWin.findMany({ where: { campaignId: w.c.id } });
+    for (const secret of ['Mixer', 'Fan', w.gift, 'chanceBp', 'lossReason', 'chance is', PAN, o.phone, ...wins.map((x) => x.id)]) expect(JSON.stringify(own)).not.toContain(secret);
+
+    const switched = await o.lists(choosing.partner.id);
+    expect(switched.outlets).toEqual(own.others.find((x) => x.partnerId === choosing.partner.id)!.entries);
+    expect(switched.others.find((x) => x.partnerId === o.partner.id)!.entries).toEqual(own.outlets);
+    expect(switched.others.map((x) => x.partnerId).sort()).toEqual([o.partner.id, claiming.partner.id, spinning.partner.id].sort());
+  });
+
+  it('leaves out every shop this login cannot operate, or cannot act for now', async () => {
+    const w = await world();
+    const o = await owner(w);
+    const good = await o.shop();
+    const elsewhere = await world({ clientId: 'b' });
+    const otherUser = await pg.prisma.user.create({ data: { clientId: 'a', phone: mobileNo(), name: 'B', role: 'SSS', status: 'ACTIVE' } });
+    await o.shop({ groupId: (await o.parent()).id }); // another group
+    await o.shop({ groupId: null }); // no group
+    await o.shop({ phone: mobileNo() }); // another phone
+    await o.shop({ userId: otherUser.id }); // has a login of its own
+    await o.shop({ deletedAt: new Date() });
+    await o.shop({}, { isActive: false });
+    await o.shop({}, { deletedAt: new Date() });
+    await o.outletOf(good.partner.id, { isActive: false }); // beside an active one
+    await o.outletOf(good.partner.id, { deletedAt: new Date() });
+    // Another client, with everything else the same.
+    const foreign = await pg.prisma.channelPartner.create({ data: { clientId: 'b', userId: null, partnerCode: `P${next()}`, businessName: 'S', ownerName: 'A', phone: o.phone, groupId: o.groupId } });
+    const foreignOutlet = await pg.prisma.outlet.create({ data: { clientId: 'b', outletTypeId: 'ot', outletCode: `S${next()}`, name: 'S', city: 'Pune', state: 'MH', partnerId: foreign.id } });
+    await elsewhere.entry({ outletKey: `ID:${foreignOutlet.outletCode}`, outletCode: foreignOutlet.outletCode, outletId: foreignOutlet.id, mobile: o.phone });
+    // Operable, but nothing open: no entry, and only a campaign that has ended.
+    await pg.prisma.spinEntry.delete({ where: { id: (await o.shop()).entry.id } });
+    const ended = await world({ campaign: { endAt: new Date(Date.now() - 1000) } });
+    const late = await o.shop();
+    await pg.prisma.spinEntry.delete({ where: { id: late.entry.id } });
+    await ended.entry({ outletKey: 'ID:ENDED1', outletCode: 'ENDED1', outletId: late.outletId, mobile: o.phone });
+
+    const l = await o.lists();
+    expect(l.outlets.map((r) => r.entryId)).toEqual([o.entry.id]);
+    expect(steps(l)).toEqual({ [good.partner.id]: [[good.entry.id, 'SPIN']] });
+  });
+
+  it('a mobile that does not match hides only that shop, and the refusal for the active one stays', async () => {
+    const w = await world();
+    const o = await owner(w);
+    // The operable rule compares the last 10 digits as text; the wheel refuses a number that is not a valid mobile.
+    const odd = await o.shop({ phone: `99${o.phone}` });
+    const good = await o.shop();
+    expect(steps(await o.lists())).toEqual({ [good.partner.id]: [[good.entry.id, 'SPIN']] });
+    expect(refused(await get(LIST, w, headers(o.login, odd.partner.id)))).toEqual({ status: 403, code: 'MOBILE_CHANGED' });
+  });
+
+  it('is empty for an owner with one shop, at the cost of one small read, and for a login without a partner', async () => {
+    const w = await world();
+    const o = await owner(w, { grouped: false });
+    const reads = jest.spyOn(pg.pool, 'query');
+    expect((await o.lists()).others).toEqual([]);
+    const partnerReads = reads.mock.calls.filter((c) => JSON.stringify(c[0]).includes('FROM \\\"public\\\".\\\"channel_partners'));
+    reads.mockRestore();
+    // Active partner, its phone for the mobile check, and the one new read.
+    expect(partnerReads).toHaveLength(3);
+
+    const phone = mobileNo();
+    const lone = await pg.prisma.user.create({ data: { clientId: 'a', phone, name: 'P', role: 'SSS', status: 'ACTIVE' } });
+    await pg.prisma.channelPartner.create({ data: { clientId: 'a', partnerCode: `G${next()}`, businessName: 'Group', ownerName: 'P', phone, isParent: true } });
+    const r = await get(LIST, w, headers({ sub: lone.id, role: 'SSS', clientId: 'a', phone, name: 'P' }));
+    expect([r.status, r.body.data]).toEqual([200, { outlets: [], others: [] }]);
+  });
+
+  it('being listed gives no rights: another shop still needs the switch on every route', async () => {
+    const w = await world();
+    const o = await owner(w);
+    const s = await o.shop();
+    expect(steps(await o.lists())).toEqual({ [s.partner.id]: [[s.entry.id, 'SPIN']] });
+    const h = headers(o.login);
+    const no = { status: 404, code: 'OUTLET_NOT_FOUND' };
+    expect(refused(await get(`${LIST}/${s.entry.id}`, w, h))).toEqual(no);
+    expect(refused(await post(`${LIST}/${s.entry.id}/spin`, w, { requestKey: key(), ...ticked(w) }, h))).toEqual(no);
+    expect(refused(await post(`${LIST}/${s.entry.id}/gift`, w, { prizeId: w.gift }, h))).toEqual(no);
+    expect(refused(await request(http).post(`${LIST}/${s.entry.id}/claim`).set(h).field({ ...FORM, version: '0', ...ticked(w) }).attach('panPhoto', JPG, 'a.jpg'))).toEqual(no);
+    expect(await pg.prisma.spinPlay.count({ where: { entryId: s.entry.id } })).toBe(0);
+    expect((await post(`${LIST}/${s.entry.id}/spin`, w, { requestKey: key(), ...ticked(w) }, headers(o.login, s.partner.id))).status).toBe(200);
   });
 });
 
@@ -885,7 +1027,7 @@ describe('the step in the outlet lists', () => {
       expect(list.text).not.toContain(stranger.entry.id);
       for (const secret of ['Mixer', 'Fan', w.gift, w.gift2, 'Photo not clear', 'Not genuine', 'chanceBp', 'lossReason', 'chance is', PAN, ...wins.map((x) => x.id)]) expect(list.text).not.toContain(secret);
       const extra = i === 1 ? ['campaign'] : [];
-      for (const o of list.rows) expect(Object.keys(o).sort()).toEqual([...extra, 'entryId', 'outletCode', 'outletName', 'spinsRemaining', 'step', 'tierName']);
+      for (const o of list.rows) expect(Object.keys(o).sort()).toEqual([...extra, 'entryId', 'outletCode', 'outletName', 'spinsRemaining', 'step', 'termsAccepted', 'tierName']);
       expect(few[i].queries).toBeGreaterThan(0);
       // Eight outlets cost what one does, but for the links Prisma loads only when a win exists.
       expect(list.queries).toBeLessThanOrEqual(few[i].queries + 1);
@@ -897,6 +1039,187 @@ describe('the step in the outlet lists', () => {
     // The stranger's own lists hold only its own outlet.
     const theirs = await get('/v1/spin/partner/outlets', w, { 'x-test-user': JSON.stringify(stranger.login) });
     expect(theirs.body.data.outlets.map((o: { entryId: string; step: string }) => [o.entryId, o.step])).toEqual([[stranger.entry.id, 'SPIN']]);
+  });
+});
+
+describe('terms and conditions', () => {
+  const PORTAL = '/v1/spin/partner/outlets';
+  const entryOf = (id: string) => pg.prisma.spinEntry.findUniqueOrThrow({ where: { id } });
+  const change = (w: World, data: Prisma.SpinCampaignUpdateInput) => pg.prisma.spinCampaign.update({ where: { id: w.c.id }, data });
+
+  it('are the terms of the campaign and then the PAN sentence, its own or the default one', async () => {
+    const own = await world({ campaign: { terms: ' One gift.\nNo cash. ', consentText: ' My PAN line. ' } });
+    const standard = await world({ campaign: { terms: 'One gift.', consentText: ' ' } });
+    expect(DEFAULT_CONSENT_TEXT).toBe('If you win, your PAN number and PAN card photo will be used to check and deliver your prize and to meet tax rules.');
+    for (const [w, text] of [[own, 'One gift.\nNo cash.\n\nMy PAN line.'], [standard, `One gift.\n\n${DEFAULT_CONSENT_TEXT}`]] as const) {
+      expect((await get(base(w), w)).body.data).toMatchObject({ terms: text, termsHash: sha256(text) });
+    }
+  });
+
+  it.each(['LINK', 'PORTAL'])('%s: no spin without the tick; one tick is remembered at both doors', async (door) => {
+    const w = await world({ campaign: { terms: 'Rules.' } });
+    const { entry, login, phone } = await linked(w);
+    await pg.prisma.spinEntry.update({ where: { id: entry.id }, data: { spinsTotal: 4 } });
+    const h = await signIn(w, phone);
+    const portal = { 'x-test-user': JSON.stringify(login) };
+    const doors = { LINK: [`${base(w)}/outlets`, h], PORTAL: [PORTAL, portal] } as const;
+    const [url, headers] = doors[door as 'LINK' | 'PORTAL'];
+    const go = (terms: object, u: string = url, hd: Record<string, string> = headers) => post(`${u}/${entry.id}/spin`, w, { requestKey: key(), ...terms }, hd);
+    const accepted = async () => {
+      const seen: boolean[] = [];
+      for (const [u, hd] of Object.values(doors)) seen.push((await get(u, w, hd)).body.data.outlets[0].termsAccepted);
+      return seen;
+    };
+
+    const none = await go({});
+    expect(none.status).toBe(409);
+    expect(none.body.details).toEqual({ code: 'TERMS_NOT_ACCEPTED', ...termsOf(w.c) });
+    expect(refused(await go({ termsHash: sha256('other') }))).toEqual({ status: 409, code: 'TERMS_CHANGED' });
+    expect((await go({ termsHash: 'short' })).status).toBe(400);
+    expect(await entryOf(entry.id)).toMatchObject({ spinsUsed: 0, termsHash: null, termsAcceptedAt: null });
+    expect(await pg.prisma.spinPlay.count({ where: { entryId: entry.id } })).toBe(0);
+    expect(await accepted()).toEqual([false, false]);
+
+    expect((await go(ticked(w))).status).toBe(200);
+    const first = await entryOf(entry.id);
+    const play = await pg.prisma.spinPlay.findFirstOrThrow({ where: { entryId: entry.id } });
+    expect(first).toMatchObject({ spinsUsed: 1, termsHash: ticked(w).termsHash, termsAcceptedAt: play.playedAt });
+    expect(await accepted()).toEqual([true, true]);
+    for (const [u, hd] of Object.values(doors)) expect((await go({}, u, hd)).status).toBe(200);
+    expect((await go(ticked(w))).status).toBe(200);
+    expect(await entryOf(entry.id)).toMatchObject({ spinsUsed: 4, termsAcceptedAt: first.termsAcceptedAt });
+  });
+
+  it('changed terms ask again and save nothing, also when they change just before the lock', async () => {
+    const w = await world({ campaign: { terms: 'Rules.' } });
+    const e = await w.entry({ spinsTotal: 3 });
+    const h = await signIn(w, e.mobile);
+    expect((await spin(w, e.id, h)).status).toBe(200);
+    const before = await entryOf(e.id);
+    const now = `New rules.\n\n${DEFAULT_CONSENT_TEXT}`;
+    await beforeNextTx(() => change(w, { terms: 'New rules.' }), async () => {
+      const r = await spin(w, e.id, h);
+      expect(r.status).toBe(409);
+      expect(r.body.details).toEqual({ code: 'TERMS_CHANGED', terms: now, termsHash: sha256(now) });
+      expect(r.body.error).toContain('changed');
+    });
+    expect(refused(await spin(w, e.id, h, key(), {}))).toEqual({ status: 409, code: 'TERMS_CHANGED' });
+    expect((await get(`${base(w)}/outlets`, w, h)).body.data.outlets[0].termsAccepted).toBe(false);
+    expect(await entryOf(e.id)).toEqual(before);
+    expect((await spin(w, e.id, h, key(), { termsHash: sha256(now) })).status).toBe(200);
+    expect((await entryOf(e.id)).termsHash).toBe(sha256(now));
+  });
+
+  it("another outlet's tick never counts: same owner, same text, or another client", async () => {
+    const w = await world({ campaign: { terms: 'Rules.' } });
+    const mobile = mobileNo();
+    const shop = (code: string) => w.entry({ mobile, outletKey: `ID:${code}`, outletCode: code, name: code });
+    const [one, two] = [await shop('T1'), await shop('T2')];
+    const h = await signIn(w, mobile);
+    expect((await spin(w, one.id, h)).status).toBe(200);
+    expect((await get(`${base(w)}/outlets`, w, h)).body.data.outlets.map((o: { termsAccepted: boolean }) => o.termsAccepted)).toEqual([true, false]);
+    expect(refused(await spin(w, two.id, h, key(), {}))).toEqual({ status: 409, code: 'TERMS_NOT_ACCEPTED' });
+
+    const other = await world({ clientId: 'b', campaign: { terms: 'Rules.' } });
+    const theirs = await other.entry({ mobile });
+    expect(refused(await spin(other, theirs.id, await signIn(other, mobile), key(), {}))).toEqual({ status: 409, code: 'TERMS_NOT_ACCEPTED' });
+    for (const id of [two.id, theirs.id]) expect(await entryOf(id)).toMatchObject({ spinsUsed: 0, termsHash: null });
+  });
+
+  it('a repeated spin gets its saved result although the terms changed in between, and accepts nothing', async () => {
+    const w = await world({ campaign: { terms: 'Rules.' } });
+    const e = await w.entry({ spinsTotal: 2 });
+    const h = await signIn(w, e.mobile);
+    const k = key();
+    const first = await spin(w, e.id, h, k);
+    expect(first.status).toBe(200);
+    const before = await entryOf(e.id);
+    await change(w, { terms: 'New rules.' });
+    for (const terms of [ticked(w), {}, { termsHash: sha256('other') }]) expect((await spin(w, e.id, h, k, terms)).body.data).toEqual(first.body.data);
+    expect(await entryOf(e.id)).toEqual(before);
+  });
+
+  describe('belong to the person who ticked: a new mobile must tick for itself', () => {
+    const portalOf = (login: object) => ({ 'x-test-user': JSON.stringify(login) });
+    /** One way in: its list address, and the headers for a mobile. */
+    type Way = { url: (w: World) => string; headers: (w: World, mobile: string) => Promise<Record<string, string>> };
+    const link: Way = { url: (w) => `${base(w)}/outlets`, headers: signIn };
+    const accepted = async (w: World, way: Way, h: Record<string, string>) => (await get(way.url(w), w, h)).body.data.outlets[0].termsAccepted;
+    const send = (w: World, way: Way, id: string, h: Record<string, string>, terms: object) =>
+      request(http).post(`${way.url(w)}/${id}/claim`).set({ 'x-tenant-slug': w.c.clientId, ...h }).field({ ...FORM, version: '1', ...terms }).attach('panPhoto', JPG, 'a.jpg');
+
+    /** Spins and chooses with the first mobile, changes it, then claims with the new one. */
+    async function changesHands(w: World, way: Way, e: { id: string; mobile: string }, to: (mobile: string) => Promise<unknown>) {
+      const old = await way.headers(w, e.mobile);
+      const k = key();
+      const first = await post(`${way.url(w)}/${e.id}/spin`, w, { requestKey: k, ...ticked(w) }, old);
+      expect(first.body.data.result).toBe('WIN');
+      expect((await post(`${way.url(w)}/${e.id}/gift`, w, { prizeId: w.gift }, old)).status).toBe(200);
+      expect(await accepted(w, way, old)).toBe(true);
+      const at = new Date(Date.now() - 10 * 60_000);
+      const before = await pg.prisma.spinEntry.update({ where: { id: e.id }, data: { termsAcceptedAt: at } });
+      expect(before).toMatchObject({ termsMobile: e.mobile, termsHash: ticked(w).termsHash });
+
+      const mobile = mobileNo();
+      await to(mobile);
+      const h = await way.headers(w, mobile);
+      expect(await accepted(w, way, h)).toBe(false);
+      const no = await send(w, way, e.id, h, {});
+      expect(no.body.details).toEqual({ code: 'TERMS_NOT_ACCEPTED', ...termsOf(w.c) });
+      expect((await post(`${way.url(w)}/${e.id}/spin`, w, { requestKey: k }, h)).body.data).toEqual(first.body.data);
+      expect((await entryOf(e.id)).termsMobile).toBe(e.mobile);
+      expect(await win(e.id)).toMatchObject({ claimStatus: 'CHOSEN', consentAt: null });
+
+      expect((await send(w, way, e.id, h, ticked(w))).status).toBe(200);
+      const after = await entryOf(e.id);
+      const saved = await win(e.id);
+      expect(after).toMatchObject({ termsMobile: mobile, termsHash: before.termsHash, termsAcceptedAt: saved.submittedAt });
+      expect(after.termsAcceptedAt!.getTime()).toBeGreaterThan(at.getTime());
+      expect(saved).toMatchObject({ consentAt: after.termsAcceptedAt, consentText: termsOf(w.c).terms });
+      expect(await accepted(w, way, h)).toBe(true);
+    }
+
+    it.each(['link', 'portal'])('a registered outlet, through the %s', async (door) => {
+      const w = await world({ campaign: { terms: 'Rules.' } });
+      const { entry, user, login } = await linked(w);
+      const portal: Way = { url: () => PORTAL, headers: async (_w, phone) => portalOf({ ...login, phone }) };
+      await changesHands(w, door === 'link' ? link : portal, entry, (phone) => pg.prisma.user.update({ where: { id: user.id }, data: { phone } }));
+    });
+
+    it('an outlet that is not registered, when its listed mobile is changed', async () => {
+      const w = await world({ campaign: { terms: 'Rules.' } });
+      const e = await w.entry();
+      await changesHands(w, link, e, (mobile) => pg.prisma.spinEntry.update({ where: { id: e.id }, data: { mobile, outletKey: `M:${mobile}` } }));
+    });
+
+    it('the next spin asks too, and the same mobile written differently does not', async () => {
+      const w = await world({ campaign: { terms: 'Rules.' } });
+      const { entry, user, login, phone } = await linked(w);
+      await pg.prisma.spinEntry.update({ where: { id: entry.id }, data: { spinsTotal: 4 } });
+      const go = (as: string, terms: object) => post(`${PORTAL}/${entry.id}/spin`, w, { requestKey: key(), ...terms }, portalOf({ ...login, phone: as }));
+      expect((await go(phone, ticked(w))).status).toBe(200);
+      for (const written of [`${phone.slice(0, 5)} ${phone.slice(5)}`, `+91-${phone}`]) {
+        await pg.prisma.user.update({ where: { id: user.id }, data: { phone: written } });
+        expect((await get(PORTAL, w, portalOf({ ...login, phone: written }))).body.data.outlets[0].termsAccepted).toBe(true);
+        expect((await go(written, {})).status).toBe(200);
+      }
+      const before = await entryOf(entry.id);
+      expect(before).toMatchObject({ spinsUsed: 3, termsMobile: phone });
+
+      const mobile = mobileNo();
+      await pg.prisma.user.update({ where: { id: user.id }, data: { phone: mobile } });
+      expect(refused(await go(mobile, {}))).toEqual({ status: 409, code: 'TERMS_NOT_ACCEPTED' });
+      expect(await entryOf(entry.id)).toEqual(before);
+      expect((await go(mobile, ticked(w))).status).toBe(200);
+      expect((await entryOf(entry.id)).termsMobile).toBe(mobile);
+    });
+  });
+
+  it('choosing a gift needs no tick', async () => {
+    const w = await world({ campaign: { terms: 'Rules.' } });
+    const { e, h } = await winner(w);
+    await change(w, { terms: 'New rules.' });
+    expect((await choose(w, e.id, h)).status).toBe(200);
   });
 });
 
@@ -991,7 +1314,7 @@ describe('spin', () => {
     const portal = { 'x-test-user': JSON.stringify(login) };
     const portalUrl = `/v1/spin/partner/outlets/${entry.id}`;
     expect((await state(w, entry.id, h)).body.data.spins).toEqual([]);
-    const answers = [await spin(w, entry.id, h), await post(`${portalUrl}/spin`, w, { requestKey: key() }, portal), await spin(w, entry.id, h)].map((r) => r.body.data);
+    const answers = [await spin(w, entry.id, h), await post(`${portalUrl}/spin`, w, { requestKey: key(), ...ticked(w) }, portal), await spin(w, entry.id, h)].map((r) => r.body.data);
     const other = await winner(w);
 
     const seen = await state(w, entry.id, await signIn({ ...w, ip: '172.16.4.1' }, entry.mobile)); // a new sign-in
@@ -1159,8 +1482,8 @@ describe('claim', () => {
     const { e, h, version } = await chosen(w);
     const status = async (f: Record<string, string | undefined>, photo: Buffer | null = JPG) => refused(await claim(w, e.id, h, version, f, photo));
     expect((await status({ panNumber: 'ABC' })).status).toBe(400);
-    expect((await status({ consent: 'false' })).status).toBe(400);
-    expect((await status({ consent: undefined })).status).toBe(400);
+    expect((await status({ termsHash: 'x' })).status).toBe(400);
+    expect((await status({ consent: 'true' })).status).toBe(400); // no longer part of the form
     expect((await status({ name: '  ' })).status).toBe(400);
     expect((await status({ claimStatus: 'CHECKED' })).status).toBe(400);
     expect(await status({ panNumber: undefined })).toEqual({ status: 400, code: 'DETAILS_MISSING' });
@@ -1172,6 +1495,22 @@ describe('claim', () => {
     expect(refused(await claim(w, e.id, h, version - 1))).toEqual({ status: 409, code: 'DETAILS_CHANGED' });
     expect(storage.uploadFile).not.toHaveBeenCalled();
     expect((await win(e.id)).claimStatus).toBe('CHOSEN');
+  });
+
+  it('starts with a name the winner can change: the owner of a linked outlet, else the listed name', async () => {
+    const w = await world();
+    const [registered, ownerless] = [await linked(w), await linked(w)];
+    for (const x of [registered, ownerless]) await pg.prisma.spinEntry.update({ where: { id: x.entry.id }, data: { name: 'Rao Stores' } });
+    await pg.prisma.channelPartner.update({ where: { id: ownerless.partner.id }, data: { ownerName: ' ' } });
+    const listed = await w.entry({ name: 'Rao Stores' });
+    for (const [e, name] of [[listed, 'Rao Stores'], [registered.entry, 'Asha Rao'], [ownerless.entry, 'Rao Stores']] as const) {
+      const h = await signIn(w, e.mobile);
+      await spin(w, e.id, h);
+      const { claim: c } = (await choose(w, e.id, h)).body.data;
+      expect(c.details.name).toBe(name);
+      expect((await claim(w, e.id, h, c.version, { name: 'Vikram Rao' })).status).toBe(200);
+      expect((await win(e.id)).claimantName).toBe('Vikram Rao');
+    }
   });
 
   it('needs a chosen gift first', async () => {
@@ -1267,26 +1606,43 @@ describe('claim', () => {
     });
   });
 
-  it('is refused when the consent text is not the one that was shown', async () => {
-    const w = await world({ campaign: { consentText: ' I agree. ' } });
+  it('asks again when the terms changed, and the win keeps the full text and the time of the tick', async () => {
+    const w = await world({ campaign: { terms: ' One gift per shop. ', consentText: ' I agree. ' } });
     const { e, h, version } = await chosen(w);
-    const shown = (await get(base(w), w)).body.data;
-    expect(shown).toMatchObject({ consentText: 'I agree.', consentHash: sha256('I agree.') });
-    expect((await claim(w, e.id, h, version, { consentHash: undefined })).status).toBe(400);
-    expect(refused(await claim(w, e.id, h, version, { consentHash: sha256('Something else') }))).toEqual({ status: 409, code: 'CONSENT_CHANGED' });
+    const old = ticked(w).termsHash!;
+    const first = await pg.prisma.spinEntry.findUniqueOrThrow({ where: { id: e.id } });
+    expect(refused(await claim(w, e.id, h, version, { termsHash: sha256('Something else') }))).toEqual({ status: 409, code: 'TERMS_CHANGED' });
     expect(storage.uploadFile).not.toHaveBeenCalled();
 
     // Changed while the photo was being stored.
+    const now = 'One gift per shop.\n\nI agree to more.';
     await beforeNextTx(() => pg.prisma.spinCampaign.update({ where: { id: w.c.id }, data: { consentText: 'I agree to more.' } }), async () => {
-      const r = await claim(w, e.id, h, version, { consentHash: shown.consentHash });
+      const r = await claim(w, e.id, h, version);
       expect(r.status).toBe(409);
-      expect(r.body.details).toEqual({ code: 'CONSENT_CHANGED', consentText: 'I agree to more.', consentHash: sha256('I agree to more.') });
-      expect(r.body.error).toContain('read it again');
+      expect(r.body.details).toEqual({ code: 'TERMS_CHANGED', terms: now, termsHash: sha256(now) });
     });
     expect([...files.keys()].filter((k) => k.includes(w.c.id))).toEqual([]);
-    expect(await win(e.id)).toMatchObject({ claimStatus: 'CHOSEN', consentAt: null });
-    expect((await claim(w, e.id, h, version, { consentHash: sha256('I agree to more.') })).status).toBe(200);
-    expect((await win(e.id)).consentText).toBe('I agree to more.');
+    // Without a hash the earlier tick does not count, because it was for the old text.
+    expect(refused(await claim(w, e.id, h, version, { termsHash: undefined }))).toEqual({ status: 409, code: 'TERMS_CHANGED' });
+    expect(await win(e.id)).toMatchObject({ claimStatus: 'CHOSEN', consentAt: null, consentText: null });
+    expect(await pg.prisma.spinEntry.findUniqueOrThrow({ where: { id: e.id } })).toEqual(first);
+    expect(first.termsHash).toBe(old);
+
+    expect((await claim(w, e.id, h, version, { termsHash: sha256(now) })).status).toBe(200);
+    const saved = await win(e.id);
+    const entry = await pg.prisma.spinEntry.findUniqueOrThrow({ where: { id: e.id } });
+    expect(saved).toMatchObject({ consentText: now, consentAt: saved.submittedAt });
+    expect(entry).toMatchObject({ termsHash: sha256(now), termsAcceptedAt: saved.consentAt });
+  });
+
+  it('needs no new tick when the terms are the same: the time of the first one is kept', async () => {
+    const w = await world({ campaign: { terms: 'Rules.' } });
+    const { e, h, version } = await chosen(w);
+    const at = new Date(Date.now() - 10 * 60_000);
+    await pg.prisma.spinEntry.update({ where: { id: e.id }, data: { termsAcceptedAt: at } });
+    expect((await claim(w, e.id, h, version, { termsHash: undefined })).status).toBe(200);
+    expect(await win(e.id)).toMatchObject({ consentAt: at, consentText: `Rules.\n\n${DEFAULT_CONSENT_TEXT}` });
+    expect((await pg.prisma.spinEntry.findUniqueOrThrow({ where: { id: e.id } })).termsAcceptedAt).toEqual(at);
   });
 
   it('the history always has a clean-up date, also when only text was corrected', async () => {

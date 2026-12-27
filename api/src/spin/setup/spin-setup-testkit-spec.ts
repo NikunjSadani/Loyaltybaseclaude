@@ -15,6 +15,7 @@ export async function startSpinDb(): Promise<PglitePrisma> {
   const { rows: types } = await pg.pool.query(`SELECT typname FROM pg_type WHERE typname LIKE 'Spin%' AND typtype = 'e'`);
   await pg.pool.query(`DROP TYPE ${types.map((t: { typname: string }) => `"${t.typname}"`).join(', ')}`);
   await pg.pool.query(migrationSql('20261225100100_spin_wheel_core'));
+  await pg.pool.query(migrationSql('20261227100000_spin_entry_terms_acceptance'));
   return pg;
 }
 

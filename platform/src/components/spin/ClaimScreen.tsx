@@ -25,11 +25,9 @@ import { FloatingSparkles, GlowBlob } from './effects';
 import { toTenDigits } from './format';
 import { INDIAN_STATES, matchState } from './indian-states';
 import { SpinLogo, useSpin } from './SpinRoot';
+import { useTermsTick, type TermsRequest } from './TermsTick';
 import { errorKind, errorText, type ClaimDetails, type ClaimPrefill } from './types';
 import styles from './spin.module.css';
-
-export const DEFAULT_PAN_CONSENT =
-  'By submitting this form, you agree to your PAN number and PAN card photo being used to check and deliver your prize and to meet tax rules.';
 
 const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 
@@ -45,18 +43,17 @@ export type PanAsk = 'required' | 'optional' | 'no';
 export interface ClaimScreenProps {
   /** Values to start with, e.g. from the outlet's registration. Read once, when the form opens. */
   prefill?: ClaimPrefill;
-  /** False hides PAN, the PAN photo, the forfeiture warning and the consent line. Default true. */
+  /** False hides PAN, the PAN photo and the forfeiture warning. Default true. */
   askForPan?: boolean;
   /** Set these to ask for only one of the two, or to let one on file be replaced. Default: as `askForPan`. */
   panNumberAsk?: PanAsk;
   panPhotoAsk?: PanAsk;
   /** False hides the phone number (the outlet's registered mobile is used). Default true. */
   askForPhone?: boolean;
-  /** Default: shown when PAN is asked for. */
-  showConsent?: boolean;
+  /** The outlet still has to agree to the terms: shows the tick above Submit Details, which does not send without it. */
+  terms?: TermsRequest | null;
   /** Shown above the form, e.g. the chosen gift or why the details were sent back. */
   intro?: ReactNode;
-  panConsentText?: string;
   /** What `onDraft` last gave, to go on with it. Read once, when the form opens. */
   draft?: ClaimDraft | null;
   /** Told about every change, so that the parent can bring the form back after another page took its place. */
@@ -155,9 +152,8 @@ export function ClaimScreen({
   panNumberAsk = askForPan ? 'required' : 'no',
   panPhotoAsk = askForPan ? 'required' : 'no',
   askForPhone = true,
-  showConsent = panNumberAsk !== 'no' || panPhotoAsk !== 'no',
+  terms = null,
   intro,
-  panConsentText = DEFAULT_PAN_CONSENT,
   draft = null,
   onDraft,
   onSubmit,
@@ -166,6 +162,7 @@ export function ClaimScreen({
   const photoLabel = panPhotoAsk === 'optional' ? 'New PAN card photo (leave empty to keep the one we have)' : 'Upload PAN Card *';
   const numberLabel = panNumberAsk === 'optional' ? 'New PAN number (leave empty to keep the one we have)' : 'PAN Number *';
   const uid = useId();
+  const termsTick = useTermsTick(terms);
   const [startedFrom] = useState<ClaimPrefill>(prefill ?? {});
   const [values, setValues] = useState(() => (draft ? resumedValues(draft, startedFrom) : startingValues(startedFrom)));
   const [photo, setPhoto] = useState<File | null>(draft?.photo ?? null);
@@ -233,6 +230,14 @@ export function ClaimScreen({
     setProblemField(problem?.field ?? null);
     if (problem) {
       notify({ title: problem.title, description: problem.description, problem: true });
+      return;
+    }
+    if (terms && !terms.agreed) {
+      notify({
+        title: 'Please agree first',
+        description: 'Please read the Terms & Conditions and tick the box above Submit Details.',
+        problem: true,
+      });
       return;
     }
 
@@ -442,7 +447,7 @@ export function ClaimScreen({
               </SelectPrimitive.Root>
             </Field>
 
-            {showConsent && <p className={styles.consent}>{panConsentText}</p>}
+            {terms && <div>{termsTick.row}</div>}
 
             <button
               type="submit"
@@ -464,6 +469,8 @@ export function ClaimScreen({
           </form>
         </div>
       </motion.div>
+
+      {termsTick.popup}
     </div>
   );
 }

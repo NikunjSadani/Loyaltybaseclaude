@@ -2,6 +2,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
+import clsx from 'clsx';
 import { motion } from 'framer-motion';
 import { X } from 'lucide-react';
 import { useSpin } from './SpinRoot';
@@ -10,6 +11,9 @@ import styles from './spin.module.css';
 const FOCUSABLE = 'button:not([disabled]), a[href], input:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 const FADE_MS = { result: 300, terms: 200 } as const;
+
+/** Well after the fade-in. From then on the popup is fully drawn, also when that animation was stopped or never ran. */
+const THERE_MS = 1000;
 
 /**
  * Keeps a closed popup on the page while it fades out: `shown` is what to draw, `closing` whether it is on its way out.
@@ -61,6 +65,13 @@ export function SpinPopup({ titleId, closing, onClose, closeButton, variant = 'r
 
   const returnTo = useRef<HTMLElement | null>(null);
 
+  const [isThere, setIsThere] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setIsThere(true), THERE_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  const there = isThere && !closing && styles.popupThere;
+
   // A layout effect: the focus is inside from the moment the popup is there, so an instant Escape or Enter reaches it.
   useLayoutEffect(() => {
     if (closing) {
@@ -108,7 +119,7 @@ export function SpinPopup({ titleId, closing, onClose, closeButton, variant = 'r
       animate={{ opacity: closing ? 0 : 1 }}
       aria-hidden={closing || undefined}
       transition={terms ? { duration: 0.2 } : undefined}
-      className={terms ? styles.termsOverlay : styles.overlay}
+      className={clsx(terms ? styles.termsOverlay : styles.overlay, there)}
       onClick={terms ? (e) => e.target === e.currentTarget && onClose?.() : undefined}
     >
       <motion.div
@@ -121,7 +132,7 @@ export function SpinPopup({ titleId, closing, onClose, closeButton, variant = 'r
         initial={small}
         animate={closing ? small : { scale: 1, opacity: 1 }}
         transition={terms ? { duration: 0.2 } : undefined}
-        className={terms ? styles.termsCard : styles.popupCard}
+        className={clsx(terms ? styles.termsCard : styles.popupCard, there)}
       >
         {closeButton && (
           <div className={terms ? styles.termsClose : styles.popupCloseRow}>

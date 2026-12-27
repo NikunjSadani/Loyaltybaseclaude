@@ -342,6 +342,25 @@ export interface Done {
   notes?: string[];
 }
 
+export function DoneMessage({ done: { text, notes } }: { done: Done }) {
+  return (
+    <>
+      {text && <DoneNote>{text}</DoneNote>}
+      {!!notes?.length && (
+        <div role="alert" className="font-semibold">
+          <Notice>
+            {notes.map((n) => (
+              <p key={n} className="break-words">
+                {n}
+              </p>
+            ))}
+          </Notice>
+        </div>
+      )}
+    </>
+  );
+}
+
 /**
  * One form's saves on a record, with its own result line. A needed confirmation is handed back to the form.
  * `bringTo`: the result may be out of sight, so the view and the keyboard go to it.
@@ -381,18 +400,7 @@ export function useSave<T>(store: RecordStore<T>, { bringTo = false }: { bringTo
   const messages = (
     <>
       <FailureBox failure={failure} unsure={unsure} onReload={() => void reload()} busy={store.busy} />
-      {note?.text && <DoneNote>{note.text}</DoneNote>}
-      {!!note?.notes?.length && (
-        <div role="alert" className="font-semibold">
-          <Notice>
-            {note.notes.map((n) => (
-              <p key={n} className="break-words">
-                {n}
-              </p>
-            ))}
-          </Notice>
-        </div>
-      )}
+      {note && <DoneMessage done={note} />}
     </>
   );
   return {

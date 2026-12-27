@@ -1,15 +1,14 @@
 'use client';
 
 /** Sign-in for the campaign link: mobile number and terms, then the 6-digit code. */
-import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import * as CheckboxPrimitive from '@radix-ui/react-checkbox';
+import { useId, useRef, useState, type FormEvent } from 'react';
 import clsx from 'clsx';
 import { motion } from 'framer-motion';
-import { Check, Gift, KeyRound, Loader2, Phone } from 'lucide-react';
+import { Gift, KeyRound, Loader2, Phone } from 'lucide-react';
 import { FloatingSparkles, GlowBlob } from './effects';
 import { toTenDigits } from './format';
 import { SpinLogo, useSpin, useStartAtTop } from './SpinRoot';
-import { SpinPopup, useFadingOut } from './SpinPopup';
+import { useTermsTick, type SpinTerms } from './TermsTick';
 import { errorKind, errorText } from './types';
 import styles from './spin.module.css';
 
@@ -17,7 +16,7 @@ const OTP_LENGTH = 6;
 
 export interface LoginScreenProps {
   /** The campaign's own terms. */
-  terms: { title: string; content: ReactNode };
+  terms: SpinTerms;
   /**
    * Sends the code to a 10-digit mobile. Reject with a `SpinScreenError`: `not-listed`, `rate-limited`, `network`, or
    * `other`.
@@ -39,9 +38,8 @@ export function LoginScreen({ terms, onSendOtp, onVerifyOtp }: LoginScreenProps)
   const [step, setStep] = useState<'phone' | 'otp'>('phone');
   const [isLoading, setIsLoading] = useState(false);
   const [agreed, setAgreed] = useState(false);
-  const [showTerms, setShowTerms] = useState(false);
   const busy = useRef(false);
-  const termsPopup = useFadingOut(showTerms || null, 'terms');
+  const termsTick = useTermsTick({ terms, agreed, onAgree: setAgreed });
 
   useStartAtTop(step);
 
@@ -118,8 +116,6 @@ export function LoginScreen({ terms, onSendOtp, onVerifyOtp }: LoginScreenProps)
     setOtp('');
   };
 
-  const closeTerms = () => setShowTerms(false);
-
   return (
     <div className={clsx(styles.screen, styles.centred, styles.loginScreen)}>
       <div className={styles.backdrop} aria-hidden="true">
@@ -188,24 +184,7 @@ export function LoginScreen({ terms, onSendOtp, onVerifyOtp }: LoginScreenProps)
                   />
                 </div>
               </div>
-              <div className={styles.termsRow}>
-                <CheckboxPrimitive.Root
-                  id={`${uid}-terms`}
-                  checked={agreed}
-                  onCheckedChange={(checked) => setAgreed(checked === true)}
-                  className={styles.checkbox}
-                >
-                  <CheckboxPrimitive.Indicator className={styles.checkboxTick}>
-                    <Check width={16} height={16} />
-                  </CheckboxPrimitive.Indicator>
-                </CheckboxPrimitive.Root>
-                <label htmlFor={`${uid}-terms`}>
-                  I agree to the{' '}
-                  <button type="button" onClick={() => setShowTerms(true)} className={styles.termsLink}>
-                    Terms &amp; Conditions
-                  </button>
-                </label>
-              </div>
+              {termsTick.row}
               <button
                 type="submit"
                 disabled={isLoading || !agreed}
@@ -279,14 +258,7 @@ export function LoginScreen({ terms, onSendOtp, onVerifyOtp }: LoginScreenProps)
         </div>
       </motion.div>
 
-      {termsPopup.shown && (
-        <SpinPopup variant="terms" closing={termsPopup.closing} titleId={`${uid}-terms-title`} onClose={closeTerms} closeButton>
-          <h2 id={`${uid}-terms-title`} className={styles.termsTitle}>
-            {terms.title}
-          </h2>
-          <div className={styles.termsText}>{terms.content}</div>
-        </SpinPopup>
-      )}
+      {termsTick.popup}
     </div>
   );
 }

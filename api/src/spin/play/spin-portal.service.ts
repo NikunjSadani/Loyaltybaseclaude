@@ -1,6 +1,6 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
-import { resolveActivePartnerId } from '../../common/partner-group.helper';
+import { resolveActivePartnerId, resolveOperableContexts } from '../../common/partner-group.helper';
 import { PrismaService } from '../../prisma/prisma.service';
 import { currentMobileOf, SPIN_ENTRY_LINKS, effectiveCampaignState, normaliseSpinMobile, readDbClock } from '../core';
 import { outletSummaries } from './outlet-summary';
@@ -22,34 +22,71 @@ export class SpinPortalService {
     return actor;
   }
 
-  /** The partner's listed outlets in campaigns that have not ended. Only a LIVE one can be opened. */
+  /**
+   * `outlets`: the active partner's listed outlets in campaigns that have not ended. Only a LIVE one can be opened.
+   * `others`: the same rows for the other shops this login may switch to, so a gift waiting there is not forgotten. It is
+   * information only: every action still needs the switch, because `actorFor` answers for the active partner alone.
+   */
   async outlets(user: JwtPayload, requestedPartnerId?: string) {
     const actor = await this.find(user, requestedPartnerId);
-    if (!actor) return { outlets: [] };
+    if (!actor) return { outlets: [], others: [] };
+    const otherIds = await this.otherPartners(user, actor.partnerId);
     const now = await readDbClock(this.prisma);
     const entries = await this.prisma.spinEntry.findMany({
       where: {
         clientId: actor.clientId,
-        outlet: { partnerId: actor.partnerId, clientId: actor.clientId, deletedAt: null },
+        // One read for all shops. Only an active outlet makes another shop one to switch to, so only those are shown there.
+        outlet: {
+          clientId: actor.clientId,
+          deletedAt: null,
+          ...(otherIds.length ? { OR: [{ partnerId: actor.partnerId }, { partnerId: { in: otherIds }, isActive: true }] } : { partnerId: actor.partnerId }),
+        },
         campaign: { status: { in: ['LIVE', 'PAUSED'] }, closedAt: null },
       },
       include: { ...SPIN_ENTRY_LINKS, campaign: true },
       orderBy: [{ campaign: { endAt: 'asc' } }, { name: 'asc' }, { id: 'asc' }],
     });
-    const open = new Map<string, SpinCampaignView>();
+    const open = new Map<string, { partnerId: string; campaign: SpinCampaignView }>();
+    let ownOpen = false;
     let otherMobile = false;
     for (const e of entries) {
       const state = effectiveCampaignState(e.campaign, true, now);
       if (state === 'STOPPED' || state === 'DRAFT') continue;
-      if (currentMobileOf(e) === actor.mobile) open.set(e.id, campaignView(e.campaign, state));
-      else otherMobile = true;
+      const partnerId = e.outlet!.partnerId!;
+      const own = partnerId === actor.partnerId;
+      if (currentMobileOf(e) === actor.mobile) {
+        open.set(e.id, { partnerId, campaign: campaignView(e.campaign, state) });
+        ownOpen ||= own;
+      } else otherMobile ||= own;
     }
     // An empty page would hide the reason: the number was changed after this login was made.
-    if (open.size === 0 && otherMobile) {
+    if (!ownOpen && otherMobile) {
       throw new SpinRefusal(HttpStatus.FORBIDDEN, 'MOBILE_CHANGED', 'The mobile number of this outlet has changed. Please sign in again.');
     }
-    const rows = await outletSummaries(this.prisma, [...open.keys()], now);
-    return { outlets: rows.map((r) => ({ ...r, campaign: open.get(r.entryId)! })) };
+    const rows = await outletSummaries(this.prisma, [...open.keys()], actor.mobile, now);
+    const entriesOf = (partnerId: string) =>
+      rows.flatMap((r) => {
+        const o = open.get(r.entryId)!;
+        return o.partnerId === partnerId ? [{ ...r, campaign: o.campaign }] : [];
+      });
+    return {
+      outlets: entriesOf(actor.partnerId),
+      others: otherIds.map((partnerId) => ({ partnerId, entries: entriesOf(partnerId) })).filter((o) => o.entries.length > 0),
+    };
+  }
+
+  /**
+   * The other partners this login may switch to, decided by the shared rule alone. Only an owner in a group can have any, so
+   * for everyone else one small read answers it.
+   */
+  private async otherPartners(user: JwtPayload, activePartnerId: string): Promise<string[]> {
+    const grouped = await this.prisma.channelPartner.findFirst({
+      where: { userId: user.sub, clientId: user.clientId, deletedAt: null, groupId: { not: null } },
+      select: { id: true },
+    });
+    if (!grouped) return [];
+    const { operable } = await resolveOperableContexts(this.prisma, { clientId: user.clientId, userSub: user.sub, phone: user.phone });
+    return operable.map((o) => o.partnerId).filter((id) => id !== activePartnerId);
   }
 
   private async find(user: JwtPayload, requestedPartnerId?: string): Promise<PortalActor | null> {

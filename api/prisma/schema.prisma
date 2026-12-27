@@ -6484,6 +6484,11 @@ model SpinEntry {
   staffMobileAcceptedAt DateTime?
   staffMobileAcceptedBy String?
   lastUploadId          String?
+  /// The terms with this hash (api/src/spin/play/play-rules.ts) were ticked first at this time, by this mobile (bare 10 digits).
+  /// All three or none. Counts only while it is still the outlet's current mobile.
+  termsAcceptedAt       DateTime?
+  termsHash             String?
+  termsMobile           String?
   createdById           String
   version               Int      @default(0)
   createdAt             DateTime @default(now())
@@ -6588,6 +6593,7 @@ model SpinWin {
   detailsSource      SpinDetailsSource?
   detailsEnteredById String?
   detailsUpdatedAt   DateTime?
+  /// When the outlet ticked the terms, and the FULL terms it accepted (the PAN sentence is their last paragraph).
   consentAt          DateTime?
   consentText        String?
   submittedAt        DateTime?

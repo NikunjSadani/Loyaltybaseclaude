@@ -1,5 +1,5 @@
 import { HttpException, HttpStatus, Injectable, InternalServerErrorException, Logger } from '@nestjs/common';
-import type { Prisma, SpinCampaign, SpinWin } from '@prisma/client';
+import type { Prisma, SpinCampaign, SpinEntry, SpinWin } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
   checkChooseUnit,
@@ -20,12 +20,12 @@ import {
   type SpinLockedRows,
   type SpinLockRequest,
 } from '../core';
-import { campaignNotFound, consentChanged, consentOf, consentTextOf, detailsChanged, outletNotFound, requireLive, scrub, SPIN_PII_RETENTION_MS, SpinRefusal } from './play-rules';
+import { acceptTerms, campaignNotFound, detailsChanged, outletNotFound, requireLive, scrub, SPIN_PII_RETENTION_MS, SpinRefusal, termsOf } from './play-rules';
 import { ownedEntry, wheelSwitches, type SpinActor, type SpinOwnedEntry } from './spin-actor';
 import { SpinMessengerService } from './spin-messenger.service';
 import { SpinPanService, type ApprovedPan } from './spin-pan.service';
 import { stepOf } from './spin-step';
-import type { SpinClaimDto } from './spin-play.dto';
+import type { SpinClaimDto, SpinRequestDto } from './spin-play.dto';
 
 export interface SpinAnswer {
   result: 'WIN' | 'LOSE';
@@ -63,8 +63,8 @@ export class SpinPlayService {
     return this.view(entry, now);
   }
 
-  /** §7.1. The same request key always gets its saved result, even after the stop, and writes nothing. */
-  async spin(actor: SpinActor, entryId: string, requestKey: string): Promise<SpinAnswer> {
+  /** §7.1. The same request key always gets its saved result, even after the stop or a change of the terms, and writes nothing. */
+  async spin(actor: SpinActor, entryId: string, { requestKey, termsHash }: SpinRequestDto): Promise<SpinAnswer> {
     const now = await readDbClock(this.prisma);
     const entry = await ownedEntry(this.prisma, actor, entryId, now);
     const answer = (e: { spinsTotal: number; spinsUsed: number }, play: { result: 'WIN' | 'LOSE'; seq: number }, hasWon: boolean): SpinAnswer => ({
@@ -90,6 +90,7 @@ export class SpinPlayService {
       if (replay) return answer(locked, replay, l.win != null);
       await this.requireOpen(tx, l.campaign, l.now);
       if (locked.spinsUsed >= locked.spinsTotal) throw conflict('NO_SPINS', 'There are no spins left for this outlet.');
+      const { isNew, ...terms } = acceptTerms(locked, l.campaign, actor.mobile, termsHash, l.now);
       const [rule] = l.rules;
       if (!rule) {
         this.logger.error(`Wheel campaign ${l.campaign.id} has no win chance and cap for the tier and zone of entry ${entryId}`);
@@ -126,7 +127,7 @@ export class SpinPlayService {
         },
         select: { id: true },
       });
-      await tx.spinEntry.update({ where: { id: entryId }, data: { spinsUsed: seq } });
+      await tx.spinEntry.update({ where: { id: entryId }, data: { spinsUsed: seq, ...(isNew ? terms : {}) } });
       if (draw.result === 'WIN') {
         await tx.spinWin.create({
           data: { ...scope, playId: play.id, wonAt: l.now, tierId, tierName: owned.tier.name, ruleId: rule.id, zoneKey: locked.zoneKey, zoneName: locked.zoneName },
@@ -170,15 +171,12 @@ export class SpinPlayService {
     const entry = await ownedEntry(this.prisma, actor, entryId, now);
     const wheelOn = await this.requireOpen(this.prisma, entry.campaign, now);
 
-    const check = (win: SpinWin, campaign: SpinCampaign, on: boolean, at: Date, details: SpinClaimDetails) => {
+    const check = (win: SpinWin, e: Pick<SpinEntry, 'termsHash' | 'termsMobile' | 'termsAcceptedAt'>, campaign: SpinCampaign, on: boolean, at: Date, details: SpinClaimDetails) => {
       const status = effectiveClaimStatus(win.claimStatus, campaign, at);
       const canSubmit = status === 'CHOSEN' || status === 'SENT_BACK';
       if (canSubmit && win.version !== Number(dto.version)) throw detailsChanged();
       const step = checkClaimStep({ action: 'OUTLET_SUBMIT', wheelOn: on, details, claimStatus: win.claimStatus, fulfilmentStatus: win.fulfilmentStatus, campaign, now: at });
-      if (step.ok) {
-        if (dto.consentHash !== consentOf(campaign).consentHash) throw consentChanged(campaign);
-        return step.next;
-      }
+      if (step.ok) return { next: step.next, terms: acceptTerms(e, campaign, actor.mobile, dto.termsHash, at) };
       if (canSubmit) throw new SpinRefusal(HttpStatus.BAD_REQUEST, 'DETAILS_MISSING', step.reasons[0], { missing: missingClaimDetails(details) });
       throw conflict(refusalCode(win, campaign, at, 0), step.reasons[0]);
     };
@@ -193,7 +191,7 @@ export class SpinPlayService {
     const first = entry.win ?? noWin();
     const kyc = usesKycPan(first) ? await this.pan.usablePan(this.prisma, actor.clientId, entry.outletId) : null;
     const newFile = kyc || file;
-    check(first, entry.campaign, wheelOn, now, details(first, kyc, newFile ? 'to be stored' : null));
+    check(first, entry, entry.campaign, wheelOn, now, details(first, kyc, newFile ? 'to be stored' : null));
     // The page asked for a PAN because the KYC was not approved yet. Never swap what the outlet typed without telling it.
     if (kyc && (dto.panNumber || file)) throw detailsChanged();
     const source = kyc ?? (file ? this.pan.checkPhoto(file) : null);
@@ -205,12 +203,13 @@ export class SpinPlayService {
         const on = await this.requireOpen(tx, l.campaign, l.now);
         const win = l.win ?? noWin();
         const d = details(win, kyc, newKey);
-        const next = check(win, l.campaign, on, l.now, d);
+        const { next, terms: { isNew, ...terms } } = check(win, l.entry!, l.campaign, on, l.now, d);
         if (kyc) {
           const again = await this.pan.approvedPan(tx, actor.clientId, owned.outletId);
           if (again?.kycSubmissionId !== kyc.kycSubmissionId || again.panNumber !== kyc.panNumber || again.fileKey !== kyc.fileKey) throw detailsChanged();
         }
         const data = { ...d, city: dto.city ?? null, state: dto.state ?? null, pincode: dto.pincode ?? null };
+        if (isNew) await tx.spinEntry.update({ where: { id: entryId }, data: terms });
         await tx.spinWin.update({
           where: { id: win.id },
           data: {
@@ -219,8 +218,8 @@ export class SpinPlayService {
             detailsSource: 'OUTLET',
             detailsUpdatedAt: l.now,
             ...(kyc ? { panSource: 'KYC', kycSubmissionId: kyc.kycSubmissionId } : dto.panNumber || newKey ? { panSource: 'OUTLET', kycSubmissionId: null } : {}),
-            consentAt: l.now,
-            consentText: consentTextOf(l.campaign),
+            consentAt: terms.termsAcceptedAt,
+            consentText: termsOf(l.campaign).terms, // the full terms, exactly as ticked
             submittedAt: l.now,
             version: { increment: 1 },
           },
@@ -408,7 +407,7 @@ export class SpinPlayService {
       panPhotoNeeded: showForm && !kyc && !win.panImageKey,
       details: showForm
         ? {
-            name: win.claimantName ?? outlet?.partner?.ownerName ?? null,
+            name: win.claimantName ?? (outlet?.partner?.ownerName?.trim() || e.name),
             address: win.address ?? (outlet ? [outlet.addressLine1, outlet.addressLine2].filter(Boolean).join(', ') || null : null),
             city: win.city ?? outlet?.city ?? null,
             state: win.state ?? outlet?.state ?? e.state,

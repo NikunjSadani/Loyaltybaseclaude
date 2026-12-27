@@ -26,7 +26,7 @@ import type { SpinActor } from '../src/spin/play/spin-actor';
 import { SpinMessengerService } from '../src/spin/play/spin-messenger.service';
 import { SpinPanService } from '../src/spin/play/spin-pan.service';
 import { SpinPlayService } from '../src/spin/play/spin-play.service';
-import { consentOf, SPIN_LIMITS } from '../src/spin/play/play-rules';
+import { SPIN_LIMITS, termsOf } from '../src/spin/play/play-rules';
 import { SpinRateLimitService } from '../src/spin/play/spin-rate-limit.service';
 import { SpinSetupService } from '../src/spin/setup/spin-setup.service';
 
@@ -225,6 +225,8 @@ d('Spin wheel, outlet side × real Postgres', () => {
       await tx.spinCampaign.update({ where: { id: campaignId }, data: { status: 'CLOSED', closedAt: l.now } });
       return l.now;
     });
+  /** The campaigns here have no terms of their own. */
+  const TERMS_HASH = termsOf({ terms: null, consentText: null }).termsHash;
   const PHOTO = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4, 5, 6, 7, 8]);
   /** Submits the claim of an outlet that has chosen a gift. */
   const claim = (o: { id: string; actor: SpinActor }) =>
@@ -232,11 +234,11 @@ d('Spin wheel, outlet side × real Postgres', () => {
       play.submitClaim(
         o.actor,
         o.id,
-        { version: '1', name: 'Asha', address: '1 Main Road', panNumber: 'ABCDE1234F', consent: 'true', consentHash: consentOf({ consentText: null }).consentHash },
+        { version: '1', name: 'Asha', address: '1 Main Road', panNumber: 'ABCDE1234F', termsHash: TERMS_HASH },
         { buffer: PHOTO } as Express.Multer.File,
       ),
     );
-  const spin = (o: { id: string; actor: SpinActor }, key: string = randomUUID()) => untilNotBusy(() => play.spin(o.actor, o.id, key));
+  const spin = (o: { id: string; actor: SpinActor }, key: string = randomUUID()) => untilNotBusy(() => play.spin(o.actor, o.id, { requestKey: key, termsHash: TERMS_HASH }));
   const codes = (rs: PromiseSettledResult<unknown>[]) =>
     rs.filter((r): r is PromiseRejectedResult => r.status === 'rejected').map((r) => (r.reason instanceof HttpException ? (r.reason.getResponse() as { details?: { code?: string } }).details?.code : String(r.reason)));
 
@@ -543,14 +545,14 @@ d('Spin wheel, outlet side × real Postgres', () => {
               signIns = Promise.resolve([]);
               neighbourMs = Promise.resolve(-1);
             } else {
-              crowdDone = Promise.allSettled(outlets.map((o) => s.play.spin(o.actor, o.id, randomUUID())));
+              crowdDone = Promise.allSettled(outlets.map((o) => s.play.spin(o.actor, o.id, { requestKey: randomUUID(), termsHash: TERMS_HASH })));
               // Sign-ins wait for the same lock, through the foreign key of their counter.
               signIns = Promise.allSettled(Array.from({ length: 20 }, (_, i) => limits.take({ ...w.scope, scope: 'LOOKUP_IP', subject: `ip${i}`, limit: 5, windowMs: 60_000 })));
             }
             await new Promise((r) => setTimeout(r, 1_000)); // the crowd has arrived
             if (kind === 'after') {
               const t = Date.now();
-              neighbourMs = s.play.spin(neighbour.actor, neighbour.id, randomUUID()).then(() => Date.now() - t);
+              neighbourMs = s.play.spin(neighbour.actor, neighbour.id, { requestKey: randomUUID(), termsHash: TERMS_HASH }).then(() => Date.now() - t);
             }
             while (Date.now() < until) {
               const t = Date.now();

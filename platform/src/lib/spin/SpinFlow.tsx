@@ -29,11 +29,22 @@ import {
   type SpinGift,
   type SpinInsets,
   type SpinOutcome,
+  type SpinTerms,
+  type TermsRequest,
 } from '@/components/spin';
-import { LoadingPage, MessagePage, OutletListPage, type PageAction, type SiblingOutlet } from './FlowPages';
+import { ChosenGift, LoadingPage, MessagePage, OutletListPage, waitingGift, type PageAction, type SiblingOutlet } from './FlowPages';
 import { pendingSpinKey, settlePendingSpin, spinResultArrived } from './pending-spin';
 import { campaignStateOf, campaignWords, explain, screenError, type Explanation, type SpinAction } from './refusals';
-import { codeOf, SpinApiError, type CampaignState, type CampaignView, type EntryApi, type EntryRow, type EntryState } from './spin-api';
+import {
+  codeOf,
+  SpinApiError,
+  type CampaignState,
+  type CampaignView,
+  type EntryApi,
+  type EntryRow,
+  type EntryState,
+  type OutletLists,
+} from './spin-api';
 import { brandOf, spinImageUrl, tierLookOf } from './spin-look';
 import styles from './flow.module.css';
 
@@ -49,7 +60,7 @@ function writeAddress(entryId: string | null, how: 'pushState' | 'replaceState')
 
 /** What differs between the two ways in. */
 export interface SpinDoor {
-  api: EntryApi & { outlets: () => Promise<EntryRow[]> };
+  api: EntryApi & { outlets: () => Promise<OutletLists> };
   /** Campaign link only. */
   link?: {
     campaign: () => Promise<CampaignView>;
@@ -82,10 +93,12 @@ type View =
       /** Changes when the wheel page must start afresh from the server's numbers. */
       serial: number;
       /**
-       * A gift was chosen on this visit, so the claim form is open. A winner who comes back before sending the details
-       * starts at the gifts again, as in the original.
+       * A gift is chosen, so the claim form is open, also for a winner who comes back later. False while the outlet changes
+       * the gift.
        */
       giftChosen: boolean;
+      /** The form followed the gift page directly: then it is as in the original, without the chosen gift above it. */
+      justChosen: boolean;
       /** The end was reached on this visit: thank-you page. An outlet that comes back later sees the wheel page, 0 left. */
       ended: boolean;
       delivery: DeliverySummary | null;
@@ -102,7 +115,7 @@ function sameState(a: EntryState, b: EntryState): boolean {
 }
 
 const arrive = (entry: EntryRow, state: EntryState, serial: number): Extract<View, { kind: 'entry' }> => ({
-  kind: 'entry', entry, state, serial, giftChosen: false, ended: false, delivery: null,
+  kind: 'entry', entry, state, serial, giftChosen: state.step === 'CLAIM', justChosen: false, ended: false, delivery: null,
 });
 
 const isClaiming = (step: EntryState['step']) => step === 'CHOOSE_GIFT' || step === 'CLAIM';
@@ -142,6 +155,29 @@ function createDraftKeeper() {
   };
 }
 
+/** Which versions of the terms were ticked on this visit. In this page's memory only; the server keeps the acceptance. */
+interface Ticks {
+  /** Campaign link: the one shown at sign-in. It counts for every outlet of that mobile number. */
+  signIn: string | null;
+  byEntry: Record<string, string>;
+  /** Outlets whose earlier acceptance was for an older version. */
+  changed: Record<string, boolean>;
+}
+const NO_TICKS: Ticks = { signIn: null, byEntry: {}, changed: {} };
+
+/** A blank line begins a new paragraph; other line breaks stay as they are. */
+function termsOf(campaign: CampaignView | null): SpinTerms {
+  const text = campaign?.terms?.trim() || 'The terms of this campaign are not available here. Please ask your company representative for them.';
+  return {
+    title: 'Terms and Conditions (Lucky Draw)',
+    content: text.split(/\r?\n(?:[ \t]*\r?\n)+/).map((paragraph, i) => (
+      <p key={i} className={styles.terms}>
+        {paragraph}
+      </p>
+    )),
+  };
+}
+
 const giftsOf = (state: EntryState): SpinGift[] =>
   (state.gifts ?? []).map((g) => ({ id: g.prizeId, name: g.name, imageUrl: spinImageUrl(g.imageKey) }));
 
@@ -165,6 +201,8 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
   const [drafts] = useState(createDraftKeeper);
   const [view, setView] = useState<View>({ kind: 'loading' });
   const [entries, setEntries] = useState<EntryRow[]>([]);
+  const [others, setOthers] = useState<OutletLists['others']>([]);
+  const [ticks, setTicks] = useState(NO_TICKS);
   const [campaign, setCampaign] = useState<CampaignView | null>(null);
   const [switching, setSwitching] = useState(false);
 
@@ -220,15 +258,19 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
           }
           if (known.state !== 'LIVE') return { kind: 'campaign', campaign: known, state: known.state };
         }
-        let rows: EntryRow[];
+        let lists: OutletLists;
         try {
-          rows = await d.api.outlets();
+          lists = await d.api.outlets();
         } catch (err) {
           if (codeOf(err) !== 'OUTLET_FORBIDDEN' || !d.resetOutlet) throw err;
           await d.resetOutlet();
-          rows = await d.api.outlets();
+          lists = await d.api.outlets();
         }
-        if (current()) setEntries(rows);
+        const rows = lists.entries;
+        if (current()) {
+          setEntries(rows);
+          setOthers(lists.others);
+        }
         const entry = rows.find((r) => r.entryId === wanted) ?? (autoOpen && rows.length === 1 ? rows[0] : null);
         if (!entry) {
           if (current() && !d.link) onBrand(brandOf(new Set(rows.map((r) => r.campaign.code)).size === 1 ? rows[0].campaign : null));
@@ -239,13 +281,12 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
         if (known.state !== 'LIVE') return { kind: 'campaign', campaign: known, state: known.state };
         const state = await d.api.state(entry.entryId);
         settlePendingSpin(entry.entryId, state.spinsUsed);
-        // Someone who was filling in the form goes back to it, not to the gifts.
-        return { ...arrive(entry, state, ++serial.current), giftChosen: state.step === 'CLAIM' && drafts.of(entry.entryId) !== null };
+        return arrive(entry, state, ++serial.current);
       } catch (err) {
         return pageFor(err, 'load', known);
       }
     },
-    [drafts, onBrand, pageFor],
+    [onBrand, pageFor],
   );
 
   const load = useCallback(
@@ -271,6 +312,7 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
         state,
         serial: ++serial.current,
         giftChosen: (more.giftChosen ?? now.giftChosen) && state.step === 'CLAIM',
+        justChosen: more.giftChosen ?? now.justChosen,
         // Also when another tab sent the details while this one had the gifts or the form open.
         ended: (more.ended ?? now.ended) || (isClaiming(now.state.step) && state.step === 'THANK_YOU'),
         delivery: more.delivery ?? now.delivery,
@@ -319,6 +361,45 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
     };
   }, [load, refresh]);
 
+  /** The server wants a tick for these terms. They take the place of the ones here; what was typed stays. */
+  const askForTerms = (err: SpinApiError) => {
+    const now = shown.current;
+    if (now.kind !== 'entry') return;
+    const { entryId } = now.entry;
+    const { terms, termsHash } = err.details;
+    const newer = typeof terms === 'string' && typeof termsHash === 'string' ? { terms, termsHash } : {};
+    if (door.link) setCampaign((c) => c && { ...c, ...newer });
+    setTicks(({ byEntry, changed }) => ({
+      signIn: null,
+      byEntry: { ...byEntry, [entryId]: '' },
+      changed: { ...changed, [entryId]: err.code === 'TERMS_CHANGED' },
+    }));
+    show({ ...now, entry: { ...now.entry, termsAccepted: false, campaign: { ...now.entry.campaign, ...newer } } });
+  };
+
+  /**
+   * What an outlet still has to tick before it may spin or claim (null = nothing), and the version to send: left out only
+   * when the server has the acceptance already.
+   */
+  const termsFor = ({ entryId, termsAccepted, campaign: of }: EntryRow): { request: TermsRequest | null; hash?: string } => {
+    const atSignIn = ticks.signIn !== null && ticks.signIn === of.termsHash;
+    const agreed = ticks.byEntry[entryId] === of.termsHash;
+    const hash = atSignIn || agreed ? of.termsHash : undefined;
+    if (termsAccepted !== false || atSignIn) return { request: null, hash };
+    return {
+      hash,
+      request: {
+        terms: termsOf(of),
+        agreed,
+        changed: ticks.changed[entryId] || ticks.signIn !== null,
+        onAgree: (yes) => {
+          dismiss();
+          setTicks((t) => ({ ...t, byEntry: { ...t.byEntry, [entryId]: yes ? of.termsHash : '' } }));
+        },
+      },
+    };
+  };
+
   /** Sends one action. A refusal is turned into words for the current screen, and into the right screen if it changed. */
   const act = async <T,>(action: SpinAction, known: CampaignView | null, work: () => Promise<T>): Promise<T> => {
     const id = ++run.current;
@@ -328,6 +409,7 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
     } catch (err) {
       if (id === run.current) {
         const { go } = explain(err, action);
+        if (err instanceof SpinApiError && (err.code === 'TERMS_CHANGED' || err.code === 'TERMS_NOT_ACCEPTED')) askForTerms(err);
         if (action === 'spin' && campaignStateOf(err)) {
           // "Event Not Active" on the wheel, as in the original. The campaign's own page follows when that is closed.
           notActivePage.current = pageFor(err, action, known);
@@ -362,6 +444,8 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
     otpRef.current = '';
     if (signedInWith.current !== null && signedInWith.current !== mobile) drafts.clear();
     signedInWith.current = mobile;
+    // The box on the sign-in page was ticked for the terms shown there, which may differ from those that load now.
+    setTicks({ ...NO_TICKS, signIn: campaign?.termsHash ?? null });
     const id = ++run.current;
     // The OTP page says "Verifying..." until this is known, as in the original.
     const then = await find(id, outletInAddress(), true);
@@ -384,6 +468,7 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
     signedInWith.current = null;
     if (id !== run.current) return;
     setEntries([]);
+    setTicks(NO_TICKS);
     writeAddress(null, 'replaceState');
     show({ kind: 'login' });
   };
@@ -445,14 +530,7 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
       if (!door.link) return <LoadingPage />;
       return (
         <LoginScreen
-          terms={{
-            title: 'Terms and Conditions (Lucky Draw)',
-            content: (
-              <p className={styles.terms}>
-                {campaign?.terms?.trim() || 'The terms of this campaign are not available here. Please ask your company representative for them.'}
-              </p>
-            ),
-          }}
+          terms={termsOf(campaign)}
           onSendOtp={sendOtp}
           onVerifyOtp={verifyOtp}
         />
@@ -508,6 +586,7 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
         <OutletListPage
           entries={entries}
           siblings={door.siblings}
+          others={others}
           busy={switching}
           onOpen={open}
           onSwitch={(s) => void switchTo(s)}
@@ -515,23 +594,30 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
         />
       );
 
-    case 'entry':
+    case 'entry': {
+      // An owner whose portal went straight to one outlet would not see the list that tells this.
+      const giftElsewhere =
+        !door.link &&
+        (entries.some((e) => e.entryId !== view.entry.entryId && waitingGift(e)) ||
+          others.some((o) => door.siblings.some((s) => s.partnerId === o.partnerId) && o.entries.some((e) => waitingGift(e))));
       return (
         <div className={severalOutlets ? `${styles.stage} ${styles.withChange}` : styles.stage}>
           {renderEntry(view)}
           {severalOutlets && (
-            <button type="button" className={styles.change} onClick={toList}>
-              Change outlet
+            <button type="button" className={giftElsewhere ? `${styles.change} ${styles.changeWaiting}` : styles.change} onClick={toList}>
+              {giftElsewhere ? 'Gift waiting at another outlet' : 'Change outlet'}
             </button>
           )}
         </div>
       );
+    }
   }
 
   function renderEntry(v: Extract<View, { kind: 'entry' }>) {
     const { entry, state } = v;
     const { entryId } = entry;
     const tier = tierLookOf(state.tierName, state.tierColours);
+    const terms = termsFor(entry);
 
     /**
      * Sends one change. When the API cannot say whether it was saved, the outlet is not asked to do anything until the
@@ -555,7 +641,7 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
           const open = shown.current;
           const usedBefore = open.kind === 'entry' ? open.state.spinsUsed : state.spinsUsed;
           const key = pendingSpinKey(entryId, requestKey, usedBefore);
-          const send = () => door.api.spin(entryId, key);
+          const send = () => door.api.spin(entryId, key, terms.hash);
           // Saved after all: the same key brings its result, so the wheel still turns to it.
           const answer = await certain(send, (s) => (s.spinsUsed > usedBefore ? send() : null));
           spinResultArrived(entryId, key);
@@ -564,11 +650,11 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
             // Remembered without drawing it: the wheel page counts for itself, after the wheel has stopped.
             shown.current = {
               ...now,
+              entry: { ...now.entry, termsAccepted: true },
               state: { ...now.state, spinsTotal: answer.spinsTotal, spinsUsed: answer.spinsTotal - answer.spinsRemaining, hasWon: answer.hasWon },
             };
           }
-          // After the last spin the screen says when it is done (`afterLastSpin`).
-          if (answer.spinsRemaining > 0) turning.current = false;
+          // The screen says when the result is on it (`onResultShown`, `afterLastSpin`).
           return { result: answer.result === 'WIN' ? 'win' : 'lose', spinsRemaining: answer.spinsRemaining, spinNumber: answer.spinNumber };
         });
       } catch (err) {
@@ -581,11 +667,12 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
     const afterLastSpin = async () => {
       const now = shown.current;
       if (now.kind !== 'entry' || now.entry.entryId !== entryId) return;
-      turning.current = false;
+      // Still `turning`: a reload on coming back to the tab would drop this answer and leave the used-up wheel standing.
       const id = ++run.current;
       try {
         const next = await door.api.state(entryId);
         if (id !== run.current) return;
+        turning.current = false;
         apply(next, { ended: true });
         if (next.step === 'CHOOSE_GIFT' && !next.gifts?.length) {
           notify({
@@ -596,6 +683,7 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
         }
       } catch (err) {
         if (id !== run.current) return;
+        turning.current = false;
         if (explain(err, 'load').go !== 'stay') return show(pageFor(err, 'load', entry.campaign));
         // As in the original: a winner goes on to the gift page, which has a Retry button; the others need nothing more.
         const { hasWon } = now.state;
@@ -639,7 +727,7 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
           pincode: d.pincode,
           panNumber: d.pan,
           panPhoto: d.panPhoto,
-          consentHash: entry.campaign.consentHash,
+          termsHash: terms.hash,
         });
       let refusal: unknown;
       try {
@@ -653,13 +741,6 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
       } catch (err) {
         const now = shown.current;
         if (now.kind !== 'entry' || now.entry.entryId !== entryId) throw err;
-        if (codeOf(refusal) === 'CONSENT_CHANGED' && refusal instanceof SpinApiError) {
-          // The new wording takes the place of the old one; what was typed stays.
-          const { consentText, consentHash } = refusal.details;
-          if (typeof consentText === 'string' && typeof consentHash === 'string') {
-            show({ ...now, entry: { ...now.entry, campaign: { ...now.entry.campaign, consentText, consentHash } } });
-          }
-        }
         // The PAN was approved in the outlet's registration meanwhile; it is used, and the fields for it are gone.
         const typedPan = d.pan !== null || d.panPhoto !== null;
         const { claim } = now.state;
@@ -678,6 +759,7 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
         key={`gifts-${entryId}`}
         tier={tier}
         gifts={giftsOf(state)}
+        initialGiftId={state.claim?.prizeId}
         onRetryLoad={retryGifts}
         onClaim={chooseGift}
       />
@@ -693,7 +775,13 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
         initialHistory={(state.spins ?? []).map((s) => ({ spinNumber: s.spinNumber, result: s.result === 'WIN' ? 'win' : 'lose' }))}
         casesPurchased={state.casesPurchased}
         closesAt={entry.campaign.endAt}
+        terms={terms.request && state.step === 'SPIN' ? terms.request : null}
         onSpin={onSpin}
+        onResultShown={() => {
+          turning.current = false;
+          // Draws what `onSpin` only remembered: the tick goes once the server has it.
+          setView(shown.current);
+        }}
         onClaimReady={afterLastSpin}
         onFinishedWithoutWin={() => void afterLastSpin()}
         onNotActive={() => {
@@ -731,20 +819,29 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
             panNumberAsk={ask(claim.panNumberNeeded)}
             panPhotoAsk={ask(claim.panPhotoNeeded)}
             askForPhone={false}
-            showConsent
-            panConsentText={entry.campaign.consentText}
+            terms={terms.request}
             draft={drafts.of(entryId)}
             onDraft={(draft) => drafts.keep(entryId, draft)}
             onSubmit={submit}
             intro={
-              sentBack && (
-                <div className={`${styles.note} ${styles.sentBack}`} role="note">
-                  <p>
-                    <strong>Please correct your details</strong>
-                  </p>
-                  <p>{claim.sentBackReason || 'Some of your details need to be corrected.'}</p>
-                </div>
-              )
+              <>
+                {sentBack && (
+                  <div className={`${styles.note} ${styles.sentBack}`} role="note">
+                    <p>
+                      <strong>Please correct your details</strong>
+                    </p>
+                    <p>{claim.sentBackReason || 'Some of your details need to be corrected.'}</p>
+                  </div>
+                )}
+                {claim.giftName && (sentBack || !v.justChosen) && (
+                  <ChosenGift
+                    name={claim.giftName}
+                    imageUrl={spinImageUrl(claim.giftImageKey)}
+                    // After the details were sent once, the gift is fixed and the server lists none.
+                    onChange={state.gifts ? () => show({ ...v, giftChosen: false }) : undefined}
+                  />
+                )}
+              </>
             }
           />
         );

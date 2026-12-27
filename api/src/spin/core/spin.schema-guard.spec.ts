@@ -10,6 +10,7 @@ const PRISMA_DIR = join(__dirname, '..', '..', '..', 'prisma');
 const MIGRATIONS_DIR = join(PRISMA_DIR, 'migrations');
 const OTP = '20261225100000_otp_purpose_spin_outlet';
 const CORE = '20261225100100_spin_wheel_core';
+const TERMS = '20261227100000_spin_entry_terms_acceptance';
 const LAST_BEFORE_SPIN = '20261223100200_substockist_kyc_policy';
 
 const read = (path: string): string => readFileSync(path, 'utf8').replace(/\r\n/g, '\n');
@@ -66,6 +67,17 @@ describe('spin wheel — migrations', () => {
     expect(dirs.indexOf(LAST_BEFORE_SPIN)).toBeGreaterThanOrEqual(0);
     expect(dirs.indexOf(OTP)).toBeGreaterThan(dirs.indexOf(LAST_BEFORE_SPIN));
     expect(dirs.indexOf(CORE)).toBe(dirs.indexOf(OTP) + 1);
+    expect(dirs.indexOf(TERMS)).toBeGreaterThan(dirs.indexOf(CORE));
+  });
+
+  it('the terms migration only adds three nullable columns to spin_entries', () => {
+    expect(statementsOf(read(join(MIGRATIONS_DIR, TERMS, 'migration.sql')))).toEqual([
+      `SET lock_timeout = '5s'`,
+      'ALTER TABLE "spin_entries" ADD COLUMN "termsAcceptedAt" TIMESTAMP(3), ADD COLUMN "termsHash" TEXT, ADD COLUMN "termsMobile" TEXT',
+      'RESET lock_timeout',
+    ]);
+    const entry = schema.slice(schema.indexOf('model SpinEntry {'));
+    expect(entry.slice(0, entry.indexOf('\n}'))).toMatch(/^\s+termsAcceptedAt\s+DateTime\?$\n\s+termsHash\s+String\?$\n\s+termsMobile\s+String\?$/m);
   });
 
   it('the OtpPurpose value ships ALONE', () => {

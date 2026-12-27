@@ -1,5 +1,5 @@
 import { Transform } from 'class-transformer';
-import { IsIn, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
+import { IsOptional, IsString, Matches, MaxLength } from 'class-validator';
 
 /** Trimmed; line breaks, tabs and other control characters become one space. "" = not given. */
 const Clean = (): PropertyDecorator =>
@@ -23,10 +23,19 @@ export class SpinVerifyOtpDto extends SpinMobileDto {
   otp!: string;
 }
 
+/** `termsHash` of the terms the outlet ticked. May be left out once the entry has accepted the current ones. */
+const TermsHash = (): PropertyDecorator => (target, name) => {
+  IsOptional()(target, name);
+  Matches(/^[0-9a-f]{64}$/, { message: 'termsHash is not valid' })(target, name);
+};
+
 export class SpinRequestDto {
   /** A new random key per spin, repeated when the same spin is retried. crypto.randomUUID() fits. */
   @IsString() @Matches(/^[A-Za-z0-9_-]{16,64}$/, { message: 'requestKey must be 16 to 64 letters, digits, hyphens or underscores' })
   requestKey!: string;
+
+  @TermsHash()
+  termsHash?: string;
 }
 
 export class SpinGiftDto {
@@ -60,10 +69,6 @@ export class SpinClaimDto {
   @IsOptional() @IsString() @Matches(/^[A-Z]{5}[0-9]{4}[A-Z]$/, { message: 'The PAN number must look like ABCDE1234F' })
   panNumber?: string;
 
-  @IsIn(['true'], { message: 'Agree to the use of your PAN to continue' })
-  consent!: string;
-
-  /** `consentHash` of the campaign answer whose `consentText` was on the page. */
-  @IsString() @Matches(/^[0-9a-f]{64}$/, { message: 'consentHash is not valid' })
-  consentHash!: string;
+  @TermsHash()
+  termsHash?: string;
 }

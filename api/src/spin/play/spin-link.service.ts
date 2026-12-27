@@ -178,7 +178,7 @@ export class SpinLinkService {
       await this.revoke(actor, 'MOBILE_CHANGED');
       throw sessionEnded();
     }
-    return { campaign: campaignView(c, 'LIVE'), outlets: await outletSummaries(this.prisma, ids, now) };
+    return { campaign: campaignView(c, 'LIVE'), outlets: await outletSummaries(this.prisma, ids, actor.mobile, now) };
   }
 
   /** `code` is the stored campaign code, for the cookie path. Also works after the stop and without a session. */

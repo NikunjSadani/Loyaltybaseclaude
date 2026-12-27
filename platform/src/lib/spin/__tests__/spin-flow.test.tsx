@@ -10,6 +10,8 @@ const h = vi.hoisted(() => ({
   logout: vi.fn(),
   switchActivePartner: vi.fn(),
   announce: vi.fn(),
+  /** The wheel's own turn. */
+  turn: (async () => undefined) as () => Promise<void>,
   identity: { loading: false, activePartnerId: 'p1', operableOutlets: [] as Record<string, unknown>[] },
 }));
 
@@ -25,7 +27,7 @@ vi.mock('@/lib/partner-identity', () => ({
 vi.mock('@/components/spin/sounds', () => ({ playSpinSound: vi.fn() }));
 vi.mock('framer-motion', async (original) => {
   const { useState } = await import('react');
-  const start = async () => undefined;
+  const start = () => h.turn();
   return {
     ...(await original<typeof import('framer-motion')>()),
     useAnimation: () =>
@@ -39,6 +41,8 @@ class ResizeObserverStub {
 }
 
 const HOUR = 3_600_000;
+const OLD = 'a'.repeat(64);
+const NEW = 'b'.repeat(64);
 const LINK = '/api/public/spin/campaigns/diwali';
 const PORTAL = '/api/spin/partner';
 
@@ -50,9 +54,8 @@ const campaign = (over: Partial<CampaignView> = {}): CampaignView => ({
   startAt: new Date(Date.now() - HOUR).toISOString(),
   endAt: new Date(Date.now() + 48 * HOUR).toISOString(),
   look: { logoKey: null, backgroundKey: null, colours: {}, labels: {} },
-  terms: 'Rule one.\nRule two.',
-  consentText: 'I agree to the use of my details.',
-  consentHash: 'a'.repeat(64),
+  terms: 'Rule one.\nRule two.\n\nI agree to the use of my details.',
+  termsHash: OLD,
   ...over,
 });
 
@@ -114,9 +117,15 @@ class Server {
   kycApproved = false;
   /** False = an API from before the list told the step. */
   listsSteps = true;
+  /** The terms each outlet ticked with this mobile number. Left out = the first version; null = never. */
+  accepted: Record<string, string | null> = {};
+  /** The other outlets of the login; undefined = an API from before they were listed. */
+  others: { partnerId: string; entries: unknown[] }[] | undefined;
   plays = new Map<string, { result: 'WIN' | 'LOSE'; spinNumber: number }>();
   sent: Sent[] = [];
   private queue: [string, Reply][] = [];
+  /** Calls that are answered only later. */
+  hold: { call: string; until: Promise<void> } | null = null;
 
   next(call: string, ...replies: Reply[]) {
     for (const r of replies) this.queue.push([call, r]);
@@ -132,6 +141,7 @@ class Server {
     this.sent.push({ method, url, body });
     expect(url.startsWith('/')).toBe(true);
     expect(init.credentials).toBe('same-origin');
+    if (this.hold && `${method} ${url}`.endsWith(this.hold.call)) await this.hold.until;
     const at = this.queue.findIndex(([call]) => `${method} ${url}`.endsWith(call));
     if (at >= 0) {
       const [, reply] = this.queue.splice(at, 1)[0];
@@ -147,6 +157,19 @@ class Server {
     }
     return this.reply(this.answer(method, url, body));
   };
+
+  private acceptedBy(id: string) {
+    return id in this.accepted ? this.accepted[id] : OLD;
+  }
+  /** As the real one: a sent hash must be the current one; none is fine only when the current one was ticked before. */
+  private refuseTerms(id: string, sent: string | null | undefined): Exclude<Reply, string> | null {
+    const { terms, termsHash } = this.campaign;
+    if ((sent ?? this.acceptedBy(id)) === termsHash) {
+      this.accepted[id] = termsHash;
+      return null;
+    }
+    return { status: 409, code: sent || this.acceptedBy(id) ? 'TERMS_CHANGED' : 'TERMS_NOT_ACCEPTED', details: { terms, termsHash } };
+  }
 
   private reply(r: Exclude<Reply, string>): Response {
     const status = r.status ?? 200;
@@ -176,19 +199,23 @@ class Server {
     if (path === '/outlets') {
       const outlets = this.entries.map((e) => ({
         entryId: e.entryId, outletName: e.outletName, outletCode: e.outletCode, tierName: e.tierName, spinsRemaining: e.spinsRemaining,
+        termsAccepted: this.acceptedBy(e.entryId) === this.campaign.termsHash,
         ...(this.listsSteps && { step: e.step }),
         ...(portal && { campaign: this.campaigns[e.entryId] ?? this.campaign }),
       }));
-      return { data: portal ? { outlets } : { campaign: this.campaign, outlets } };
+      return { data: portal ? { outlets, others: this.others } : { campaign: this.campaign, outlets } };
     }
     const [, , id, what] = path.split('/');
     const e = this.entries.find((x) => x.entryId === id);
     if (!e) return { status: 404, code: 'OUTLET_NOT_FOUND' };
     if (what === 'spin') {
-      const { requestKey } = body as { requestKey: string };
+      const { requestKey, termsHash, ...unknown } = body as { requestKey: string; termsHash?: string };
+      if (Object.keys(unknown).length) return { status: 400 };
       let play = this.plays.get(requestKey);
       if (!play) {
         if (e.spinsRemaining === 0) return { status: 409, code: 'NO_SPINS' };
+        const refused = this.refuseTerms(id, termsHash);
+        if (refused) return refused;
         const result = this.results.shift() ?? 'LOSE';
         e.spinsUsed += 1;
         e.spinsRemaining -= 1;
@@ -212,10 +239,10 @@ class Server {
     if (what === 'claim') {
       if (e.step === 'THANK_YOU') return { status: 409, code: 'ALREADY_SUBMITTED' };
       const form = body as FormData;
-      const { consentText, consentHash } = this.campaign;
-      if (!form.get('consentHash')) return { status: 400 };
-      if (form.get('consentHash') !== consentHash) return { status: 409, code: 'CONSENT_CHANGED', details: { consentText, consentHash } };
+      if (form.has('consent') || form.has('consentHash')) return { status: 400 };
       if (this.kycApproved && (form.has('panNumber') || form.has('panPhoto'))) return { status: 409, code: 'DETAILS_CHANGED' };
+      const refused = this.refuseTerms(id, form.get('termsHash') as string | null);
+      if (refused) return refused;
       Object.assign(e, { step: 'THANK_YOU', gifts: null, claim: claimOf({ status: 'SUBMITTED', details: null }) });
     }
     return { data: structuredClone(e) };
@@ -233,6 +260,7 @@ beforeEach(() => {
   window.history.replaceState(null, '', '/spin/DIWALI');
   h.identity = { loading: false, activePartnerId: 'p1', operableOutlets: [] };
   h.switchActivePartner.mockReset().mockResolvedValue(undefined);
+  h.turn = async () => undefined;
   for (const f of [h.push, h.logout, h.announce]) f.mockReset();
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -263,6 +291,17 @@ const enterOtp = async () => {
   fireEvent.click(screen.getByRole('button', { name: 'Verify OTP' }));
 };
 const photo = () => new File(['x'], 'pan.png', { type: 'image/png' });
+const sentTerms = (call: '/spin' | '/claim') =>
+  server.calls(call).map(({ body }) => (body instanceof FormData ? (body.get('termsHash') ?? undefined) : (body as { termsHash?: string }).termsHash));
+/** The words of the open terms, paragraph by paragraph. */
+const readTerms = async () => {
+  await userEvent.click(await button('Terms & Conditions'));
+  const popup = await screen.findByRole('dialog', { name: /Terms and Conditions/ });
+  const text = Array.from(popup.querySelectorAll('p'), (p) => p.textContent);
+  fireEvent.keyDown(popup, { key: 'Escape' });
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  return text;
+};
 const submit = async () => fireEvent.click(await button(/submit details/i));
 
 describe('campaign link: sign-in', () => {
@@ -374,6 +413,19 @@ describe('campaign link: sign-in', () => {
     openLink();
     await userEvent.click(await button('Terms & Conditions'));
     expect(await screen.findByText('<b>Bold</b> rule')).toBeInTheDocument();
+  });
+
+  it('shows the terms with their line breaks, and the PAN sentence as the last paragraph', async () => {
+    openLink();
+    expect(await readTerms()).toEqual(['Rule one.\nRule two.', 'I agree to the use of my details.']);
+  });
+
+  it('a number refused after the code step is not registered for this campaign', async () => {
+    server.next('/otp/verify', { status: 404, code: 'NOT_LISTED' });
+    openLink();
+    await signIn();
+    await enterOtp();
+    expect(await screen.findByText("We couldn't find your registration for this campaign.")).toBeInTheDocument();
   });
 });
 
@@ -640,13 +692,24 @@ describe('gift and claim', () => {
     openLink();
     await pick('Kettle');
     await screen.findByLabelText('PAN Number *');
+    // Right after choosing, the form is as in the original: the gift is shown only when it is opened again later.
+    expect(screen.queryByText('Your gift')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Change gift' })).toBeNull();
     refreshPage(openLink);
-    expect(await screen.findByText('You Won !')).toBeInTheDocument();
+    // The details form is what is left to do; the gift can still be changed.
+    expect(await screen.findByLabelText('PAN Number *')).toBeInTheDocument();
+    expect(screen.queryByText('You Won !')).toBeNull();
+    expect(screen.getByText('Kettle')).toBeInTheDocument();
+    fireEvent.click(await button('Change gift'));
+    expect(await button('Select prize Kettle')).toHaveAttribute('aria-pressed', 'true');
+    expect(await button('Claim Your Prize')).toBeEnabled();
     await pick('Watch');
     await screen.findByLabelText('PAN Number *');
+    expect(screen.queryByText('Your gift')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Change gift' })).toBeNull();
     expect(server.entries[0].claim!.giftName).toBe('Watch');
     expect(screen.queryByLabelText('Phone Number *')).toBeNull();
-    expect(screen.getByText('I agree to the use of my details.')).toBeInTheDocument();
+    expect(screen.queryByText(/I agree to/)).toBeNull();
 
     fireEvent.change(await screen.findByLabelText('PAN Number *'), { target: { value: 'abcde1234f' } });
     fireEvent.change(screen.getByLabelText('Address Line 2'), { target: { value: 'Near Park' } });
@@ -660,7 +723,7 @@ describe('gift and claim', () => {
     form.delete('panPhoto');
     expect(Object.fromEntries(form)).toEqual({
       version: '2', name: 'Asha Kumar', address: '1 Test Street, Near Park', city: 'Pune', state: 'Maharashtra', pincode: '411001',
-      consent: 'true', consentHash: 'a'.repeat(64), panNumber: 'ABCDE1234F',
+      panNumber: 'ABCDE1234F',
     });
     expect(JSON.stringify({ ...window.localStorage })).not.toMatch(/ABCDE1234F|Asha/);
 
@@ -670,11 +733,8 @@ describe('gift and claim', () => {
   });
 
   const ready = { panNumberNeeded: false, panPhotoNeeded: false };
-  /** A winner who comes back starts at the gifts, as in the original; choosing leads to the form. */
-  const toForm = async () => {
-    await pick('Kettle');
-    await button(/submit details/i);
-  };
+  /** A winner who has chosen comes back to the form. */
+  const toForm = () => button(/submit details/i);
 
   describe('a form that was replaced', () => {
     const fill = async () => {
@@ -705,6 +765,7 @@ describe('gift and claim', () => {
       server.entries = [claiming()];
       openLink();
       server.next('/gift', { status: 409, code });
+      fireEvent.click(await button('Change gift'));
       await pick('Kettle');
       await screen.findByRole('heading', { name: title });
       await act(async () => {});
@@ -785,6 +846,7 @@ describe('gift and claim', () => {
       server.next('/claim', { status: 409, code: 'CHOOSE_GIFT_FIRST' });
       Object.assign(server.entries[0], { step: 'CHOOSE_GIFT', claim: null });
       await submit();
+      await pick('Kettle');
       await toForm();
       await expectAllThere();
 
@@ -863,22 +925,6 @@ describe('gift and claim', () => {
     await enterOtp();
     await screen.findByText('You Won !');
     expect(screen.queryByText('OTP Sent')).toBeNull();
-  });
-
-  it('CONSENT_CHANGED shows the new text, keeps what was typed, and then sends the new hash', async () => {
-    server.entries = [claiming(ready)];
-    openLink();
-    await toForm();
-    fireEvent.change(screen.getByLabelText('Full Name *'), { target: { value: 'New Name' } });
-    server.campaign = campaign({ consentText: 'I agree to more.', consentHash: 'b'.repeat(64) });
-    await submit();
-    expect(await screen.findByText(/Please read it again, then tap/)).toBeInTheDocument();
-    expect(await screen.findByText('I agree to more.')).toBeInTheDocument();
-    expect(screen.queryByText('I agree to the use of my details.')).toBeNull();
-    expect(screen.getByLabelText('Full Name *')).toHaveValue('New Name');
-    await submit();
-    await screen.findByText('Thank You, New Name!');
-    expect(server.calls('/claim').map((s) => (s.body as FormData).get('consentHash'))).toEqual(['a'.repeat(64), 'b'.repeat(64)]);
   });
 
   it('DETAILS_CHANGED because the KYC was approved: says which PAN is used and stops asking for it', async () => {
@@ -967,12 +1013,11 @@ describe('gift and claim', () => {
     ['the number only', { panPhotoNeeded: false }, true, false],
   ])('asks for %s of the PAN when that is what is missing', async (_, over, number, picture) => {
     server.entries = [claiming(over)];
-    server.next('/gift', { data: claiming(over) });
     openLink();
     await toForm();
     expect(screen.queryByLabelText('PAN Number *') != null).toBe(number);
     expect(screen.queryByLabelText('Upload PAN Card *') != null).toBe(picture);
-    expect(screen.getByText('I agree to the use of my details.')).toBeInTheDocument();
+    expect(screen.queryByText(/I agree to/)).toBeNull();
     if (picture) await userEvent.upload(screen.getByLabelText('Upload PAN Card *'), photo());
     if (number) fireEvent.change(screen.getByLabelText('PAN Number *'), { target: { value: 'ABCDE1234F' } });
     await submit();
@@ -985,6 +1030,8 @@ describe('gift and claim', () => {
     server.entries = [claiming({ status: 'SENT_BACK', sentBackReason: 'PAN photo is blurred', panNumberNeeded: false, panPhotoNeeded: false })];
     openLink();
     expect(await screen.findByText('PAN photo is blurred')).toBeInTheDocument();
+    expect(screen.getByText('Your gift')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Change gift' })).toBeNull();
     expect(screen.queryByText('You Won !')).toBeNull();
     await userEvent.upload(screen.getByLabelText(/New PAN card photo/), photo());
     await submit();
@@ -1054,6 +1101,198 @@ describe('gift and claim', () => {
     server.entries = [entryState({ ...used, step: 'CLOSED', hasWon: true })];
     await submit();
     expect(await screen.findByRole('heading', { name: 'Claim Closed' })).toBeInTheDocument();
+  });
+});
+
+describe('terms', () => {
+  const doors = [
+    ['link', openLink],
+    ['portal', openPortal],
+  ] as const;
+  const tick = async () => fireEvent.click(await screen.findByRole('checkbox'));
+  const changeTerms = () => (server.campaign = campaign({ terms: 'Rule three.', termsHash: NEW }));
+
+  it('link: the tick at sign-in counts for the version shown there, for the spin and the claim', async () => {
+    server.signedIn = false;
+    server.accepted.e1 = null;
+    openLink();
+    await signIn();
+    await enterOtp();
+    const spin = await spinButton();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    fireEvent.click(spin);
+    await screen.findByRole('dialog');
+    expect(sentTerms('/spin')).toEqual([OLD]);
+  });
+
+  it('link: terms that changed between the sign-in page and the wheel need a new tick', async () => {
+    server.signedIn = false;
+    server.accepted.e1 = null;
+    openLink();
+    await signIn();
+    changeTerms();
+    await enterOtp();
+    fireEvent.click(await spinButton());
+    expect(screen.getByRole('checkbox')).not.toBeChecked();
+    expect(screen.getByText('The Terms & Conditions have changed.')).toBeInTheDocument();
+    expect(keysSent()).toHaveLength(0);
+  });
+
+  it.each(doors)('before the first spin: no spin without the tick, and why; gone once accepted (%s)', async (_, open) => {
+    server.accepted.e1 = null;
+    open();
+    const spin = await spinButton();
+    expect(screen.getByRole('checkbox')).not.toBeChecked();
+    expect(spin).toHaveAttribute('aria-disabled', 'true');
+    fireEvent.click(spin);
+    expect(await screen.findByText(/tick the box above SPIN NOW/)).toBeInTheDocument();
+    expect(keysSent()).toHaveLength(0);
+    expect(await readTerms()).toEqual(['Rule one.\nRule two.', 'I agree to the use of my details.']);
+    expect(screen.getByRole('checkbox')).not.toBeChecked();
+
+    await tick();
+    expect(keysSent()).toHaveLength(0);
+    fireEvent.click(await spinButton());
+    const popup = await screen.findByRole('dialog');
+    expect(sentTerms('/spin')).toEqual([OLD]);
+    fireEvent.click(within(popup).getByRole('button', { name: 'Try Again' }));
+    await waitFor(() => expect(screen.queryByRole('checkbox')).toBeNull());
+    refreshPage(open);
+    await spinButton();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+  });
+
+  it('portal: every outlet has its own tick', async () => {
+    server.entries = [entryState(), entryState({ entryId: 'e2', outletName: 'Verma Mart' })];
+    server.accepted = { e1: null, e2: null };
+    openPortal();
+    fireEvent.click(await button(/Kumar Stores/));
+    await tick();
+    fireEvent.click(await button('Change outlet'));
+    fireEvent.click(await button(/Verma Mart/));
+    await spinButton();
+    expect(screen.getByRole('checkbox')).not.toBeChecked();
+  });
+
+  it('an outlet without spins is not asked for a tick', async () => {
+    server.accepted.e1 = null;
+    server.entries = [entryState({ ...used, step: 'FINISHED' })];
+    openPortal();
+    fireEvent.click(await spinButton());
+    expect(await screen.findByRole('dialog', { name: 'No Spins Left' })).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+  });
+
+  it.each(doors)('TERMS_CHANGED at a spin: the new terms, a new tick and a new press (%s)', async (_, open) => {
+    open();
+    const spin = await spinButton();
+    changeTerms();
+    fireEvent.click(spin);
+    expect(await screen.findByText(/Terms & Conditions have changed, and no spin was used/)).toBeInTheDocument();
+    expect(screen.getByRole('checkbox')).not.toBeChecked();
+    expect(await readTerms()).toEqual(['Rule three.']);
+    fireEvent.click(await spinButton());
+    expect(keysSent()).toHaveLength(1);
+    await tick();
+    expect(keysSent()).toHaveLength(1);
+    fireEvent.click(await spinButton());
+    await screen.findByRole('dialog');
+    expect(sentTerms('/spin')).toEqual([undefined, NEW]);
+    expect(server.entries[0].spinsUsed).toBe(1);
+  });
+
+  it('TERMS_NOT_ACCEPTED at a spin does not say that they changed', async () => {
+    openLink();
+    const spin = await spinButton();
+    server.accepted.e1 = null;
+    fireEvent.click(spin);
+    expect(await screen.findByText(/Please agree to the Terms & Conditions first/)).toBeInTheDocument();
+    expect(screen.queryByText(/have changed/)).toBeNull();
+    expect(screen.getByRole('checkbox')).not.toBeChecked();
+  });
+
+  it('a spin of unknown outcome keeps its key and gets its saved result, although the terms changed', async () => {
+    server.accepted.e1 = null;
+    server.next('/spin', 'LOST');
+    server.results = ['WIN'];
+    openPortal();
+    await tick();
+    fireEvent.click(await spinButton());
+    await screen.findByText(/temporarily unavailable/);
+    changeTerms();
+    fireEvent.click(await spinButton());
+    expect(await screen.findByRole('dialog', { name: '🎉 Congratulations!' })).toBeInTheDocument();
+    expect(keysSent()[1]).toBe(keysSent()[0]);
+    expect(server.entries[0].spinsUsed).toBe(1);
+  });
+
+  it.each(doors)('TERMS_CHANGED at the claim keeps everything typed, and the photo (%s)', async (_, open) => {
+    server.entries = [claiming()];
+    open();
+    fireEvent.change(await screen.findByLabelText('PAN Number *'), { target: { value: 'ABCDE1234F' } });
+    fireEvent.change(screen.getByLabelText('Full Name *'), { target: { value: 'New Name' } });
+    await userEvent.upload(screen.getByLabelText('Upload PAN Card *'), photo());
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    changeTerms();
+    await submit();
+    expect(await screen.findByText(/Terms & Conditions have changed, and nothing was sent/)).toBeInTheDocument();
+    expect(screen.getByRole('checkbox')).not.toBeChecked();
+    expect(await readTerms()).toEqual(['Rule three.']);
+    await submit();
+    expect(await screen.findByText(/tick the box above Submit Details/)).toBeInTheDocument();
+    expect(server.calls('/claim')).toHaveLength(1);
+    expect(screen.getByLabelText('PAN Number *')).toHaveValue('ABCDE1234F');
+    expect(screen.getByLabelText('Full Name *')).toHaveValue('New Name');
+    expect(screen.getByText('Photo chosen: pan.png')).toBeInTheDocument();
+    await tick();
+    expect(server.calls('/claim')).toHaveLength(1);
+    await submit();
+    await screen.findByText('Thank You, New Name!');
+    expect(sentTerms('/claim')).toEqual([undefined, NEW]);
+    expect(((server.calls('/claim')[1].body as FormData).get('panPhoto') as File).name).toBe('pan.png');
+  });
+
+  it('a claim whose outlet never ticked asks for it at once', async () => {
+    server.accepted.e1 = null;
+    server.entries = [claiming({ panNumberNeeded: false, panPhotoNeeded: false })];
+    openPortal();
+    await submit();
+    expect(await screen.findByText(/tick the box above Submit Details/)).toBeInTheDocument();
+    await tick();
+    await submit();
+    await screen.findByText('Thank You, Asha Kumar!');
+    expect(sentTerms('/claim')).toEqual([OLD]);
+  });
+});
+
+describe('the end of a spin', () => {
+  it('coming back to the tab while the wheel turns never replaces it, also when more spins are left', async () => {
+    let stop!: () => void;
+    h.turn = () => new Promise<void>((resolve) => (stop = resolve));
+    server.entries = [entryState({ spinsTotal: 4, spinsRemaining: 4 })];
+    openPortal();
+    fireEvent.click(await spinButton());
+    await waitFor(() => expect(server.entries[0].spinsUsed).toBe(1));
+    await act(async () => {});
+    // Another tab spins too, and this one comes back to the front.
+    Object.assign(server.entries[0], { spinsUsed: 2, spinsRemaining: 2 });
+    await comeBack();
+    await act(async () => stop());
+    expect(await screen.findByRole('dialog')).toHaveTextContent('Better Luck Next Time!');
+  });
+
+  it('coming back while the last result is being looked up still ends on the thank-you page', async () => {
+    Object.assign(server.entries[0], { spinsUsed: 1, spinsRemaining: 1 });
+    openLink();
+    fireEvent.click(await spinButton());
+    const read = `GET ${LINK}/outlets/e1`;
+    const before = server.calls(read).length;
+    let answer!: () => void;
+    server.hold = { call: read, until: new Promise<void>((resolve) => (answer = resolve)) };
+    await waitFor(() => expect(server.calls(read).length).toBeGreaterThan(before), { timeout: 5000 });
+    await comeBack();
+    await act(async () => answer());
+    expect(await screen.findByText('Thank You for Playing!')).toBeInTheDocument();
   });
 });
 
@@ -1144,6 +1383,64 @@ describe('a gift that waits, in the outlet list', () => {
     expect(list[1]).not.toMatch(/choose your gift/);
     expect(list[2]).toContain('Campaign Closed');
     expect(list[2] + list[3]).not.toMatch(/gift/i);
+  });
+});
+
+describe('a gift that waits at another outlet of the login', () => {
+  const sibling = (n: number, own = false) => ({
+    partnerId: `p${n}`, outletId: `o${n}`, outletCode: `C${n}`, outletName: `Shop ${n}`, businessName: `Firm ${n}`, ownerName: 'x', isOwnLogin: own,
+  });
+  const row = (step: EntryState['step'], over: Partial<CampaignView> = {}) => ({
+    entryId: `x-${Math.random()}`, outletName: 'Any', outletCode: null, tierName: 'Gold', spinsRemaining: 0, termsAccepted: true, step, campaign: campaign(over),
+  });
+  const list = async () => {
+    await screen.findByText('Your other outlets');
+    return screen.getAllByRole('button', { name: /^Shop/ }).map((b) => b.textContent!);
+  };
+  beforeEach(() => {
+    h.identity.operableOutlets = [sibling(1, true), sibling(2), sibling(3), sibling(4), sibling(5), sibling(6)];
+  });
+
+  it('is said in the same words, waiting ones first, and nothing for the others', async () => {
+    server.others = [
+      { partnerId: 'p3', entries: [row('CLAIM', { state: 'PAUSED' })] },
+      { partnerId: 'p4', entries: [row('CHOOSE_GIFT', { state: 'STOPPED' }), row('CLAIM', { state: 'NOT_STARTED' })] },
+      { partnerId: 'p5', entries: [row('SPIN'), row('CLAIM')] },
+      { partnerId: 'p6', entries: [row('CHOOSE_GIFT')] },
+      { partnerId: 'nobody', entries: [row('CLAIM')] },
+    ];
+    openPortal();
+    const texts = await list();
+    expect(texts.map((t) => t.slice(0, 6))).toEqual(['Shop 5', 'Shop 6', 'Shop 3', 'Shop 2', 'Shop 4']);
+    expect(texts[0]).toContain('Gift waiting: send your details');
+    expect(texts[0]).toMatch(/Closes on/);
+    expect(texts[1]).toContain('Gift waiting: choose your gift');
+    expect(texts[2]).toContain('Gift waiting. The campaign is paused; you can finish when it resumes.');
+    expect(texts[3] + texts[4]).not.toMatch(/gift/i);
+    fireEvent.click(await button(/Shop 5/));
+    await waitFor(() => expect(h.switchActivePartner).toHaveBeenCalledWith('p5'));
+  });
+
+  it('an API that does not list them: as before', async () => {
+    openPortal();
+    expect((await list()).join()).not.toMatch(/gift/i);
+  });
+
+  it('is said on the wheel page too, on the button that leads to the list', async () => {
+    server.others = [{ partnerId: 'p5', entries: [row('CLAIM')] }];
+    openPortal();
+    fireEvent.click(await button(/Kumar Stores/));
+    await spinButton();
+    expect(screen.queryByRole('button', { name: 'Change outlet' })).toBeNull();
+    fireEvent.click(await button('Gift waiting at another outlet'));
+    expect((await list())[0]).toContain('Shop 5');
+  });
+
+  it('a stopped campaign elsewhere leaves the button as it is', async () => {
+    server.others = [{ partnerId: 'p5', entries: [row('CLAIM', { state: 'STOPPED' })] }];
+    openPortal();
+    fireEvent.click(await button(/Kumar Stores/));
+    expect(await button('Change outlet')).toBeInTheDocument();
   });
 });
 

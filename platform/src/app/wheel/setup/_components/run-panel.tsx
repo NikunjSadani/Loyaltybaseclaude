@@ -261,10 +261,9 @@ function CloseDialog({ store, onCancel, onClosed }: { store: RecordStore<Detail>
   const [understood, setUnderstood] = useState(false);
   const ended = c.state === 'STOPPED';
 
+  /** How many lost their gift is said by the closed notice above it. */
   const closedNote = (lost: number, shown: number | null) =>
-    `The campaign is closed. ${lost === 0 ? 'No winner lost a gift.' : `${plural(lost, 'winner')} had not chosen a gift and lost it.`}${
-      shown !== null && !ended && shown !== lost ? ` (Before closing it was ${count(shown)}; that changed in the meantime.)` : ''
-    }`;
+    `The campaign is closed.${shown !== null && !ended && shown !== lost ? ` Just before, ${plural(shown, 'winner')} had not chosen a gift; that number changed in the meantime.` : ''}`;
   /** Without `confirm` the API closes nothing: it answers with the number of winners at risk. */
   const ask = async () => {
     const r = await store.write((d) => setupApi.close(d.campaign.id, { version: d.campaign.version }));

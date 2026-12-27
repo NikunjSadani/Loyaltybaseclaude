@@ -114,7 +114,7 @@ export class SpinLinkController {
   @UseGuards(SpinSessionGuard)
   @Header(...NO_STORE)
   spin(@Req() req: LinkRequest, @Param('entryId') entryId: string, @Body() dto: SpinRequestDto) {
-    return this.play.spin(req.spinActor!, entryId, dto.requestKey);
+    return this.play.spin(req.spinActor!, entryId, dto);
   }
 
   @Post('outlets/:entryId/gift')

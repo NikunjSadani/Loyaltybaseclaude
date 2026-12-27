@@ -11,6 +11,7 @@ import { migrationSql, startPglitePrisma, type PglitePrisma } from '../../common
 import { countUnchosenByTier, effectiveClaimStatusSql, lockSpinRows, isCampaignStopped, isSpinLockConflict, spinStoppedSql, SpinLockTargetMissingError, withSpinTx } from './index';
 
 const CORE = '20261225100100_spin_wheel_core';
+const TERMS = '20261227100000_spin_entry_terms_acceptance';
 const OTP = '20261225100000_otp_purpose_spin_outlet';
 const HOUR = 3_600_000;
 const NOW = Date.now();
@@ -43,6 +44,7 @@ beforeAll(async () => {
   const { rows: types } = await sql(`SELECT typname FROM pg_type WHERE typname LIKE 'Spin%' AND typtype = 'e'`);
   await sql(`DROP TYPE ${types.map((t: { typname: string }) => `"${t.typname}"`).join(', ')}`);
   await sql(migrationSql(CORE));
+  await sql(migrationSql(TERMS));
   await seed();
 }, 240_000);
 

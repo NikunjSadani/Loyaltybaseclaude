@@ -3,6 +3,7 @@
 /**
  * The wheel page. The parent decides the result (`onSpin`); this screen only turns the wheel to it.
  * Order and timing are the original wheel's: reply → 4 s turn → sound → 0.5 s → (win: 2 s confetti) → popup or next page.
+ * Once the reply is in, the result always comes: no step waits for an animation, a sound or a hidden tab's timers alone.
  */
 import { useEffect, useId, useRef, useState } from 'react';
 import clsx from 'clsx';
@@ -13,6 +14,7 @@ import { formatClosing } from './format';
 import { playSpinSound } from './sounds';
 import { SpinLogo, useSpin } from './SpinRoot';
 import { SpinPopup, useFadingOut } from './SpinPopup';
+import { useTermsTick, type TermsRequest } from './TermsTick';
 import { tierVariables } from './theme';
 import {
   errorKind,
@@ -26,7 +28,29 @@ import {
 import { IDLE_ROTATION, targetRotation, WEDGES } from './wheel-maths';
 import styles from './spin.module.css';
 
-const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const TURN_MS = 4000;
+/** How much later than its normal end a turn counts as over when the animation has not said so. */
+const TURN_GRACE_MS = 500;
+
+/**
+ * Resolves after `ms`. Phones stop the timers of a hidden tab or a locked screen; then it resolves on coming back, once
+ * `due` is over.
+ */
+function wait(ms: number, due = ms): Promise<void> {
+  return new Promise((resolve) => {
+    const from = Date.now();
+    const end = () => {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onReturn);
+      resolve();
+    };
+    const onReturn = () => {
+      if (document.visibilityState === 'visible' && Date.now() - from >= due) end();
+    };
+    const timer = setTimeout(end, ms);
+    document.addEventListener('visibilitychange', onReturn);
+  });
+}
 
 function newRequestKey(): string {
   // randomUUID exists only on https and localhost.
@@ -57,6 +81,10 @@ export interface SpinHubScreenProps {
   closesAt?: string | Date | null;
   /** Resolves to the server's answer. Reject with a `SpinScreenError` to choose what the outlet sees. */
   onSpin: (request: SpinRequest) => Promise<SpinOutcome>;
+  /** The outlet still has to agree to the terms: shows the tick above SPIN NOW, which does not spin without it. */
+  terms?: TermsRequest | null;
+  /** The popup of a spin that leaves more spins is there: the wheel page may be loaded again from now on. */
+  onResultShown?: () => void;
   /** A win exists and no spins are left: load the gifts and show the gift page. */
   onClaimReady: () => void | Promise<void>;
   /** All spins used without a win: show the thank-you page. */
@@ -68,11 +96,13 @@ export interface SpinHubScreenProps {
 }
 
 export function SpinHubScreen(props: SpinHubScreenProps) {
-  const { participantName, tier, spinsTotal, casesPurchased } = props;
+  const { participantName, tier, spinsTotal, casesPurchased, terms = null } = props;
   const { palette } = tier;
   const { notify } = useSpin();
   const wheel = useAnimation();
   const popupTitleId = useId();
+  const termsTick = useTermsTick(terms);
+  const mustAgree = terms !== null && !terms.agreed;
 
   const [remaining, setRemaining] = useState(props.initialSpinsRemaining);
   const [history, setHistory] = useState(props.initialHistory);
@@ -136,8 +166,37 @@ export function SpinHubScreen(props: SpinHubScreenProps) {
     }
   };
 
+  /** Turns the wheel. Its animation may never report its end (stopped, or never begun), so the time decides as well. */
+  const turnTo = async (target: number) => {
+    let reported = false;
+    const turn = async () => {
+      try {
+        await wheel.start({ rotate: target, transition: { duration: TURN_MS / 1000, ease: [0.15, 0.6, 0.2, 1] } });
+        reported = true;
+      } catch {
+        await new Promise<never>(() => undefined); // left to the time
+      }
+    };
+    await Promise.race([turn(), wait(TURN_MS + TURN_GRACE_MS, TURN_MS)]);
+    if (reported || !mounted.current) return;
+    try {
+      wheel.stop();
+      wheel.set({ rotate: target });
+    } catch {
+      // Only the picture of the wheel: the result is shown all the same.
+    }
+  };
+
   const spin = async () => {
     if (lock.current) return;
+    if (remaining > 0 && mustAgree) {
+      notify({
+        title: 'Please agree first',
+        description: 'Please read the Terms & Conditions and tick the box above SPIN NOW.',
+        problem: true,
+      });
+      return;
+    }
     lock.current = true;
     try {
       if (remaining <= 0) {
@@ -165,7 +224,7 @@ export function SpinHubScreen(props: SpinHubScreenProps) {
       if (!mounted.current) return;
 
       const target = targetRotation(rotation.current, outcome.result);
-      await wheel.start({ rotate: target, transition: { duration: 4, ease: [0.15, 0.6, 0.2, 1] } });
+      await turnTo(target);
       if (!mounted.current) return;
       rotation.current = target;
 
@@ -187,10 +246,13 @@ export function SpinHubScreen(props: SpinHubScreenProps) {
         await wait(2000);
         if (!mounted.current) return;
         setShowConfetti(false);
-        if (outcome.spinsRemaining > 0) setPopup('won');
-        else await goToClaim();
+        if (outcome.spinsRemaining > 0) {
+          setPopup('won');
+          latest.current.onResultShown?.();
+        } else await goToClaim();
       } else if (outcome.spinsRemaining > 0) {
         setPopup('lose');
+        latest.current.onResultShown?.();
       } else {
         await wait(500);
         if (!mounted.current) return;
@@ -226,9 +288,10 @@ export function SpinHubScreen(props: SpinHubScreenProps) {
   const glow = (px: number, alpha: number) => `0 0 ${px}px rgba(${palette.wheelGlowRgb},${alpha})`;
 
   return (
-    <div className={clsx(styles.screen, styles.hub)} style={tierVariables(palette)}>
+    <div className={clsx(styles.screen, styles.hub, terms && styles.hubWithTerms, terms?.changed && styles.hubTermsChanged)} style={tierVariables(palette)}>
       <SpinLogo />
       {showConfetti && <Confetti count={80} />}
+      {termsTick.popup}
 
       {(popup === 'lose' || popup === 'won') && (
         <SpinPopup key={popup} closing={popupClosing} titleId={popupTitleId} onClose={closePopup} closeButton returnFocusRef={buttonRef}>
@@ -405,12 +468,14 @@ export function SpinHubScreen(props: SpinHubScreenProps) {
         transition={{ delay: 0.3 }}
         className={styles.spinArea}
       >
+        {terms && <div className={styles.hubTerms}>{termsTick.row}</div>}
         <button
           ref={buttonRef}
           type="button"
           onClick={spin}
           disabled={isSpinning}
-          className={clsx(styles.button, styles.spinButton)}
+          aria-disabled={mustAgree || undefined}
+          className={clsx(styles.button, styles.spinButton, mustAgree && styles.buttonWaiting)}
         >
           {isSpinning ? (
             <motion.span

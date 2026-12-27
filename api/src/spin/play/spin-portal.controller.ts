@@ -36,7 +36,7 @@ export class SpinPortalController {
   @HttpCode(200)
   @Header(...NO_STORE)
   async spin(@CurrentUser() user: JwtPayload, @Param('entryId') entryId: string, @Body() dto: SpinRequestDto, @Headers(PARTNER) partnerId?: string) {
-    return this.play.spin(await this.portal.actorFor(user, partnerId), entryId, dto.requestKey);
+    return this.play.spin(await this.portal.actorFor(user, partnerId), entryId, dto);
   }
 
   @Post('outlets/:entryId/gift')

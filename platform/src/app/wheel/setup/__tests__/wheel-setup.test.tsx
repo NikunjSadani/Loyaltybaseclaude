@@ -1,5 +1,7 @@
 /// <reference types="vitest/globals" />
 /** Wheel setup screens against a fake API. Real screens, real fetch layer; navigation, sign-in and the leave-warning are mocked. */
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -217,7 +219,9 @@ describe('switching on, pausing, closing', () => {
     expect(await d.findByText('Give a reason for closing the campaign.')).toBeInTheDocument();
     type(d, /Reason/, 'Event over');
     press(d, 'Close for good');
-    expect(await screen.findByText(/The campaign is closed. 2 winners had not chosen a gift and lost it. \(Before closing it was 3/)).toBeInTheDocument();
+    expect(await screen.findByText('The campaign is closed. Just before, 3 winners had not chosen a gift; that number changed in the meantime.')).toBeInTheDocument();
+    expect(screen.getAllByText(/lost it|lost a gift/)).toHaveLength(1);
+    expect(screen.getByText(/2 winners had not chosen a gift and lost it/)).toBeInTheDocument();
     expect(sent(`POST ${C}/close`)).toEqual([{ version: 7 }, { version: 7, confirm: true, reason: 'Event over' }]);
     expect(screen.queryByRole('button', { name: 'Close for good' })).not.toBeInTheDocument();
   });
@@ -377,7 +381,7 @@ describe('campaign details', () => {
     let answer!: (r: Reply) => void;
     server[`PATCH ${C}`] = [new Promise<Reply>((r) => (answer = r)), 'offline'];
     open(CampaignPage);
-    const f = await form('Terms and PAN consent');
+    const f = await form('Terms and PAN wording');
     type(f, 'Terms and conditions', 'New terms');
     const el = f.getByLabelText('Terms and conditions').closest('form')!;
     fireEvent.submit(el);
@@ -386,6 +390,17 @@ describe('campaign details', () => {
     expect(await f.findByText('It may or may not have been saved')).toBeInTheDocument();
     expect(sent(`PATCH ${C}`)).toHaveLength(1);
     expect(f.getByLabelText('Terms and conditions')).toHaveValue('New terms');
+  });
+  it('the PAN wording: optional, part of the terms, its standard text, and that a change is ticked again', async () => {
+    const source = readFileSync(resolve(__dirname, '../../../../../../api/src/spin/play/play-rules.ts'), 'utf8');
+    const standard = /DEFAULT_CONSENT_TEXT =\s*(['"])(.+?)\1;/.exec(source)![2];
+    open(CampaignPage);
+    const f = await form('Terms and PAN wording');
+    const field = f.getByLabelText('PAN wording (optional)');
+    expect(field).toHaveAccessibleDescription(expect.stringContaining(`“${standard}”`));
+    expect(field).toHaveAccessibleDescription(/last paragraph of the terms/);
+    expect(screen.getByText(/tick the terms again before their next spin or before sending details/)).toBeInTheDocument();
+    expect(screen.queryByText(/consent|claim form/i)).not.toBeInTheDocument();
   });
   it('colours are sent as a whole set, keeping the ones this screen does not know; stored wheel words are not shown or sent', async () => {
     const stored = { labels: { prize: 'WIN' } } as Partial<Campaign>;
@@ -595,24 +610,45 @@ describe('outlets', () => {
       expect(d.getByText('This mobile belongs to a staff member.')).toBeInTheDocument();
       press(d, 'Yes, use it');
       expect(await f.findByText('The mobile is changed.')).toBeInTheDocument();
+      await waitFor(() => expect(document.activeElement).toHaveTextContent(/^The mobile is changed\.$/));
       expect(sent(`POST ${E}/mobile`)[1]).toEqual({ version: 4, mobile: '9111111111', reason: 'Lost phone', accept: true });
     });
     it('linking always asks first: which outlet, then every other warning, and only a yes links', async () => {
       const first = '"Asha Stores" will be linked to registered outlet "Asha" (ID OUT-9), whose current mobile in Loyaltybase is 9222222222. A link cannot be removed.';
       const more = ['The registered mobile 9222222222 will be used instead of 9000000001.', 'The outlet ID changes from OUT-1 to OUT-9.'];
-      server[`POST ${E}/link`] = [ask('accept', { warnings: [first, ...more] }), ok(entry({ outletCode: 'OUT-9', version: 5 }))];
+      const linkedOutlet = { id: 'o9', outletCode: 'OUT-9', name: 'Asha', isActive: true };
+      server[`POST ${E}/link`] = [ask('accept', { warnings: [first, ...more] }), ok(entry({ outletCode: 'OUT-9', mobile: '9222222222', linkedOutlet, version: 5 }))];
       open(OutletsPage);
       const f = await form('Link to a registered outlet');
       type(f, 'Outlet ID in Loyaltybase', 'OUT-9');
       type(f, 'Reason for the link', 'Now registered');
       press(f, 'Link outlet');
       const box = await screen.findByRole('dialog', { name: 'Link to this registered outlet?' });
-      expect(box).toHaveAccessibleDescription(first);
+      const lines = within(box).getAllByRole('term').map((t) => `${t.textContent}: ${t.nextElementSibling!.textContent}`);
+      expect(lines).toEqual(['Outlet in this list: Asha Stores', 'Its mobile now: 9000000001', 'Registered outlet ID: OUT-9']);
+      expect(within(box).getByText(first)).toHaveClass('text-gray-900');
       expect(within(box).getAllByRole('listitem').map((x) => x.textContent)).toEqual(more);
       expect(sent(`POST ${E}/link`)).toHaveLength(1);
       press(within(box), 'Yes, link them for good');
-      expect(await f.findByText('The outlet is linked.')).toBeInTheDocument();
+      expect(await screen.findByText('The outlet is linked.')).toBeInTheDocument();
+      expect(screen.queryByRole('form', { name: 'Link to a registered outlet' })).not.toBeInTheDocument();
+      await waitFor(() => expect(document.body).not.toHaveFocus());
+      expect(document.activeElement).toHaveTextContent(/^The outlet is linked\.$/);
+      expect(within(screen.getByLabelText('This outlet')).getByText('9222222222')).toBeInTheDocument();
       expect(sent(`POST ${E}/link`)[1]).toEqual({ version: 4, outletCode: 'OUT-9', reason: 'Now registered', accept: true });
+    });
+    it('a lost reply to a link: reloading says that it is linked', async () => {
+      server[`POST ${E}/link`] = 'offline';
+      open(OutletsPage);
+      const f = await form('Link to a registered outlet');
+      type(f, 'Outlet ID in Loyaltybase', 'OUT-9');
+      type(f, 'Reason for the link', 'Now registered');
+      press(f, 'Link outlet');
+      const again = await f.findByRole('button', { name: 'Load the latest version' });
+      server[LIST] = ok({ items: [entry({ outletCode: 'OUT-9', linkedOutlet: { id: 'o9', outletCode: 'OUT-9', name: 'Asha', isActive: true }, version: 5 })], total: 1, page: 1, pageSize: 50 });
+      fireEvent.click(again);
+      expect(await screen.findByText('The outlet is linked.')).toBeInTheDocument();
+      await waitFor(() => expect(document.activeElement).toHaveTextContent(/^The outlet is linked\.$/));
     });
     it('links an outlet, and shows why the API refused', async () => {
       server[`POST ${E}/link`] = refused('This outlet is already linked to another entry.');

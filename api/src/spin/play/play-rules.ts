@@ -35,9 +35,9 @@ export const SPIN_LIMITS = {
 /** Replaced PAN photos are kept this long for the history, then cleaned up (O2). */
 export const SPIN_PII_RETENTION_MS = 365 * 24 * 60 * MIN;
 
-/** Shown and stored when the campaign has no wording of its own (O4). */
+/** Last paragraph of the terms when the campaign has no PAN wording of its own (O4). */
 export const DEFAULT_CONSENT_TEXT =
-  'By submitting this form, you agree to your PAN number and PAN card photo being used to check and deliver your prize and to meet tax rules.';
+  'If you win, your PAN number and PAN card photo will be used to check and deliver your prize and to meet tax rules.';
 
 /** Every refusal of the outlet side: `{ message, details: { code, … } }`. The web app switches on `details.code`. */
 export class SpinRefusal extends HttpException {
@@ -83,20 +83,40 @@ export function campaignView(c: SpinCampaign, state: Exclude<SpinCampaignState, 
     startAt: c.startAt,
     endAt: c.endAt,
     look: { logoKey: text(look.logoKey), backgroundKey: text(look.backgroundKey), colours: record(look.colours), labels: record(look.labels) },
-    terms: c.terms,
-    ...consentOf(c),
+    ...termsOf(c),
   };
 }
 export type SpinCampaignView = ReturnType<typeof campaignView>;
 
-export const consentTextOf = (c: Pick<SpinCampaign, 'consentText'>): string => text(c.consentText) ?? DEFAULT_CONSENT_TEXT;
+type TermsSource = Pick<SpinCampaign, 'terms' | 'consentText'>;
 
-/** The consent wording, and its hash that a claim sends back to prove which wording was shown. */
-export const consentOf = (c: Pick<SpinCampaign, 'consentText'>) => ({ consentText: consentTextOf(c), consentHash: sha256(consentTextOf(c)) });
+/** The ONE full terms text: the campaign's terms, then the PAN sentence. A spin or claim sends the hash back to say which text was ticked. */
+export function termsOf(c: TermsSource): { terms: string; termsHash: string } {
+  const terms = [text(c.terms), text(c.consentText) ?? DEFAULT_CONSENT_TEXT].filter(Boolean).join('\n\n');
+  return { terms, termsHash: sha256(terms) };
+}
 
-/** Carries the new wording, so the page can show it at once. */
-export const consentChanged = (c: Pick<SpinCampaign, 'consentText'>): SpinRefusal =>
-  new SpinRefusal(HttpStatus.CONFLICT, 'CONSENT_CHANGED', 'The consent text has changed. Please read it again and agree before you submit.', consentOf(c));
+type Acceptance = { termsHash: string | null; termsMobile: string | null; termsAcceptedAt: Date | null };
+/** `mobile` = the outlet's CURRENT one (core/current-mobile.ts). A tick is for exactly this text and by this person only. */
+export const termsAccepted = (e: Acceptance, c: TermsSource, mobile: string): boolean =>
+  e.termsAcceptedAt != null && e.termsMobile === mobile && e.termsHash === termsOf(c).termsHash;
+
+/**
+ * The acceptance that holds for this write: the saved one, or the tick just sent. `isNew` = it must be saved on the entry.
+ * Refuses, with the current terms so the page can show them at once, unless exactly these terms were accepted.
+ */
+export function acceptTerms(e: Acceptance, c: TermsSource, mobile: string, sentHash: string | undefined, now: Date): { termsHash: string; termsMobile: string; termsAcceptedAt: Date; isNew: boolean } {
+  const current = termsOf(c);
+  const { termsHash } = current;
+  const accepted = termsAccepted(e, c, mobile);
+  if (sentHash ? sentHash !== termsHash : !accepted) {
+    if (sentHash || (e.termsHash && e.termsMobile === mobile)) {
+      throw new SpinRefusal(HttpStatus.CONFLICT, 'TERMS_CHANGED', 'The terms and conditions have changed. Please read them again and agree to continue.', current);
+    }
+    throw new SpinRefusal(HttpStatus.CONFLICT, 'TERMS_NOT_ACCEPTED', 'Please read the terms and conditions and agree to continue.', current);
+  }
+  return { termsHash, termsMobile: mobile, ...(accepted ? { termsAcceptedAt: e.termsAcceptedAt!, isNew: false } : { termsAcceptedAt: now, isNew: true }) };
+}
 
 /** Name of a message template in SpinCampaign.templates. */
 export const templateOf = (c: Pick<SpinCampaign, 'templates'>, key: 'otp' | 'claimSubmitted'): string | null => text(record(c.templates)[key]);

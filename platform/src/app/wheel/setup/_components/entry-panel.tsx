@@ -1,14 +1,14 @@
 'use client';
 
 /** One listed outlet: its details, spins, own win chance, mobile and link to a registered outlet. */
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { claimText, count, plural } from '../../results/_lib/results-text';
 import { errorOf, numberOf, parseCount, parsePercent, percentInput, percentText } from '../_lib/convert';
 import { ruleFor } from '../_lib/gaps';
 import { useRecord, type RecordStore } from '../_lib/hooks';
 import { findEntry, setupApi, type EntryEdit, type Entry, type Tier } from '../_lib/setup-api';
 import { EditForm, type ConfirmFailure, type ConfirmSpec } from './edit-form';
-import { Figures, Notice, RadioField, Section, SelectField, TextField, type Done } from './setup-ui';
+import { DoneMessage, Figures, Notice, RadioField, Section, SelectField, TextField, useBringTo, useMessage, type Done } from './setup-ui';
 import { fullChanceQuestion } from './tier-parts';
 
 type Store = RecordStore<Entry>;
@@ -29,25 +29,64 @@ export function chanceText(e: Pick<Entry, 'winChanceBp' | 'tierId' | 'zoneName'>
   return e.winChanceBp === 0 ? 'Own: 0% (never wins)' : `Own: ${percentText(e.winChanceBp)}`;
 }
 
+const warningsOf = (f: ConfirmFailure) => f.warnings.map((w) => (typeof w === 'string' ? w : w.message));
+
+function MoreWarnings({ warnings }: { warnings: string[] }) {
+  if (warnings.length === 0) return null;
+  return (
+    <Notice>
+      <p className="font-semibold">Check this first:</p>
+      <ul className="list-disc space-y-1 pl-5">
+        {warnings.map((w, i) => (
+          <li key={i} className="break-words">
+            {w}
+          </li>
+        ))}
+      </ul>
+    </Notice>
+  );
+}
+
 const warningsQuestion = (title: string, confirmText: string) => (f: ConfirmFailure): ConfirmSpec => {
-  const warnings = f.warnings.map((w) => (typeof w === 'string' ? w : w.message));
+  const warnings = warningsOf(f);
   return {
     title,
     confirmText,
     destructive: true,
     // The first says what will happen, and is read out when the question opens.
     description: warnings[0] ?? f.message,
-    body: warnings.length > 1 && (
-      <Notice>
-        <p className="font-semibold">Check this first:</p>
-        <ul className="list-disc space-y-1 pl-5">
-          {warnings.slice(1).map((w, i) => (
-            <li key={i} className="break-words">
-              {w}
-            </li>
+    body: <MoreWarnings warnings={warnings.slice(1)} />,
+  };
+};
+
+/** The registered outlet's name and mobile are known only from the API's own sentence, which is shown whole. */
+const linkQuestion = (e: Entry) => (f: ConfirmFailure, typed: { code: string }): ConfirmSpec => {
+  const [first = f.message, ...more] = warningsOf(f);
+  const lines = [
+    ['Outlet in this list', e.name],
+    ['Its mobile now', e.mobile || 'None usable'],
+    ['Registered outlet ID', typed.code.trim()],
+  ];
+  return {
+    title: 'Link to this registered outlet?',
+    confirmText: 'Yes, link them for good',
+    destructive: true,
+    description: 'Check that both are the same outlet.',
+    body: (
+      <>
+        <dl className="divide-y divide-gray-200 rounded-lg border border-gray-300 px-3 text-base text-gray-900">
+          {lines.map(([name, value]) => (
+            <div key={name} className="flex flex-wrap justify-between gap-x-4 py-2">
+              <dt>{name}</dt>
+              <dd className="min-w-0 break-words font-semibold">{value}</dd>
+            </div>
           ))}
-        </ul>
-      </Notice>
+        </dl>
+        <p role="alert" className="break-words text-base font-medium text-gray-900">
+          {first}
+        </p>
+        <MoreWarnings warnings={more} />
+      </>
     ),
   };
 };
@@ -55,9 +94,24 @@ const warningsQuestion = (title: string, confirmText: string) => (f: ConfirmFail
 export function EntryPanel({ campaignId, initial, tiers, stopped }: { campaignId: string; initial: Entry; tiers: Tier[]; stopped: boolean }) {
   const store = useRecord(initial, (known) => findEntry(campaignId, known));
   const e = store.data;
+  // The form to link goes once the outlet is linked, also when only a reload shows it, so this message lives here.
+  const [linkedNote, setLinkedNote] = useMessage<Done>();
+  const { ref: linkedRef, bring } = useBringTo<HTMLDivElement>();
+  const wasLinked = useRef(e.linkedOutlet !== null);
+  useEffect(() => {
+    if (wasLinked.current || e.linkedOutlet === null) return;
+    wasLinked.current = true;
+    setLinkedNote({ text: 'The outlet is linked.', notes: e.notes });
+    bring();
+  }, [e, setLinkedNote, bring]);
   return (
     <div className="space-y-5">
       <h2 className="break-words text-lg font-semibold text-gray-900">{e.name}</h2>
+      {linkedNote && (
+        <div ref={linkedRef} tabIndex={-1} className="scroll-mt-28 space-y-3">
+          <DoneMessage done={linkedNote} />
+        </div>
+      )}
       <Figures
         label="This outlet"
         items={[
@@ -111,6 +165,7 @@ function DetailsPart({ campaignId, store, tiers, stopped }: PartProps & { tiers:
       <EditForm
         store={store}
         label="Details and win chance"
+        bringTo
         saved={{
           name: e.name,
           state: e.state ?? '',
@@ -207,6 +262,7 @@ function SpinsPart({ campaignId, store }: PartProps) {
       <EditForm
         store={store}
         label="Spins"
+        bringTo
         saved={{ mode: won ? 'SET' : 'ADD', n: '', reason: '' }}
         names={{ mode: 'What to do', n: 'Number', reason: 'Reason' }}
         done={saved('The spins are saved.')}
@@ -280,6 +336,7 @@ function MobilePart({ campaignId, store }: PartProps) {
       <EditForm
         store={store}
         label="Change mobile"
+        bringTo
         saved={{ mobile: '', reason: '' }}
         names={{ mobile: 'New mobile', reason: 'Reason' }}
         done={saved('The mobile is changed.')}
@@ -306,11 +363,12 @@ function LinkPart({ campaignId, store }: PartProps) {
       <EditForm
         store={store}
         label="Link to a registered outlet"
+        bringTo
         saved={{ code: '', reason: '' }}
         names={{ code: 'Outlet ID', reason: 'Reason' }}
         done={saved('The outlet is linked.')}
         submitText="Link outlet"
-        confirm={warningsQuestion('Link to this registered outlet?', 'Yes, link them for good')}
+        confirm={linkQuestion(store.data)}
         validate={(v) => ({ code: !v.code.trim() && 'Type the outlet ID used in Loyaltybase.', reason: reasonError(v.reason) })}
         send={({ latest, values, confirmed }) =>
           setupApi.link(campaignId, latest.id, { version: latest.version, outletCode: values.code.trim(), reason: values.reason.trim(), ...(confirmed ? { accept: true } : {}) })

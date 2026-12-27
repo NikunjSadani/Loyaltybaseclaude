@@ -1,6 +1,6 @@
 'use client';
 
-/** The parts of a campaign that are typed: name, code and dates; look; terms and PAN consent; message templates. */
+/** The parts of a campaign that are typed: name, code and dates; look; terms and PAN wording; message templates. */
 import React from 'react';
 import { Button } from '@/components/ui/button';
 import { plural } from '../../results/_lib/results-text';
@@ -221,18 +221,26 @@ export function LookForm({ store }: { store: Store }) {
   );
 }
 
-/** Used when the consent line is left empty: DEFAULT_CONSENT_TEXT in api/src/spin/play/play-rules.ts. */
-const STANDARD_CONSENT = 'By submitting this form, you agree to your PAN number and PAN card photo being used to check and deliver your prize and to meet tax rules.';
+/** Used when the PAN wording is left empty: DEFAULT_CONSENT_TEXT in api/src/spin/play/play-rules.ts. */
+const STANDARD_PAN_WORDING = 'If you win, your PAN number and PAN card photo will be used to check and deliver your prize and to meet tax rules.';
 
 export function TermsForm({ store, stopped }: PartProps) {
   const c = store.data.campaign;
   return (
-    <Section id="terms" title="Terms and PAN consent" intro={stopped ? 'The campaign has stopped, so these can no longer change.' : 'Outlets read these on the wheel page and the claim form.'}>
+    <Section
+      id="terms"
+      title="Terms and PAN wording"
+      intro={
+        stopped
+          ? 'The campaign has stopped, so these can no longer change.'
+          : 'Outlets tick the terms before they spin. The PAN wording is added to them as the last paragraph. If you change either while the campaign is live, outlets must tick the terms again before their next spin or before sending details.'
+      }
+    >
       <EditForm
         store={store}
-        label="Terms and PAN consent"
+        label="Terms and PAN wording"
         saved={{ terms: c.terms ?? '', consent: c.consentText ?? '' }}
-        names={{ terms: 'Terms and conditions', consent: 'PAN consent wording' }}
+        names={{ terms: 'Terms and conditions', consent: 'PAN wording' }}
         done="Saved."
         send={({ latest: { campaign }, values, changed }) =>
           setupApi.updateCampaign(campaign.id, {
@@ -245,13 +253,13 @@ export function TermsForm({ store, stopped }: PartProps) {
           <>
             <TextField label="Terms and conditions" rows={8} value={d.values.terms} onChange={(v) => d.set('terms', v)} maxLength={20_000} disabled={stopped} help="Needed before the campaign can be switched on." />
             <TextField
-              label="PAN consent wording"
+              label="PAN wording (optional)"
               rows={3}
               value={d.values.consent}
               onChange={(v) => d.set('consent', v)}
               maxLength={2_000}
               disabled={stopped}
-              help={`Have it approved before a real event. Empty uses: “${STANDARD_CONSENT}”`}
+              help={`Shown as the last paragraph of the terms. Have your own wording approved before a real event. If left empty, this is used: “${STANDARD_PAN_WORDING}”`}
             />
           </>
         )}

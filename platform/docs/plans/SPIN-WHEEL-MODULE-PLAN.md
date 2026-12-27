@@ -44,11 +44,11 @@
 
 | # | Item | Default used |
 |---|---|---|
-| O1 | Tax rule for chance prizes (old 194B / new s.393, vs 194R), and whether the draw is legally fine. **CA / legal answer needed** | No real gift is sent until recorded (§8.2) |
+| O1 | Tax rule for chance prizes (old 194B / new s.393, vs 194R), and whether the draw is legally fine. **CA / legal answer needed** | No real gift is sent until recorded (§8.2). Owner 2026-12-27: CA not asked yet; a note for them was drafted |
 | O2 | PAN photo retention | 365 days, as in the current wheel |
 | O3 | Closing date and time shown on the wheel page, because S12 forfeits unchosen gifts | Shown |
-| O4 | PAN consent wording on the claim form; owner / CA to approve before a real event | "By submitting this form, you agree to your PAN number and PAN card photo being used to check and deliver your prize and to meet tax rules." |
-| O5 | Side-by-side check of the ported screens against the running old app (§5 acceptance) | Not done; the port was made from the old app's code |
+| O4 | Wording of the PAN sentence. It is the last paragraph of the terms and conditions, not a line on the claim form (owner, 2026-12-27); owner / CA to approve the wording before a real event | "If you win, your PAN number and PAN card photo will be used to check and deliver your prize and to meet tax rules." |
+| O5 | Side-by-side check of the ported screens against the running old app (§5 acceptance) | Stills compared 2026-12-27 on the link door: close match. Claim form, terms and timings are repeated on the final screens. **Font: keep Poppins** (owner, 2026-12-27); the old build asks for it but never loads it |
 
 ## 3. Who sees what
 
@@ -129,6 +129,34 @@ Each outlet in the list carries `step`, from the same function as its own page (
 names the gift, the win, a chance or a loss reason. The portal also lists outlets of paused and not yet started campaigns:
 there `step` is where the outlet stands, but its page opens only while the campaign is live.
 
+**The owner's other shops (portal only).** Each shop of a group has its own partner, and the portal answers for the active one.
+So that a gift waiting at another shop is not lost, `GET spin/partner/outlets` answers:
+
+- `outlets`: the rows of the active partner, as before;
+- `others`: `[{ partnerId, entries }]`, one item per other shop this login may switch to, with rows exactly like `outlets`.
+  Shops with nothing open are left out; `[]` when there are none.
+
+`resolveOperableContexts` alone decides which shops these are (same client, group and phone; no login of their own, unless it is
+the login's own shop), never anything the browser sends. The filters are those of `outlets`, and the outlet must also be active. A
+shop whose current mobile differs is left out silently; `MOBILE_CHANGED` still depends on the active partner only. This is
+information, not access: to open, spin, choose or claim there, the owner switches to that shop first.
+
+**Terms and conditions (both doors).** The campaign answer carries `terms` and `termsHash`: the campaign's own terms, then the
+PAN sentence as the last paragraph (the campaign's `consentText`, or the default in O4). One function builds the text
+(`termsOf` in `play/play-rules.ts`).
+
+- The outlet ticks the box, and the page sends that `termsHash` with the spin and the claim. The server saves the hash, the
+  time and the acting mobile on the entry (`SpinEntry.termsHash`, `termsAcceptedAt`, `termsMobile`) in the same transaction as the
+  spin or claim. The first time is kept.
+- A tick belongs to the person: it counts only while `termsMobile` is the outlet's current mobile (10 digits, however it is
+  written elsewhere). A new number is asked again, and its tick replaces the saved one with its own time.
+- Every outlet row (`outlets`, `others`, link list) has `termsAccepted`: true only for exactly the current text, ticked by the
+  current mobile. While true, the hash may be left out. A tick counts for that entry only, at both doors.
+- Refusals, 409, both with the current `terms` and `termsHash`, nothing saved: `TERMS_CHANGED` (another version was ticked) and
+  `TERMS_NOT_ACCEPTED` (this mobile never ticked and no hash was sent).
+- A repeated spin still gets its saved result after a change of the terms. Choosing a gift needs no hash.
+- At the claim the win keeps its proof: `SpinWin.consentText` now holds the FULL terms accepted, and `consentAt` the time of the tick.
+
 **Which mobile:** linked with a login → login `User.phone`; else `ChannelPartner.phone`; else `Outlet.phone`; else the
 uploaded mobile. One helper (`api/src/spin/core/current-mobile.ts`) decides this for matching, OTP, session checks and
 messages, with three outcomes: a number held in Loyaltybase; none held, so the uploaded mobile is used; or **blocked**, with a
@@ -149,8 +177,9 @@ Ported from the current wheel: login → access check → wheel → gift carouse
 | Popups, including "complete your remaining spins to claim" after a win | Kept word for word (S11) |
 | Logo, colours, tier names and colours, zones | Set per campaign |
 | Login and access check | Skipped at the portal door |
-| Claim form | Name, address, PAN, PAN photo. Prefilled from KYC when linked; PAN + photo skipped when already approved |
-| Consent line for using PAN | Added |
+| Claim form | Name, address, PAN, PAN photo. Prefilled from KYC when linked, and the name from the list otherwise (the winner can change it); PAN + photo skipped when already approved |
+| Consent for using PAN | No line on the claim form: it is part of the terms and conditions (owner, 2026-12-27) |
+| "Terms & Conditions" tick box | At the link door at sign-in, and in the portal before the first spin (owner, 2026-12-27). The server refuses a spin or claim without it (§4.3) |
 | Closing date and time | Added (O3) |
 | Spin history after a refresh or new sign-in | Kept: the outlet answer lists its own spins (number and result only) |
 | WhatsApp on claim submission | Kept. The answer does not wait for older unsent messages; those are sent by the next claim, by any opened outlet page (at most once a minute) or by the timer |
@@ -173,7 +202,7 @@ Acceptance = side-by-side screenshots against the current app at 360 px and desk
 | `SpinTier` | name, colours, order |
 | `SpinRule` | per tier + zone: win chance (basis points), cap, winners so far |
 | `SpinPrize` | tier, name, image, value (paise), stock, reserved, retired |
-| `SpinEntry` | outlet ID, name, mobile, tier, zone, cases, spins total / used, own win chance, links to outlet / partner / employee |
+| `SpinEntry` | outlet ID, name, mobile, tier, zone, cases, spins total / used, own win chance, accepted terms (hash, time, mobile), links to outlet / partner / employee |
 | `SpinPlay` | one row per spin: result, request key, forced loss, time |
 | `SpinWin` | at most one per entry: tier + zone snapshot, gift + value snapshot, claim status, fulfilment status, details, who entered them |
 | `SpinDispatch` | delivery attempts: courier, tracking, proof, outcome |
@@ -294,8 +323,10 @@ wheel-only = `spinOnly` + `spinWheel`.
 - Unlisted-number checks have their own per-campaign and per-IP limits stored in the database. Without a trusted visitor IP
   the campaign cannot be switched on. When the campaign limit is passed, listed outlets cannot sign in at the link door until the
   10 minutes are over; the server logs one error starting with `ALERT LOOKUP_CAMPAIGN`, without any mobile or IP.
-- Consent: the campaign answer carries `consentHash` with the text; a claim sends it back and is refused (`CONSENT_CHANGED`)
-  when the text is no longer the same.
+- Consent: part of the terms and conditions. A spin or claim is refused (`TERMS_CHANGED`) when the text ticked is no longer the
+  current one (§4.3).
+- Mobiles on entries (`mobile`, `termsMobile`) have no clean-up rule: O2 covers only PAN photos and the edit history. After a change
+  of number `termsMobile` holds the earlier person's mobile until the new one ticks. It is never in an answer, the history or a log.
 - PAN photos: private storage, short-lived signed links, Gifsy admin only, every view logged. When the database does not say
   whether a claim was saved, the photo is kept. If the claim does not use it, a history row names it (`replacedFileKeys`,
   `filesDeleteAfter`). **Clean-up must still skip any file a win uses.** Every edit row has `filesDeleteAfter`, also without a

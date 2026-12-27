@@ -271,6 +271,108 @@ describe('SpinHubScreen', () => {
   });
 });
 
+describe('SpinHubScreen: the result always comes', () => {
+  const TURN = 4000;
+  let visible = 'visible';
+  const setup = (answer: SpinOutcome) => {
+    const props = {
+      participantName: 'Test Outlet', tier, spinsTotal: 3, initialSpinsRemaining: 3, initialHistory: [],
+      onSpin: vi.fn(async () => answer), onClaimReady: vi.fn(), onFinishedWithoutWin: vi.fn(), onExit: vi.fn(), onResultShown: vi.fn(),
+    };
+    inRoot(<SpinHubScreen {...props} />);
+    return props;
+  };
+  const LOSS: SpinOutcome = { result: 'lose', spinsRemaining: 2 };
+  const pass = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+  const tap = () => act(async () => screen.getByRole('button', { name: /spin now/i }).click());
+  const show = (state: 'visible' | 'hidden') =>
+    act(async () => {
+      visible = state;
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    visible = 'visible';
+    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visible as DocumentVisibilityState);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('when the end of the turn is never reported: shortly after its normal end, once', async () => {
+    wheelStart.mockReturnValue(new Promise(() => undefined));
+    const props = setup(LOSS);
+    await tap();
+    await pass(TURN - 100);
+    expect(screen.getByTestId('spins-count')).toHaveTextContent('3/3');
+    expect(playSpinSound).not.toHaveBeenCalled();
+    await pass(1600);
+    expect(screen.getByRole('dialog')).toHaveTextContent('Better Luck Next Time!');
+    expect(screen.getByTestId('spins-count')).toHaveTextContent('2/3');
+    expect(playSpinSound).toHaveBeenCalledTimes(1);
+    expect(props.onResultShown).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['rejects', () => Promise.reject(new Error('stopped'))],
+    ['throws', () => { throw new Error('not mounted'); }],
+  ])('when the turn %s', async (_, start) => {
+    wheelStart.mockImplementation(start);
+    setup(LOSS);
+    await tap();
+    await pass(TURN + 1500);
+    expect(screen.getByRole('dialog')).toHaveTextContent('Better Luck Next Time!');
+  });
+
+  it('when both the turn and the timer end: one popup, one sound, and it stays closed', async () => {
+    wheelStart.mockImplementation(() => new Promise<void>((resolve) => setTimeout(resolve, TURN)));
+    const props = setup(LOSS);
+    await tap();
+    await pass(TURN + 499);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await pass(1);
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Try Again' }));
+    await pass(5000);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(playSpinSound).toHaveBeenCalledTimes(1);
+    expect(props.onResultShown).toHaveBeenCalledTimes(1);
+    expect(screen.getAllByRole('listitem')).toHaveLength(1);
+  });
+
+  it('when the tab was hidden during the turn and its timers stood still: on coming back', async () => {
+    wheelStart.mockReturnValue(new Promise(() => undefined));
+    setup(LOSS);
+    await tap();
+    await pass(1000);
+    await show('hidden');
+    await show('visible');
+    // Back before the end: the wheel goes on turning.
+    expect(screen.getByTestId('spins-count')).toHaveTextContent('3/3');
+    await show('hidden');
+    vi.setSystemTime(Date.now() + 60_000);
+    await show('visible');
+    expect(screen.getByTestId('spins-count')).toHaveTextContent('2/3');
+    vi.setSystemTime(Date.now() + 60_000);
+    await show('visible');
+    expect(screen.getByRole('dialog')).toHaveTextContent('Better Luck Next Time!');
+  });
+
+  it('when the browser never answers whether the sound plays', async () => {
+    const { playSpinSound: real } = await vi.importActual<typeof import('../sounds')>('../sounds');
+    const play = vi.fn(() => new Promise(() => undefined));
+    vi.stubGlobal('Audio', class { play = play; });
+    vi.mocked(playSpinSound).mockImplementation(real);
+    setup(LOSS);
+    await tap();
+    await pass(500);
+    expect(play).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('dialog')).toHaveTextContent('Better Luck Next Time!');
+    vi.mocked(playSpinSound).mockReset();
+  });
+});
+
 describe('ClaimScreen', () => {
   const prefill: ClaimPrefill = {
     fullName: 'Test Owner',
@@ -290,7 +392,7 @@ describe('ClaimScreen', () => {
     expect(screen.getByLabelText('PAN Number *')).toHaveValue('ABCDE1234F');
     expect(screen.getByLabelText('Phone Number *')).toHaveValue('9876543210');
     expect(screen.getByRole('combobox', { name: 'State *' })).toHaveTextContent('Maharashtra');
-    expect(screen.getByText(/you agree to your PAN number/i)).toBeInTheDocument();
+    expect(screen.queryByText(/you agree/i)).toBeNull();
 
     const file = photo();
     await userEvent.upload(screen.getByLabelText('Upload PAN Card *'), file);
@@ -427,6 +529,15 @@ describe('PrizeSelectionScreen', () => {
     expect(onClaim).toHaveBeenCalledWith('b');
     await act(async () => reply.reject(new SpinScreenError('other', 'That prize has just gone.')));
     expect(await screen.findByText('That prize has just gone.')).toBeInTheDocument();
+  });
+
+  it('starts with the gift chosen earlier marked, ready to go on', async () => {
+    const onClaim = vi.fn().mockResolvedValue(undefined);
+    inRoot(<PrizeSelectionScreen tier={tier} gifts={gifts} initialGiftId="b" onRetryLoad={vi.fn()} onClaim={onClaim} />);
+    expect(screen.getByRole('button', { name: 'Select prize Watch' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'Go to prize 2' })).toHaveAttribute('aria-current', 'true');
+    await act(async () => screen.getByRole('button', { name: 'Claim Your Prize' }).click());
+    expect(onClaim).toHaveBeenCalledWith('b');
   });
 
   it('offers a retry when there are no gifts', async () => {

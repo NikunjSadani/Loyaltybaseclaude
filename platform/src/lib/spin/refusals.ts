@@ -53,7 +53,8 @@ const WORDS: Record<string, Explanation> = {
   CLAIM_CLOSED: say('refresh', 'Claim closed', 'This claim is closed. Please contact support.'),
   ALREADY_SUBMITTED: say('refresh', 'Already submitted', 'Your details have already been submitted.'),
   DETAILS_CHANGED: say('refresh', 'Details changed', 'The details changed after you opened this page. Please check them and submit again.'),
-  CONSENT_CHANGED: say('stay', 'Please read it again', 'The text above the Submit Details button has changed. Please read it again, then tap Submit Details if you agree.'),
+  TERMS_CHANGED: say('stay', 'Terms changed', 'The Terms & Conditions have changed. Please read them and tick the box if you agree.'),
+  TERMS_NOT_ACCEPTED: say('stay', 'Please agree first', 'Please agree to the Terms & Conditions first.'),
   DETAILS_MISSING: say('refresh', 'Details missing', 'Some details are still needed. Please fill them in and submit again.'),
   PAN_PHOTO_INVALID: say('stay', 'Photo not accepted', 'The PAN card photo must be a clear JPG, PNG, WEBP or HEIC picture of up to 5 MB. Please choose another photo.'),
   PHOTO_TOO_LARGE: say('stay', 'Photo too large', 'The PAN card photo is too large. Please choose one of up to 5 MB.'),
@@ -69,6 +70,7 @@ const WORDS: Record<string, Explanation> = {
 /** The original wheel's words where it had the same situation, and what depends on the action. */
 const ORIGINAL: Partial<Record<SpinAction, Record<string, string>>> = {
   verify: {
+    NOT_LISTED: "We couldn't find your registration for this campaign.",
     TOO_MANY: 'Too many attempts. Please wait a few minutes and try again.',
     // Rolled back, so the same OTP still works.
     BUSY: 'The service is temporarily unavailable. Please tap Verify OTP again.',
@@ -82,6 +84,14 @@ const ORIGINAL: Partial<Record<SpinAction, Record<string, string>>> = {
     SERVER: 'Failed to complete the spin. Please try again.',
     NOT_SAVED: 'Failed to complete the spin. Please try again.',
     SESSION_ENDED: 'Your session has expired. Please sign in again.',
+    TERMS_CHANGED: 'The Terms & Conditions have changed, and no spin was used. Please read them, tick the box and tap SPIN NOW again.',
+    TERMS_NOT_ACCEPTED: 'Please agree to the Terms & Conditions first. No spin was used. Tick the box and tap SPIN NOW again.',
+  },
+  claim: {
+    TERMS_CHANGED:
+      'The Terms & Conditions have changed, and nothing was sent. What you entered is still here. Please read them, tick the box and tap Submit Details again.',
+    TERMS_NOT_ACCEPTED:
+      'Please agree to the Terms & Conditions first. Nothing was sent, and what you entered is still here. Tick the box and tap Submit Details again.',
   },
   gift: {
     NETWORK: 'The service is temporarily unavailable. Please try again.',

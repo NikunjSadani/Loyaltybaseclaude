@@ -43,16 +43,18 @@ export interface EditFormProps<T, V extends Record<string, string>> {
   send: (s: Sending<T, V>) => Promise<Result<T>>;
   done: string | ((data: T) => Done);
   submitText?: string;
-  confirm?: (f: ConfirmFailure) => ConfirmSpec;
+  confirm?: (f: ConfirmFailure, values: V) => ConfirmSpec;
   onSaved?: (data: T) => void;
+  /** Take the view and the keyboard to the result, see `useSave`. */
+  bringTo?: boolean;
 }
 
 const plainQuestion = (f: ConfirmFailure): ConfirmSpec => ({ title: 'Please confirm', confirmText: 'Yes, save', description: f.message });
 
-export function EditForm<T, V extends Record<string, string>>({ store, label, saved, names, fields, validate, send, done, submitText = 'Save', confirm = plainQuestion, onSaved }: EditFormProps<T, V>) {
+export function EditForm<T, V extends Record<string, string>>({ store, label, saved, names, fields, validate, send, done, submitText = 'Save', confirm = plainQuestion, onSaved, bringTo }: EditFormProps<T, V>) {
   const draft = useDraft(saved);
   const { formRef, errors, check } = useErrors();
-  const { save, outcome, unsure } = useSave(store);
+  const { save, outcome, unsure } = useSave(store, { bringTo });
   const begin = useNewAction();
   const [ask, setAsk] = useState<ConfirmFailure | null>(null);
   const [reason, setReason] = useState('');
@@ -70,7 +72,7 @@ export function EditForm<T, V extends Record<string, string>>({ store, label, sa
       onSaved?.(r.data);
     }
   };
-  const spec = ask && confirm(ask);
+  const spec = ask && confirm(ask, draft.values);
 
   return (
     <form

@@ -348,7 +348,7 @@ export class SpinSetupService {
         if (dto.consentText !== undefined) next.consentText = textOrNull(dto.consentText);
         const other = diffOf(old, next);
         if (stopped && other && ('terms' in other.data || 'consentText' in other.data)) {
-          refuseAll(['This campaign has stopped, so the terms and the PAN consent line can no longer be changed.']);
+          refuseAll(['This campaign has stopped, so the terms and the PAN wording can no longer be changed.']);
         }
 
         const startAt = dto.startAt === undefined ? old.startAt : dateOf(dto.startAt);

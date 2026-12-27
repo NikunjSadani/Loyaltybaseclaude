@@ -21,10 +21,10 @@ export interface CampaignView {
     colours: Record<string, unknown>;
     labels: Record<string, unknown>;
   };
+  /** The full text with its line breaks. The last paragraph is the sentence about the PAN. */
   terms: string | null;
-  consentText: string;
-  /** Sent back with the claim, to show which wording was on the page. */
-  consentHash: string;
+  /** Names this version of the terms: sent with a spin or a claim, to show which one was ticked. */
+  termsHash: string;
 }
 
 export interface OutletRow {
@@ -35,10 +35,18 @@ export interface OutletRow {
   spinsRemaining: number;
   /** As in the outlet's own state. Missing in answers of an API from before this was added. */
   step?: SpinStep;
+  /** This mobile number has ticked the current terms for this outlet. */
+  termsAccepted?: boolean;
 }
 
 /** An outlet in a campaign. */
 export type EntryRow = OutletRow & { campaign: CampaignView };
+
+/** What the login's outlets have. `others`: outlets of the same login that must be switched to first (portal only). */
+export interface OutletLists {
+  entries: EntryRow[];
+  others: { partnerId: string; entries: EntryRow[] }[];
+}
 
 export type SpinStep = 'SPIN' | 'FINISHED' | 'CHOOSE_GIFT' | 'CLAIM' | 'THANK_YOU' | 'CLOSED';
 
@@ -97,7 +105,8 @@ export interface ClaimInput {
   pincode: string;
   panNumber: string | null;
   panPhoto: File | null;
-  consentHash: string;
+  /** The version of the terms that was ticked. Left out only when it was accepted before. */
+  termsHash?: string;
 }
 
 /** Codes made here, for failures that reach us without one of the API's own codes. */
@@ -172,7 +181,8 @@ const post = <T>(url: string, body: object) =>
 /** The outlet's own steps, the same at both doors. */
 export interface EntryApi {
   state: (entryId: string) => Promise<EntryState>;
-  spin: (entryId: string, requestKey: string) => Promise<SpinAnswer>;
+  /** `termsHash` as in `ClaimInput`. */
+  spin: (entryId: string, requestKey: string, termsHash?: string) => Promise<SpinAnswer>;
   chooseGift: (entryId: string, prizeId: string) => Promise<EntryState>;
   claim: (entryId: string, input: ClaimInput) => Promise<EntryState>;
 }
@@ -181,7 +191,8 @@ function entryApi(base: () => string): EntryApi {
   const at = (entryId: string) => `${base()}/outlets/${encodeURIComponent(entryId)}`;
   return {
     state: (entryId) => call(at(entryId)),
-    spin: (entryId, requestKey) => post(`${at(entryId)}/spin`, { requestKey }),
+    // Without a value JSON leaves `termsHash` out.
+    spin: (entryId, requestKey, termsHash) => post(`${at(entryId)}/spin`, { requestKey, termsHash }),
     chooseGift: (entryId, prizeId) => post(`${at(entryId)}/gift`, { prizeId }),
     claim: (entryId, c) => {
       const form = new FormData();
@@ -191,8 +202,7 @@ function entryApi(base: () => string): EntryApi {
       form.set('city', c.city);
       form.set('state', c.state);
       form.set('pincode', c.pincode);
-      form.set('consent', 'true');
-      form.set('consentHash', c.consentHash);
+      if (c.termsHash) form.set('termsHash', c.termsHash);
       if (c.panNumber) form.set('panNumber', c.panNumber);
       if (c.panPhoto) form.set('panPhoto', c.panPhoto);
       return call(`${at(entryId)}/claim`, { method: 'POST', body: form }, UPLOAD_WAIT_MS);
@@ -202,7 +212,7 @@ function entryApi(base: () => string): EntryApi {
 
 export interface LinkApi extends EntryApi {
   campaign: () => Promise<CampaignView>;
-  outlets: () => Promise<EntryRow[]>;
+  outlets: () => Promise<OutletLists>;
   /** Refuses a number that is not on the list at once, and sends nothing to it. */
   sendOtp: (mobile: string) => Promise<{ otpRef: string }>;
   verifyOtp: (mobile: string, otpRef: string, otp: string) => Promise<void>;
@@ -225,7 +235,7 @@ export function createLinkApi(typedCode: string): LinkApi {
     },
     outlets: async () => {
       const r = await call<{ campaign: CampaignView; outlets: OutletRow[] }>(`${base()}/outlets`);
-      return r.outlets.map((o) => ({ ...o, campaign: r.campaign }));
+      return { entries: r.outlets.map((o) => ({ ...o, campaign: r.campaign })), others: [] };
     },
     sendOtp: (mobile) => post(`${base()}/otp`, { mobile }),
     verifyOtp: async (mobile, otpRef, otp) => {
@@ -238,13 +248,17 @@ export function createLinkApi(typedCode: string): LinkApi {
 }
 
 export interface PortalApi extends EntryApi {
-  outlets: () => Promise<EntryRow[]>;
+  outlets: () => Promise<OutletLists>;
 }
 
 export function createPortalApi(): PortalApi {
   const base = () => '/api/spin/partner';
   return {
     ...entryApi(base),
-    outlets: async () => (await call<{ outlets: EntryRow[] }>(`${base()}/outlets`)).outlets,
+    outlets: async () => {
+      // An API from before `others` was added leaves it out.
+      const r = await call<{ outlets: EntryRow[]; others?: OutletLists['others'] }>(`${base()}/outlets`);
+      return { entries: r.outlets, others: r.others ?? [] };
+    },
   };
 }

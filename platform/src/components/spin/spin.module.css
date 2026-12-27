@@ -482,6 +482,12 @@
   }
 }
 
+/* Wins over the inline styles of a fade-in that did not get to its end. */
+.popupThere {
+  opacity: 1 !important;
+  transform: none !important;
+}
+
 /* Loyaltybase colours every scrollbar red; the standard property wins over that here. */
 .popupCard,
 .termsCard,
@@ -951,6 +957,71 @@
   .spinButton:hover:enabled {
     background: var(--tier-button-hover);
   }
+}
+
+/* Looks switched off, but a tap still says why. */
+.buttonWaiting {
+  opacity: 0.5;
+}
+
+/* The tick above SPIN NOW: 28 px, taken from the gaps above it, so that the button stays where it is without the tick. */
+.hubTerms {
+  margin-bottom: 8px;
+  color: #ffffff;
+}
+
+.hubTerms .termsRow {
+  justify-content: center;
+}
+
+.hubTerms .termsRow label,
+.hubTerms .termsLink {
+  color: #ffffff;
+}
+
+.hubTerms .checkbox {
+  border-color: #ffffff;
+  background-color: rgba(255, 255, 255, 0.95);
+}
+
+.hubTerms .checkbox[data-state='checked'] {
+  background-color: var(--spin-primary);
+}
+
+/* Not over the button. */
+.hubTerms .checkbox::after {
+  inset: -9px;
+}
+
+.hubTerms .checkbox:focus-visible,
+.hubTerms .termsLink:focus-visible {
+  box-shadow: none;
+  outline: 3px solid #ffffff;
+  outline-offset: 2px;
+}
+
+.termsChanged {
+  margin-bottom: 4px;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+
+.hubWithTerms .hubTitle {
+  margin-bottom: 8px;
+}
+
+.hubWithTerms .hubTitle h1 {
+  margin-bottom: 4px;
+}
+
+.hubWithTerms .wheel {
+  margin-bottom: 8px;
+}
+
+/* "The Terms & Conditions have changed." takes the place of the line under the title. */
+.hubTermsChanged .hubTitle > p:not(.closing) {
+  display: none;
 }
 
 @media (min-width: 768px) {
@@ -1523,18 +1594,6 @@
   gap: 12px;
 }
 
-/* On the narrowest phones a 6-digit pincode would otherwise touch the edge of its box. */
-@media (max-width: 400px) {
-  .twoFields .inputIcon {
-    left: 12px;
-  }
-
-  .twoFields .input {
-    padding-right: 8px;
-    padding-left: 38px;
-  }
-}
-
 .select {
   display: flex;
   align-items: center;
@@ -1592,12 +1651,6 @@
 .selectTick {
   position: absolute;
   left: 8px;
-}
-
-.consent {
-  color: var(--spin-muted-text);
-  font-size: 14px;
-  line-height: 20px;
 }
 
 /* ---------- Access check and thank-you pages ---------- */
