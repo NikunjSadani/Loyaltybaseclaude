@@ -80,6 +80,12 @@ export const SESSION_REPORT_APP_NOTE =
 export const SESSION_REPORT_ACTIVE_NOTE =
   'Month columns: the number of days the user actually used the app in that month (not logins). Active-day tracking ' +
   'began when the feature shipped, so months before that read 0 (no historical backfill).';
+/**
+ * Deactivated logins (User.status INACTIVE) are left out of the Session Report — owner 2026-12-24, all tenants.
+ * Suspended and pending-verification logins are still listed. Shown on screen and on the Excel's About sheet.
+ */
+export const SESSION_REPORT_EXCLUDED_STATUS = 'INACTIVE' as const;
+export const SESSION_REPORT_INACTIVE_NOTE = 'Deactivated logins are not listed.';
 
 /**
  * Reporting & Analytics — ported from platform/src/app/api/reports/*.
@@ -294,7 +300,7 @@ export class ReportsService {
 
   // ── Session Report ──────────────────────────────────────────────────────────────
   /**
-   * Session Report — every tenant user in rows, last-login timestamp, and active-day
+   * Session Report — every tenant user (except deactivated logins) in rows, last-login timestamp, and active-day
    * counts per month across a 13-month window (the last 12 months + the current
    * month). An "active day" = a UserActivityDay row (the user made >=1 authenticated
    * request on that IST calendar day). `activityDate` is stored as an IST calendar
@@ -307,9 +313,10 @@ export class ReportsService {
    * stamped under an assumed context; the user's home tenant is the source of truth.
    */
   async sessionReport(user: JwtPayload, q: ReportRangeQueryDto): Promise<ReportResult> {
-    // 1. Tenant users.
+    // 1. Tenant users — minus deactivated logins (owner 2026-12-24, all tenants). User.status is a NON-NULL enum,
+    //    so `{ not }` drops no NULL rows; SUSPENDED / PENDING_VERIFICATION stay listed.
     const users = await this.prisma.user.findMany({
-      where: { clientId: user.clientId, deletedAt: null },
+      where: { clientId: user.clientId, deletedAt: null, status: { not: SESSION_REPORT_EXCLUDED_STATUS } },
       select: { id: true, name: true, phone: true, role: true, lastLoginAt: true },
       orderBy: { name: 'asc' },
     });
@@ -447,6 +454,7 @@ export class ReportsService {
         [SESSION_REPORT_APP_HEADER, SESSION_REPORT_APP_NOTE],
         ...(area ? levelIdAboutRows(area, idHeaders) : []),
         ['Month columns', SESSION_REPORT_ACTIVE_NOTE],
+        ['Logins listed', SESSION_REPORT_INACTIVE_NOTE],
       ];
       return this.toXlsx(
         [
