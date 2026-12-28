@@ -5,6 +5,7 @@
  *  - SR1: header order User · Role · Mobile · App Installed · <tenant level> ID × 5 · Last Login · months
  *  - SR2: cells — "Yes — Android, iOS" / "No", ID codes (multi-rep " | " kept whole, full value on hover), admin blank
  *  - SR3: a payload without the new fields (older API) still renders (no ID columns, App Installed "No", outlets "—")
+ *  - SR6: info note says deactivated logins are not listed (owner 2026-12-24)
  *  - SR4: Outlet ID / Outlet Name right after Mobile (owner 2026-12-23) — single, multi ("; "-joined, a comma inside a name stays one entry, full list on hover), staff "—"
  */
 
@@ -129,5 +130,12 @@ describe('Session Report page — App Installed + level IDs', () => {
     const note = screen.getByText(/Outlet ID \/ Outlet Name list every outlet the login operates/)
     expect(note).toHaveTextContent(/the Nth ID is the Nth name/)
     expect(note).toHaveTextContent(/parent \(group-owner\) logins/)
+  })
+
+  it('SR6: the on-screen info note says deactivated logins are not listed (owner 2026-12-24, all tenants)', async () => {
+    stubFetch(PAYLOAD)
+    render(<SessionReportPage />)
+    await screen.findByText('Isha Rep')
+    expect(screen.getByText(/Outlet ID \/ Outlet Name list every outlet/)).toHaveTextContent(/Deactivated logins are not listed\./)
   })
 })

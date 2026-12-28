@@ -16,6 +16,9 @@
  *   • Export Excel → downloads /api/reports/session-report?format=xlsx blob.
  *   • Loading skeleton, error state, and empty state.
  *
+ * Deactivated logins (status INACTIVE) are not listed — the API drops them (owner 2026-12-24, all tenants); the
+ * info note says so. Suspended / pending-verification logins still show.
+ *
  * Note: "Active" = a day the user actually used the app (NOT a login). Active-day tracking is
  * greenfield — it begins when the feature ships, so months before launch read 0 (no backfill).
  */
@@ -169,6 +172,7 @@ export default function SessionReportPage() {
           employee codes up the sales hierarchy — see the Excel&apos;s About sheet for how to read them.
           {' '}Outlet ID / Outlet Name list every outlet the login operates, separated by &quot;;&quot; in the same
           order (the Nth ID is the Nth name); blank for staff, sales, admin and parent (group-owner) logins.
+          {' '}Deactivated logins are not listed.
         </p>
       </div>
 

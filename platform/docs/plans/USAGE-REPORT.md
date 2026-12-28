@@ -223,6 +223,15 @@ Role · …; screen: User · Role · Mobile · **Outlet ID** · **Outlet Name** 
   tenant re-checked in memory too. The About sheet gains an "Outlet ID / Outlet Name" note. JSON adds per row
   `outletIds` + `outletNames` (strings, '' when none).
 
+**Deactivated logins hidden (⚠️ PLATFORM-WIDE, owner-approved 2026-12-24 for all clients incl. Deoleo; branch
+`feat/session-hide-inactive`).** The Session Report no longer lists logins with `User.status = 'INACTIVE'` — on
+screen, in the Excel and in the JSON (one `status: { not: 'INACTIVE' }` on the tenant user read in `sessionReport`;
+`User.status` is a non-null enum, so no NULL rows are dropped). SUSPENDED and PENDING_VERIFICATION logins still show.
+Their activity days are not read (that read is `userId IN <listed users>`); the tenant-wide install / level-ID /
+outlet reads are unchanged and simply produce no row for them. Not silent: the
+on-screen info note and the Excel's About sheet ("Logins listed") both say "Deactivated logins are not listed."
+(`SESSION_REPORT_INACTIVE_NOTE`). The Usage Report and App Adoption reports are unchanged.
+
 Also: the notification bell's unread count no longer polls while the tab is hidden; it refreshes once when the tab
 becomes visible again (then every 60 s while visible).
 

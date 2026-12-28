@@ -184,13 +184,52 @@ describe('ReportsService', () => {
       return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
     };
 
-    it('scopes the user query to the caller clientId and excludes soft-deleted', async () => {
+    it('scopes the user query to the caller clientId and excludes soft-deleted + deactivated logins', async () => {
       mockPrisma.user.findMany.mockResolvedValue([]);
       // No tenant users → activity query must be skipped entirely.
       await service.sessionReport(gifsy, {});
       const where = mockPrisma.user.findMany.mock.calls[0][0].where;
-      expect(where).toEqual({ clientId: 'deoleo', deletedAt: null });
+      expect(where).toEqual({ clientId: 'deoleo', deletedAt: null, status: { not: 'INACTIVE' } });
       expect(mockPrisma.userActivityDay.findMany).not.toHaveBeenCalled();
+    });
+
+    // ── Deactivated logins hidden (owner 2026-12-24, ALL tenants incl. Deoleo) ──────────────────────────────────
+    describe('deactivated logins (status INACTIVE) are not listed', () => {
+      const statusUsers = [
+        { id: 'ua', name: 'Active Ann', phone: '9000000001', role: 'XSR', status: 'ACTIVE', lastLoginAt: null },
+        { id: 'ui', name: 'Inactive Ian', phone: '9000000002', role: 'XSR', status: 'INACTIVE', lastLoginAt: null },
+        { id: 'us', name: 'Suspended Sue', phone: '9000000003', role: 'SO', status: 'SUSPENDED', lastLoginAt: null },
+        { id: 'up', name: 'Pending Pat', phone: '9000000004', role: 'ISR', status: 'PENDING_VERIFICATION', lastLoginAt: null },
+      ];
+      /** Emulates Postgres applying the where: status { not } on a NON-NULL enum. */
+      const applyWhere = (args: { where: { status?: { not?: string } } }) =>
+        Promise.resolve(statusUsers.filter((u) => u.status !== args.where.status?.not));
+
+      it('JSON: ACTIVE, SUSPENDED and PENDING_VERIFICATION kept; INACTIVE dropped (and its activity never read)', async () => {
+        mockPrisma.user.findMany.mockImplementation(applyWhere);
+        mockPrisma.userActivityDay.findMany.mockResolvedValue([]);
+        const res = await service.sessionReport(gifsy, {});
+        expect(res.kind).toBe('json');
+        if (res.kind === 'json') {
+          const ids = (res.data as { rows: { userId: string }[] }).rows.map((r) => r.userId);
+          expect(ids).toEqual(['ua', 'us', 'up']);
+        }
+        expect(mockPrisma.userActivityDay.findMany.mock.calls[0][0].where.userId).toEqual({ in: ['ua', 'us', 'up'] });
+      });
+
+      it('Excel: the same 3 logins (consistent with screen) + an About-sheet note saying deactivated logins are not listed', async () => {
+        mockPrisma.user.findMany.mockImplementation(applyWhere);
+        mockPrisma.userActivityDay.findMany.mockResolvedValue([]);
+        const res = await service.sessionReport(gifsy, { format: ReportFormat.XLSX });
+        expect(res.kind).toBe('xlsx');
+        if (res.kind === 'xlsx') {
+          const wb = XLSX.read(res.buffer, { type: 'buffer' });
+          const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets['Session Report']);
+          expect(rows.map((r) => r.Name)).toEqual(['Active Ann', 'Suspended Sue', 'Pending Pat']);
+          const about = XLSX.utils.sheet_to_json<Record<string, string>>(wb.Sheets['About']);
+          expect(about).toContainEqual({ 'About this report': 'Logins listed', Notes: 'Deactivated logins are not listed.' });
+        }
+      });
     });
 
     it('produces a 13-month window oldest→newest with the current IST month last', async () => {
