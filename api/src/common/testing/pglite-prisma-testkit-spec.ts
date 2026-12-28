@@ -3,9 +3,10 @@
  * created from prisma/schema.prisma (`prisma migrate diff --from-empty`), plus any extra migration SQL a spec passes
  * (e.g. partial indexes Prisma cannot express). File name ends in `-spec.ts`: excluded from `nest build`, not a suite.
  */
+import { randomUUID } from 'node:crypto';
 import { execFileSync, fork, type ChildProcess } from 'node:child_process';
 import { readFileSync, mkdtempSync } from 'node:fs';
-import { createServer } from 'node:net';
+import { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PrismaClient } from '@prisma/client';
@@ -14,16 +15,23 @@ import { Pool } from 'pg';
 
 const API_ROOT = join(__dirname, '..', '..', '..');
 
-async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const s = createServer();
-    s.listen(0, '127.0.0.1', () => {
-      const a = s.address();
-      const port = typeof a === 'object' && a ? a.port : 0;
-      s.close(() => resolve(port));
-    });
-    s.on('error', reject);
-  });
+/**
+ * A local pipe (Windows) or socket file, not a network port. The system keeps a closed network connection's port for minutes;
+ * with a fresh connection per checkout (below) the larger suites used up all of them, and unrelated specs failed with EADDRINUSE.
+ */
+const socketPath = (): string => {
+  const name = `pgl-${process.pid}-${randomUUID()}`;
+  return process.platform === 'win32' ? `\\\\.\\pipe\\${name}` : join(tmpdir(), `${name}.sock`);
+};
+
+/** `pg` always asks for a host and port; this goes to `path` instead. */
+class PathSocket extends Socket {
+  constructor(private readonly path: string) {
+    super();
+  }
+  override connect(): this {
+    return super.connect(this.path);
+  }
 }
 
 let cachedDdl: string | null = null;
@@ -53,15 +61,15 @@ export interface PglitePrisma {
 
 export async function startPglitePrisma(extraSql: string[] = []): Promise<PglitePrisma> {
   const child: ChildProcess = fork(join(API_ROOT, 'test', 'pglite-socket-harness.cjs'), [], { serialization: 'advanced' });
-  const port = await freePort();
+  const path = socketPath();
   await new Promise<void>((resolve, reject) => {
     child.once('message', (m: { ok: boolean; error?: string }) => (m.ok ? resolve() : reject(new Error(m.error))));
-    child.send({ op: 'start', port });
+    child.send({ op: 'start', path });
   });
   // maxUses: 1 — a FRESH socket per checkout. pglite-socket 0.1.x desynchronises a connection's replies after an
   // ErrorResponse inside a transaction (the next query gets the previous reply); a new connection per checkout keeps
   // every transaction exact (PGlite itself is one backend, so the database state is shared and correct).
-  const pool = new Pool({ host: '127.0.0.1', port, user: 'postgres', database: 'postgres', password: 'postgres', max: 1, maxUses: 1 });
+  const pool = new Pool({ user: 'postgres', database: 'postgres', password: 'postgres', max: 1, maxUses: 1, stream: () => new PathSocket(path) });
   await pool.query(schemaDdl());
   for (const s of extraSql) await pool.query(s);
   const prisma = new PrismaClient({ adapter: new PrismaPg(pool) });
