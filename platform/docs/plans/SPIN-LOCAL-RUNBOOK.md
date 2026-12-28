@@ -165,3 +165,12 @@ After new migrations: `bash -c 'cd <W>/api && npx prisma migrate deploy'`.
 - **Parallel-spin tests** (`npm run test:db`) create and delete their own databases and need `WRE_PG_ADMIN_URL`, which is not
   set in this worktree.
 - Never point this environment at staging or production.
+
+## 9. When something looks broken
+
+- **A rebuilt API still runs old code:** delete `api/tsconfig.build.tsbuildinfo` before building over an existing `dist`.
+- **A page that exists answers 404 on the dev server:** stop it, delete `platform/.next/dev`, start it again. Seen on the two
+  pages with two changing parts in the address; `next build` always listed both.
+- **The Gifsy site stays on "Loading…":** the dev server refuses its live-reload connection for that two-part host name.
+  Production is not affected.
+- **Many database tests fail at once with `EADDRINUSE`:** the laptop ran out of network ports. Wait and run them again.

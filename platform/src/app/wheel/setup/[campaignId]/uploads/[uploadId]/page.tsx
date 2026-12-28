@@ -96,6 +96,11 @@ function UploadView({ detail, initial, stopped }: { detail: Detail; initial: Upl
 
       <div ref={statusRef} tabIndex={-1} className="scroll-mt-28">
         <StatusNote upload={u} stopped={stopped} promised={promised} campaignId={campaignId} />
+        {u.status === 'CONFIRMED' && u.spinsBefore !== null && u.spinsAfter !== null && (
+          <p className="mt-2 text-sm text-gray-700">
+            This upload took the spins in the list from {count(u.spinsBefore)} to {count(u.spinsAfter)}.
+          </p>
+        )}
       </div>
 
       {open && u.outcomes.HELD > 0 && (

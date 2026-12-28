@@ -8,7 +8,7 @@ import React, { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { useDraft, type Draft, type RecordStore } from '../_lib/hooks';
 import type { Failure, Result } from '../_lib/setup-api';
-import { ConfirmDialog, Overtaken, TextField, useErrors, useNewAction, useSave, useUnsaved, type Done } from './setup-ui';
+import { ConfirmDialog, Overtaken, TextField, useBringTo, useErrors, useNewAction, useSave, useUnsaved, type Done } from './setup-ui';
 
 export type ConfirmFailure = Extract<Failure, { kind: 'confirm' }>;
 export interface ConfirmSpec {
@@ -56,6 +56,7 @@ export function EditForm<T, V extends Record<string, string>>({ store, label, sa
   const { formRef, errors, check } = useErrors();
   const { save, outcome, unsure } = useSave(store, { bringTo });
   const begin = useNewAction();
+  const { ref: submitRef, bring: backToSubmit } = useBringTo<HTMLButtonElement>();
   const [ask, setAsk] = useState<ConfirmFailure | null>(null);
   const [reason, setReason] = useState('');
   useUnsaved(draft.dirty);
@@ -73,6 +74,12 @@ export function EditForm<T, V extends Record<string, string>>({ store, label, sa
     }
   };
   const spec = ask && confirm(ask, draft.values);
+  // The button was disabled while it saved, so the dialog cannot give the keyboard back to it by itself.
+  const cancel = () => {
+    setAsk(null);
+    submitRef.current = formRef.current?.querySelector<HTMLButtonElement>('button[type="submit"]') ?? null;
+    backToSubmit();
+  };
 
   return (
     <form
@@ -101,7 +108,7 @@ export function EditForm<T, V extends Record<string, string>>({ store, label, sa
         )}
       </div>
       {spec && (
-        <ConfirmDialog title={spec.title} description={spec.description} confirmText={spec.confirmText} destructive={spec.destructive} busy={store.busy} onConfirm={() => void submit(true)} onCancel={() => setAsk(null)}>
+        <ConfirmDialog title={spec.title} description={spec.description} confirmText={spec.confirmText} destructive={spec.destructive} busy={store.busy} onConfirm={() => void submit(true)} onCancel={cancel}>
           {spec.body}
           {spec.reason && <TextField label="Reason (optional, kept in the history)" value={reason} onChange={setReason} maxLength={500} />}
         </ConfirmDialog>

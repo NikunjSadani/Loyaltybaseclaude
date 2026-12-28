@@ -943,6 +943,7 @@ describe('an upload', () => {
     fireEvent.click(screen.getByLabelText(/Saved before/));
     save();
     await focused(/^Saved on .*4 new outlets/);
+    expect(screen.getByText('This upload took the spins in the list from 9,000 to 9,400.')).toBeInTheDocument();
     expect(screen.queryByTestId('spins-change')).not.toBeInTheDocument();
   });
   it('choices: the result, good or bad, is in the bar and has the keyboard, also after a question', async () => {

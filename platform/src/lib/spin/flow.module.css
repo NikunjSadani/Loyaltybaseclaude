@@ -27,9 +27,9 @@ button.change {
   font-weight: 500;
 }
 
-/* Two lines beside a wide logo on a phone, no higher than "Change outlet". */
+/* Two lines, no higher than "Change outlet": beside a wide logo on a phone, and clear of the welcome card on a desktop. */
 button.changeWaiting {
-  max-width: calc(100% - 192px);
+  max-width: min(160px, calc(100% - 192px));
   padding: 4px 12px;
   background-color: #dcfce7;
   color: #166534;

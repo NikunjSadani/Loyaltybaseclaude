@@ -92,11 +92,19 @@ export function useBringTo<E extends HTMLElement>() {
   const [asked, setAsked] = useState(0);
   useEffect(() => {
     if (!asked) return;
+    const show = () => ref.current?.scrollIntoView({ block: 'nearest' });
     const timer = setTimeout(() => {
-      ref.current?.scrollIntoView({ block: 'nearest' });
+      show();
       ref.current?.focus({ preventScroll: true });
+      // A dialog that closes and changes the height of the page makes the browser move the page once more, after this.
+      window.addEventListener('scroll', show);
     }, 0);
-    return () => clearTimeout(timer);
+    const settled = setTimeout(() => window.removeEventListener('scroll', show), 500);
+    return () => {
+      clearTimeout(timer);
+      clearTimeout(settled);
+      window.removeEventListener('scroll', show);
+    };
   }, [asked]);
   const bring = useCallback(() => setAsked((n) => n + 1), []);
   return { ref, bring };
