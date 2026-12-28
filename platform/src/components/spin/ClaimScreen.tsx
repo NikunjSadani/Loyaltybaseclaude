@@ -233,6 +233,7 @@ export function ClaimScreen({
       return;
     }
     if (terms && !terms.agreed) {
+      termsTick.markMissing();
       notify({
         title: 'Please agree first',
         description: 'Please read the Terms & Conditions and tick the box above Submit Details.',

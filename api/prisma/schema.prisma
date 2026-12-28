@@ -6484,7 +6484,8 @@ model SpinEntry {
   staffMobileAcceptedAt DateTime?
   staffMobileAcceptedBy String?
   lastUploadId          String?
-  /// The terms with this hash (api/src/spin/play/play-rules.ts) were ticked first at this time, by this mobile (bare 10 digits).
+  /// The terms with this hash (api/src/spin/play/play-rules.ts) were accepted by this mobile (bare 10 digits). The time is
+  /// that of the first spin or claim sent with the tick. A replaced acceptance stays in SpinChange (TERMS_REPLACED).
   /// All three or none. Counts only while it is still the outlet's current mobile.
   termsAcceptedAt       DateTime?
   termsHash             String?
@@ -6593,7 +6594,7 @@ model SpinWin {
   detailsSource      SpinDetailsSource?
   detailsEnteredById String?
   detailsUpdatedAt   DateTime?
-  /// When the outlet ticked the terms, and the FULL terms it accepted (the PAN sentence is their last paragraph).
+  /// When the outlet's agreement was saved (SpinEntry.termsAcceptedAt), and the FULL terms it accepted (the PAN sentence is their last paragraph).
   consentAt          DateTime?
   consentText        String?
   submittedAt        DateTime?

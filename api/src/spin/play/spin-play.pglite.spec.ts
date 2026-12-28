@@ -1108,6 +1108,10 @@ describe('terms and conditions', () => {
     expect(await entryOf(e.id)).toEqual(before);
     expect((await spin(w, e.id, h, key(), { termsHash: sha256(now) })).status).toBe(200);
     expect((await entryOf(e.id)).termsHash).toBe(sha256(now));
+    // The first spin was made under the old terms: that acceptance stays provable.
+    const kept = await pg.prisma.spinChange.findMany({ where: { campaignId: w.c.id, action: 'TERMS_REPLACED' } });
+    expect(kept).toHaveLength(1);
+    expect(kept[0]).toMatchObject({ entityType: 'ENTRY', entityId: e.id, before: { termsHash: before.termsHash, termsMobile: e.mobile, termsAcceptedAt: before.termsAcceptedAt!.toISOString() }, after: { termsHash: sha256(now) } });
   });
 
   it("another outlet's tick never counts: same owner, same text, or another client", async () => {
@@ -1177,6 +1181,7 @@ describe('terms and conditions', () => {
       expect(after.termsAcceptedAt!.getTime()).toBeGreaterThan(at.getTime());
       expect(saved).toMatchObject({ consentAt: after.termsAcceptedAt, consentText: termsOf(w.c).terms });
       expect(await accepted(w, way, h)).toBe(true);
+      expect(await pg.prisma.spinChange.findFirstOrThrow({ where: { entityId: e.id, action: 'TERMS_REPLACED' } })).toMatchObject({ before: { termsMobile: e.mobile, termsAcceptedAt: at.toISOString() }, after: { termsMobile: mobile } });
     }
 
     it.each(['link', 'portal'])('a registered outlet, through the %s', async (door) => {
@@ -1671,7 +1676,7 @@ describe('claim', () => {
     expect(now).toMatchObject({ claimStatus: 'SUBMITTED', panNumber: PAN });
     expect(now.panImageKey).not.toBe(old.panImageKey);
     const change = await pg.prisma.spinChange.findFirstOrThrow({ where: { winId: old.id } });
-    expect(change).toMatchObject({ action: 'CLAIM_EDIT', replacedFileKeys: [old.panImageKey] });
+    expect(change).toMatchObject({ action: 'CLAIM_EDIT', replacedFileKeys: [old.panImageKey], before: { consentAt: old.consentAt!.toISOString(), consentText: old.consentText } });
     expect(change.filesDeleteAfter!.getTime()).toBeGreaterThan(Date.now() + 360 * 24 * HOUR);
     expect(files.has(old.panImageKey!)).toBe(true);
     expect(await pg.prisma.spinMessage.count({ where: { winId: old.id, status: 'SENT' } })).toBe(2);

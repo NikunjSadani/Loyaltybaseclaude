@@ -1147,10 +1147,12 @@ describe('terms', () => {
     fireEvent.click(spin);
     expect(await screen.findByText(/tick the box above SPIN NOW/)).toBeInTheDocument();
     expect(keysSent()).toHaveLength(0);
+    expect(screen.getByRole('checkbox')).toHaveAttribute('aria-invalid', 'true');
     expect(await readTerms()).toEqual(['Rule one.\nRule two.', 'I agree to the use of my details.']);
     expect(screen.getByRole('checkbox')).not.toBeChecked();
 
     await tick();
+    expect(screen.getByRole('checkbox')).not.toHaveAttribute('aria-invalid');
     expect(keysSent()).toHaveLength(0);
     fireEvent.click(await spinButton());
     const popup = await screen.findByRole('dialog');

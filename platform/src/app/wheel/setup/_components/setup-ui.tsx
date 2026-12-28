@@ -99,11 +99,16 @@ export function useBringTo<E extends HTMLElement>() {
       // A dialog that closes and changes the height of the page makes the browser move the page once more, after this.
       window.addEventListener('scroll', show);
     }, 0);
-    const settled = setTimeout(() => window.removeEventListener('scroll', show), 500);
+    const stop = () => window.removeEventListener('scroll', show);
+    const settled = setTimeout(stop, 500);
+    // Whoever scrolls by hand is never pulled back.
+    const byHand = ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const;
+    byHand.forEach((type) => window.addEventListener(type, stop, { passive: true }));
     return () => {
       clearTimeout(timer);
       clearTimeout(settled);
-      window.removeEventListener('scroll', show);
+      stop();
+      byHand.forEach((type) => window.removeEventListener(type, stop));
     };
   }, [asked]);
   const bring = useCallback(() => setAsked((n) => n + 1), []);

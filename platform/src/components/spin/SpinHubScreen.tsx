@@ -190,6 +190,7 @@ export function SpinHubScreen(props: SpinHubScreenProps) {
   const spin = async () => {
     if (lock.current) return;
     if (remaining > 0 && mustAgree) {
+      termsTick.markMissing();
       notify({
         title: 'Please agree first',
         description: 'Please read the Terms & Conditions and tick the box above SPIN NOW.',

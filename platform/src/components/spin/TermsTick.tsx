@@ -22,21 +22,30 @@ export interface TermsRequest {
 }
 
 /** `popup` goes outside the card or area with the `row`: those move, and a popup inside would be placed by them. */
-export function useTermsTick(request: TermsRequest | null): { row: ReactNode; popup: ReactNode } {
+export function useTermsTick(request: TermsRequest | null): { row: ReactNode; popup: ReactNode; markMissing: () => void } {
   const uid = useId();
   const [open, setOpen] = useState(false);
+  /** The button was pressed without the tick: screen readers then find the tick marked as the problem. */
+  const [missing, setMissing] = useState(false);
+  const markMissing = () => setMissing(true);
   const { shown, closing } = useFadingOut(open || null, 'terms');
-  if (!request) return { row: null, popup: null };
+  if (!request) return { row: null, popup: null, markMissing };
   const { terms, agreed, onAgree, changed } = request;
   return {
+    markMissing,
     row: (
       <>
-        {changed && <p className={styles.termsChanged}>The Terms &amp; Conditions have changed.</p>}
+        {changed && <p id={`${uid}-terms-changed`} className={styles.termsChanged}>The Terms &amp; Conditions have changed.</p>}
         <div className={styles.termsRow}>
           <CheckboxPrimitive.Root
             id={`${uid}-terms`}
             checked={agreed}
-            onCheckedChange={(checked) => onAgree(checked === true)}
+            onCheckedChange={(checked) => {
+              setMissing(false);
+              onAgree(checked === true);
+            }}
+            aria-invalid={(missing && !agreed) || undefined}
+            aria-describedby={changed ? `${uid}-terms-changed` : undefined}
             className={styles.checkbox}
           >
             <CheckboxPrimitive.Indicator className={styles.checkboxTick}>

@@ -128,6 +128,7 @@ export class SpinPlayService {
         select: { id: true },
       });
       await tx.spinEntry.update({ where: { id: entryId }, data: { spinsUsed: seq, ...(isNew ? terms : {}) } });
+      if (isNew) await this.recordReplacedTerms(tx, actor, locked, terms, l.now);
       if (draw.result === 'WIN') {
         await tx.spinWin.create({
           data: { ...scope, playId: play.id, wonAt: l.now, tierId, tierName: owned.tier.name, ruleId: rule.id, zoneKey: locked.zoneKey, zoneName: locked.zoneName },
@@ -209,7 +210,10 @@ export class SpinPlayService {
           if (again?.kycSubmissionId !== kyc.kycSubmissionId || again.panNumber !== kyc.panNumber || again.fileKey !== kyc.fileKey) throw detailsChanged();
         }
         const data = { ...d, city: dto.city ?? null, state: dto.state ?? null, pincode: dto.pincode ?? null };
-        if (isNew) await tx.spinEntry.update({ where: { id: entryId }, data: terms });
+        if (isNew) {
+          await tx.spinEntry.update({ where: { id: entryId }, data: terms });
+          await this.recordReplacedTerms(tx, actor, l.entry!, terms, l.now);
+        }
         await tx.spinWin.update({
           where: { id: win.id },
           data: {
@@ -282,10 +286,30 @@ export class SpinPlayService {
     return true;
   }
 
+  /** The entry holds one acceptance. The one it replaces stays in the history: earlier spins and details were given under it. */
+  private async recordReplacedTerms(tx: Tx, actor: SpinActor, old: SpinEntry, now: Pick<SpinEntry, 'termsHash' | 'termsMobile' | 'termsAcceptedAt'>, at: Date): Promise<void> {
+    if (!old.termsAcceptedAt) return;
+    const { termsHash, termsMobile, termsAcceptedAt } = old;
+    await tx.spinChange.create({
+      data: {
+        clientId: old.clientId,
+        campaignId: old.campaignId,
+        action: 'TERMS_REPLACED' satisfies SpinChangeAction,
+        entityType: 'ENTRY',
+        entityId: old.id,
+        reason: termsMobile === now.termsMobile ? 'The terms had changed; the outlet agreed to the new ones.' : 'The mobile number had changed; the new person agreed to the terms.',
+        before: { termsHash, termsMobile, termsAcceptedAt },
+        after: now,
+        actorUserId: actor.door === 'PORTAL' ? actor.userId : null,
+        createdAt: at,
+      },
+    });
+  }
+
   /** The outlet saved over earlier details: keep the old ones in the history, and the old photo until clean-up. */
   private async recordReplaced(tx: Tx, actor: SpinActor, old: SpinWin, now: Record<keyof SpinClaimDetails | 'city' | 'state' | 'pincode', string | null>, at: Date): Promise<void> {
     const replaced = old.panImageKey && old.panImageKey !== now.panImageKey ? [old.panImageKey] : [];
-    const { claimantName, address, city, state, pincode, panNumber, panImageKey } = old;
+    const { claimantName, address, city, state, pincode, panNumber, panImageKey, consentAt, consentText } = old;
     await tx.spinChange.create({
       data: {
         clientId: old.clientId,
@@ -295,7 +319,7 @@ export class SpinPlayService {
         entityId: old.id,
         winId: old.id,
         reason: old.claimStatus === 'SENT_BACK' ? 'Corrected by the outlet after it was sent back.' : 'Submitted by the outlet over details entered earlier.',
-        before: { claimantName, address, city, state, pincode, panNumber, panImageKey },
+        before: { claimantName, address, city, state, pincode, panNumber, panImageKey, consentAt, consentText },
         after: now,
         replacedFileKeys: replaced,
         // Also without a file: `before` holds a PAN number that must be cleaned up too.

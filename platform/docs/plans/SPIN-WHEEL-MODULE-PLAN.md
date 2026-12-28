@@ -155,7 +155,11 @@ PAN sentence as the last paragraph (the campaign's `consentText`, or the default
 - Refusals, 409, both with the current `terms` and `termsHash`, nothing saved: `TERMS_CHANGED` (another version was ticked) and
   `TERMS_NOT_ACCEPTED` (this mobile never ticked and no hash was sent).
 - A repeated spin still gets its saved result after a change of the terms. Choosing a gift needs no hash.
-- At the claim the win keeps its proof: `SpinWin.consentText` now holds the FULL terms accepted, and `consentAt` the time of the tick.
+- At the claim the win keeps its proof: `SpinWin.consentText` now holds the FULL terms accepted, and `consentAt` the time
+  that agreement was first saved: the first spin or claim sent with the tick, so never earlier than the tick itself.
+- An outlet that ticks again (new terms, or a new mobile) replaces its agreement; the earlier one stays in the history
+  (`TERMS_REPLACED`), and a corrected claim keeps the earlier `consentAt` and `consentText` there too. **Phase 2:** decide how
+  a claim that Gifsy enters for an outlet records the agreement.
 
 **Which mobile:** linked with a login → login `User.phone`; else `ChannelPartner.phone`; else `Outlet.phone`; else the
 uploaded mobile. One helper (`api/src/spin/core/current-mobile.ts`) decides this for matching, OTP, session checks and

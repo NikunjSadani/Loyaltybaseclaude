@@ -78,6 +78,8 @@ export const SPIN_CHANGE_ACTIONS = [
   'CLAIM_CHECK',
   /** Not an edit: a claim was not saved, and its PAN card photo waits for clean-up. */
   'CLAIM_FILE_KEPT',
+  /** An outlet ticked again (new terms or a new mobile): `before` keeps the acceptance its earlier spins were made under. */
+  'TERMS_REPLACED',
   'PAN_PHOTO_VIEW',
   'CAMPAIGN_CREATE',
   'CAMPAIGN_EDIT',
