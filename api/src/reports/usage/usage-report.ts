@@ -9,7 +9,8 @@
  * ActivityTrackingService). Days before the feature shipped exist (active-day stamps) but carry visits = 0 and no
  * duration / medium — they still count as "days active", and are excluded from "average minutes per tracked day".
  *
- * Scope (isolation-critical) — EXACTLY like the Session Report: the caller's JWT clientId (CLIENT_ADMIN / MIS_USER →
+ * Scope (isolation-critical) — the same TENANT scope as the Session Report (but unlike the Session Report, which leaves
+ * out deactivated logins since 2026-12, this report keeps them): the caller's JWT clientId (CLIENT_ADMIN / MIS_USER →
  * own tenant; a GIFSY operator → the tenant they have assumed; un-assumed → their home tenant, never all tenants).
  * Users are the tenant's non-deleted users (User.clientId); activity is joined by userId, so a Gifsy operator's own
  * activity while assumed into a tenant never appears in that tenant's report.

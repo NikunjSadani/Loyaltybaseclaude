@@ -146,7 +146,7 @@ export default function SessionReportPage() {
           <h1 className="text-2xl font-bold text-[#1A1A2E]">Session Report</h1>
           <p className="text-sm text-gray-500 mt-1">
             Per-user portal usage — last login plus active-day counts for the last 12 months and
-            the current month.
+            the current month. Deactivated logins are not listed.
           </p>
         </div>
         <Button
@@ -210,7 +210,7 @@ export default function SessionReportPage() {
         data.rows.length === 0 ? (
           <Card>
             <CardContent className="py-12 text-center text-sm text-gray-500">
-              No users yet.
+              No logins to show. Deactivated logins are not listed.
             </CardContent>
           </Card>
         ) : (
