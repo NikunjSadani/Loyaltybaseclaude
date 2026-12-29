@@ -369,6 +369,14 @@ describe('claim steps', () => {
     expect(checkClaimStep({ ...ctx('CHOSEN'), ...edit, changed: [] }).ok).toBe(false);
   });
 
+  it('an edit without a change: only complete details of a sent-back claim can be confirmed, with a reason', () => {
+    const confirm = { action: 'GIFSY_EDIT' as const, details: full, changed: [], reason: 'The photo was fine' };
+    for (const campaign of [live, paused, closed, ended]) expect(checkClaimStep({ ...ctx('SENT_BACK', { campaign }), ...confirm })).toMatchObject({ ok: true, next: 'SUBMITTED' });
+    expect(checkClaimStep({ ...ctx('SENT_BACK'), ...confirm, reason: ' ' }).ok).toBe(false);
+    expect(reasonsOf(checkClaimStep({ ...ctx('SENT_BACK'), ...confirm, details: { ...full, address: '' } }))).toBe('Nothing was changed.');
+    for (const s of ['WON', 'CHOSEN', 'SUBMITTED', 'CHECKED', 'FORFEITED', 'CANCELLED'] as const) expect(checkClaimStep({ ...ctx(s), ...confirm }).ok).toBe(false);
+  });
+
   it('check and send back', () => {
     expect(checkClaimStep({ ...ctx('SUBMITTED', { campaign: closed }), action: 'GIFSY_CHECK', details: full })).toMatchObject({ ok: true, next: 'CHECKED' });
     expect(checkClaimStep({ ...ctx('CHOSEN'), action: 'GIFSY_CHECK', details: full }).ok).toBe(false);
@@ -405,14 +413,14 @@ describe('claim steps', () => {
 describe('delivery steps', () => {
   const f = { claimStatus: 'CHECKED' as SpinClaimStatus, fulfilmentStatus: 'NOT_SENT' as SpinFulfilmentStatus, failedParcel: null, taxRecorded: true };
 
-  it('sending needs a checked claim and the tax setting', () => {
+  it('sending needs a checked claim and the tax decision', () => {
     expect(checkFulfilmentStep({ ...f, action: 'DISPATCH' })).toMatchObject({ ok: true, next: 'DISPATCHED', needsNewUnit: false });
     const bad = checkFulfilmentStep({ ...f, action: 'DISPATCH', claimStatus: 'SUBMITTED', taxRecorded: false });
     expect(!bad.ok && (bad as { reasons: string[] }).reasons).toHaveLength(2);
     expect(checkFulfilmentStep({ ...f, action: 'DISPATCH', fulfilmentStatus: 'FAILED' }).ok).toBe(false);
   });
 
-  it('re-sending: the parcel must be returned or lost; only a loss takes a new unit', () => {
+  it('re-sending: the parcel must have come back or be lost; only a loss takes a new unit', () => {
     const failed = { ...f, action: 'RESEND' as const, fulfilmentStatus: 'FAILED' as const };
     expect(checkFulfilmentStep(failed).ok).toBe(false);
     expect(checkFulfilmentStep({ ...failed, failedParcel: 'RETURNED' })).toMatchObject({ ok: true, needsNewUnit: false });

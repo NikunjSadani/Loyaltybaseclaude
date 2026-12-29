@@ -1,4 +1,4 @@
-import { HttpException, Injectable, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, HttpException, Injectable, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common';
 import type { Prisma, SpinEntry, SpinWin } from '@prisma/client';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -18,6 +18,7 @@ import {
   type SpinLockRequest,
 } from '../core';
 import { currentMobileFilter, mobileDigits } from '../list/mobile-search';
+import { receiptsOf } from '../messages/message-row';
 import { scrub, SPIN_PII_RETENTION_MS, termsOf } from '../play/play-rules';
 import { SpinMessengerService } from '../play/spin-messenger.service';
 import { SpinPanService, type ApprovedPan } from '../play/spin-pan.service';
@@ -26,7 +27,8 @@ import { assertFresh, diffOf, gifsyClientOf, must, needsConfirmation, refuseAll,
 import { SpinClaimDetailService } from './claim-detail.service';
 import { fileIdOf, otherImagesOf } from './claim-files';
 import { SpinClaimFilesService, type NewClaimFile } from './claim-files.service';
-import { CLAIM_ROW_SELECT, CLAIM_VIEWS, claimRow, detailsForRules, mayUseKycPan, UNDECIDED_PARCEL, unlessPurged, viewWhere, type ClaimDetail, type ClaimView } from './claim-rows';
+import { countViews, queuePage, type QueuePlace } from './claim-queue';
+import { CLAIM_ROW_SELECT, claimRow, detailsForRules, holdsKycPan, unlessPurged, viewWhere, waitingSinceIn, type ClaimDetail, type ClaimView } from './claim-rows';
 import type { EditSpinClaimDto, SpinClaimListQueryDto } from './dto/spin-claims.dto';
 
 const MAX_OTHER_IMAGES = 5;
@@ -60,10 +62,14 @@ export class SpinClaimsService {
 
   async list(user: JwtPayload, campaignId: string, q: SpinClaimListQueryDto) {
     const clientId = gifsyClientOf(user);
+    this.messenger.sweep('if due');
     const campaign = await this.prisma.spinCampaign.findFirst({ where: { id: campaignId, clientId } });
     if (!campaign) throw new NotFoundException('Campaign not found.');
     const now = await readDbClock(this.prisma);
     const { view = 'TO_CHECK', page = 1, pageSize = DEFAULT_PAGE_SIZE } = q;
+    if (q.after && page > 1) throw new BadRequestException('Use either after or page.');
+    if (q.afterSince && !q.after) throw new BadRequestException('afterSince needs after.');
+    const after = q.after ? await this.placeOf(clientId, campaignId, view, q.after, q.afterSince) : null;
     const base: Prisma.SpinWinWhereInput = {
       clientId,
       campaignId,
@@ -72,10 +78,13 @@ export class SpinClaimsService {
       ...(await this.search(clientId, campaignId, q.q)),
     };
     // One snapshot, so the counts and the rows agree.
-    const { counts, rows } = await spinRead(
+    const { counts, rows, receipts } = await spinRead(
       this.prisma,
       clientId,
-      async (tx) => ({ counts: await countViews(tx, base, campaign, now), rows: await pageOf(tx, view, { AND: [base, viewWhere(view, campaign, now)] }, (page - 1) * pageSize, pageSize) }),
+      async (tx) => {
+        const rows = await queuePage(tx, view, { AND: [base, viewWhere(view, campaign, now)] }, { after, skip: (page - 1) * pageSize, take: pageSize });
+        return { counts: await countViews(tx, base, campaign, now), rows, receipts: await receiptsOf(tx, clientId, rows.map((w) => w.messages[0]?.receiptId)) };
+      },
       { maxWait: 20_000, timeout: 30_000 },
     );
     return {
@@ -90,11 +99,21 @@ export class SpinClaimsService {
         taxRecorded: campaign.taxRecordedAt != null,
       },
       counts,
-      items: rows.map((w) => claimRow(w, w.dispatches[0], campaign, now)),
+      items: rows.map((w) => claimRow(w, w.dispatches[0], campaign, now, receipts, view)),
       page,
       pageSize,
       total: counts[view],
     };
+  }
+
+  /** Where a claim stands, or stood, in this view. */
+  private async placeOf(clientId: string, campaignId: string, view: ClaimView, winId: string, since: string | undefined): Promise<QueuePlace> {
+    if (since) return { winId, since: new Date(since) };
+    const w = await this.prisma.spinWin.findFirst({ where: { id: winId, clientId, campaignId }, select: CLAIM_ROW_SELECT });
+    if (!w) throw new NotFoundException('Claim not found.');
+    const at = waitingSinceIn(view, w, w.dispatches[0]);
+    if (!at) refuseAll(['This claim has left the list and its old place is not known. Open the list again.']);
+    return { winId, since: at };
   }
 
   private async search(clientId: string, campaignId: string, q: string | undefined): Promise<Prisma.SpinWinWhereInput> {
@@ -114,6 +133,8 @@ export class SpinClaimsService {
     const useKyc = dto.useKycPan === 'true';
     if (useKyc && (dto.panNumber !== undefined || files.panPhoto)) refuseAll(['Use the PAN from the KYC, or enter a new one. Not both.']);
 
+    const confirms = dto.confirmUnchanged === 'true';
+
     /** The rule's answer for this win, with the values as they would be. */
     const plan = (win: SpinWin, campaign: SpinCampaignTimes, now: Date, panKey: string | null, otherKey: string | null, kyc: ApprovedPan | null) => {
       assertFresh(win.version, dto.version);
@@ -131,10 +152,13 @@ export class SpinClaimsService {
       if ('panNumber' in data) changed.push('panNumber');
       if (panKey) changed.push('panImage');
       if (removed || otherKey) changed.push('otherImage');
+      // The rule lets an empty edit of a sent-back claim through; it must be asked for, never happen by mistake.
+      if (confirms && changed.length > 0) refuseAll(['Either change the details or confirm them as they are. Not both.']);
+      if (!confirms && changed.length === 0 && win.claimStatus === 'SENT_BACK') refuseAll(['Nothing was changed.']);
       const step = must(
         unlessPurged(win, checkClaimStep({ action: 'GIFSY_EDIT', claimStatus: win.claimStatus, fulfilmentStatus: win.fulfilmentStatus, campaign, now, details: detailsForRules({ ...win, ...data }), changed, reason: dto.reason ?? '' })),
       );
-      if (kyc && !mayUseKycPan(win)) refuseAll(['The PAN from the KYC can be used only before the details are submitted, while the PAN number or photo is missing.']);
+      if (kyc && holdsKycPan(win, kyc)) refuseAll(['This claim already has the PAN from the approved KYC.']);
       if (dto.removeOtherImage && !removed) refuseAll(['The image to remove is no longer on this claim.']);
       if (otherImages.length > MAX_OTHER_IMAGES) refuseAll([`A claim can hold ${MAX_OTHER_IMAGES} other images. Remove one first.`]);
       return { step, data, before: text?.before ?? {}, images, otherImages, removed, changed };
@@ -165,17 +189,17 @@ export class SpinClaimsService {
         const submitsNow = step.next === 'SUBMITTED' && (status === 'CHOSEN' || status === 'SENT_BACK');
         const terms = termsOf(campaign);
         const newPan = changed.includes('panNumber') || changed.includes('panImage');
+        const panSource = kyc ? ('KYC' as const) : ('GIFSY' as const);
+        const newSource = newPan && win.panSource !== panSource;
         const otherChanged = changed.includes('otherImage');
         await tx.spinWin.update({
           where: { id: win.id },
           data: {
             ...data,
             ...(otherChanged ? { otherImages: otherImages as unknown as Prisma.InputJsonValue } : {}),
-            ...(newPan ? (kyc ? { panSource: 'KYC', kycSubmissionId: kyc.kycSubmissionId } : { panSource: 'GIFSY', kycSubmissionId: null }) : {}),
+            ...(newPan ? { panSource, kycSubmissionId: kyc?.kycSubmissionId ?? null } : {}),
             claimStatus: step.next,
-            detailsSource: 'GIFSY',
-            detailsEnteredById: user.sub,
-            detailsUpdatedAt: now,
+            ...(confirms ? {} : { detailsSource: 'GIFSY' as const, detailsEnteredById: user.sub, detailsUpdatedAt: now }),
             ...(submitsNow ? { submittedAt: now } : {}),
             // The outlet's own agreement from its first spin. Its text is known only while the terms are still the same.
             ...(submitsNow && !win.consentAt ? { consentAt: entry.termsAcceptedAt, consentText: entry.termsAcceptedAt && entry.termsHash === terms.termsHash ? terms.terms : null } : {}),
@@ -187,9 +211,9 @@ export class SpinClaimsService {
         const moved = step.next !== status;
         await this.record(tx, user, win, now, {
           action: 'CLAIM_EDIT',
-          reason: dto.reason,
-          before: { ...before, ...(panKey ? { panImageKey: win.panImageKey } : {}), ...(otherChanged ? { otherImages: labels(images) } : {}), ...(moved ? { claimStatus: status } : {}) },
-          after: { ...data, ...(otherChanged ? { otherImages: labels(otherImages) } : {}), ...(moved ? { claimStatus: step.next } : {}) },
+          reason: confirms ? `Details confirmed unchanged: ${dto.reason?.trim()}` : dto.reason,
+          before: { ...before, ...(newSource ? { panSource: win.panSource } : {}), ...(panKey ? { panImageKey: win.panImageKey } : {}), ...(otherChanged ? { otherImages: labels(images) } : {}), ...(moved ? { claimStatus: status } : {}) },
+          after: { ...data, ...(newSource ? { panSource } : {}), ...(otherChanged ? { otherImages: labels(otherImages) } : {}), ...(moved ? { claimStatus: step.next } : {}) },
           replaced: [panKey ? win.panImageKey : null, removed?.key].filter((k): k is string => k != null),
         });
         const again = moved && status === 'CHECKED' ? ['The details must be checked again.'] : [];
@@ -240,7 +264,7 @@ export class SpinClaimsService {
       const { next, warnings, releasesUnit } = must(
         checkClaimStep({ action: 'GIFSY_CANCEL', claimStatus: win.claimStatus, fulfilmentStatus: win.fulfilmentStatus, campaign, now, reason, failedParcel: parcel?.failedParcel ?? null }),
       );
-      if (dto.confirm !== true) needsConfirmation(`Cancel this win? "${win.prizeName}" goes back to stock and the outlet does not get it. This cannot be undone.`, 'confirm');
+      if (dto.confirm !== true) needsConfirmation(`Cancel this claim? "${win.prizeName}" goes back to stock and the outlet does not get it. This cannot be undone.`, 'confirm');
       if (releasesUnit && win.prizeId) await tx.spinPrize.update({ where: { id: win.prizeId }, data: { reserved: { decrement: 1 } } });
       await tx.spinWin.update({ where: { id: win.id }, data: { claimStatus: next, cancelledAt: now, cancelledById: user.sub, cancelReason: reason, version: { increment: 1 } } });
       await this.record(tx, user, win, now, { action: 'CLAIM_CANCEL', reason, before: { claimStatus: win.claimStatus, prizeName: win.prizeName }, after: { claimStatus: next } });
@@ -252,7 +276,7 @@ export class SpinClaimsService {
 
   private async find(clientId: string, campaignId: string, winId: string) {
     const win = await this.prisma.spinWin.findFirst({ where: { id: winId, campaignId, clientId }, include: { campaign: true, entry: { select: { outletId: true } } } });
-    if (!win) throw new NotFoundException('Win not found.');
+    if (!win) throw new NotFoundException('Claim not found.');
     return win;
   }
 
@@ -295,47 +319,4 @@ export class SpinClaimsService {
       },
     });
   }
-}
-
-/** Every view's count from one grouping, by the same rules as `viewWhere`. */
-async function countViews(tx: Tx, where: Prisma.SpinWinWhereInput, campaign: SpinCampaignTimes, now: Date): Promise<Record<ClaimView, number>> {
-  const counts = Object.fromEntries(CLAIM_VIEWS.map((v) => [v, 0])) as Record<ClaimView, number>;
-  const groups = await tx.spinWin.groupBy({ by: ['claimStatus', 'fulfilmentStatus'], where, _count: { _all: true } });
-  const undecided = await tx.spinWin.count({ where: { AND: [where, { claimStatus: 'CHECKED', fulfilmentStatus: 'FAILED', dispatches: { some: UNDECIDED_PARCEL } }] } });
-  const CLAIM: Record<Exclude<SpinWin['claimStatus'], 'CHECKED'>, ClaimView> = {
-    WON: 'NO_GIFT_CHOSEN',
-    CHOSEN: 'WAITING_OUTLET',
-    SENT_BACK: 'WAITING_OUTLET',
-    SUBMITTED: 'TO_CHECK',
-    FORFEITED: 'FORFEITED',
-    CANCELLED: 'CANCELLED',
-  };
-  const DELIVERY: Record<SpinWin['fulfilmentStatus'], ClaimView> = { NOT_SENT: 'TO_SEND', FAILED: 'TO_SEND', DISPATCHED: 'ON_THE_WAY', DELIVERED: 'DELIVERED' };
-  for (const g of groups) {
-    const status = effectiveClaimStatus(g.claimStatus, campaign, now);
-    counts[status === 'CHECKED' ? DELIVERY[g.fulfilmentStatus] : CLAIM[status]] += g._count._all;
-    counts.ALL += g._count._all;
-  }
-  counts.TO_SEND -= undecided;
-  counts.FAILED += undecided;
-  return counts;
-}
-
-/** Oldest waiting first. */
-async function pageOf(tx: Tx, view: ClaimView, where: Prisma.SpinWinWhereInput, skip: number, take: number) {
-  if (view === 'ON_THE_WAY' || view === 'FAILED') {
-    // Waiting since the parcel left, or since it failed. Exactly one parcel of such a claim matches.
-    const parcels = await tx.spinDispatch.findMany({
-      where: { ...(view === 'FAILED' ? UNDECIDED_PARCEL : { outcome: null }), win: where },
-      orderBy: [view === 'FAILED' ? { outcomeAt: 'asc' } : { dispatchedAt: 'asc' }, { id: 'asc' }],
-      skip,
-      take,
-      select: { winId: true },
-    });
-    const ids = parcels.map((p) => p.winId);
-    const rows = await tx.spinWin.findMany({ where: { id: { in: ids } }, select: CLAIM_ROW_SELECT });
-    return rows.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
-  }
-  const since: Partial<Record<ClaimView, keyof SpinWin>> = { TO_CHECK: 'submittedAt', WAITING_OUTLET: 'chosenAt', TO_SEND: 'checkedAt' };
-  return tx.spinWin.findMany({ where, orderBy: [{ [since[view] ?? 'wonAt']: 'asc' }, { id: 'asc' }], skip, take, select: CLAIM_ROW_SELECT });
 }

@@ -5,7 +5,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { fileIdOf } from '../claims/claim-files';
 import { gifsyClientOf } from '../setup/spin-write';
 import type { SpinHistoryQueryDto } from './dto/spin-messages.dto';
-import { actionsOf, actionWords, changeLines, idsIn, type HistoryGroup, type HistoryLine, type HistoryNames } from './history-words';
+import { actionsOf, actionWords, changeLines, DELIVERY_UPLOADS, idsIn, type HistoryGroup, type HistoryLine, type HistoryNames } from './history-words';
 
 export interface SpinHistoryItem {
   id: string;
@@ -40,7 +40,11 @@ export class SpinHistoryService {
     const pageSize = q.pageSize ?? 50;
 
     const filters: Prisma.SpinChangeWhereInput[] = [];
-    if (q.group) filters.push({ action: actionsOf(q.group) });
+    if (q.group) {
+      const deliveryDiscard = { action: 'UPLOAD_DISCARD', OR: DELIVERY_UPLOADS.map((t) => ({ after: { path: ['uploadType'], equals: t } })) };
+      const byAction = { action: actionsOf(q.group) };
+      filters.push(q.group === 'DELIVERY' ? { OR: [byAction, deliveryDiscard] } : q.group === 'LIST' ? { ...byAction, NOT: deliveryDiscard } : byAction);
+    }
     if (q.winId) filters.push({ OR: await this.ofWins(own, { id: q.winId }) });
     if (q.entryId) filters.push({ OR: [{ entityType: 'ENTRY', entityId: q.entryId }, ...(await this.ofWins(own, { entryId: q.entryId }))] });
     const where: Prisma.SpinChangeWhereInput = { ...own, AND: filters };

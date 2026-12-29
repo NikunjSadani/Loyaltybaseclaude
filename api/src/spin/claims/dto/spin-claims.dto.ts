@@ -1,5 +1,5 @@
 import { Transform, Type } from 'class-transformer';
-import { IsIn, IsInt, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
+import { IsIn, IsInt, IsISO8601, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
 import { SpinVersionTextDto } from '../../setup/dto/spin-setup.dto';
 import { CLAIM_VIEWS, type ClaimView } from '../claim-rows';
 
@@ -11,6 +11,10 @@ export class SpinClaimListQueryDto {
   @IsOptional() @IsString() @MaxLength(120) zone?: string;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(100_000) page?: number;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(100) pageSize?: number;
+  /** A win id: go on behind this claim's place, also when it has left the view. Not with `page`. */
+  @IsOptional() @IsString() @MaxLength(64) after?: string;
+  /** Its `waitingSince` as the queue gave it. Without it the place is worked out from the claim as it is now. */
+  @IsOptional() @Matches(/T.*Z$/, { message: 'afterSince must be the waitingSince of the claim' }) @IsISO8601({ strict: true }) afterSince?: string;
 }
 
 /** One line of text. Not sent = leave alone; sent blank = clear it (null). */
@@ -35,7 +39,7 @@ export class EditSpinClaimDto extends SpinVersionTextDto {
   @Line(100) city?: string | null;
   @Line(100) state?: string | null;
 
-  @Line(10) @Matches(/^[1-9]\d{5}$/, { message: 'The PIN code must have 6 digits' })
+  @Line(10) @Matches(/^[1-9]\d{5}$/, { message: 'The pincode must have 6 digits' })
   pincode?: string | null;
 
   @Transform(({ value }: { value: unknown }) => (typeof value === 'string' ? value.replace(/\s/g, '').toUpperCase() || null : value))
@@ -45,6 +49,10 @@ export class EditSpinClaimDto extends SpinVersionTextDto {
   /** Take the PAN number and a copy of the PAN card from the outlet's approved KYC. Not together with `panNumber` or `panPhoto`. */
   @IsOptional() @IsIn(['true'])
   useKycPan?: 'true';
+
+  /** A sent-back claim whose details are right as they are. Only with `version` and `reason`. */
+  @IsOptional() @IsIn(['true'])
+  confirmUnchanged?: 'true';
 
   @Line(60) otherImageLabel?: string | null;
 

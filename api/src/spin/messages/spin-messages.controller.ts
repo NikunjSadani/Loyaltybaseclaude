@@ -19,6 +19,12 @@ export class SpinMessagesController {
     return this.messages.list(user, campaignId, q);
   }
 
+  @Post('send-waiting')
+  @HttpCode(HttpStatus.OK)
+  sendWaiting(@CurrentUser() user: JwtPayload, @Param('campaignId') campaignId: string) {
+    return this.messages.sendWaiting(user, campaignId);
+  }
+
   @Post(':messageId/resend')
   @HttpCode(HttpStatus.OK)
   resend(@CurrentUser() user: JwtPayload, @Param('campaignId') campaignId: string, @Param('messageId') messageId: string, @Body() dto: SpinResendDto) {

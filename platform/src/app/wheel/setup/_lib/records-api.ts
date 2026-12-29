@@ -40,6 +40,8 @@ export interface Message {
   id: string;
   kind: MessageKind;
   status: MessageStatus;
+  /** False = sending was never tried. A QUEUED one then goes out by itself; one that was tried is never sent again by itself. */
+  tried: boolean;
   /** Why it was not sent. */
   error: string | null;
   phoneMasked: string;
@@ -56,7 +58,20 @@ export interface Message {
   cannotResendReason: string | null;
 }
 export interface MessagePage extends Page<Message> {
-  counts: Partial<Record<MessageStatus, number>>;
+  /** `notDelivered` = sent, but reported as not delivered; part of SENT. `waiting` (never tried) and `notConfirmed` make up QUEUED. */
+  counts: Partial<Record<MessageStatus | 'notDelivered' | 'waiting' | 'notConfirmed', number>>;
+}
+/**
+ * One call of up to a minute. `waiting` = still waiting in the whole campaign. The result of `tried - sent - failed` is not
+ * known. REFUSED when messages wait but none can go out: no template, or WhatsApp is not set up.
+ */
+export interface SendWaitingAnswer {
+  tried: number;
+  sent: number;
+  failed: number;
+  waiting: number;
+  /** Why some of the waiting ones cannot go out now. The others can, so a later call may still send. */
+  leftReason: string | null;
 }
 
 /** Only what is set goes into the address. */
@@ -72,5 +87,6 @@ const MESSAGES = (campaignId: string) => `/api/spin/messages/campaigns/${enc(cam
 export const recordsApi = {
   history: (campaignId: string, query: string): Promise<Result<Page<HistoryItem>>> => send(`/api/spin/history/campaigns/${enc(campaignId)}?${query}`),
   messages: (campaignId: string, query: string): Promise<Result<MessagePage>> => send(`${MESSAGES(campaignId)}?${query}`),
+  sendWaiting: (campaignId: string): Promise<Result<SendWaitingAnswer>> => send(`${MESSAGES(campaignId)}/send-waiting`, { method: 'POST' }),
   resend: (campaignId: string, messageId: string, body: { confirm?: true }): Promise<Result<Message>> => json('POST', `${MESSAGES(campaignId)}/${enc(messageId)}/resend`, body),
 };

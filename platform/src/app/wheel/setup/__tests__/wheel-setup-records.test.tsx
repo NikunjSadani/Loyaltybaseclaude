@@ -49,7 +49,7 @@ const event = (h: Partial<HistoryItem> = {}): HistoryItem => ({
   id: 'h1', at: '2027-01-05T10:00:00.000Z', action: 'PRIZE_EDIT', actionText: 'Gift changed', group: 'SETUP', subject: 'TV', entryId: null, winId: null, byName: 'Ravi', byRole: 'GIFSY_ADMIN', reason: 'More came', changes: [{ field: 'Stock', before: 10, after: 1200 }], fileIds: [], ...h,
 });
 const message = (m: Partial<Message> = {}): Message => ({
-  id: 'm1', kind: 'SENT_BACK', status: 'FAILED', error: 'Template not approved', phoneMasked: '******0001', outletName: 'Asha Stores', entryId: 'e1', winId: 'w1', createdAt: at(-1), sentAt: null, deliveryStatus: null, sentAgain: false, canResend: true, cannotResendReason: null, ...m,
+  id: 'm1', kind: 'SENT_BACK', status: 'FAILED', tried: true, error: 'Template not approved', phoneMasked: '******0001', outletName: 'Asha Stores', entryId: 'e1', winId: 'w1', createdAt: at(-1), sentAt: null, deliveryStatus: null, sentAgain: false, canResend: true, cannotResendReason: null, ...m,
 });
 const page = <T,>(items: T[], total = items.length) => ({ items, total, page: 1, pageSize: 50 });
 const messages = (items: Message[], total = items.length) => ({ ...page(items, total), counts: { QUEUED: 0, SENT: 4, FAILED: 1, NOT_CONFIGURED: 0, INVALID_RECIPIENT: 0 } });
@@ -57,6 +57,9 @@ const messages = (items: Message[], total = items.length) => ({ ...page(items, t
 type Reply = { status: number; body: unknown } | 'offline';
 const ok = (data: unknown): Reply => ({ status: 200, body: { success: true, data } });
 const no = (status: number, error: string, details?: unknown): Reply => ({ status, body: { success: false, error, details } });
+/** The page also asks how many messages of the whole campaign are waiting. */
+const COUNT = 'GET waiting';
+const waiting = (n: number) => ok({ ...page([]), counts: { QUEUED: n, waiting: n, notConfirmed: 0 } });
 
 let server: Record<string, Reply | (Reply | Promise<Reply>)[]>;
 let calls: { key: string; url: string; body: unknown }[];
@@ -70,9 +73,9 @@ beforeEach(() => {
   files.download.mockReset();
   window.location.hash = '';
   calls = [];
-  server = { [`GET ${C}`]: ok(detail()) };
+  server = { [`GET ${C}`]: ok(detail()), [COUNT]: waiting(0) };
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
-    const key = `${init?.method ?? 'GET'} ${url.split('?')[0]}`;
+    const key = `${init?.method ?? 'GET'} ${url === `${MESSAGES}?pageSize=1` ? 'waiting' : url.split('?')[0]}`;
     calls.push({ key, url, body: init?.body ? JSON.parse(String(init.body)) : undefined });
     const found = server[key];
     if (!found) throw new Error(`No answer set for ${key}`);
@@ -275,11 +278,186 @@ describe('messages', () => {
     expect(await screen.findByText('It may or may not have been sent again')).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
+  it('sent but not delivered: its own count and filter, and not called sent', async () => {
+    nav.query = 'delivery=FAILED';
+    server[`GET ${MESSAGES}`] = ok({ ...messages([message({ status: 'SENT', error: null, deliveryStatus: 'FAILED' })]), counts: { SENT: 4, notDelivered: 1 } });
+    open(MessagesPage);
+    const chip = await screen.findByRole('button', { name: 'Sent, but not delivered (1)' });
+    expect(chip).toHaveAttribute('aria-pressed', 'true');
+    expect(urls(MESSAGES)).toEqual(['delivery=FAILED&page=1&pageSize=50']);
+    const list = within(screen.getByRole('list', { name: 'Messages' }));
+    expect(list.getByText('Not delivered')).toBeInTheDocument();
+    expect(list.queryByText('Sent')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Sent (4)' }));
+    expect(nav.router.push).toHaveBeenLastCalledWith('/wheel/setup/c1/messages?status=SENT', { scroll: false });
+  });
+  it('a message without an outcome: the risk is said at once, and one yes is enough', async () => {
+    server[`GET ${MESSAGES}`] = ok(messages([message({ status: 'QUEUED', error: null })]));
+    server[RESEND] = ok(message({ id: 'm3', status: 'QUEUED', error: null }));
+    open(MessagesPage);
+    fireEvent.click(await screen.findByRole('button', { name: /^Send again/ }));
+    const d = await dialog();
+    expect(d.getByText(/It is not known whether "Details sent back" to Asha Stores went out/)).toBeInTheDocument();
+    press(d, 'Send it anyway');
+    expect(await screen.findByText(/It is not known yet whether .* was sent/)).toBeInTheDocument();
+    expect(sent(RESEND)).toEqual([{ confirm: true }]);
+  });
+  it('the list stays on screen while it is refreshed; an answered old message is no longer a warning', async () => {
+    let answer!: (r: Reply) => void;
+    server[`GET ${MESSAGES}`] = [ok(messages([message({ sentAgain: true, canResend: false })])), new Promise<Reply>((r) => (answer = r))];
+    open(MessagesPage);
+    expect(await screen.findByText('Template not approved')).not.toHaveClass('text-amber-900');
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(screen.getByText('Template not approved')).toBeInTheDocument();
+    await act(async () => answer(ok(messages([]))));
+    expect(await screen.findByText('No messages yet')).toBeInTheDocument();
+  });
+  it('never tried = waiting, without a warning or a refusal; cut off while sending = not confirmed', async () => {
+    const idle = message({ status: 'QUEUED', tried: false, error: null, canResend: false, cannotResendReason: 'This message is still waiting and will be sent by itself.' });
+    const cut = message({ id: 'm2', status: 'QUEUED', error: 'It is not known if this was sent: the server stopped while sending it.' });
+    server[`GET ${MESSAGES}`] = ok({ ...messages([idle, cut]), counts: { QUEUED: 4, waiting: 3, notConfirmed: 1 } });
+    open(MessagesPage);
+    fireEvent.click(await screen.findByRole('button', { name: 'Waiting to be sent (3)' }));
+    expect(nav.router.push).toHaveBeenLastCalledWith('/wheel/setup/c1/messages?status=QUEUED&tried=false', { scroll: false });
+    fireEvent.click(screen.getByRole('button', { name: 'Not confirmed (1)' }));
+    expect(nav.router.push).toHaveBeenLastCalledWith('/wheel/setup/c1/messages?status=QUEUED&tried=true', { scroll: false });
+    const [first, second] = within(screen.getByRole('list', { name: 'Messages' })).getAllByRole('listitem');
+    expect(within(first).getByText('Waiting to be sent')).toBeInTheDocument();
+    expect(within(first).getByText('It goes out by itself.')).toBeInTheDocument();
+    expect(first).not.toHaveTextContent(/may already have it|Cannot be sent again/);
+    expect(first.innerHTML).not.toContain('amber');
+    expect(within(second).getByText('Not confirmed')).toBeInTheDocument();
+    expect(within(second).getByText(/the server stopped while sending it/)).toHaveClass('text-amber-900');
+    expect(within(second).getByRole('button', { name: /^Send again/ })).toBeInTheDocument();
+  });
+  it('a message made again that is still waiting is not called sent', async () => {
+    server[`GET ${MESSAGES}`] = ok(messages([message()]));
+    server[RESEND] = ok(message({ id: 'm3', status: 'QUEUED', tried: false, error: null }));
+    open(MessagesPage);
+    fireEvent.click(await screen.findByRole('button', { name: /^Send again/ }));
+    press(await dialog(), 'Yes, send again');
+    expect(await screen.findByText('"Details sent back" to Asha Stores is waiting to be sent. It goes out by itself.')).toBeInTheDocument();
+    expect(screen.queryByText(/was sent again/)).toBeNull();
+  });
+  it.each([['tried=false', 'Waiting to be sent (0)'], ['tried=true', 'Not confirmed (0)']])('the filter status=QUEUED&%s of the address is used and marked', async (tried, name) => {
+    nav.query = `status=QUEUED&${tried}`;
+    server[`GET ${MESSAGES}`] = ok(messages([]));
+    open(MessagesPage);
+    expect(await screen.findByRole('button', { name })).toHaveAttribute('aria-pressed', 'true');
+    expect(urls(MESSAGES)).toEqual([`status=QUEUED&${tried}&page=1&pageSize=50`]);
+  });
+
+  describe('sending the waiting ones', () => {
+    const SEND = `POST ${MESSAGES}/send-waiting`;
+    const did = (n: { tried?: number; sent?: number; failed?: number; waiting: number; leftReason?: string }) => ok({ tried: (n.sent ?? 0) + (n.failed ?? 0), sent: 0, failed: 0, leftReason: null, ...n });
+    const START = /^Send waiting messages now/;
+    const start = async () => fireEvent.click(await screen.findByRole('button', { name: START }));
+    beforeEach(() => {
+      server[`GET ${MESSAGES}`] = ok(messages([message()]));
+      server[COUNT] = waiting(2602);
+    });
+
+    it('nothing is sent before the press; then it goes on until none waits, one run at a time', async () => {
+      let answer!: (r: Reply) => void;
+      server[SEND] = [new Promise<Reply>((r) => (answer = r)), did({ sent: 2, waiting: 0 })];
+      server[COUNT] = [waiting(2602), waiting(0)];
+      open(MessagesPage);
+      const go = await screen.findByRole('button', { name: 'Send waiting messages now (2,602)' });
+      expect(sent(SEND)).toHaveLength(0);
+      fireEvent.click(go);
+      fireEvent.click(go);
+      expect(await screen.findByText('Sending messages: 2,602 still waiting. You can leave; the rest go out later, more slowly.')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: START })).toBeDisabled();
+      expect(sent(SEND)).toHaveLength(1);
+      await act(async () => answer(did({ sent: 2600, waiting: 2 })));
+      expect(await screen.findByText('No message is waiting any more. 2,602 messages sent.')).toBeInTheDocument();
+      expect(sent(SEND)).toHaveLength(2);
+      expect(screen.queryByRole('button', { name: START })).toBeNull();
+      await waitFor(() => expect(urls(MESSAGES).length).toBeGreaterThan(1));
+    });
+    it('Stop ends it after the running call', async () => {
+      let answer!: (r: Reply) => void;
+      server[SEND] = [new Promise<Reply>((r) => (answer = r)), did({ sent: 1, waiting: 0 })];
+      server[COUNT] = [waiting(2602), waiting(2500)];
+      open(MessagesPage);
+      await start();
+      fireEvent.click(await screen.findByRole('button', { name: 'Stop sending' }));
+      expect(screen.getByText(/It stops after the messages being sent now/)).toBeInTheDocument();
+      await act(async () => answer(did({ sent: 102, waiting: 2500 })));
+      expect(await screen.findByText('Stopped. 2,500 messages still waiting.')).toBeInTheDocument();
+      expect(sent(SEND)).toHaveLength(1);
+      expect(await screen.findByRole('button', { name: 'Send waiting messages now (2,500)' })).toBeEnabled();
+    });
+    it('a call that sends nothing ends it, and the failed ones are told', async () => {
+      server[SEND] = did({ tried: 60, failed: 50, waiting: 2542 });
+      open(MessagesPage);
+      await start();
+      expect(await screen.findByText(/the last try sent nothing\. 2,542 messages still waiting\./)).toBeInTheDocument();
+      expect(screen.getByText(/50 messages could NOT be sent.*For 10 messages the result is not known yet/)).toBeInTheDocument();
+      expect(sent(SEND)).toHaveLength(1);
+    });
+    it('the last ones failed: none waits, but it is not a success', async () => {
+      server[SEND] = did({ sent: 1, failed: 1, waiting: 0 });
+      open(MessagesPage);
+      await start();
+      expect((await screen.findByText(/1 message could NOT be sent/)).closest('[role="alert"]')).not.toBeNull();
+    });
+    it('a failed call ends it with the reason', async () => {
+      server[SEND] = [did({ sent: 5, waiting: 9 }), no(503, 'The server is busy.')];
+      open(MessagesPage);
+      await start();
+      expect(await screen.findByText('The sending has stopped')).toBeInTheDocument();
+      expect(screen.getByText(/5 messages sent\. The rest go out later/)).toBeInTheDocument();
+      expect(sent(SEND)).toHaveLength(2);
+    });
+    it('refused because nothing is set up: the reason and the way to the templates, one call, no promise', async () => {
+      server[SEND] = no(422, 'x', { code: 'REFUSED', reasons: ['The "dispatched" template is not set in the campaign.'] });
+      open(MessagesPage);
+      await start();
+      expect(await screen.findByText('The messages cannot be sent')).toBeInTheDocument();
+      expect(screen.getByText('The "dispatched" template is not set in the campaign.')).toBeInTheDocument();
+      expect(screen.getByRole('link', { name: 'Open the message templates of this campaign' })).toHaveAttribute('href', '/wheel/setup/c1#messages');
+      expect(screen.queryByText(/go out later/)).toBeNull();
+      expect(sent(SEND)).toHaveLength(1);
+    });
+    it('some cannot go out: said at once, the others go on, and the end tells what was sent', async () => {
+      const why = 'The "dispatched" template is not set in the campaign, so 12 waiting messages cannot be sent.';
+      let answer!: (r: Reply) => void;
+      server[SEND] = [did({ sent: 40, waiting: 20, leftReason: why }), new Promise<Reply>((r) => (answer = r)), no(422, 'x', { code: 'REFUSED', reasons: [why] })];
+      open(MessagesPage);
+      await start();
+      expect(await screen.findByText(why)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Stop sending' })).toBeEnabled();
+      await act(async () => answer(did({ sent: 8, waiting: 12, leftReason: why })));
+      expect(await screen.findByText('The other messages cannot be sent now')).toBeInTheDocument();
+      expect(screen.getByText(`48 messages sent. ${why}`)).toBeInTheDocument();
+      expect(screen.getByRole('link', { name: 'Open the message templates of this campaign' })).toBeInTheDocument();
+      expect(sent(SEND)).toHaveLength(3);
+    });
+    it('a call that sends nothing and gives such a reason ends it with that reason', async () => {
+      server[SEND] = did({ waiting: 12, leftReason: 'No template.' });
+      open(MessagesPage);
+      await start();
+      expect(await screen.findByText('0 messages sent. No template.')).toBeInTheDocument();
+      expect(screen.queryByText(/go out later/)).toBeNull();
+      expect(sent(SEND)).toHaveLength(1);
+    });
+    it('no further call after leaving the page', async () => {
+      let answer!: (r: Reply) => void;
+      server[SEND] = [new Promise<Reply>((r) => (answer = r)), did({ sent: 1, waiting: 0 })];
+      const { unmount } = open(MessagesPage);
+      await start();
+      unmount();
+      await act(async () => answer(did({ sent: 5, waiting: 9 })));
+      expect(sent(SEND)).toHaveLength(1);
+    });
+  });
   it('reasons', () => {
-    expect(unsentReason({ status: 'SENT', error: null, deliveryStatus: 'READ' })).toBeNull();
-    expect(unsentReason({ status: 'SENT', error: 'It did not reach the phone: off', deliveryStatus: 'FAILED' })).toBe('It did not reach the phone: off');
-    expect(unsentReason({ status: 'QUEUED', error: null, deliveryStatus: null })).toMatch(/waiting/);
-    expect(unsentReason({ status: 'FAILED', error: null, deliveryStatus: null })).toBe('No reason was recorded.');
+    expect(unsentReason(message({ status: 'SENT', error: null, deliveryStatus: 'READ' }))).toBeNull();
+    expect(unsentReason(message({ status: 'SENT', error: 'It did not reach the phone: off', deliveryStatus: 'FAILED' }))).toBe('It did not reach the phone: off');
+    expect(unsentReason(message({ status: 'QUEUED', tried: false, error: null }))).toBeNull();
+    expect(unsentReason(message({ status: 'QUEUED', error: null }))).toMatch(/may already have it/);
+    expect(unsentReason(message({ error: null }))).toBe('No reason was recorded.');
   });
 });
 

@@ -1,5 +1,5 @@
 /** Plan §15: what a claim looks like to Gifsy, built field by field. It holds the PAN, so only Gifsy routes may send it. */
-import type { Prisma, SpinClaimStatus, SpinFailedParcel } from '@prisma/client';
+import type { MessageDeliveryStatus, Prisma, SpinClaimStatus, SpinFailedParcel, SpinFulfilmentStatus } from '@prisma/client';
 import {
   checkClaimStep,
   checkFulfilmentStep,
@@ -48,6 +48,35 @@ export function viewWhere(view: ClaimView, campaign: SpinCampaignTimes, now: Dat
       return { claimStatus: 'CANCELLED' };
     case 'ALL':
       return {};
+  }
+}
+
+/** The one view, besides ALL, that a claim is in. `claimStatus` = the effective one; `undecided` = its failed parcel is neither returned nor lost. */
+export function viewOf(claimStatus: SpinClaimStatus, fulfilmentStatus: SpinFulfilmentStatus, undecided: boolean): Exclude<ClaimView, 'ALL'> {
+  if (claimStatus !== 'CHECKED') {
+    return ({ WON: 'NO_GIFT_CHOSEN', CHOSEN: 'WAITING_OUTLET', SENT_BACK: 'WAITING_OUTLET', SUBMITTED: 'TO_CHECK', FORFEITED: 'FORFEITED', CANCELLED: 'CANCELLED' } as const)[claimStatus];
+  }
+  return ({ NOT_SENT: 'TO_SEND', DISPATCHED: 'ON_THE_WAY', DELIVERED: 'DELIVERED', FAILED: undecided ? 'FAILED' : 'TO_SEND' } as const)[fulfilmentStatus];
+}
+
+/**
+ * The date a view sorts by (claim-queue.ts uses the same columns). Also right for most claims that have just left the view.
+ * Null = the claim has no such date any more.
+ */
+export function waitingSinceIn(view: ClaimView, w: { wonAt: Date; chosenAt: Date | null; sentBackAt: Date | null; submittedAt: Date | null; checkedAt: Date | null }, latest: LatestParcel): Date | null {
+  switch (view) {
+    case 'TO_CHECK':
+      return w.submittedAt;
+    case 'WAITING_OUTLET':
+      return w.sentBackAt ?? w.chosenAt; // nothing goes back to CHOSEN, so only a sent-back claim has the first date
+    case 'TO_SEND':
+      return w.checkedAt;
+    case 'ON_THE_WAY':
+      return latest?.dispatchedAt ?? null;
+    case 'FAILED':
+      return latest?.outcomeAt ?? null;
+    default:
+      return w.wonAt;
   }
 }
 
@@ -106,18 +135,26 @@ export const CLAIM_ROW_SELECT = {
   fulfilmentStatus: true,
   claimantName: true,
   wonAt: true,
+  chosenAt: true,
+  sentBackAt: true,
   submittedAt: true,
   checkedAt: true,
   detailsSource: true,
   entry: { select: { clientId: true, outletId: true, outletCode: true, name: true, mobile: true, ...SPIN_ENTRY_LINKS } },
-  dispatches: { orderBy: { attemptNo: 'desc' }, take: 1, select: { courier: true, trackingNumber: true, dispatchedAt: true } },
-  messages: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1, select: { kind: true, status: true } },
+  dispatches: { orderBy: { attemptNo: 'desc' }, take: 1, select: { courier: true, trackingNumber: true, dispatchedAt: true, outcomeAt: true, failedParcel: true } },
+  messages: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1, select: { kind: true, status: true, receiptId: true, attemptedAt: true } },
 } satisfies Prisma.SpinWinSelect;
 type RowIn = Omit<Prisma.SpinWinGetPayload<{ select: typeof CLAIM_ROW_SELECT }>, 'dispatches'>;
-type LatestParcel = { courier: string | null; trackingNumber: string | null; dispatchedAt: Date } | undefined;
+type LatestParcel = { courier: string | null; trackingNumber: string | null; dispatchedAt: Date; outcomeAt: Date | null; failedParcel: SpinFailedParcel | null } | undefined;
+/** From messages/message-row.ts `receiptsOf`. */
+type Receipts = ReadonlyMap<string, { status: MessageDeliveryStatus }>;
 
-export function claimRow(w: RowIn, latest: LatestParcel, campaign: SpinCampaignTimes, now: Date) {
+/** `view` = the one that was asked for; null = the claim's own. */
+export function claimRow(w: RowIn, latest: LatestParcel, campaign: SpinCampaignTimes, now: Date, receipts: Receipts, view: ClaimView | null) {
   const current = entryMobile(w.entry);
+  const claimStatus = effectiveClaimStatus(w.claimStatus, campaign, now);
+  const own = viewOf(claimStatus, w.fulfilmentStatus, latest?.failedParcel == null);
+  const [message] = w.messages;
   return {
     winId: w.id,
     version: w.version,
@@ -130,18 +167,22 @@ export function claimRow(w: RowIn, latest: LatestParcel, campaign: SpinCampaignT
     tierName: w.tierName,
     zoneName: w.zoneName,
     giftName: w.prizeName,
-    claimStatus: effectiveClaimStatus(w.claimStatus, campaign, now),
+    claimStatus,
     fulfilmentStatus: w.fulfilmentStatus,
     claimantName: w.claimantName,
     wonAt: w.wonAt,
     submittedAt: w.submittedAt,
     checkedAt: w.checkedAt,
+    /** Only while it applies: a corrected claim keeps the old date in the database. */
+    sentBackAt: claimStatus === 'SENT_BACK' ? w.sentBackAt : null,
+    waitingSince: waitingSinceIn(view ?? own, w, latest) ?? w.wonAt,
     detailsSource: w.detailsSource,
     recheckNeeded: recheckNeeded(w),
     courier: latest?.courier ?? null,
     trackingNumber: latest?.trackingNumber ?? null,
     dispatchedAt: latest?.dispatchedAt ?? null,
-    lastMessage: w.messages[0] ?? null,
+    failedParcel: latest?.failedParcel ?? null,
+    lastMessage: message ? { kind: message.kind, status: message.status, tried: message.attemptedAt != null, deliveryStatus: (message.receiptId && receipts.get(message.receiptId)?.status) || null } : null,
   };
 }
 
@@ -158,8 +199,7 @@ export const CLAIM_DETAIL_SELECT = {
   pincode: true,
   panNumber: true,
   panSource: true,
-  chosenAt: true,
-  sentBackAt: true,
+  kycSubmissionId: true,
   sentBackReason: true,
   cancelledAt: true,
   cancelReason: true,
@@ -177,16 +217,16 @@ export type ClaimDetailIn = Prisma.SpinWinGetPayload<{ select: typeof CLAIM_DETA
 export interface ClaimDetailExtras {
   nameOf: (userId: string | null) => string | null;
   messages: Record<string, unknown>[];
+  receipts: Receipts;
   /** The outlet's approved KYC PAN can be used for this claim. */
   kycPan: boolean;
   /** For a lost parcel that would be sent again: is there another unit? Null = no other unit is needed. */
   anotherUnit: RuleCheck<object> | null;
 }
 
-export function claimDetail(w: ClaimDetailIn, now: Date, { nameOf, messages, kycPan, anotherUnit }: ClaimDetailExtras) {
+export function claimDetail(w: ClaimDetailIn, now: Date, { nameOf, messages, receipts, kycPan, anotherUnit }: ClaimDetailExtras) {
   const latest = w.dispatches.at(-1);
-  const row = claimRow(w, latest, w.campaign, now);
-  const sentBack = row.claimStatus === 'SENT_BACK'; // a corrected claim keeps the old text in the database
+  const row = claimRow(w, latest, w.campaign, now, receipts, null);
   return {
     ...row,
     campaignId: w.campaignId,
@@ -205,8 +245,7 @@ export function claimDetail(w: ClaimDetailIn, now: Date, { nameOf, messages, kyc
     /** An approved KYC PAN is there to be used (PATCH `useKycPan`). The number is not told here. */
     kycPan: kycPan ? { available: true as const } : null,
     chosenAt: w.chosenAt,
-    sentBackAt: sentBack ? w.sentBackAt : null,
-    sentBackReason: sentBack ? w.sentBackReason : null,
+    sentBackReason: row.claimStatus === 'SENT_BACK' ? w.sentBackReason : null,
     cancelledAt: w.cancelledAt,
     cancelReason: w.cancelReason,
     checkedByName: nameOf(w.checkedById),
@@ -222,9 +261,9 @@ export function claimDetail(w: ClaimDetailIn, now: Date, { nameOf, messages, kyc
 }
 export type ClaimDetail = ReturnType<typeof claimDetail>;
 
-/** May Gifsy take the PAN from the outlet's KYC? Only before a submission, and only while the number or the photo is missing. */
-export const mayUseKycPan = (w: { claimStatus: SpinClaimStatus; panNumber: string | null; panImageKey: string | null; piiPurgedAt: Date | null }): boolean =>
-  (w.claimStatus === 'CHOSEN' || w.claimStatus === 'SENT_BACK') && (!w.panNumber || !w.panImageKey) && !w.piiPurgedAt;
+/** The claim's PAN was taken from this very KYC, so using it again would change nothing. */
+export const holdsKycPan = (w: { panSource: string | null; kycSubmissionId: string | null }, kyc: { kycSubmissionId: string }): boolean =>
+  w.panSource === 'KYC' && w.kycSubmissionId === kyc.kycSubmissionId;
 
 type Purgeable = SpinClaimDetails & { piiPurgedAt: Date | null };
 /** The details for the rules: a PAN that the clean-up deleted WAS given, so it never counts as missing. */
@@ -235,18 +274,26 @@ export const detailsForRules = <T extends Purgeable>(w: T): T =>
 export const unlessPurged = <T extends object>(w: Pick<Purgeable, 'piiPurgedAt'>, r: RuleCheck<T>): RuleCheck<T> =>
   r.ok && w.piiPurgedAt ? refuse('The PAN details of this claim were deleted after the retention time, so it can no longer be edited or checked.') : r;
 
+/** May Gifsy edit this claim at all? Asked with a stand-in for what the person has not typed yet. */
+export function checkEditable(w: ClaimDetailIn, now: Date): RuleCheck<object> {
+  const typed = 'typed later';
+  const details = { claimantName: typed, address: typed, panNumber: typed, panImageKey: typed };
+  return unlessPurged(w, checkClaimStep({ claimStatus: w.claimStatus, fulfilmentStatus: w.fulfilmentStatus, campaign: w.campaign, now, action: 'GIFSY_EDIT', details, changed: ['name'], reason: typed }));
+}
+
 /** The real rules, asked with a stand-in for what the person has not typed yet. */
 function allowedSteps(w: ClaimDetailIn, now: Date, latest: { failedParcel: SpinFailedParcel | null } | undefined, anotherUnit: RuleCheck<object> | null) {
   const { fulfilmentStatus, campaign } = w;
   const failedParcel = latest?.failedParcel ?? null;
   const base = { claimStatus: w.claimStatus, fulfilmentStatus, campaign, now };
   const typed = 'typed later';
-  const filled = { claimantName: typed, address: typed, panNumber: typed, panImageKey: typed };
   const send = (action: SpinFulfilmentAction) =>
     answer(checkFulfilmentStep({ action, claimStatus: effectiveClaimStatus(w.claimStatus, campaign, now), fulfilmentStatus, failedParcel, taxRecorded: campaign.taxRecordedAt != null }));
   const resend = send('RESEND');
   return {
-    edit: answer(unlessPurged(w, checkClaimStep({ ...base, action: 'GIFSY_EDIT', details: filled, changed: ['name'], reason: typed }))),
+    edit: answer(checkEditable(w, now)),
+    /** PATCH `confirmUnchanged`: the details of a sent-back claim were right all along. */
+    confirmUnchanged: answer(unlessPurged(w, checkClaimStep({ ...base, action: 'GIFSY_EDIT', details: detailsForRules(w), changed: [], reason: typed }))),
     check: answer(unlessPurged(w, checkClaimStep({ ...base, action: 'GIFSY_CHECK', details: detailsForRules(w) }))),
     sendBack: answer(checkClaimStep({ ...base, action: 'GIFSY_SEND_BACK', reason: typed })),
     cancel: answer(checkClaimStep({ ...base, action: 'GIFSY_CANCEL', reason: typed, failedParcel })),

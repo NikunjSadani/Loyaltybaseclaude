@@ -9,7 +9,7 @@ export const DELIVERY_FILE_TYPES = ['DISPATCH', 'OUTCOME'] as const;
 export type DeliveryFileType = (typeof DELIVERY_FILE_TYPES)[number];
 export const DELIVERY_ROW_STATUSES = ['READY', 'NOT_FILLED', 'REJECTED', 'SAVED', 'NOT_SAVED'] as const;
 export type DeliveryRowStatus = (typeof DELIVERY_ROW_STATUSES)[number];
-export const DELIVERY_WARNINGS = ['REPEAT_FILE', 'ADDRESS_CHANGED'] as const;
+export const DELIVERY_WARNINGS = ['REPEAT_FILE', 'ADDRESS_CHANGED', 'ADDRESS_NOT_COMPARED'] as const;
 export type DeliveryWarningCode = (typeof DELIVERY_WARNINGS)[number];
 
 export class SpinDispatchDto extends SpinVersionDto {

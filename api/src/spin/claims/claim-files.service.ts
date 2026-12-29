@@ -69,7 +69,7 @@ export class SpinClaimFilesService {
 
   private async find(clientId: string, winId: string, fileId: string, campaignId?: string): Promise<StoredClaimFile> {
     const win = await this.prisma.spinWin.findFirst({ where: { id: winId, clientId, campaignId }, select: WIN_FILES_SELECT });
-    if (!win) throw new NotFoundException('Win not found.');
+    if (!win) throw new NotFoundException('Claim not found.');
     const file = filesOfWin(win).find((f) => f.fileId === fileId);
     if (!file) throw new NotFoundException('This file is no longer on the claim. Reload the page.');
     return file;

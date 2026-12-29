@@ -24,7 +24,7 @@ export function gifsyClientOf(user: JwtPayload): string {
   return user.clientId;
 }
 
-const NOT_FOUND = { CAMPAIGN: 'Campaign not found.', ENTRY: 'Outlet not found in this campaign.', WIN: 'Win not found.' } as const;
+const NOT_FOUND = { CAMPAIGN: 'Campaign not found.', ENTRY: 'Outlet not found in this campaign.', WIN: 'Claim not found.' } as const;
 
 /**
  * Limits of long staff work: a 10,000-row confirm has to fit. More than 15 s also marks it as long for core/spin-gate.ts, so it

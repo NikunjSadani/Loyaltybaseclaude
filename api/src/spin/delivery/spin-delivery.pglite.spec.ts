@@ -18,6 +18,7 @@ import { Msg91Service } from '../../notifications/msg91.service';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { StorageService } from '../../storage/storage.service';
+import { SpinMessengerService } from '../play/spin-messenger.service';
 import { SpinSetupService } from '../setup/spin-setup.service';
 import { fromNow, gifsy, holdStaffSlots, HOUR, startSpinDb } from '../setup/spin-setup-testkit-spec';
 import { shownDay } from './delivery-rules';
@@ -197,7 +198,7 @@ async function download(w: World, path: string): Promise<{ buf: Buffer; rows: Re
   const wb = XLSX.read(buf);
   return { buf, rows: XLSX.utils.sheet_to_json<Record<string, string>>(wb.Sheets[wb.SheetNames[0]], { defval: '' }) };
 }
-const C = { on: 'Dispatched on (DD-MM-YYYY)', outcome: 'Outcome (Delivered or Failed)', outcomeOn: 'Outcome date (DD-MM-YYYY)' };
+const C = { on: 'Sent on (DD-MM-YYYY)', outcome: 'Outcome (Delivered or Failed)', outcomeOn: 'Outcome date (DD-MM-YYYY)' };
 function sheet(rows: Record<string, unknown>[]): Buffer {
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'S');
@@ -206,7 +207,8 @@ function sheet(rows: Record<string, unknown>[]): Buffer {
 const upload = (w: World, type: 'DISPATCH' | 'OUTCOME', rows: Record<string, unknown>[] | Buffer) =>
   http().post(`${base(w)}/uploads`).field('type', type).attach('file', Buffer.isBuffer(rows) ? rows : sheet(rows), 'sent.xlsx');
 const confirm = (w: World, id: string, acceptWarnings?: string[]) => http().post(`${base(w)}/uploads/${id}/confirm`).send(acceptWarnings ? { acceptWarnings } : {});
-const sent = (c: { id: string; name: string }, over: object = {}) => ({ 'Claim ID': c.id, 'Outlet name': c.name, Courier: 'DTDC', 'Tracking number': `00${c.id}`, [C.on]: shownDay(day()), ...over });
+const RECIPIENT = { 'Recipient name': 'Asha', Address: '1 Main Rd', City: 'Pune', State: 'MH', Pincode: '011001' };
+const sent = (c: { id: string; name: string; mobile: string }, over: object = {}) => ({ 'Claim ID': c.id, 'Outlet name': c.name, ...RECIPIENT, 'Recipient mobile': c.mobile, Courier: 'DTDC', 'Tracking number': `00${c.id}`, [C.on]: shownDay(day()), ...over });
 
 // ── access ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -221,7 +223,7 @@ describe('access', () => {
     ['to send', () => http().get(`${base(w)}/to-send.xlsx`)],
     ['on the way', () => http().get(`${base(w)}/on-the-way.xlsx`)],
     ['uploads', () => http().get(`${base(w)}/uploads`)],
-    ['preview', () => upload(w, 'DISPATCH', [sent({ id, name: 'x' })])],
+    ['preview', () => upload(w, 'DISPATCH', [sent({ id, name: 'x', mobile: '' })])],
     ['upload', () => http().get(`${base(w)}/uploads/${uploadId}`)],
     ['confirm', () => confirm(w, uploadId)],
     ['discard', () => http().post(`${base(w)}/uploads/${uploadId}/discard`)],
@@ -256,7 +258,7 @@ describe('access', () => {
     const c = await claim(w);
     okd(await dispatch(w, c.id));
     const [p] = await parcels(c.id);
-    const up = okd(await upload(w, 'OUTCOME', [{ 'Claim ID': c.id, 'Outlet name': c.name, [C.outcome]: 'Delivered', [C.outcomeOn]: shownDay(day()), Note: '' }])).body as { id: string };
+    const up = okd(await upload(w, 'OUTCOME', [{ 'Claim ID': c.id, 'Outlet name': c.name, 'Parcel number': 1, [C.outcome]: 'Delivered', [C.outcomeOn]: shownDay(day()), Note: '' }])).body as { id: string };
     const skip = ['tax', 'to send', 'on the way', 'uploads', 'preview'];
     for (const [name, call] of calls(other, c.id, up.id, p.id)) if (!skip.includes(name)) expect([name, (await call()).status]).toEqual([name, 404]);
   });
@@ -294,10 +296,10 @@ describe('sending one gift', () => {
     expect((await parcels(c.id))[0].recipientAddress).toBe('1 Main Rd');
   });
 
-  it('is refused without a tax setting, without CHECKED, on a wrong day, on an old version', async () => {
+  it('is refused without a tax decision, without CHECKED, on a wrong day, on an old version', async () => {
     const noTax = await world({ campaign: { taxTreatment: null, taxRecordedAt: null } });
     const a = await claim(noTax, { claimStatus: 'SUBMITTED', checkedAt: null, checkedById: null });
-    expect(why(await dispatch(noTax, a.id))[2]).toMatch(/must be checked.*tax setting must be recorded/);
+    expect(why(await dispatch(noTax, a.id))[2]).toMatch(/must be checked.*tax decision must be recorded/);
     const w = await world();
     const c = await claim(w);
     expect(why(await dispatch(w, c.id, { dispatchedOn: day(-1) }))[2]).toMatch(/cannot be in the future/);
@@ -414,16 +416,16 @@ describe('delivered, failed, returned, lost, undone', () => {
     const w = await world({ stock: 5, reserved: 2 });
     const [a, b] = [await claim(w), await claim(w)];
     okd(await dispatch(w, a.id));
-    expect(why(await fail(w, a.id).then(() => dispatch(w, a.id)))[2]).toMatch(/returned or lost/);
+    expect(why(await fail(w, a.id).then(() => dispatch(w, a.id)))[2]).toMatch(/came back or is lost/);
     okd(await step(w, a.id, 'parcel', { failedParcel: 'RETURNED' }));
-    expect(why(await step(w, a.id, 'parcel', { failedParcel: 'LOST' }))[2]).toMatch(/already marked as returned/);
-    expect(why(await step(w, a.id, 'undo-outcome', { reason: 'x' }))[2]).toMatch(/already marked as returned/);
+    expect(why(await step(w, a.id, 'parcel', { failedParcel: 'LOST' }))[2]).toMatch(/already recorded that this parcel came back/);
+    expect(why(await step(w, a.id, 'undo-outcome', { reason: 'x' }))[2]).toMatch(/already recorded that this parcel came back/);
     okd(await dispatch(w, a.id));
     expect(await gift(w)).toEqual({ stock: 5, reserved: 2, lostUnits: 0 });
 
     await lose(w, b.id);
     expect(await gift(w)).toEqual({ stock: 5, reserved: 2, lostUnits: 1 });
-    expect(why(await step(w, b.id, 'undo-outcome', { reason: 'x' }))[2]).toMatch(/already marked as lost/);
+    expect(why(await step(w, b.id, 'undo-outcome', { reason: 'x' }))[2]).toMatch(/already recorded that this parcel is lost/);
     okd(await dispatch(w, b.id));
     expect(await gift(w)).toEqual({ stock: 5, reserved: 3, lostUnits: 1 });
     expect((await parcels(b.id)).map((p) => [p.attemptNo, p.isReplacement])).toEqual([[1, false], [2, true]]);
@@ -536,7 +538,7 @@ describe('Excel', () => {
     const file = await download(w, 'to-send.xlsx');
     expect(file.rows.map((r) => r['Claim ID']).sort()).toEqual([a.id, b.id, c.id].sort());
     expect(file.rows.find((r) => r['Claim ID'] === c.id)!['Last parcel']).toMatch(/Lost/);
-    expect(file.rows[0]).toMatchObject({ 'PIN code': '011001', Address: '1 Main Rd', Courier: '' });
+    expect(file.rows[0]).toMatchObject({ Pincode: '011001', Address: '1 Main Rd', Courier: '' });
     expect(JSON.stringify(file.rows)).not.toContain(PAN);
 
     const filled = file.rows.map((r) => (r['Claim ID'] === b.id ? r : { ...r, Courier: 'DTDC', 'Tracking number': '000123456789012345', [C.on]: shownDay(day()) }));
@@ -631,11 +633,122 @@ describe('Excel', () => {
     expect((q.warnings as { code: string }[]).map((x) => x.code)).toEqual(['REPEAT_FILE', 'ADDRESS_CHANGED']);
   });
 
+  it('rejected rows keep the recipient of the file, so the next upload still sees that a name, mobile or address has changed', async () => {
+    const w = await world();
+    const cs = [await claim(w), await claim(w), await claim(w), await claim(w)];
+    const { rows } = await download(w, 'to-send.xlsx');
+    const fill = (r: Record<string, string>, on: string) => ({ ...r, Courier: 'DTDC', 'Tracking number': 'T1', [C.on]: on });
+    const p = okd(await upload(w, 'DISPATCH', rows.map((r) => fill(r, 'soon')))).body;
+    expect(p.counts.REJECTED).toBe(4);
+    await pg.prisma.spinWin.update({ where: { id: cs[0].id }, data: { address: '2 New Rd', version: 2 } });
+    await pg.prisma.spinWin.update({ where: { id: cs[1].id }, data: { claimantName: 'Ravi', version: 2 } });
+    await pg.prisma.spinEntry.update({ where: { id: cs[2].entryId }, data: { mobile: '9700000001' } });
+
+    const back = await download(w, `uploads/${p.id}/rejected.xlsx`);
+    expect(back.rows.find((r) => r['Claim ID'] === cs[2].id)).toMatchObject({ ...RECIPIENT, 'Recipient mobile': cs[2].mobile });
+    const q = okd(await upload(w, 'DISPATCH', back.rows.map((r) => fill(r, shownDay(day()))))).body;
+    expect(q).toMatchObject({ ignoredColumns: [], counts: { READY: 4 }, warnings: [{ code: 'ADDRESS_CHANGED', count: 3 }] });
+    const said = (id: string) => (q.rows as { claimId: string; warnings: string[] }[]).find((r) => r.claimId === id)!.warnings.join();
+    expect(cs.map((c) => said(c.id))).toEqual([expect.stringMatching(/recipient's address/), expect.stringMatching(/recipient's name/), expect.stringMatching(/recipient's mobile number/), '']);
+    expect(why(await confirm(w, q.id)).slice(0, 2)).toEqual([409, 'NEEDS_CONFIRMATION']);
+    expect(await pg.prisma.spinDispatch.count({ where: w.scope })).toBe(0);
+    okd(await confirm(w, q.id, ['ADDRESS_CHANGED']));
+    // Saved rows never go into a rejected file again, so their recipient is not kept twice.
+    const kept = await pg.prisma.spinListUpload.findUniqueOrThrow({ where: { id: q.id } });
+    expect(JSON.stringify(kept.rows)).not.toMatch(/Main Rd|Asha|recipient(Name|Mobile)/);
+  });
+
+  it('a changed name or mobile is a warning of its own', async () => {
+    const w = await world();
+    const [a, b] = [await claim(w), await claim(w)];
+    const p = okd(await upload(w, 'DISPATCH', [sent(a, { 'Recipient name': 'Ravi' }), sent(b, { 'Recipient mobile': '9700000002' })])).body;
+    expect(p).toMatchObject({ counts: { READY: 2 }, warnings: [{ code: 'ADDRESS_CHANGED', count: 2, message: expect.stringMatching(/name, mobile number or address/) }] });
+  });
+
+  it('a file without the recipient columns: says that nothing could be compared', async () => {
+    const w = await world();
+    const c = await claim(w);
+    const bare = { 'Claim ID': c.id, 'Outlet name': c.name, Courier: 'DTDC', 'Tracking number': 'T1' };
+    const p = okd(await upload(w, 'DISPATCH', [{ ...bare, [C.on]: 'soon' }])).body;
+    const back = await download(w, `uploads/${p.id}/rejected.xlsx`);
+    expect(Object.keys(back.rows[0])).toEqual(['Claim ID', 'Outlet name', 'Courier', 'Tracking number', C.on, 'Reason']);
+    const q = okd(await upload(w, 'DISPATCH', [{ ...back.rows[0], [C.on]: shownDay(day()) }])).body;
+    expect(q).toMatchObject({ counts: { READY: 1 }, warnings: [{ code: 'ADDRESS_NOT_COMPARED', count: 1 }] });
+    expect(why(await confirm(w, q.id)).slice(0, 2)).toEqual([409, 'NEEDS_CONFIRMATION']);
+    okd(await confirm(w, q.id, ['ADDRESS_NOT_COMPARED']));
+  });
+
+  it('nothing to download: a plain reason, no empty file', async () => {
+    const w = await world();
+    expect(why(await http().get(`${base(w)}/to-send.xlsx`))).toEqual([422, 'REFUSED', expect.stringMatching(/No gift is waiting to be sent/)]);
+    expect(why(await http().get(`${base(w)}/on-the-way.xlsx`))).toEqual([422, 'REFUSED', expect.stringMatching(/No parcel is on its way/)]);
+    const c = await claim(w);
+    okd(await dispatch(w, c.id));
+    okd(await fail(w, c.id));
+    expect(why(await http().get(`${base(w)}/to-send.xlsx`))[2]).toMatch(/came back or is lost/);
+  });
+
+  it('an old file never decides about a newer parcel, also when neither has a tracking number', async () => {
+    const w = await world();
+    const c = await claim(w);
+    const plain = { trackingNumber: undefined };
+    okd(await dispatch(w, c.id, plain));
+    const [old] = (await download(w, 'on-the-way.xlsx')).rows;
+    okd(await fail(w, c.id));
+    okd(await step(w, c.id, 'parcel', { failedParcel: 'RETURNED' }));
+    okd(await dispatch(w, c.id, plain));
+    const result = (over: object) => ({ ...old, [C.outcome]: 'Delivered', [C.outcomeOn]: shownDay(day()), ...over });
+    const reasonFor = async (r: Record<string, unknown>) => {
+      const p = okd(await upload(w, 'OUTCOME', [r])).body;
+      return [p.counts.READY, p.rows[0].reasons.join()];
+    };
+    expect(await reasonFor(result({}))).toEqual([0, expect.stringMatching(/about parcel 1, but the latest .* parcel 2/)]);
+    expect(await reasonFor(result({ 'Parcel number': '' }))).toEqual([0, expect.stringMatching(/parcel number is missing/i)]);
+    const { 'Parcel number': _no, ...unnumbered } = result({});
+    expect(await reasonFor(unnumbered)).toEqual([0, expect.stringMatching(/does not show which parcel/)]);
+    // The newest file is fine.
+    expect(await reasonFor({ ...(await download(w, 'on-the-way.xlsx')).rows[0], [C.outcome]: 'Delivered', [C.outcomeOn]: shownDay(day()) })).toEqual([1, '']);
+  });
+
+  it('a file without parcel numbers must agree on the tracking number and the day it was sent', async () => {
+    const w = await world();
+    const [a, b, c] = [await claim(w), await claim(w), await claim(w)];
+    okd(await dispatch(w, a.id));
+    okd(await dispatch(w, b.id));
+    okd(await dispatch(w, c.id, { trackingNumber: undefined }));
+    const line = (x: { id: string; name: string }, tracking: string, ago = 0) => ({ 'Claim ID': x.id, 'Outlet name': x.name, 'Tracking number': tracking, 'Sent on': shownDay(day(ago)), [C.outcome]: 'Delivered', [C.outcomeOn]: shownDay(day()), Note: '' });
+    const p = okd(await upload(w, 'OUTCOME', [line(a, ''), line(b, '00123', 1), line(c, '')])).body;
+    expect((p.rows as { status: string; reasons: string[] }[]).map((r) => [r.status, r.reasons.join()])).toEqual([
+      ['REJECTED', expect.stringMatching(/tracking number 00123, not \(none\)/)],
+      ['REJECTED', expect.stringMatching(/was sent on/)],
+      ['READY', ''],
+    ]);
+    const { 'Sent on': _on, ...noDay } = line(c, '');
+    expect(why(await upload(w, 'OUTCOME', [noDay]))).toEqual([422, 'REFUSED', expect.stringMatching(/no "Parcel number" column/)]);
+  });
+
+  it('sends the messages before it answers, because the server may be paused right after', async () => {
+    const w = await world();
+    const cs = [await claim(w), await claim(w), await claim(w), await claim(w), await claim(w)];
+    const p = okd(await upload(w, 'DISPATCH', cs.map((c) => sent(c)))).body;
+    const real = send.getMockImplementation()!;
+    send.mockImplementation(async (m) => {
+      await new Promise((r) => setTimeout(r, 60));
+      return real(m);
+    });
+    try {
+      okd(await confirm(w, p.id));
+      expect((await messages(w)).map((m) => m.status)).toEqual(Array(5).fill('SENT'));
+    } finally {
+      send.mockImplementation(real);
+    }
+  });
+
   it('an outcome for an older parcel is refused by its tracking number', async () => {
     const w = await world();
     const c = await claim(w);
     okd(await dispatch(w, c.id));
-    const p = okd(await upload(w, 'OUTCOME', [{ 'Claim ID': c.id, 'Outlet name': c.name, 'Tracking number': 'OLD', [C.outcome]: 'Delivered', [C.outcomeOn]: shownDay(day()), Note: '' }])).body;
+    const p = okd(await upload(w, 'OUTCOME', [{ 'Claim ID': c.id, 'Outlet name': c.name, 'Parcel number': 1, 'Tracking number': 'OLD', [C.outcome]: 'Delivered', [C.outcomeOn]: shownDay(day()), Note: '' }])).body;
     expect(p.rows[0].reasons[0]).toMatch(/tracking number 00123, not OLD/);
     expect(why(await confirm(w, p.id))[2]).toMatch(/No row of this upload can be saved/);
   });
@@ -658,15 +771,18 @@ describe('Excel', () => {
     expect(okd(await http().get(`${base(w)}/uploads/${p.id}`)).body.remaining).toBe(2);
     expect(okd(await confirm(w, p.id)).body).toMatchObject({ status: 'CONFIRMED', counts: { SAVED: 3 } });
     expect((await Promise.all(cs.map((c) => parcels(c.id)))).map((x) => x.length)).toEqual([1, 1, 1]);
-    await until(async () => (await messages(w)).every((m) => m.status === 'SENT'));
-    expect(send).toHaveBeenCalledTimes(3);
+    // The first call had no time left to send: its message waits for the sweep.
+    expect((await messages(w)).map((m) => [m.status, m.attempts]).sort()).toEqual([['QUEUED', 0], ['SENT', 1], ['SENT', 1]]);
+    await pg.prisma.spinMessage.updateMany({ where: { campaignId: w.c.id }, data: { createdAt: fromNow(-HOUR) } });
+    await app.get(SpinMessengerService).drain(10);
+    expect([(await messages(w)).every((m) => m.status === 'SENT'), send.mock.calls.length]).toEqual([true, 3]);
   });
 
   it('outcomes are safe to repeat after a crash too', async () => {
     const w = await world();
     const c = await claim(w);
     okd(await dispatch(w, c.id));
-    const p = okd(await upload(w, 'OUTCOME', [{ 'Claim ID': c.id, 'Outlet name': c.name, [C.outcome]: 'Delivered', [C.outcomeOn]: shownDay(day()), Note: '' }])).body;
+    const p = okd(await upload(w, 'OUTCOME', [{ 'Claim ID': c.id, 'Outlet name': c.name, 'Parcel number': 1, [C.outcome]: 'Delivered', [C.outcomeOn]: shownDay(day()), Note: '' }])).body;
     const service = app.get(SpinDeliveryUploadService);
     const crash = jest.spyOn(service as unknown as { keepResults: () => Promise<void> }, 'keepResults').mockRejectedValueOnce(new Error('stopped'));
     expect((await confirm(w, p.id)).status).toBe(500);
@@ -714,13 +830,47 @@ describe('Excel', () => {
     expect(JSON.stringify(done.rows)).not.toContain('noMessage');
   });
 
+  it('the preview already says which outlets will get no message', async () => {
+    const w = await world();
+    const [fine, blocked] = [await claim(w), await claim(w, {}, { outletId: 'gone' })];
+    const p = okd(await upload(w, 'DISPATCH', [sent(fine), sent(blocked), sent(blocked, { 'Claim ID': 'nope' })])).body;
+    // Not an address warning: nothing to accept.
+    expect(p).toMatchObject({ readyWithoutMessage: 1, warnings: [], rows: [{ warnings: [] }, { warnings: [expect.stringMatching(/will get no message/)] }, { warnings: [] }] });
+    expect(JSON.stringify(p)).not.toContain('messageProblem');
+    const done = okd(await confirm(w, p.id)).body;
+    expect(done).toMatchObject({ readyWithoutMessage: 0, savedWithoutMessage: 1 });
+    expect(done.rows[1].warnings).toHaveLength(1);
+
+    const bare = await world({ campaign: { templates: {} } });
+    const cs = [await claim(bare), await claim(bare)];
+    const q = okd(await upload(bare, 'DISPATCH', cs.map((c) => sent(c)))).body;
+    expect(q).toMatchObject({ readyWithoutMessage: 2, rows: [{ warnings: [expect.stringMatching(/template is not set/)] }, {}] });
+  });
+
+  it('a discard is in the history once, and the names, mobiles and addresses of the file are dropped', async () => {
+    const w = await world();
+    const [good, bad] = [await claim(w), await claim(w)];
+    const p = okd(await upload(w, 'DISPATCH', [sent(good), sent(bad, { [C.on]: 'soon' })])).body;
+    const kept = async () => JSON.stringify((await pg.prisma.spinListUpload.findUniqueOrThrow({ where: { id: p.id } })).rows);
+    expect(await kept()).toContain('Main Rd');
+    const discard = () => http().post(`${base(w)}/uploads/${p.id}/discard`);
+    okd(await discard());
+    okd(await discard());
+    for (const secret of ['Main Rd', 'Asha', good.mobile, bad.mobile]) expect(await kept()).not.toContain(secret);
+    const history = await pg.prisma.spinChange.findMany({ where: { ...w.scope, action: 'UPLOAD_DISCARD' } });
+    expect(history).toMatchObject([{ entityType: 'UPLOAD', entityId: p.id, actorUserId: 'admin1', after: { uploadType: 'DISPATCH', fileName: 'sent.xlsx', rowsInFile: 2 } }]);
+    // The screen still shows its rows and reasons; the file is refused.
+    expect(okd(await http().get(`${base(w)}/uploads/${p.id}`)).body).toMatchObject({ status: 'DISCARDED', counts: { READY: 1, REJECTED: 1 }, rows: [{ outletName: good.name }, { reasons: [expect.stringMatching(/not a date/)] }] });
+    expect(why(await http().get(`${base(w)}/uploads/${p.id}/rejected.xlsx`))).toEqual([422, 'REFUSED', expect.stringMatching(/was discarded/)]);
+  });
+
   it('discard, wrong file, no file', async () => {
     const w = await world();
     const c = await claim(w);
     const p = okd(await upload(w, 'DISPATCH', [sent(c)])).body;
     expect(okd(await http().post(`${base(w)}/uploads/${p.id}/discard`)).body).toMatchObject({ status: 'DISCARDED', remaining: 0, canConfirm: false });
     expect((await confirm(w, p.id)).status).toBe(409);
-    expect(why(await http().get(`${base(w)}/uploads/${p.id}/rejected.xlsx`))[2]).toMatch(/no rejected rows/);
+    expect(why(await http().get(`${base(w)}/uploads/${p.id}/rejected.xlsx`))[2]).toMatch(/was discarded/);
     expect(why(await upload(w, 'OUTCOME', [sent(c)]))[2]).toMatch(/On the way/);
     expect(why(await http().post(`${base(w)}/uploads`).field('type', 'DISPATCH'))[0]).toBe(422);
     expect((await upload(w, 'X' as 'DISPATCH', [sent(c)])).status).toBe(400);

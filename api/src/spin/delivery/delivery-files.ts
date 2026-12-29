@@ -12,12 +12,13 @@ import { aoaToSheetSafe } from '../../common/xlsx';
 import { normaliseHeader } from '../../off-portal-payments/off-portal-payments.parse';
 import { textKeyOf } from '../core';
 import { cleanText, idCellText, unguarded } from '../list/spin-list.parse';
+import { readSpinSheet, type SpinSheet } from '../list/spin-xlsx';
 import { COURIER_MAX, dayStart, NOTE_MAX, shownDay, TRACKING_MAX } from './delivery-rules';
 import type { DeliveryFileType } from './dto/spin-delivery.dto';
 
 export const DELIVERY_MAX_ROWS = 5_000;
 
-type Field = 'claimId' | 'outletName' | 'address' | 'city' | 'state' | 'pincode' | 'courier' | 'tracking' | 'on' | 'outcome' | 'note';
+type Field = 'claimId' | 'outletName' | 'recipientName' | 'recipientMobile' | 'address' | 'city' | 'state' | 'pincode' | 'parcelNo' | 'courier' | 'tracking' | 'sentOn' | 'on' | 'outcome' | 'note';
 interface Column {
   field: Field;
   header: string;
@@ -32,24 +33,29 @@ const COLUMNS: Record<DeliveryFileType, Column[]> = {
   DISPATCH: [
     col('claimId', 'Claim ID', true, false),
     col('outletName', 'Outlet name', true, false),
+    col('recipientName', 'Recipient name', false, false),
+    col('recipientMobile', 'Recipient mobile', false, false),
     col('address', 'Address', false, false),
     col('city', 'City', false, false),
     col('state', 'State', false, false),
-    col('pincode', 'PIN code', false, false, ['pincode']),
+    col('pincode', 'Pincode', false, false, ['pin code']),
     col('courier', 'Courier', true, true),
     col('tracking', 'Tracking number', true, true, ['tracking no', 'awb', 'awb number']),
-    col('on', 'Dispatched on (DD-MM-YYYY)', true, true, ['dispatch date']),
+    col('on', 'Sent on (DD-MM-YYYY)', true, true, ['dispatched on', 'dispatch date']),
   ],
   OUTCOME: [
     col('claimId', 'Claim ID', true, false),
     col('outletName', 'Outlet name', true, false),
+    col('parcelNo', 'Parcel number', false, false),
     col('tracking', 'Tracking number', false, false, ['tracking no', 'awb', 'awb number']),
+    col('sentOn', 'Sent on', false, false),
     col('outcome', 'Outcome (Delivered or Failed)', true, true),
     col('on', 'Outcome date (DD-MM-YYYY)', true, true),
     col('note', 'Note', true, true),
   ],
 };
 const ADDRESS: Field[] = ['address', 'city', 'state', 'pincode'];
+const RECIPIENT: Field[] = ['recipientName', 'recipientMobile', ...ADDRESS];
 const headerOf = (type: DeliveryFileType, f: Field): string => COLUMNS[type].find((c) => c.field === f)!.header;
 const plain = (header: string): string => header.replace(/ \(.*\)$/, '');
 
@@ -78,6 +84,8 @@ export interface OnTheWayRow {
   recipientName: string;
   recipientMobile: string;
   city: string | null;
+  /** 1 = the first parcel of this claim. */
+  attemptNo: number;
   courier: string | null;
   tracking: string | null;
   dispatchedAt: Date;
@@ -104,13 +112,14 @@ function book(sheets: [name: string, ws: XLSX.WorkSheet][]): Buffer {
 
 const HELP: Record<DeliveryFileType, string[]> = {
   DISPATCH: [
-    'Fill in Courier, Tracking number and Dispatched on for each gift you sent. Then upload this file as "Gifts sent".',
+    'Fill in Courier, Tracking number and Sent on for each gift you sent. Then upload this file as "Gifts sent".',
     'Leave the three cells empty for gifts not sent yet. Those rows are left alone.',
     'The tracking number may stay empty, for example for delivery by hand.',
   ],
   OUTCOME: [
     'Fill in Outcome (Delivered or Failed) and Outcome date for each parcel. A failed parcel also needs a Note.',
     'Leave the three cells empty for parcels still on their way. Those rows are left alone.',
+    'Parcel number 1 is the first parcel of a gift, 2 is the second one after the first failed. Do not change it.',
   ],
 };
 
@@ -129,24 +138,30 @@ const LAST_PARCEL = { RETURNED: 'Came back', LOST: 'Lost: this uses another unit
 /** `rows` = at most DELIVERY_MAX_ROWS; `total` = how many there are. */
 export function toSendWorkbook(rows: ToSendRow[], total: number): Buffer {
   const fill = COLUMNS.DISPATCH.filter((c) => c.fill).map((c) => c.header);
-  const headers = ['Claim ID', 'Outlet ID', 'Outlet name', 'Tier', 'Zone', 'Gift', 'Recipient name', 'Recipient mobile', 'Address', 'City', 'State', 'PIN code', 'Last parcel', ...fill];
+  const headers = ['Claim ID', 'Outlet ID', 'Outlet name', 'Tier', 'Zone', 'Gift', 'Recipient name', 'Recipient mobile', 'Address', 'City', 'State', 'Pincode', 'Last parcel', ...fill];
   const body = rows.map((r) => [r.claimId, r.outletCode, r.outletName, r.tier, r.zone, r.gift, r.recipientName, r.recipientMobile, r.address, r.city, r.state, r.pincode, r.lastParcel && LAST_PARCEL[r.lastParcel]]);
   return book([['Gifts to send', textSheet(headers, body, ['Claim ID', ...fill])], ['How to fill', help('DISPATCH', total)]]);
 }
 
 export function onTheWayWorkbook(rows: OnTheWayRow[], total: number): Buffer {
   const fill = COLUMNS.OUTCOME.filter((c) => c.fill).map((c) => c.header);
-  const headers = ['Claim ID', 'Outlet ID', 'Outlet name', 'Gift', 'Recipient name', 'Recipient mobile', 'City', 'Courier', 'Tracking number', 'Sent on', ...fill];
-  const body = rows.map((r) => [r.claimId, r.outletCode, r.outletName, r.gift, r.recipientName, r.recipientMobile, r.city, r.courier, r.tracking, shownDay(istDateKey(r.dispatchedAt))]);
+  const headers = ['Claim ID', 'Outlet ID', 'Outlet name', 'Gift', 'Recipient name', 'Recipient mobile', 'City', 'Parcel number', 'Courier', 'Tracking number', 'Sent on', ...fill];
+  const body = rows.map((r) => [r.claimId, r.outletCode, r.outletName, r.gift, r.recipientName, r.recipientMobile, r.city, String(r.attemptNo), r.courier, r.tracking, shownDay(istDateKey(r.dispatchedAt))]);
   return book([['On the way', textSheet(headers, body, ['Claim ID', 'Tracking number', ...fill])], ['How to fill', help('OUTCOME', total)]]);
 }
 
-/** The cells as they were in the upload, by field. Never holds a recipient's address. */
+/** The cells as they were in the upload, by field. A column that need not be there is listed when it was, also with an empty cell. */
 export type DeliveryCells = Partial<Record<Field, string>>;
 
-/** Same headings as the upload needs, plus the reason, so it can be corrected and uploaded again. */
+/** For rows that can no longer be in a rejected file: do not keep the recipient's details. */
+export const withoutRecipient = (cells: DeliveryCells): DeliveryCells => Object.fromEntries(Object.entries(cells).filter(([f]) => !RECIPIENT.includes(f as Field)));
+
+/**
+ * The headings the upload had, plus the reason, so it can be corrected and uploaded again. Without the recipient or parcel
+ * number, the next upload could not see that an address has changed or that there is a newer parcel.
+ */
 export function rejectedWorkbook(type: DeliveryFileType, rows: { cells: DeliveryCells; reasons: string[] }[]): Buffer {
-  const columns = COLUMNS[type].filter((c) => c.required || c.fill || c.field === 'tracking');
+  const columns = COLUMNS[type].filter((c) => c.required || rows.some((r) => r.cells[c.field] !== undefined));
   const headers = columns.map((c) => c.header);
   const body = rows.map((r) => [...columns.map((c) => r.cells[c.field] ?? ''), r.reasons.join(' ')]);
   return book([['Rejected rows', textSheet([...headers, 'Reason'], body.length ? body : [], headers)]]);
@@ -164,8 +179,12 @@ export interface ParsedDeliveryRow {
   on: string | null;
   outcome: 'DELIVERED' | 'FAILED' | null;
   note: string | null;
-  /** Compare with `addressKey`; null unless the file has all four address columns. */
-  address: string | null;
+  /** Who the file says the parcel goes to; null where the file has no such column. DISPATCH only. */
+  recipient: RecipientKeys;
+  /** Undefined = the file has no such column; null = blank or not a number. OUTCOME only. */
+  parcelNo?: number | null;
+  /** India day the parcel was sent. OUTCOME only. */
+  sentOn: string | null;
   /** All cells to fill in are blank. */
   notFilled: boolean;
   reasons: string[];
@@ -177,11 +196,24 @@ export interface ParsedDeliveryFile {
   rowsInFile: number;
   blankRows: number;
   ignoredColumns: string[];
+  /** DISPATCH: not every recipient column is there, so a change since the download cannot be seen. */
+  recipientMissing: boolean;
   rows: ParsedDeliveryRow[];
   sha256: string;
 }
 
-export const addressKey = (parts: (string | null | undefined)[]): string => textKeyOf(parts.map(cleanText).join(' '));
+export interface RecipientKeys {
+  name: string | null;
+  mobile: string | null;
+  /** Null unless the file has all four address columns. */
+  address: string | null;
+}
+/** In a form that can be compared. `address` = address, city, state, pincode. */
+export const recipientKeys = (name: string | null | undefined, mobile: string, address: (string | null | undefined)[]) => ({
+  name: textKeyOf(cleanText(name)),
+  mobile: mobile.replace(/\D/g, '').slice(-10),
+  address: textKeyOf(address.map(cleanText).join(' ')),
+});
 
 /** A tracking number as typed. Excel has already destroyed a long number stored as a number, so that is refused. */
 export function trackingText(cell: XLSX.CellObject | undefined): { text: string } | { error: string } {
@@ -214,46 +246,46 @@ const OUTCOMES: Record<string, 'DELIVERED' | 'FAILED'> = { DELIVERED: 'DELIVERED
 
 export function parseDeliveryFile(type: DeliveryFileType, buf: Buffer): ParsedDeliveryFile {
   const sha256 = createHash('sha256').update(buf).digest('hex');
-  const bad = (fileError: string): ParsedDeliveryFile => ({ fileError, rowsInFile: 0, blankRows: 0, ignoredColumns: [], rows: [], sha256 });
+  const bad = (fileError: string): ParsedDeliveryFile => ({ fileError, rowsInFile: 0, blankRows: 0, ignoredColumns: [], recipientMissing: false, rows: [], sha256 });
   const wanted = type === 'DISPATCH' ? 'Download "Gifts to send", fill it in and upload it.' : 'Download "On the way", fill it in and upload it.';
 
-  let sheet: XLSX.WorkSheet | undefined;
-  let date1904 = false;
+  let read: SpinSheet | { fault: string };
   try {
-    const wb = XLSX.read(buf, { type: 'buffer', cellNF: true, sheetRows: DELIVERY_MAX_ROWS + 2 });
-    sheet = wb.Sheets[wb.SheetNames[0]];
-    date1904 = wb.Workbook?.WBProps?.date1904 === true;
+    read = readSpinSheet(buf, DELIVERY_MAX_ROWS, { cellNF: true });
   } catch {
     return bad(`The file could not be read. ${wanted}`);
   }
-  if (!sheet?.['!ref']) return bad(`The file is empty. ${wanted}`);
-  const range = XLSX.utils.decode_range(sheet['!ref']);
+  if ('fault' in read) return bad(read.fault);
+  const { sheet, range, date1904, isBlank } = read;
+  if (!sheet) return bad(`The file is empty. ${wanted}`);
   const at = (r: number, c: number) => (c < 0 ? undefined : (sheet[XLSX.utils.encode_cell({ r, c })] as XLSX.CellObject | undefined));
 
   const columns = COLUMNS[type];
   const known = new Set([...COLUMNS.DISPATCH, ...COLUMNS.OUTCOME].map((c) => normaliseHeader(c.header)));
-  for (const h of ['Outlet ID', 'Tier', 'Zone', 'Gift', 'Recipient name', 'Recipient mobile', 'Last parcel', 'Sent on']) known.add(normaliseHeader(h));
+  for (const h of ['Outlet ID', 'Tier', 'Zone', 'Gift', 'Last parcel', 'Reason']) known.add(normaliseHeader(h));
+  const outcomeHeader = normaliseHeader(headerOf('OUTCOME', 'outcome'));
   const index = new Map<Field, number>();
   const ignoredColumns: string[] = [];
   for (let c = range.s.c; c <= range.e.c; c++) {
     const header = cleanText(at(range.s.r, c)?.v);
     if (!header) continue;
     const h = normaliseHeader(header);
+    // Its "Sent on" is the day of a parcel that is already recorded.
+    if (type === 'DISPATCH' && h === outcomeHeader) return bad(`This is the "On the way" file. Upload it under outcomes. ${wanted}`);
     const match = columns.find((x) => !index.has(x.field) && (normaliseHeader(x.header) === h || x.aliases.includes(h)));
     if (match) index.set(match.field, c);
     else if (!known.has(h)) ignoredColumns.push(header.slice(0, 60));
   }
   const missing = columns.filter((c) => c.required && !index.has(c.field)).map((c) => `"${plain(c.header)}"`);
   if (missing.length) return bad(`The file has no ${missing.join(', ')} column. ${wanted}`);
+  if (type === 'OUTCOME' && !index.has('parcelNo') && !(index.has('tracking') && index.has('sentOn'))) return bad(`The file has no "Parcel number" column. ${wanted}`);
   const rowsInFile = range.e.r - range.s.r;
   if (rowsInFile > DELIVERY_MAX_ROWS) return bad(`The file has more than ${DELIVERY_MAX_ROWS} rows. Split it into smaller files.`);
 
   const rows: ParsedDeliveryRow[] = [];
   let blankRows = 0;
   for (let r = range.s.r + 1; r <= range.e.r; r++) {
-    let blank = true;
-    for (let c = range.s.c; c <= range.e.c && blank; c++) blank = cleanText(at(r, c)?.v) === '';
-    if (blank) {
+    if (isBlank(r)) {
       blankRows++;
       continue;
     }
@@ -284,12 +316,15 @@ export function parseDeliveryFile(type: DeliveryFileType, buf: Buffer): ParsedDe
     }
     const courier = type === 'DISPATCH' ? text('courier', COURIER_MAX) : null;
     const note = type === 'OUTCOME' ? text('note', NOTE_MAX) : null;
+    const sentOn = dayOfCell(cell('sentOn'), date1904);
     const cells: DeliveryCells = {};
     for (const c of columns) {
-      if (ADDRESS.includes(c.field)) continue;
-      const day = c.field === 'on' && on ? shownDay(on) : shown(c.field).slice(0, 600);
-      if (day) cells[c.field] = day;
+      const day = c.field === 'on' ? on : c.field === 'sentOn' ? sentOn : null;
+      const v = day ? shownDay(day) : shown(c.field).slice(0, 600);
+      if (v || (!c.required && index.has(c.field))) cells[c.field] = v;
     }
+    const keys = recipientKeys(shown('recipientName'), shown('recipientMobile'), ADDRESS.map(shown));
+    const parcelNo = shown('parcelNo');
     rows.push({
       rowNumber: r + 1,
       claimId,
@@ -299,12 +334,18 @@ export function parseDeliveryFile(type: DeliveryFileType, buf: Buffer): ParsedDe
       on,
       outcome,
       note,
-      address: ADDRESS.every((f) => index.has(f)) ? addressKey(ADDRESS.map(shown)) : null,
+      recipient: {
+        name: index.has('recipientName') ? keys.name : null,
+        mobile: index.has('recipientMobile') ? keys.mobile : null,
+        address: ADDRESS.every((f) => index.has(f)) ? keys.address : null,
+      },
+      ...(index.has('parcelNo') ? { parcelNo: /^\d{1,4}$/.test(parcelNo) ? Number(parcelNo) : null } : {}),
+      sentOn,
       notFilled,
       reasons,
       cells,
     });
   }
   if (rows.length === 0) return bad(`The file has no rows. ${wanted}`);
-  return { fileError: null, rowsInFile, blankRows, ignoredColumns, rows, sha256 };
+  return { fileError: null, rowsInFile, blankRows, ignoredColumns, recipientMissing: type === 'DISPATCH' && !RECIPIENT.every((f) => index.has(f)), rows, sha256 };
 }

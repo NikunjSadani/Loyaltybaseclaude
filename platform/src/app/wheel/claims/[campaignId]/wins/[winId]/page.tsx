@@ -4,7 +4,7 @@
  * /wheel/claims/[campaignId]/wins/[winId] — one claim: check it, correct it, send its gift, and everything that happened to it.
  * The address carries the queue it was opened from, for the way back and for "next claim".
  */
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useParams, useSearchParams } from 'next/navigation';
 import { formatISTDateTime } from '@/lib/ist-date';
@@ -12,29 +12,31 @@ import { cn } from '@/lib/utils';
 import { ErrorBox, Loading } from '../../../../../scratch/_components/scratch-shared';
 import { LINK, Mobile } from '../../../../results/_components/results-ui';
 import { outletPath } from '../../../../results/_lib/results-api';
-import { claimText, count } from '../../../../results/_lib/results-text';
+import { claimText, plural } from '../../../../results/_lib/results-text';
 import { HistoryList } from '../../../../setup/_components/history-list';
 import { MessageRow, useResend } from '../../../../setup/_components/message-row';
-import { DoneMessage, failureText, Notice, Section, useBringTo, useMessage, type Done } from '../../../../setup/_components/setup-ui';
+import { DoneMessage, failureText, Notice, Section, useBringTo, useMessage, useUnsaved } from '../../../../setup/_components/setup-ui';
 import { useFetch, useRecord } from '../../../../setup/_lib/hooks';
 import { CheckSection, OtherFiles } from '../../../_components/claim-check';
 import { DeliverySection } from '../../../_components/claim-delivery';
+import { useDesk, type ClaimDone } from '../../../_components/claim-parts';
 import { TaxNotice } from '../../../_components/claims-ui';
 import { claimPaths, claimsApi, type ClaimDetail } from '../../../_lib/claims-api';
-import { nextClaim, nextStep, queueApiQuery, queueQuery, readQueue, VIEW_TEXT, type QueueFilters } from '../../../_lib/claims-text';
+import { afterQuery, claimQuery, nextStep, queueQuery, readQueue, readSince, viewText, type QueueFilters } from '../../../_lib/claims-text';
 
 export default function ClaimPage() {
   const { campaignId, winId } = useParams<{ campaignId: string; winId: string }>();
-  const queue = readQueue(useSearchParams());
+  const params = useSearchParams();
+  const queue = readQueue(params);
   const { load, retry } = useFetch(`${campaignId} ${winId}`, () => claimsApi.claim(campaignId, winId));
   return (
     <div className="space-y-5">
       <Link href={claimPaths.queue(campaignId, queueQuery(queue))} className={cn(LINK, 'inline-flex min-h-11 items-center text-sm')}>
-        ← Back to the claims: {VIEW_TEXT[queue.view].tab}
+        ← Back to the claims: {viewText(queue.view, load.status === 'ready' && stoppedText(load.data) !== null).tab}
       </Link>
       {load.status === 'loading' && <Loading label="Loading the claim…" />}
       {load.status === 'error' && <ErrorBox message={`Couldn't load this claim: ${failureText(load.failure)}`} onRetry={retry} />}
-      {load.status === 'ready' && <Claim key={winId} campaignId={campaignId} initial={load.data} queue={queue} />}
+      {load.status === 'ready' && <Claim key={winId} campaignId={campaignId} initial={load.data} queue={queue} since={readSince(params)} />}
     </div>
   );
 }
@@ -47,21 +49,28 @@ function stoppedText({ closedAt, endAt }: Pick<ClaimDetail, 'closedAt' | 'endAt'
 
 const FINAL = ['FORFEITED', 'CANCELLED'];
 
-function Claim({ campaignId, initial, queue }: { campaignId: string; initial: ClaimDetail; queue: QueueFilters }) {
+function Claim({ campaignId, initial, queue, since }: { campaignId: string; initial: ClaimDetail; queue: QueueFilters; since?: string }) {
   const store = useRecord(initial, (known) => claimsApi.claim(campaignId, known.winId));
   const c = store.data;
   const stopped = stoppedText(c);
-  const [done, setDone] = useMessage<Done & { next: boolean }>();
+  const [done, setDone] = useMessage<ClaimDone>();
   const { ref, bring } = useBringTo<HTMLDivElement>();
   const [steps, setSteps] = useState(0);
-  const { load, retry } = useFetch(`${steps} ${campaignId} ${queueQuery(queue)}`, () => claimsApi.queue(campaignId, queueApiQuery(queue)));
-  const [before, setBefore] = useState<string[] | null>(null);
-  if (before === null && load.status === 'ready') setBefore(load.data.items.map((r) => r.winId));
+  // Before any step the server finds the place of this claim by itself. After one, the claim may have left the list.
+  const place = since ?? (steps > 0 && queue.view !== 'ALL' ? initial.waitingSince : undefined);
+  const { load, retry } = useFetch(`${steps} ${campaignId} ${queueQuery(queue)}`, () => claimsApi.queue(campaignId, afterQuery(queue, initial.winId, place)));
   const [taxRecorded, setTaxRecorded] = useState<boolean | null>(null);
   if (load.status === 'ready' && load.data.campaign.taxRecorded !== taxRecorded) setTaxRecorded(load.data.campaign.taxRecorded);
 
-  const onDone = (d: Done, next: boolean) => {
-    setDone({ ...d, next });
+  const { desk, dialog } = useDesk();
+  // Leaving now would hide whether it was saved.
+  useUnsaved(store.busy);
+  // Also after "Next claim": a screen reader starts at the new claim, not at the top of the page.
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => heading.current?.focus({ preventScroll: true }), []);
+
+  const onDone = (d: ClaimDone) => {
+    setDone(d);
     setSteps((n) => n + 1);
     bring();
   };
@@ -71,30 +80,36 @@ function Claim({ campaignId, initial, queue }: { campaignId: string; initial: Cl
     const r = await store.reload();
     setOld(!r?.ok);
   };
-  const resend = useResend(campaignId, () => void reload());
-  const next = load.status === 'ready' ? nextClaim(c.winId, before ?? [], load.data.items) : null;
-  const tab = VIEW_TEXT[queue.view].tab;
-  const left = load.status === 'ready' ? load.data.total - (load.data.items.some((r) => r.winId === c.winId) ? 1 : 0) : 0;
+  const resend = useResend(campaignId, (sentAgain) => {
+    const kind = c.messages.find((m) => m.id === sentAgain)?.kind;
+    const solved = kind && done?.unsent[kind];
+    if (done && solved) setDone({ ...done, notes: done.notes?.filter((n) => n !== solved) });
+    void reload();
+  });
+  const next = load.status === 'ready' ? load.data.items.at(0) : undefined;
+  const { tab } = viewText(queue.view, stopped !== null);
   const nextLink = (
     <div role="status" className="text-sm">
-      {load.status === 'loading' && <p className="text-gray-600">Looking for the next claim…</p>}
-      {load.status === 'ready' &&
+      {store.busy && <p className="text-gray-600">Please wait. The next claim is offered when this is finished.</p>}
+      {!store.busy && load.status === 'loading' && <p className="text-gray-600">Looking for the next claim…</p>}
+      {!store.busy &&
+        load.status === 'ready' &&
         (next ? (
-          <Link href={claimPaths.claim(campaignId, next.winId, queueQuery(queue))} className={cn(LINK, 'inline-flex min-h-11 items-center break-words')}>
+          <Link href={claimPaths.claim(campaignId, next.winId, claimQuery(queue, next))} className={cn(LINK, 'inline-flex min-h-11 items-center break-words')}>
             Next claim: {next.outletName} →
           </Link>
         ) : (
-          <p className="text-gray-700">{left > 0 ? `This page of the list is done; ${count(left)} more in "${tab}". Go back to the claims to see them.` : `No other claim in "${tab}".`}</p>
+          <p className="text-gray-700">{load.data.total > 0 ? `End of the list: no claim comes after this one in "${tab}". It has ${plural(load.data.total, 'claim')} now; go back to the claims to see ${load.data.total === 1 ? 'it' : 'them'}.` : `End of the list: no claim is left in "${tab}".`}</p>
         ))}
     </div>
   );
-  const part = { campaignId, store, onDone };
+  const part = { campaignId, store, onDone, desk };
 
   return (
     <>
       <div className="space-y-1">
-        <h1 className="break-words text-xl font-semibold text-gray-900">{c.outletName}</h1>
-        <p className="text-base font-medium text-gray-900">{nextStep(c)}</p>
+        <h1 ref={heading} tabIndex={-1} className="scroll-mt-28 break-words text-xl font-semibold text-gray-900">{c.outletName}</h1>
+        <p className="text-base font-medium text-gray-900">{nextStep(c, stopped !== null)}</p>
         <p className="break-words text-sm text-gray-600">
           {c.outletCode && `ID ${c.outletCode} · `}
           {c.tierName}, {c.zoneName} · Won on {formatISTDateTime(c.wonAt)}
@@ -111,7 +126,7 @@ function Claim({ campaignId, initial, queue }: { campaignId: string; initial: Cl
       {done ? (
         <div ref={ref} tabIndex={-1} data-testid="claim-done" className="scroll-mt-28 space-y-3">
           <DoneMessage done={done} />
-          {done.next && nextLink}
+          {nextLink}
         </div>
       ) : (
         nextLink
@@ -133,6 +148,7 @@ function Claim({ campaignId, initial, queue }: { campaignId: string; initial: Cl
 
       <CheckSection {...part} />
       <DeliverySection {...part} />
+      {dialog}
       <OtherFiles campaignId={campaignId} claim={c} />
 
       <Section title="Messages to the outlet">
@@ -151,7 +167,7 @@ function Claim({ campaignId, initial, queue }: { campaignId: string; initial: Cl
       </Section>
 
       <Section title="History of this claim">
-        <HistoryList campaignId={campaignId} winId={c.winId} revision={`${c.version} ${c.messages.length}`} />
+        <HistoryList campaignId={campaignId} winId={c.winId} revision={`${c.version} ${c.messages.length}`} foldViews />
       </Section>
     </>
   );

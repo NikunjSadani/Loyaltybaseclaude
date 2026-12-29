@@ -512,10 +512,19 @@ export class SpinListUploadService {
 
   async discard(user: JwtPayload, campaignId: string, id: string) {
     const clientId = gifsyClientOf(user);
-    this.assertOpenPreview(await this.upload(this.prisma, clientId, campaignId, id));
-    // Waits for a confirm of the same upload.
-    const done = await spinWrite(this.prisma, clientId, (tx) => tx.spinListUpload.updateMany({ where: { id, clientId, status: 'PREVIEWED' }, data: { status: 'DISCARDED' } }));
-    if (done.count !== 1) throw new ConflictException('This upload has already been saved.');
+    const u = await this.upload(this.prisma, clientId, campaignId, id);
+    this.assertOpenPreview(u);
+    await spinWrite(this.prisma, clientId, async (tx) => {
+      // Waits for a confirm of the same upload.
+      const done = await tx.spinListUpload.updateMany({ where: { id, clientId, status: 'PREVIEWED' }, data: { status: 'DISCARDED' } });
+      if (done.count !== 1) throw new ConflictException('This upload has already been saved or discarded.');
+      await recordChange(tx, user, campaignId, {
+        action: 'UPLOAD_DISCARD',
+        entityType: 'UPLOAD',
+        entityId: id,
+        after: { uploadType: 'OUTLETS', source: u.source, fileName: u.fileName, rowsInFile: u.rowsInFile },
+      });
+    });
     return this.getUpload(user, campaignId, id);
   }
 

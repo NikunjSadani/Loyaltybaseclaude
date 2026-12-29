@@ -108,6 +108,12 @@ function resumedValues(draft: ClaimDraft, prefill: ClaimPrefill): FormValues {
   return values;
 }
 
+/** Whether leaving the form would lose something. */
+export function isDraftChanged({ values, photo, prefill }: ClaimDraft): boolean {
+  const before = startingValues(prefill);
+  return photo !== null || (Object.keys(before) as FieldName[]).some((field) => values[field] !== before[field]);
+}
+
 /** The first thing wrong with the form, in the original's order and wording. */
 function findProblem(
   v: FormValues,

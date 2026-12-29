@@ -59,8 +59,8 @@ export type SpinClaimOutcome = RuleCheck<{
 }>;
 
 const FINAL_MESSAGES: Partial<Record<SpinClaimStatus, string>> = {
-  FORFEITED: 'This win was forfeited because no gift was chosen before the campaign stopped.',
-  CANCELLED: 'This win was cancelled.',
+  FORFEITED: 'This claim was forfeited because no gift was chosen before the campaign stopped.',
+  CANCELLED: 'This claim was cancelled.',
 };
 
 export function checkClaimStep(s: SpinClaimStep): SpinClaimOutcome {
@@ -93,7 +93,9 @@ export function checkClaimStep(s: SpinClaimStep): SpinClaimOutcome {
     case 'GIFSY_EDIT': {
       if (status === 'WON') return refuse('The outlet has not chosen a gift yet.');
       if (!s.reason.trim()) return refuse('A reason is needed.');
-      if (s.changed.length === 0) return refuse('Nothing was changed.');
+      // Sent back by mistake: Gifsy may confirm complete details as they are. The caller must make sure that is meant.
+      const confirms = status === 'SENT_BACK' && missingClaimDetails(s.details).length === 0;
+      if (s.changed.length === 0 && !confirms) return refuse('Nothing was changed.');
       const warnings =
         s.changed.includes('address') && s.fulfilmentStatus !== 'NOT_SENT'
           ? ['A parcel was already sent. The new address applies only if the gift is sent again.']
@@ -123,7 +125,7 @@ export function checkClaimStep(s: SpinClaimStep): SpinClaimOutcome {
       if (!s.reason.trim()) return refuse('A reason is needed.');
       const cameBack = s.fulfilmentStatus === 'FAILED' && s.failedParcel === 'RETURNED';
       if (s.fulfilmentStatus !== 'NOT_SENT' && !cameBack) {
-        return refuse('A win can be cancelled only before the gift is sent, or after a failed parcel has come back.');
+        return refuse('A claim can be cancelled only before the gift is sent, or after a failed parcel has come back.');
       }
       return go('CANCELLED', [], true);
     }
@@ -172,11 +174,11 @@ export function checkFulfilmentStep(s: {
     case 'RESEND': {
       const reasons: string[] = [];
       if (s.claimStatus !== 'CHECKED') reasons.push('The details must be checked before a gift is sent.');
-      if (!s.taxRecorded) reasons.push("The campaign's tax setting must be recorded before a gift is sent.");
+      if (!s.taxRecorded) reasons.push("The campaign's tax decision must be recorded before a gift is sent.");
       if (s.action === 'DISPATCH' && s.fulfilmentStatus !== 'NOT_SENT') reasons.push('This gift was already sent.');
       if (s.action === 'RESEND') {
         if (s.fulfilmentStatus !== 'FAILED') reasons.push('Only a failed parcel can be sent again.');
-        else if (s.failedParcel == null) reasons.push('First mark the failed parcel as returned or lost.');
+        else if (s.failedParcel == null) reasons.push('First record if the failed parcel came back or is lost.');
       }
       return reasons.length ? refuse(...reasons) : go('DISPATCHED', s.action === 'RESEND' && s.failedParcel === 'LOST');
     }
@@ -186,8 +188,8 @@ export function checkFulfilmentStep(s: {
       return go(s.action === 'MARK_DELIVERED' ? 'DELIVERED' : 'FAILED');
     case 'MARK_RETURNED':
     case 'MARK_LOST':
-      if (s.fulfilmentStatus !== 'FAILED') return refuse('Only a failed parcel can be marked as returned or lost.');
-      if (s.failedParcel != null) return refuse(`This parcel was already marked as ${s.failedParcel.toLowerCase()}.`);
+      if (s.fulfilmentStatus !== 'FAILED') return refuse('You can record that a parcel came back or is lost only after it failed.');
+      if (s.failedParcel != null) return refuse(`It is already recorded that this parcel ${s.failedParcel === 'LOST' ? 'is lost' : 'came back'}.`);
       return go('FAILED', false, s.action === 'MARK_LOST');
   }
 }

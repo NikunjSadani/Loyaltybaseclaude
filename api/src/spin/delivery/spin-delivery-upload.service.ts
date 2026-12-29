@@ -6,7 +6,8 @@
  * second press, a second window or a crash can never save a row twice: the row is found saved and counted as such.
  *
  * One call works for at most `batchMs`, then answers SAVING with the rows still to do; the screen simply confirms again.
- * Outlet messages are sent after the answer. A server that stops first leaves them QUEUED for the messenger's own sweep.
+ * Outlet messages are sent while the rows are saved and until the time is up, never after the answer: Cloud Run may pause the
+ * server then. The rest stay QUEUED for the messenger's own sweep.
  */
 import { ConflictException, HttpException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import type { Prisma, SpinDispatch, SpinListUpload } from '@prisma/client';
@@ -15,11 +16,11 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { applyChanges, countUnchosenByTier, entryMobile, readDbClock, SPIN_ENTRY_LINKS, SpinBusyError, textKeyOf, type ReservedChange } from '../core';
 import { chunksOf } from '../list/spin-list.context';
 import { cleanText } from '../list/spin-list.parse';
-import { scrub } from '../play/play-rules';
+import { scrub, templateOf } from '../play/play-rules';
 import { SpinMessengerService } from '../play/spin-messenger.service';
-import { gifsyClientOf, LONG_WORK, needsConfirmation, refuseAll, spinRead, spinWrite, toJson, type Tx } from '../setup/spin-write';
-import { addressKey, DELIVERY_MAX_ROWS, onTheWayWorkbook, parseDeliveryFile, rejectedWorkbook, toSendWorkbook, type DeliveryCells, type ParsedDeliveryRow } from './delivery-files';
-import { checkDispatch, checkOutcome } from './delivery-rules';
+import { gifsyClientOf, LONG_WORK, needsConfirmation, recordChange, refuseAll, spinRead, spinWrite, toJson, type Tx } from '../setup/spin-write';
+import { DELIVERY_MAX_ROWS, onTheWayWorkbook, parseDeliveryFile, recipientKeys, rejectedWorkbook, toSendWorkbook, withoutRecipient, type DeliveryCells, type ParsedDeliveryRow, type RecipientKeys } from './delivery-files';
+import { checkDispatch, checkOutcome, checkSameParcel } from './delivery-rules';
 import type { DeliveryFileType, DeliveryRowStatus, DeliveryWarningCode, SpinDeliveryUploadQueryDto } from './dto/spin-delivery.dto';
 import { SpinDeliveryService } from './spin-delivery.service';
 
@@ -28,9 +29,11 @@ interface UploadOptions {
   type: DeliveryFileType;
   blankRows: number;
   ignoredColumns: string[];
+  recipientMissing: boolean;
   /** Set by the first confirm. From then on it cannot be discarded. */
   startedAt?: string;
 }
+type LockedUpload = Pick<SpinListUpload, 'status' | 'pickerFilter' | 'rows' | 'fileName' | 'rowsInFile'>;
 /** SpinListUpload.rows. */
 interface StoredRow {
   rowNumber: number;
@@ -48,6 +51,8 @@ interface StoredRow {
   on: string | null;
   outcome: 'DELIVERED' | 'FAILED' | null;
   note: string | null;
+  /** READY: why the outlet would get no message. */
+  messageProblem?: string | null;
   /** SAVED, but no message to the outlet was queued. */
   noMessage?: boolean;
   cells: DeliveryCells;
@@ -64,17 +69,41 @@ const rowsOf = (u: Pick<SpinListUpload, 'rows'>): StoredRow[] => read<StoredRow[
 const optionsOf = (u: Pick<SpinListUpload, 'pickerFilter'>): UploadOptions => read<UploadOptions>(u.pickerFilter);
 const keyOf = (uploadId: string, winId: string): string => `upload:${uploadId}:${winId}`;
 
-const ADDRESS_ROW_TEXT = 'The address in this file is not the address on the claim now. Check where the parcel really went.';
+/** The mobile a parcel would be recorded with now; also the one in the download. */
+function recipientMobileOf(entry: Parameters<typeof entryMobile>[0] & { mobile: string }): string {
+  const m = entryMobile(entry);
+  return m.state === 'BLOCKED' ? entry.mobile : m.mobile;
+}
+
+const RECIPIENT_WORDS = { name: 'name', mobile: 'mobile number', address: 'address' } as const;
+/** What the file says about the recipient that is no longer so. */
+function recipientChanges(file: RecipientKeys, win: WinForRow): string[] {
+  const now = recipientKeys(win.claimantName, recipientMobileOf(win.entry), [win.address, win.city, win.state, win.pincode]);
+  return (Object.keys(RECIPIENT_WORDS) as (keyof RecipientKeys)[])
+    .filter((k) => file[k] != null && file[k] !== now[k])
+    .map((k) => `The recipient's ${RECIPIENT_WORDS[k]} in this file is not the one on the claim now. Check where the parcel really went.`);
+}
+/** Null = the outlet would get the message now. */
+function messageProblem(entry: Parameters<typeof entryMobile>[0], campaign: Parameters<typeof templateOf>[0]): string | null {
+  const m = entryMobile(entry);
+  if (m.state === 'BLOCKED') return `The outlet will get no message. ${m.reason}`;
+  return templateOf(campaign, 'dispatched') ? null : 'The outlet will get no message: the "dispatched" template is not set in the campaign.';
+}
+/** Messages of one confirm that are sent at the same time. */
+const SENDERS = 3;
+
 const WARNING_TEXT: Record<DeliveryWarningCode, string> = {
   REPEAT_FILE: 'This exact file was already saved in this campaign.',
-  ADDRESS_CHANGED: 'For some rows the address in this file is not the address on the claim now. The parcel would be recorded with the address on the claim. Check where it really went.',
+  ADDRESS_CHANGED: 'For some rows the name, mobile number or address in this file is not the one on the claim now. The parcel would be recorded with the details on the claim. Check where it really went.',
+  ADDRESS_NOT_COMPARED:
+    'This file does not have all the recipient columns of the download (name, mobile, address, city, state, pincode), so it could not be checked if any of them changed. The parcels would be recorded with the details on the claims now.',
 };
 
 const LATEST = { orderBy: { attemptNo: 'desc' }, take: 1 } as const;
 const WIN_FOR_ROW = {
   id: true, version: true, tierId: true, prizeId: true, prizeName: true, claimStatus: true, fulfilmentStatus: true, wonAt: true,
   claimantName: true, address: true, city: true, state: true, pincode: true,
-  entry: { select: { name: true } },
+  entry: { include: SPIN_ENTRY_LINKS },
   dispatches: LATEST,
 } satisfies Prisma.SpinWinSelect;
 type WinForRow = Prisma.SpinWinGetPayload<{ select: typeof WIN_FOR_ROW }>;
@@ -111,8 +140,14 @@ export class SpinDeliveryUploadService {
     }));
     // View TO_SEND: a failed parcel only once it is known what became of it.
     const waiting = wins.filter((w) => w.fulfilmentStatus === 'NOT_SENT' || w.dispatches[0]?.failedParcel != null);
+    if (!waiting.length) {
+      refuseAll([
+        wins.length
+          ? 'No gift can be sent now, so there is no file. For each failed parcel, first record if it came back or is lost.'
+          : 'No gift is waiting to be sent, so there is no file. A gift can be sent once its claim is checked.',
+      ]);
+    }
     const rows = waiting.slice(0, DELIVERY_MAX_ROWS).map((w) => {
-      const mobile = entryMobile(w.entry);
       return {
         claimId: w.id,
         outletCode: w.entry.outletCode,
@@ -121,7 +156,7 @@ export class SpinDeliveryUploadService {
         zone: w.zoneName,
         gift: w.prizeName ?? '',
         recipientName: w.claimantName ?? '',
-        recipientMobile: mobile.state === 'BLOCKED' ? w.entry.mobile : mobile.mobile,
+        recipientMobile: recipientMobileOf(w.entry),
         address: w.address ?? '',
         city: w.city,
         state: w.state,
@@ -145,6 +180,7 @@ export class SpinDeliveryUploadService {
         take: DELIVERY_MAX_ROWS,
       }),
     }));
+    if (!total) refuseAll(['No parcel is on its way, so there is no file.']);
     const rows = parcels.map((p) => ({
       claimId: p.winId,
       outletCode: p.win.entry.outletCode,
@@ -153,6 +189,7 @@ export class SpinDeliveryUploadService {
       recipientName: p.recipientName,
       recipientMobile: p.recipientMobile,
       city: p.recipientCity,
+      attemptNo: p.attemptNo,
       courier: p.courier,
       tracking: p.trackingNumber,
       dispatchedAt: p.dispatchedAt,
@@ -162,6 +199,7 @@ export class SpinDeliveryUploadService {
 
   async rejectedFile(user: JwtPayload, campaignId: string, id: string): Promise<{ buffer: Buffer; filename: string }> {
     const u = await this.upload(gifsyClientOf(user), campaignId, id);
+    if (u.status === 'DISCARDED') refuseAll(['This upload was discarded, so the cells of its rows are no longer kept. Correct your own file and upload it again.']);
     const rows = rowsOf(u).filter((r) => r.status === 'REJECTED' || r.status === 'NOT_SAVED');
     if (!rows.length) refuseAll(['This upload has no rejected rows.']);
     const { type } = optionsOf(u);
@@ -178,7 +216,7 @@ export class SpinDeliveryUploadService {
     if (p.fileError) refuseAll([p.fileError]);
     const rows = await spinRead(this.prisma, clientId, (tx) => this.check(tx, clientId, campaignId, type, p.rows));
     const count = (s: DeliveryRowStatus) => rows.filter((r) => r.status === s).length;
-    const options: UploadOptions = { type, blankRows: p.blankRows, ignoredColumns: p.ignoredColumns };
+    const options: UploadOptions = { type, blankRows: p.blankRows, ignoredColumns: p.ignoredColumns, recipientMissing: p.recipientMissing };
     const u = await spinWrite(
       this.prisma,
       clientId,
@@ -236,8 +274,9 @@ export class SpinDeliveryUploadService {
         note: r.note,
         cells: r.cells,
       };
-      if (r.notFilled) return row;
+      if (r.notFilled) return { ...row, cells: withoutRecipient(r.cells) };
 
+      if (win && type === 'DISPATCH') row.messageProblem = messageProblem(win.entry, campaign);
       const reasons = [...r.reasons];
       const same = rowNumbers.get(r.claimId) ?? [];
       if (same.length > 1) reasons.push(`This Claim ID is on rows ${same.slice(0, 5).join(', ')}${same.length > 5 ? ' and more' : ''}. Keep one.`);
@@ -250,9 +289,7 @@ export class SpinDeliveryUploadService {
         reasons.push(`The Claim ID belongs to outlet "${win.entry.name}", but the file says "${r.outletName}".`);
         return { ...row, status: 'REJECTED', reasons };
       }
-      if (type === 'OUTCOME' && parcel && r.tracking && r.tracking !== parcel.trackingNumber) {
-        reasons.push(`The latest parcel of this claim has tracking number ${parcel.trackingNumber ?? '(none)'}, not ${r.tracking}. Download the file again.`);
-      }
+      if (type === 'OUTCOME' && parcel) reasons.push(...checkSameParcel(r, parcel));
       if (r.on && !reasons.length) {
         const check =
           type === 'DISPATCH'
@@ -261,8 +298,8 @@ export class SpinDeliveryUploadService {
         if (!check.ok) reasons.push(...check.reasons);
         else if ('changes' in check) prizes = applyChanges(prizes, check.changes as ReservedChange[]);
       }
-      const moved = type === 'DISPATCH' && r.address != null && r.address !== addressKey([win.address, win.city, win.state, win.pincode]);
-      return reasons.length ? { ...row, status: 'REJECTED', reasons } : { ...row, status: 'READY', warnings: moved ? [ADDRESS_ROW_TEXT] : [] };
+      if (reasons.length) return { ...row, status: 'REJECTED', reasons };
+      return { ...row, status: 'READY', warnings: type === 'DISPATCH' ? recipientChanges(r.recipient, win) : [] };
     });
   }
 
@@ -281,9 +318,11 @@ export class SpinDeliveryUploadService {
       where: { clientId: u.clientId, campaignId: u.campaignId, kind: 'DISPATCH', fileSha256: u.fileSha256, id: { not: u.id }, status: { in: ['PREVIEWED', 'CONFIRMED'] } },
       select: { status: true, pickerFilter: true },
     });
+    const ready = rowsOf(u).filter((r) => r.status === 'READY');
     const counts: Record<DeliveryWarningCode, number> = {
       REPEAT_FILE: twins.filter((t) => t.status === 'CONFIRMED' || optionsOf(t).startedAt).length,
-      ADDRESS_CHANGED: rowsOf(u).filter((r) => r.status === 'READY' && r.warnings.length > 0).length,
+      ADDRESS_CHANGED: ready.filter((r) => r.warnings.length > 0).length,
+      ADDRESS_NOT_COMPARED: optionsOf(u).recipientMissing ? ready.length : 0,
     };
     return (Object.keys(counts) as DeliveryWarningCode[]).filter((code) => counts[code] > 0).map((code) => ({ code, message: WARNING_TEXT[code], count: counts[code] }));
   }
@@ -307,13 +346,17 @@ export class SpinDeliveryUploadService {
       ignoredColumns: o.ignoredColumns,
       counts,
       remaining: open ? counts.READY : 0,
+      readyWithoutMessage: rows.filter((r) => r.status === 'READY' && r.messageProblem).length,
       savedWithoutMessage: rows.filter((r) => r.status === 'SAVED' && r.noMessage).length,
       warnings: await this.warningsOf(u),
       canConfirm: open && (counts.READY > 0 || o.startedAt != null),
       canDiscard: open && !o.startedAt,
       createdAt: u.createdAt,
       confirmedAt: u.confirmedAt,
-      rows: shown.slice((page - 1) * pageSize, page * pageSize).map(({ version: _version, cells: _cells, noMessage: _noMessage, ...r }) => r),
+      rows: shown.slice((page - 1) * pageSize, page * pageSize).map(({ version: _version, cells: _cells, noMessage: _noMessage, messageProblem: problem, ...r }) => ({
+        ...r,
+        warnings: r.status === 'READY' && problem ? [...r.warnings, problem] : r.warnings,
+      })),
       page,
       pageSize,
       total: shown.length,
@@ -326,6 +369,7 @@ export class SpinDeliveryUploadService {
 
   async list(user: JwtPayload, campaignId: string) {
     const clientId = gifsyClientOf(user);
+    this.messenger.sweep('if due');
     await this.campaign(this.prisma, clientId, campaignId);
     const found = await this.prisma.spinListUpload.findMany({
       where: { clientId, campaignId, kind: 'DISPATCH' },
@@ -346,9 +390,9 @@ export class SpinDeliveryUploadService {
   // ── Discard and confirm ─────────────────────────────────────────────────────────────────────
 
   /** The upload row, locked, so a discard and a first confirm cannot both win. */
-  private async lockUpload(tx: Tx, clientId: string, campaignId: string, id: string): Promise<Pick<SpinListUpload, 'status' | 'pickerFilter' | 'rows'>> {
-    const [u] = await tx.$queryRaw<Pick<SpinListUpload, 'status' | 'pickerFilter' | 'rows'>[]>`
-      SELECT status, "pickerFilter", rows FROM spin_list_uploads
+  private async lockUpload(tx: Tx, clientId: string, campaignId: string, id: string): Promise<LockedUpload> {
+    const [u] = await tx.$queryRaw<LockedUpload[]>`
+      SELECT status, "pickerFilter", rows, "fileName", "rowsInFile" FROM spin_list_uploads
        WHERE id = ${id} AND "clientId" = ${clientId} AND "campaignId" = ${campaignId} AND kind = 'DISPATCH' FOR UPDATE`;
     if (!u) throw new NotFoundException('Upload not found.');
     return u;
@@ -360,7 +404,15 @@ export class SpinDeliveryUploadService {
       const u = await this.lockUpload(tx, clientId, campaignId, id);
       if (u.status === 'DISCARDED') return;
       if (u.status === 'CONFIRMED' || optionsOf(u).startedAt) throw new ConflictException('This upload has already been saved, or is being saved.');
-      await tx.spinListUpload.update({ where: { id }, data: { status: 'DISCARDED' } });
+      // Only the rejected file needs the cells. They hold names, mobiles and addresses, so they go.
+      const rows = rowsOf(u).map((r) => ({ ...r, cells: {} }));
+      await tx.spinListUpload.update({ where: { id }, data: { status: 'DISCARDED', rows: toJson(rows) } });
+      await recordChange(tx, user, campaignId, {
+        action: 'UPLOAD_DISCARD',
+        entityType: 'UPLOAD',
+        entityId: id,
+        after: { uploadType: optionsOf(u).type, fileName: u.fileName, rowsInFile: u.rowsInFile },
+      });
     });
     return this.get(user, campaignId, id);
   }
@@ -378,9 +430,9 @@ export class SpinDeliveryUploadService {
       await this.start(user, u, warnings);
     }
 
-    const messages: string[] = [];
     const done = new Map<number, RowResult>();
     const until = Date.now() + this.batchMs;
+    const messages = this.sender(until);
     try {
       for (const row of rowsOf(u)) {
         if (row.status !== 'READY') continue;
@@ -390,11 +442,11 @@ export class SpinDeliveryUploadService {
         if (!result) break;
         done.set(row.rowNumber, result);
       }
+      await this.keepResults(user, campaignId, id, done);
     } finally {
       // Also after an unexpected fault: what was saved so far has its message waiting.
-      void this.sendAll(messages);
+      await messages.finish();
     }
-    await this.keepResults(user, campaignId, id, done);
     return this.get(user, campaignId, id);
   }
 
@@ -413,14 +465,14 @@ export class SpinDeliveryUploadService {
   }
 
   /** Null = leave the row for the next confirm. */
-  private async saveRow(user: JwtPayload, campaignId: string, uploadId: string, type: DeliveryFileType, row: StoredRow, messages: string[]): Promise<RowResult | null> {
+  private async saveRow(user: JwtPayload, campaignId: string, uploadId: string, type: DeliveryFileType, row: StoredRow, messages: { add(id: string): void }): Promise<RowResult | null> {
     const winId = row.winId!;
     const { version, on } = row as StoredRow & { on: string };
     const requestKey = keyOf(uploadId, winId);
     try {
       if (type === 'DISPATCH') {
         const saved = await this.delivery.saveDispatch(user, campaignId, winId, { version, requestKey, courier: row.courier!, trackingNumber: row.trackingNumber, on, uploadId });
-        if (saved.messageId) messages.push(saved.messageId);
+        if (saved.messageId) messages.add(saved.messageId);
         return { status: 'SAVED', reasons: [], warnings: [...row.warnings, ...saved.warnings], noMessage: !saved.messageId };
       }
       await this.delivery.saveOutcome(user, campaignId, winId, { version, requestKey, outcome: row.outcome!, on, note: row.note, proofKeys: [], uploadId });
@@ -454,7 +506,8 @@ export class SpinDeliveryUploadService {
         const u = await this.lockUpload(tx, clientId, campaignId, id);
         const rows = rowsOf(u).map((r) => {
           const d = done.get(r.rowNumber);
-          return d && (r.status === 'READY' || d.status === 'SAVED') ? { ...r, ...d } : r;
+          if (!d || (r.status !== 'READY' && d.status !== 'SAVED')) return r;
+          return { ...r, ...d, cells: d.status === 'SAVED' ? withoutRecipient(r.cells) : r.cells };
         });
         const count = (...s: DeliveryRowStatus[]) => rows.filter((r) => s.includes(r.status)).length;
         const finished = u.status === 'PREVIEWED' && count('READY') === 0;
@@ -472,8 +525,30 @@ export class SpinDeliveryUploadService {
     );
   }
 
-  /** One after the other, while nobody waits. `deliver` never throws and records every outcome on its row. */
-  private async sendAll(ids: string[]): Promise<void> {
-    for (const id of ids) await this.messenger.deliver(id);
+  /**
+   * Sends a few at a time and starts none after `until`. `finish` waits for those already started, so none is cut off half-way.
+   * `deliver` never throws and records every outcome on its row.
+   */
+  private sender(until: number) {
+    const waiting: string[] = [];
+    const running = new Set<Promise<void>>();
+    const next = (): void => {
+      while (waiting.length && running.size < SENDERS && Date.now() < until) {
+        const one = this.messenger.deliver(waiting.shift()!).finally(() => {
+          running.delete(one);
+          next();
+        });
+        running.add(one);
+      }
+    };
+    return {
+      add: (id: string): void => {
+        waiting.push(id);
+        next();
+      },
+      finish: async (): Promise<void> => {
+        while (running.size) await Promise.race(running);
+      },
+    };
   }
 }

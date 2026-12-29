@@ -1093,6 +1093,163 @@ describe('gift and claim', () => {
     expect(await screen.findByText('Thank You, Kumar Stores!')).toBeInTheDocument();
   });
 
+  describe('the claim moved on while the outlet had it open', () => {
+    const notSaved = /^Your last changes were not saved: these details were already completed/;
+    const correcting = () => (server.entries = [claiming({ status: 'SENT_BACK', sentBackReason: 'x', ...ready })]);
+    const type = async () => fireEvent.change(await screen.findByLabelText('Full Name *'), { target: { value: 'New Name' } });
+    /** Gifsy, or another page of the outlet, completed the details. */
+    const completed = () => Object.assign(server.entries[0], { step: 'THANK_YOU', gifts: null, claim: claimOf({ status: 'SUBMITTED', version: 4, details: null }) });
+    const cancelled = () => Object.assign(server.entries[0], { step: 'CLOSED', gifts: null, claim: null });
+    const settled = () => act(async () => {});
+    const expectOneMessage = () => {
+      expect(screen.getAllByText(/not saved/)).toHaveLength(1);
+      expect(screen.queryByText('SUCCESS!')).toBeNull();
+      expect(screen.queryByText('Error')).toBeNull();
+      expect(screen.queryByText(/already been submitted/)).toBeNull();
+    };
+
+    it.each([
+      ['link', openLink],
+      ['portal', openPortal],
+    ])('completed or checked by Gifsy: not saved, and no success (%s)', async (_, open) => {
+      correcting();
+      open();
+      await type();
+      completed();
+      await submit();
+      expect(await screen.findByText(notSaved)).toBeInTheDocument();
+      await settled();
+      expectOneMessage();
+      expect(await button('Exit')).toBeInTheDocument();
+    });
+
+    it('a first submission that somebody else completed is not a success either', async () => {
+      server.entries = [claiming(ready)];
+      openLink();
+      await type();
+      completed();
+      await submit();
+      expect(await screen.findByText(notSaved)).toBeInTheDocument();
+      await settled();
+      expectOneMessage();
+    });
+
+    it('cancelled: closed and not saved, in one message', async () => {
+      correcting();
+      openLink();
+      await type();
+      cancelled();
+      server.next('/claim', { status: 409, code: 'CLAIM_CLOSED' });
+      await submit();
+      expect(await screen.findByRole('heading', { name: 'Claim Closed' })).toBeInTheDocument();
+      expect(screen.getByText(/^Your last changes were not saved: your prize claim is closed/)).toBeInTheDocument();
+      await settled();
+      expectOneMessage();
+    });
+
+    it('campaign stopped: its page only', async () => {
+      correcting();
+      openLink();
+      await type();
+      server.next('/claim', { status: 409, code: 'CAMPAIGN_STOPPED' });
+      await submit();
+      expect(await screen.findByRole('heading', { name: 'Campaign Closed' })).toBeInTheDocument();
+      await settled();
+      expect(screen.queryByText('Error')).toBeNull();
+      expect(screen.queryByText('SUCCESS!')).toBeNull();
+    });
+
+    it.each(['LOST', 'SAVED_BUT_UNSURE'] as const)('its own details sent twice (%s) are a success, without an error', async (first) => {
+      server.entries = [claiming(ready)];
+      server.next('/claim', first);
+      openLink();
+      await type();
+      await submit();
+      if (first === 'LOST') {
+        await screen.findByText(/cannot be sent twice/);
+        await submit();
+      }
+      expect(await screen.findByText('SUCCESS!')).toBeInTheDocument();
+      await settled();
+      expect(screen.queryByText('Error')).toBeNull();
+      expect(screen.queryByText(/not saved/)).toBeNull();
+    });
+
+    it('an attempt known not to be saved does not make the next refusal a success', async () => {
+      correcting();
+      server.next('/claim', { status: 409, code: 'MAYBE_SAVED' });
+      openLink();
+      await type();
+      await submit();
+      await screen.findByText('This was not saved. Please try again.');
+      completed();
+      await submit();
+      expect(await screen.findByText(notSaved)).toBeInTheDocument();
+      expect(screen.queryByText('SUCCESS!')).toBeNull();
+    });
+
+    it.each([
+      [completed, notSaved],
+      [cancelled, /^Your last changes were not saved: your prize claim is closed/],
+    ])('noticed when coming back to the tab with something typed (%#)', async (move, words) => {
+      correcting();
+      openLink();
+      await type();
+      move();
+      await comeBack();
+      expect(await screen.findByText(words)).toBeInTheDocument();
+      expectOneMessage();
+    });
+
+    it('noticed when coming back with nothing typed: nothing was lost', async () => {
+      correcting();
+      openLink();
+      await toForm();
+      completed();
+      await comeBack();
+      expect(await screen.findByText('SUCCESS!')).toBeInTheDocument();
+      expect(screen.queryByText(/not saved/)).toBeNull();
+    });
+
+    it('noticed after a pause', async () => {
+      correcting();
+      openLink();
+      await type();
+      server.campaign = campaign({ state: 'PAUSED' });
+      server.next('/claim', { status: 409, code: 'CAMPAIGN_PAUSED' });
+      await submit();
+      await screen.findByRole('heading', { name: 'Campaign Paused' });
+      completed();
+      server.campaign = campaign();
+      fireEvent.click(await button('Check Again'));
+      expect(await screen.findByText(notSaved)).toBeInTheDocument();
+    });
+
+    it('without a connection to see the present state, the form stays and says the same', async () => {
+      correcting();
+      openLink();
+      await type();
+      completed();
+      server.next(`GET ${LINK}/outlets/e1`, 'LOST');
+      await submit();
+      expect(await screen.findByText(notSaved)).toBeInTheDocument();
+      expect(screen.getByLabelText('Full Name *')).toHaveValue('New Name');
+    });
+
+    it('a gift chosen too late is not a success', async () => {
+      choosing();
+      openLink();
+      fireEvent.click(await button('Select prize Kettle'));
+      server.next('/gift', { status: 409, code: 'ALREADY_SUBMITTED' });
+      completed();
+      fireEvent.click(await button('Claim Your Prize'));
+      expect(await screen.findByText(notSaved)).toBeInTheDocument();
+      await settled();
+      expect(screen.queryByText("Couldn't claim prize")).toBeNull();
+      expect(screen.queryByText('SUCCESS!')).toBeNull();
+    });
+  });
+
   it.each(['SPINS_REMAIN', 'CHOOSE_GIFT_FIRST', 'CLAIM_CLOSED', 'NO_WIN'])('%s moves to the screen the server says', async (code) => {
     server.entries = [claiming({ panNumberNeeded: false, panPhotoNeeded: false })];
     server.next('/claim', { status: 409, code });

@@ -704,6 +704,30 @@ describe('database slots', () => {
     expect(levels.every((l) => l.timeout > 15_000)).toBe(true);
   });
 
+  it('a discard is in the history once, with who, the file and its rows', async () => {
+    const c = await campaign();
+    const history = () => pg.prisma.spinChange.findMany({ where: { campaignId: c, action: 'UPLOAD_DISCARD' }, orderBy: { createdAt: 'asc' } });
+    const f = file([r('9811119903', 'A'), r('9811119904', 'B')]);
+    const p = await up.previewFile(user, c, f, 'ADD');
+    const both = await Promise.allSettled([up.discard(user, c, p.id), up.discard(user, c, p.id)]);
+    expect(both.map((x) => x.status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(await history()).toMatchObject([
+      { entityType: 'UPLOAD', entityId: p.id, actorUserId: user.sub, actorRole: user.role, after: { uploadType: 'OUTLETS', source: 'EXCEL', fileName: f.originalname, rowsInFile: 2 } },
+    ]);
+    // Not written: then it is not discarded either.
+    const q = await up.previewFile(user, c, f, 'ADD');
+    await pg.pool.query(`ALTER TABLE spin_changes ADD CONSTRAINT no_discard CHECK (action <> 'UPLOAD_DISCARD') NOT VALID`);
+    try {
+      await expect(up.discard(user, c, q.id)).rejects.toThrow();
+    } finally {
+      await pg.pool.query('ALTER TABLE spin_changes DROP CONSTRAINT no_discard');
+    }
+    expect((await up.getUpload(user, c, q.id)).status).toBe('PREVIEWED');
+    const picked = await up.previewPick(user, c, pick(c));
+    await up.discard(user, c, picked.id);
+    expect((await history())[1].after).toMatchObject({ source: 'PICKER', fileName: null });
+  });
+
   it('discarding waits for a slot, not for long work; BUSY saves nothing', async () => {
     const c = await campaign();
     const f = file([r('9811119902', 'A')]);

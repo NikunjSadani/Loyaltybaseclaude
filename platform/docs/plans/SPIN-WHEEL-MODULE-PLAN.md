@@ -519,6 +519,18 @@ allowed: Record<'edit'|'check'|'sendBack'|'cancel'|'dispatch'|'resend'|'markDeli
 - Delivery uploads: `GET uploads` lists them; one confirm call works for about 40 seconds and answers `SAVING` until all rows are done; the
   same call continues it. `savedWithoutMessage` counts saved gifts whose outlet could not be messaged. Up to 5,000 rows. A row whose claim
   changed after the preview is not saved. Exact shapes: the comment on top of `delivery/spin-delivery.controller.ts`.
+- After the audits (29 Dec 2026):
+  - Claims list: `after` + `afterSince` (next claim, past the page), `waitingSince`, `failedParcel`, `lastMessage.deliveryStatus` and `.tried`;
+    `allowed.confirmUnchanged` with the PATCH field `confirmUnchanged = 'true'` (a sent-back claim whose details were right).
+  - Delivery files: `on-the-way.xlsx` has "Parcel number", which must match the latest parcel; `rejected.xlsx` keeps the recipient columns. A changed
+    name, mobile or address = warning `ADDRESS_CHANGED`; missing recipient columns = `ADDRESS_NOT_COMPARED`; both must be accepted.
+    `readyWithoutMessage` says before saving how many outlets get no message. A download with nothing in it answers 422 with a reason.
+  - Both wheel uploads refuse a file that unpacks to more than 30 MB (`list/spin-xlsx.ts`). Other Loyaltybase uploads are not changed.
+  - Messages: a late one is sent only if it is still true (newest event, claim still in that state). `POST …/send-waiting` sends what still waits;
+    the staff pages also trigger the sweep. There is no scheduler.
+  - Discarding an upload is in the history (`UPLOAD_DISCARD`).
+  - Measured with 5,000 gifts: preview 1.5 s, confirm about 5 minutes in calls of 40 s, others are answered meanwhile.
+  - Phase 3 clean-up must also cover names, mobiles and addresses kept in `spin_list_uploads.rows` for rows that were not saved.
 
 **Delivery** `spin/delivery/campaigns/:campaignId` (`api/src/spin/delivery/`)
 

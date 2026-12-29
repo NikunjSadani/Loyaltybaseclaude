@@ -8,6 +8,7 @@ import * as XLSX from 'xlsx';
 import { aoaToSheetSafe } from '../../common/xlsx';
 import { normaliseHeader } from '../../off-portal-payments/off-portal-payments.parse';
 import { idOutletKey, isCount, normaliseSpinMobile } from '../core';
+import { readSpinSheet, type SpinSheet } from './spin-xlsx';
 
 export const SPIN_LIST_MAX_ROWS = 10_000;
 export const OUTLET_CODE_MAX = 64;
@@ -186,15 +187,15 @@ export function parseSpinListFile(buf: Buffer): ParsedSpinList {
   const sha256 = createHash('sha256').update(buf).digest('hex');
   const bad = (fileError: string): ParsedSpinList => ({ fileError, rowsInFile: 0, blankRows: 0, ignoredColumns: [], rows: [], unusable: [], sha256 });
 
-  let sheet: XLSX.WorkSheet | undefined;
+  let read: SpinSheet | { fault: string };
   try {
-    const wb = XLSX.read(buf, { type: 'buffer', sheetRows: SPIN_LIST_MAX_ROWS + 2 });
-    sheet = wb.Sheets[wb.SheetNames.includes('Outlets') ? 'Outlets' : wb.SheetNames[0]];
+    read = readSpinSheet(buf, SPIN_LIST_MAX_ROWS, { sheetName: 'Outlets' });
   } catch {
     return bad('The file could not be read. Upload the Excel template.');
   }
-  if (!sheet?.['!ref']) return bad('The file is empty. Use the template.');
-  const range = XLSX.utils.decode_range(sheet['!ref']);
+  if ('fault' in read) return bad(read.fault);
+  const { sheet, range, isBlank } = read;
+  if (!sheet) return bad('The file is empty. Use the template.');
   const at = (r: number, c: number) => (c < 0 ? undefined : (sheet[XLSX.utils.encode_cell({ r, c })] as XLSX.CellObject | undefined));
 
   const col = Object.fromEntries(COLUMNS.map((c) => [c.field, -1])) as Record<Field, number>;
@@ -216,9 +217,7 @@ export function parseSpinListFile(buf: Buffer): ParsedSpinList {
   const unusable: UnusableListRow[] = [];
   let blankRows = 0;
   for (let r = range.s.r + 1; r <= range.e.r; r++) {
-    let blank = true;
-    for (let c = range.s.c; c <= range.e.c && blank; c++) blank = cleanText(at(r, c)?.v) === '';
-    if (blank) {
+    if (isBlank(r)) {
       blankRows++;
       continue;
     }

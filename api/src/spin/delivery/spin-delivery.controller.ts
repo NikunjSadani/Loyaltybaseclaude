@@ -13,9 +13,14 @@
  *     rowsInFile: number, blankRows: number, ignoredColumns: string[],
  *     counts: { READY, NOT_FILLED, REJECTED, SAVED, NOT_SAVED },      // numbers, over all rows
  *     remaining: number,                                              // rows still to save: 0 unless PREVIEWED or SAVING
+ *     readyWithoutMessage: number,                                    // READY rows whose outlet will get no message: blocked mobile, or no
+ *                                                                     // "dispatched" template; also in that row's `warnings`. DISPATCH only
  *     savedWithoutMessage: number,                                    // SAVED rows whose outlet got no message queued, e.g. blocked mobile;
  *                                                                     // the reason is in that row's `warnings`. Always 0 for OUTCOME files
- *     warnings: { code: 'REPEAT_FILE' | 'ADDRESS_CHANGED', message: string, count: number }[],
+ *     warnings: { code: WarningCode, message: string, count: number }[],
+ *                                                                     // WarningCode = 'REPEAT_FILE'
+ *                                                                     //   | 'ADDRESS_CHANGED': name, mobile or address differs from the claim
+ *                                                                     //   | 'ADDRESS_NOT_COMPARED': the file lacks recipient columns
  *     canConfirm: boolean, canDiscard: boolean, createdAt, confirmedAt: string | null,
  *     rows: DeliveryRow[], page, pageSize, total                      // GET: ?status=&page=&pageSize= (default 1, 50)
  *   }
@@ -23,15 +28,16 @@
  *     rowNumber, claimId: string, winId: string | null, outletName: string | null, giftName: string | null,
  *     status: 'READY' | 'NOT_FILLED' | 'REJECTED' | 'SAVED' | 'NOT_SAVED', reasons: string[], warnings: string[],
  *     courier: string | null, trackingNumber: string | null,          // OUTCOME: of the parcel on its way
- *     on: 'YYYY-MM-DD' | null,                                        // dispatched on, or outcome date
+ *     on: 'YYYY-MM-DD' | null,                                        // sent on, or outcome date
  *     outcome: 'DELIVERED' | 'FAILED' | null, note: string | null     // OUTCOME files only
  *   }
  *   NOT_FILLED = the row was left as it was downloaded; nothing happens to it. NOT_SAVED = could no longer be saved at confirm.
  *
- *   CONFIRM body { acceptWarnings?: ('REPEAT_FILE' | 'ADDRESS_CHANGED')[] }. Open warnings → 409 NEEDS_CONFIRMATION
+ *   CONFIRM body { acceptWarnings?: WarningCode[] }. Open warnings → 409 NEEDS_CONFIRMATION
  *   `confirm: 'acceptWarnings'`, `warnings: [...]`. One call works for at most about 40 seconds. When the answer has status SAVING
  *   (remaining > 0), send the same confirm again until it says CONFIRMED. Pressing twice, or again after a crash, is safe. Once
  *   SAVING, it cannot be discarded.
+ *   Discard drops the cells of the file (names, mobiles, addresses), so `rejected.xlsx` of a discarded upload answers 422.
  *   GET uploads → { items: { id, type, fileName, status, rowsInFile, saved, rejected, uploadedByName, createdAt, confirmedAt }[] }
  */
 import { Body, Controller, Get, Header, HttpCode, HttpStatus, Param, Patch, Post, Query, StreamableFile, UploadedFile, UploadedFiles, UseGuards, UseInterceptors } from '@nestjs/common';

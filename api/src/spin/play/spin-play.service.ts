@@ -214,23 +214,25 @@ export class SpinPlayService {
           await tx.spinEntry.update({ where: { id: entryId }, data: terms });
           await this.recordReplacedTerms(tx, actor, l.entry!, terms, l.now);
         }
+        /** The full terms, exactly as ticked. */
+        const consent = { consentAt: terms.termsAcceptedAt, consentText: termsOf(l.campaign).terms };
+        const source = kyc ? { panSource: 'KYC' as const, kycSubmissionId: kyc.kycSubmissionId } : dto.panNumber || newKey ? { panSource: 'OUTLET' as const, kycSubmissionId: null } : {};
         await tx.spinWin.update({
           where: { id: win.id },
           data: {
             ...data,
+            ...consent,
+            ...source,
             claimStatus: next,
             detailsSource: 'OUTLET',
             detailsUpdatedAt: l.now,
-            ...(kyc ? { panSource: 'KYC', kycSubmissionId: kyc.kycSubmissionId } : dto.panNumber || newKey ? { panSource: 'OUTLET', kycSubmissionId: null } : {}),
-            consentAt: terms.termsAcceptedAt,
-            consentText: termsOf(l.campaign).terms, // the full terms, exactly as ticked
             submittedAt: l.now,
             piiPurgedAt: null, // a PAN given after a clean-up must be cleaned up again later
             version: { increment: 1 },
           },
         });
         // Sent back, or Gifsy had already entered something.
-        if (win.claimantName || win.address || win.panNumber || win.panImageKey) await this.recordReplaced(tx, actor, win, data, l.now);
+        if (win.claimantName || win.address || win.panNumber || win.panImageKey) await this.recordReplaced(tx, actor, win, { ...data, ...consent, panSource: source.panSource ?? win.panSource }, l.now);
         return this.messenger.queue(tx, {
           kind: 'CLAIM_SUBMITTED',
           clientId: actor.clientId,
@@ -309,9 +311,9 @@ export class SpinPlayService {
   }
 
   /** The outlet saved over earlier details: keep the old ones in the history, and the old photo until clean-up. */
-  private async recordReplaced(tx: Tx, actor: SpinActor, old: SpinWin, now: Record<keyof SpinClaimDetails | 'city' | 'state' | 'pincode', string | null>, at: Date): Promise<void> {
+  private async recordReplaced(tx: Tx, actor: SpinActor, old: SpinWin, now: Record<keyof SpinClaimDetails | 'city' | 'state' | 'pincode' | 'panSource' | 'consentText', string | null> & Pick<SpinWin, 'consentAt'>, at: Date): Promise<void> {
     const replaced = old.panImageKey && old.panImageKey !== now.panImageKey ? [old.panImageKey] : [];
-    const { claimantName, address, city, state, pincode, panNumber, panImageKey, consentAt, consentText } = old;
+    const { claimantName, address, city, state, pincode, panNumber, panImageKey, panSource, consentAt, consentText } = old;
     await tx.spinChange.create({
       data: {
         clientId: old.clientId,
@@ -321,7 +323,7 @@ export class SpinPlayService {
         entityId: old.id,
         winId: old.id,
         reason: old.claimStatus === 'SENT_BACK' ? 'Corrected by the outlet after it was sent back.' : 'Submitted by the outlet over details entered earlier.',
-        before: { claimantName, address, city, state, pincode, panNumber, panImageKey, consentAt, consentText },
+        before: { claimantName, address, city, state, pincode, panNumber, panImageKey, panSource, consentAt, consentText },
         after: now,
         replacedFileKeys: replaced,
         // Also without a file: `before` holds a PAN number that must be cleaned up too.

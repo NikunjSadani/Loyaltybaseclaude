@@ -321,6 +321,117 @@ describe('queue', () => {
     const { body } = okd(await http().get(`${url(w)}?view=ON_THE_WAY`));
     expect(body.items.map((i: { winId: string }) => i.winId)).toEqual([b.id, a.id]);
   });
+
+  const idsIn = (r: { body: { items: { winId: string }[] } }) => r.body.items.map((i) => i.winId);
+  const mins = (m: number) => fromNow(-m * 60_000);
+
+  it('waitingSince is the date the view sorts by; a sent-back claim waits from the send-back', async () => {
+    const w = await world();
+    const late = await claim(w, 'SENT_BACK', { chosenAt: mins(500), sentBackAt: mins(10) });
+    const chosen = await claim(w, 'CHOSEN', { chosenAt: mins(60) });
+    const early = await claim(w, 'SENT_BACK', { chosenAt: mins(400), sentBackAt: mins(90) });
+    const submitted = await claim(w, 'SUBMITTED', { sentBackAt: mins(300) });
+    const checked = await claim(w, 'CHECKED');
+    const away = await claim(w, 'CHECKED', { fulfilmentStatus: 'DISPATCHED' });
+    const p = await parcel(w, away.id, { dispatchedAt: mins(20) });
+    const lost = await claim(w, 'CHECKED', { fulfilmentStatus: 'FAILED' });
+    const q = await parcel(w, lost.id, failed(null));
+    const again = await claim(w, 'CHECKED', { fulfilmentStatus: 'FAILED' });
+    await parcel(w, again.id, failed('RETURNED'));
+    const seen = async (view: string) => okd(await http().get(`${url(w)}?view=${view}`)).body.items.map((i: { winId: string; waitingSince: string }) => [i.winId, i.waitingSince]);
+    expect(await seen('WAITING_OUTLET')).toEqual([[early.id, early.sentBackAt!.toISOString()], [chosen.id, chosen.chosenAt!.toISOString()], [late.id, late.sentBackAt!.toISOString()]]);
+    expect(await seen('TO_CHECK')).toEqual([[submitted.id, submitted.submittedAt!.toISOString()]]);
+    expect(await seen('TO_SEND')).toEqual([[checked.id, checked.checkedAt!.toISOString()], [again.id, again.checkedAt!.toISOString()]]);
+    expect(await seen('ON_THE_WAY')).toEqual([[away.id, p.dispatchedAt.toISOString()]]);
+    expect(await seen('FAILED')).toEqual([[lost.id, q.outcomeAt!.toISOString()]]);
+    expect((await seen('ALL'))[0][1]).toBe(late.wonAt.toISOString());
+
+    // pages of the two merged lists
+    const paged = async (page: number) => idsIn(okd(await http().get(`${url(w)}?view=WAITING_OUTLET&pageSize=1&page=${page}`)));
+    expect([await paged(1), await paged(2), await paged(3), await paged(4)]).toEqual([[early.id], [chosen.id], [late.id], []]);
+
+    // the row's other new fields, and the same on the claim page
+    const items = okd(await http().get(`${url(w)}?view=ALL`)).body.items as { winId: string; sentBackAt: string | null; failedParcel: string | null }[];
+    const of = (id: string) => items.find((i) => i.winId === id);
+    expect(of(late.id)).toMatchObject({ sentBackAt: late.sentBackAt!.toISOString(), failedParcel: null });
+    expect(of(submitted.id)).toMatchObject({ sentBackAt: null });
+    expect(of(again.id)).toMatchObject({ failedParcel: 'RETURNED' });
+    expect(okd(await http().get(url(w, late.id))).body.waitingSince).toBe(late.sentBackAt!.toISOString());
+    expect(okd(await http().get(url(w, lost.id))).body.waitingSince).toBe(q.outcomeAt!.toISOString());
+  });
+
+  it('the delivery status of the last message, of this client only, with one query for the page', async () => {
+    const w = await world();
+    const wins = [await claim(w, 'SUBMITTED'), await claim(w, 'SUBMITTED'), await claim(w, 'SUBMITTED')];
+    for (const [i, x] of wins.entries()) {
+      const rid = `rcp-${x.id}`;
+      await pg.prisma.messageDeliveryReceipt.create({ data: { id: rid, clientId: i === 1 ? 'b' : 'a', channel: 'WHATSAPP', crqid: rid, status: 'FAILED' } });
+      if (i < 2) await pg.prisma.spinMessage.create({ data: { ...w.scope, entryId: x.entryId, winId: x.id, kind: 'SENT_BACK', channel: 'WHATSAPP', status: 'SENT', dedupeKey: rid, phoneMasked: 'x', phoneHash: 'x', receiptId: rid, attemptedAt: i === 0 ? new Date() : null } });
+    }
+    const spy = jest.spyOn(pg.prisma.messageDeliveryReceipt, 'findMany');
+    const { body } = okd(await http().get(url(w)));
+    expect(spy.mock.calls.length).toBeLessThanOrEqual(1);
+    spy.mockRestore();
+    expect(body.items.map((i: { lastMessage: unknown }) => i.lastMessage)).toEqual([{ kind: 'SENT_BACK', status: 'SENT', tried: true, deliveryStatus: 'FAILED' }, { kind: 'SENT_BACK', status: 'SENT', tried: false, deliveryStatus: null }, null]);
+    expect(okd(await http().get(url(w, wins[0].id))).body.lastMessage).toMatchObject({ deliveryStatus: 'FAILED' });
+  });
+
+  describe('the next claim', () => {
+    const next = (w: World, view: string, x: { winId: string; waitingSince?: string }, more = '') =>
+      http().get(`${url(w)}?view=${view}&pageSize=1&after=${x.winId}${x.waitingSince ? `&afterSince=${x.waitingSince}` : ''}${more}`);
+    const MAKE: Record<string, (w: World, at: Date) => Promise<{ id: string }>> = {
+      TO_CHECK: (w, at) => claim(w, 'SUBMITTED', { submittedAt: at }),
+      WAITING_OUTLET: (w, at) => (n % 2 ? claim(w, 'CHOSEN', { chosenAt: at }) : claim(w, 'SENT_BACK', { sentBackAt: at })),
+      TO_SEND: (w, at) => claim(w, 'CHECKED', { checkedAt: at }),
+      ON_THE_WAY: async (w, at) => {
+        const x = await claim(w, 'CHECKED', { fulfilmentStatus: 'DISPATCHED' });
+        await parcel(w, x.id, { dispatchedAt: at });
+        return x;
+      },
+      FAILED: async (w, at) => {
+        const x = await claim(w, 'CHECKED', { fulfilmentStatus: 'FAILED' });
+        await parcel(w, x.id, { ...failed(null), outcomeAt: at });
+        return x;
+      },
+      ALL: (w, at) => claim(w, 'CHOSEN', { wonAt: at }),
+    };
+
+    it.each(Object.keys(MAKE))('%s: walks the whole view in its order, also past equal dates, and ends', async (view) => {
+      const w = await world();
+      for (const m of [30, 20, 20, 20, 20, 10]) await MAKE[view](w, new Date(Math.floor(Date.now() / 60_000) * 60_000 - m * 60_000));
+      const list = okd(await http().get(`${url(w)}?view=${view}`)).body.items as { winId: string; waitingSince: string }[];
+      expect(list).toHaveLength(6);
+      for (const [i, x] of list.entries()) {
+        const { body } = okd(await next(w, view, x));
+        expect([view, idsIn({ body })]).toEqual([view, list.slice(i + 1, i + 2).map((y) => y.winId)]);
+        expect(body.total).toBe(6);
+        expect(idsIn(okd(await next(w, view, { winId: x.winId })))).toEqual(idsIn({ body })); // the server finds the place itself
+      }
+    });
+
+    it('goes on from the old place after the claim left the view, with the filters', async () => {
+      const w = await world();
+      const [a, b, c] = [await claim(w, 'SUBMITTED', { submittedAt: mins(30) }), await claim(w, 'SUBMITTED', { submittedAt: mins(20) }), await claim(w, 'SUBMITTED', { submittedAt: mins(10) })];
+      const rows = okd(await http().get(url(w))).body.items as { winId: string; waitingSince: string }[];
+      okd(await post(w, b.id, 'check', { version: 3 }));
+      expect(idsIn(okd(await next(w, 'TO_CHECK', rows[1])))).toEqual([c.id]);
+      expect(idsIn(okd(await next(w, 'TO_CHECK', { winId: b.id })))).toEqual([c.id]);
+      expect(idsIn(okd(await next(w, 'TO_CHECK', rows[2])))).toEqual([]);
+      const { outletCode } = await pg.prisma.spinEntry.findUniqueOrThrow({ where: { id: c.entryId } });
+      expect(idsIn(okd(await next(w, 'TO_CHECK', { winId: a.id }, `&q=${outletCode}`)))).toEqual([c.id]);
+    });
+
+    it('refuses an unknown place, a foreign claim, and a mix with pages', async () => {
+      const w = await world();
+      const never = await claim(w, 'CHOSEN');
+      const foreign = await claim(await world({ clientId: 'b' }), 'SUBMITTED');
+      expect((await next(w, 'TO_CHECK', { winId: never.id })).status).toBe(422);
+      expect((await next(w, 'TO_CHECK', { winId: foreign.id })).status).toBe(404);
+      expect((await next(w, 'TO_CHECK', { winId: never.id }, '&page=2')).status).toBe(400);
+      expect((await next(w, 'TO_CHECK', { winId: never.id, waitingSince: 'yesterday' })).status).toBe(400);
+      expect((await http().get(`${url(w)}?afterSince=${new Date().toISOString()}`)).status).toBe(400);
+    });
+  });
 });
 
 describe('detail', () => {
@@ -328,7 +439,7 @@ describe('detail', () => {
     ['WON', 'NOT_SENT', null, []],
     ['CHOSEN', 'NOT_SENT', null, ['edit', 'cancel']],
     ['SUBMITTED', 'NOT_SENT', null, ['edit', 'check', 'sendBack', 'cancel']],
-    ['SENT_BACK', 'NOT_SENT', null, ['edit', 'cancel']],
+    ['SENT_BACK', 'NOT_SENT', null, ['edit', 'confirmUnchanged', 'cancel']],
     ['CHECKED', 'NOT_SENT', null, ['edit', 'cancel', 'dispatch']],
     ['CHECKED', 'DISPATCHED', {}, ['edit', 'markDelivered', 'markFailed', 'editParcel']],
     ['CHECKED', 'DELIVERED', { outcome: 'DELIVERED', outcomeAt: new Date() }, ['edit', 'undoOutcome', 'editParcel']],
@@ -374,7 +485,7 @@ describe('detail', () => {
     const checked = await claim(w, 'CHECKED', purged);
     expect(okd(await http().get(url(w, checked.id))).body.allowed.dispatch.ok).toBe(true);
     const cancelled = await claim(w, 'CANCELLED', purged);
-    expect(okd(await http().get(url(w, cancelled.id))).body.allowed.edit.reasons).toEqual(['This win was cancelled.']);
+    expect(okd(await http().get(url(w, cancelled.id))).body.allowed.edit.reasons).toEqual(['This claim was cancelled.']);
   });
 
   it('a lost parcel: resend says beforehand when no unit is left', async () => {
@@ -405,7 +516,7 @@ describe('detail', () => {
     const res = okd(await http().get(url(w, win.id)));
     expect(Object.keys(res.body).sort()).toEqual(
       ('winId version entryId outletCode outletName mobile mobileProblem tierName zoneName giftName claimStatus fulfilmentStatus claimantName wonAt submittedAt checkedAt detailsSource recheckNeeded courier ' +
-        'trackingNumber dispatchedAt lastMessage campaignId giftValuePaise address city state pincode panNumber panSource panRemovedAt kycPan endAt closedAt chosenAt sentBackAt sentBackReason cancelledAt cancelReason checkedByName ' +
+        'trackingNumber dispatchedAt failedParcel waitingSince lastMessage campaignId giftValuePaise address city state pincode panNumber panSource panRemovedAt kycPan endAt closedAt chosenAt sentBackAt sentBackReason cancelledAt cancelReason checkedByName ' +
         'detailsEnteredByName termsAgreedAt termsText missing files allowed dispatches messages').split(' ').sort(),
     );
     expect(res.body).toMatchObject({ giftValuePaise: '250000', panNumber: PAN, checkedByName: 'Gita Admin', detailsEnteredByName: 'Gita Admin', termsText: 'as ticked', missing: [], messages: [], panRemovedAt: null, closedAt: null, endAt: w.c.endAt!.toISOString() });
@@ -430,7 +541,7 @@ describe('edit', () => {
     expect(body.warnings).toEqual(['The details must be checked again.']);
     expect(await row(win.id)).toMatchObject({ kycSubmissionId: null, submittedAt: win.submittedAt, consentText: 'as ticked' });
     const [c] = await changes(win.id);
-    expect(c).toMatchObject({ action: 'CLAIM_EDIT', reason: 'Phoned the outlet', actorUserId: 'admin1', before: { panNumber: PAN, claimStatus: 'CHECKED' }, after: { panNumber: NEW_PAN, claimStatus: 'SUBMITTED' }, replacedFileKeys: [] });
+    expect(c).toMatchObject({ action: 'CLAIM_EDIT', reason: 'Phoned the outlet', actorUserId: 'admin1', before: { panNumber: PAN, panSource: 'KYC', claimStatus: 'CHECKED' }, after: { panNumber: NEW_PAN, panSource: 'GIFSY', claimStatus: 'SUBMITTED' }, replacedFileKeys: [] });
     expect(c.filesDeleteAfter!.getTime()).toBeGreaterThan(fromNow(364 * 24 * HOUR).getTime());
   });
 
@@ -463,6 +574,28 @@ describe('edit', () => {
     const { body } = okd(await edit(w, win.id, { claimantName: 'A', address: 'B', panNumber: PAN }, { panPhoto: JPG }));
     expect(body.claim.termsText).toBeNull();
     expect(body.claim.termsAgreedAt).not.toBeNull();
+  });
+
+  it('details of a sent-back claim can be confirmed as they are, also after the stop; other empty edits are refused', async () => {
+    const w = await world({ campaign: { endAt: fromNow(-1000) } });
+    const win = await claim(w, 'SENT_BACK');
+    const refusedWith = async (fields: Record<string, string>, text: string) => {
+      const r = await edit(w, win.id, fields);
+      expect([r.status, JSON.stringify(r.body)]).toEqual([422, expect.stringContaining(text)]);
+    };
+    await refusedWith({}, 'Nothing was changed.');
+    await refusedWith({ confirmUnchanged: 'true', address: 'New road' }, 'Not both');
+    expect((await edit(w, win.id, { confirmUnchanged: 'true', reason: ' ' })).status).toBeGreaterThanOrEqual(400);
+    expect((await row(win.id)).version).toBe(3);
+
+    const { body } = okd(await edit(w, win.id, { confirmUnchanged: 'true', reason: 'The photo was fine' }));
+    expect(body.claim).toMatchObject({ claimStatus: 'SUBMITTED', version: 4, panNumber: PAN, detailsSource: 'OUTLET', sentBackAt: null });
+    const [c] = await changes(win.id);
+    expect(c).toMatchObject({ action: 'CLAIM_EDIT', reason: 'Details confirmed unchanged: The photo was fine', before: { claimStatus: 'SENT_BACK' }, after: { claimStatus: 'SUBMITTED' } });
+    okd(await post(w, win.id, 'check', { version: 4 }));
+
+    for (const status of ['CHOSEN', 'SUBMITTED', 'CHECKED'] as const) expect((await edit(w, (await claim(w, status)).id, { confirmUnchanged: 'true' })).status).toBe(422);
+    expect((await edit(w, (await claim(w, 'SENT_BACK', { address: null })).id, { confirmUnchanged: 'true' })).status).toBe(422);
   });
 
   it('a replaced photo stays in the history and can still be opened', async () => {
@@ -586,15 +719,53 @@ describe('the approved KYC PAN', () => {
     expect((await changes(win.id))[0].before).toMatchObject({ panNumber: PAN });
   });
 
-  it('is not offered, and is refused, when there is none or the claim does not need it', async () => {
+  it.each([['SENT_BACK', 'NOT_SENT', 'SUBMITTED'], ['SUBMITTED', 'NOT_SENT', 'SUBMITTED'], ['CHECKED', 'NOT_SENT', 'SUBMITTED'], ['CHECKED', 'DISPATCHED', 'SUBMITTED']] as const)(
+    'replaces a wrong PAN on a claim that is %s and %s, also after the stop',
+    async (status, fulfilmentStatus, next) => {
+      const w = await world({ campaign: { endAt: fromNow(-1000) } });
+      const { outletId, kycId } = await outletWithKyc();
+      const win = await claim(w, status, { fulfilmentStatus, panSource: 'GIFSY' }, { outletId });
+      if (fulfilmentStatus === 'DISPATCHED') await parcel(w, win.id);
+      expect(okd(await http().get(url(w, win.id))).body.kycPan).toEqual({ available: true });
+      expect((await edit(w, win.id, { useKycPan: 'true', reason: ' ' })).status).toBeGreaterThanOrEqual(400);
+
+      const { body } = okd(await edit(w, win.id, { useKycPan: 'true' }));
+      expect(body.claim).toMatchObject({ claimStatus: next, fulfilmentStatus, panNumber: KYC_PAN, panSource: 'KYC', kycPan: null, checkedAt: null });
+      if (status === 'CHECKED') expect(body.warnings).toContain('The details must be checked again.');
+      expect(await row(win.id)).toMatchObject({ kycSubmissionId: kycId, panImageKey: expect.stringContaining(`/pan/${win.id}/`) });
+      expect((await changes(win.id))[0]).toMatchObject({
+        before: { panNumber: PAN, panSource: 'GIFSY', panImageKey: win.panImageKey }, after: { panNumber: KYC_PAN, panSource: 'KYC' }, replacedFileKeys: [win.panImageKey],
+      });
+      expect(stored.has(win.panImageKey!)).toBe(true); // the old photo stays until its clean-up date
+    },
+  );
+
+  it('is offered again after another PAN was typed, or when a newer KYC was approved', async () => {
+    const w = await world();
+    const { outletId, kycId } = await outletWithKyc();
+    const win = await claim(w, 'SUBMITTED', { panSource: 'KYC', kycSubmissionId: kycId }, { outletId });
+    const offered = async (id: string) => okd(await http().get(url(w, id))).body.kycPan;
+    expect(await offered(win.id)).toBeNull();
+    okd(await edit(w, win.id, { panNumber: NEW_PAN }));
+    expect(await offered(win.id)).toEqual({ available: true });
+    okd(await edit(w, win.id, { version: 4, useKycPan: 'true' }));
+    expect(await row(win.id)).toMatchObject({ panNumber: KYC_PAN, kycSubmissionId: kycId });
+    const other = await world(); // an outlet is only once in a campaign
+    const older = await claim(other, 'SUBMITTED', { panSource: 'KYC', kycSubmissionId: 'older' }, { outletId });
+    expect(okd(await http().get(url(other, older.id))).body.kycPan).toEqual({ available: true });
+  });
+
+  it('is not offered, and is refused, when there is none or the claim cannot take it', async () => {
     const w = await world();
     const cases: [string, { id: string }][] = [
       ['not linked', await claim(w, 'CHOSEN')],
       ['not approved', await claim(w, 'CHOSEN', {}, { outletId: (await outletWithKyc('PENDING_GIFSY')).outletId })],
-      ['PAN is there', await claim(w, 'SENT_BACK', {}, { outletId: (await outletWithKyc()).outletId })],
-      ['submitted', await claim(w, 'SUBMITTED', {}, { outletId: (await outletWithKyc()).outletId })],
+      ['no gift chosen', await claim(w, 'WON', {}, { outletId: (await outletWithKyc()).outletId })],
+      ['PAN deleted by the clean-up', await claim(w, 'SUBMITTED', { panNumber: null, panImageKey: null, piiPurgedAt: new Date() }, { outletId: (await outletWithKyc()).outletId })],
       ['cancelled', await claim(w, 'CANCELLED', { panNumber: null }, { outletId: (await outletWithKyc()).outletId })],
     ];
+    const same = await outletWithKyc();
+    cases.push(['the same KYC PAN is there', await claim(w, 'CHECKED', { panSource: 'KYC', kycSubmissionId: same.kycId }, { outletId: same.outletId })]);
     const noFile = await outletWithKyc();
     stored.delete(noFile.fileKey);
     cases.push(['file gone', await claim(w, 'CHOSEN', {}, { outletId: noFile.outletId })]);
@@ -649,7 +820,7 @@ describe('stored files', () => {
     const win = await claim(w, 'SUBMITTED');
     storage.uploadFile.mockImplementationOnce(async (b, k, contentType) => void stored.set(k, { size: b.length, contentType })).mockRejectedValueOnce(new Error('down'));
     expect((await edit(w, win.id, {}, { panPhoto: JPG, otherImage: JPG })).status).toBe(502);
-    expect(storage.deleteFile).toHaveBeenCalledTimes(1);
+    expect(storage.deleteFile).toHaveBeenCalledTimes(2); // the stored one, and the failed one in case it arrived after all
     expect((await row(win.id)).version).toBe(3);
   });
 

@@ -2,10 +2,10 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../prisma/prisma.service';
 import { checkReplacementUnit, countUnchosenByTier, readDbClock, type RuleCheck } from '../core';
-import { claimMessages } from '../messages/message-row';
+import { claimMessages, receiptsOf } from '../messages/message-row';
 import { SpinPanService } from '../play/spin-pan.service';
 import { gifsyClientOf } from '../setup/spin-write';
-import { CLAIM_DETAIL_SELECT, claimDetail, mayUseKycPan, type ClaimDetail, type ClaimDetailIn } from './claim-rows';
+import { CLAIM_DETAIL_SELECT, checkEditable, claimDetail, holdsKycPan, type ClaimDetail, type ClaimDetailIn } from './claim-rows';
 
 /** The full claim as a Gifsy admin sees it (plan §15). Every claim and delivery write answers with it, read after the commit. */
 @Injectable()
@@ -19,15 +19,17 @@ export class SpinClaimDetailService {
     const clientId = gifsyClientOf(user);
     const now = await readDbClock(this.prisma);
     const win = await this.prisma.spinWin.findFirst({ where: { id: winId, campaignId, clientId }, select: CLAIM_DETAIL_SELECT });
-    if (!win) throw new NotFoundException('Win not found.');
+    if (!win) throw new NotFoundException('Claim not found.');
     // By id only: a Gifsy admin's own login is not in this client.
     const ids = [win.checkedById, win.detailsEnteredById].filter((id): id is string => id != null);
     const people = ids.length ? await this.prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, name: true } }) : [];
     const nameOf = (id: string | null) => people.find((p) => p.id === id)?.name ?? null;
+    const kyc = checkEditable(win, now).ok ? await this.pan.usablePan(this.prisma, clientId, win.entry.outletId) : null;
     return claimDetail(win, now, {
       nameOf,
       messages: await claimMessages(this.prisma, clientId, winId),
-      kycPan: mayUseKycPan(win) && (await this.pan.usablePan(this.prisma, clientId, win.entry.outletId)) != null,
+      receipts: await receiptsOf(this.prisma, clientId, win.messages.map((m) => m.receiptId)),
+      kycPan: kyc != null && !holdsKycPan(win, kyc),
       anotherUnit: await this.anotherUnit(clientId, win, now),
     });
   }

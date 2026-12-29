@@ -18,6 +18,11 @@ const TEMPLATES: Record<SpinOutletMessageKind, { key: 'claimSubmitted' | 'sentBa
   SENT_BACK: { key: 'sentBack', label: 'sent back' },
   DISPATCHED: { key: 'dispatched', label: 'dispatched' },
 };
+/** Outlet messages never tried. An OTP is never among them. */
+export const WAITING = { status: 'QUEUED', attemptedAt: null, kind: { in: Object.keys(TEMPLATES) as SpinOutletMessageKind[] } } satisfies Prisma.SpinMessageWhereInput;
+const SENDERS = 3;
+/** More than one `sendWaiting` can send in its time. */
+const WAITING_BATCH = 5_000;
 
 export interface SpinOutletMessage {
   kind: SpinOutletMessageKind;
@@ -43,8 +48,9 @@ export interface SpinOutletMessage {
  * sending, so the outlet MAY have it, and it is never sent again by itself.
  *
  * Cloud Run may pause a server between requests, so the timer cannot be relied on. Every claim, and at most once a minute any
- * opened outlet page, therefore starts `sweep`: it sends waiting rows while the server is awake, and nobody waits for it. A
- * row is taken only just before it is sent, so a pause leaves the rest QUEUED and untouched for the next sweep.
+ * opened outlet page or Gifsy's claims, delivery uploads or messages page, therefore starts `sweep`: it sends waiting rows
+ * while the server is awake, and nobody waits for it. A row is taken only just before it is sent, so a pause leaves the rest
+ * QUEUED and untouched for the next sweep.
  *
  * Template values, in this order: {{1}} outlet name, {{2}} gift name, {{3}} campaign name; sent back adds {{4}} the reason;
  * dispatched adds {{4}} the courier and {{5}} the tracking number ("-" when there is none).
@@ -80,14 +86,28 @@ export class SpinMessengerService {
     return row.id;
   }
 
-  /** Sends one QUEUED row. Whoever stamps `attemptedAt` first sends it, so it is never sent twice. Never throws. */
+  /** Sends one QUEUED row, unless another sender has it. Never throws. */
   async deliver(id: string): Promise<void> {
+    if (await this.take(id)) await this.sendTaken(id);
+  }
+
+  /** Whoever stamps `attemptedAt` first sends the row, so it is never sent twice. Never throws. */
+  private async take(id: string): Promise<boolean> {
     try {
-      const claimed = await this.prisma.spinMessage.updateMany({
+      const taken = await this.prisma.spinMessage.updateMany({
         where: { id, status: 'QUEUED', attemptedAt: null },
         data: { attemptedAt: new Date(), attempts: { increment: 1 } },
       });
-      if (claimed.count !== 1) return;
+      return taken.count === 1;
+    } catch (e) {
+      this.logger.error(`Wheel message ${id} could not be taken for sending: ${scrub(e)}`);
+      return false;
+    }
+  }
+
+  /** The recorded outcome; QUEUED = it could not be recorded. Never throws. */
+  private async sendTaken(id: string): Promise<SpinMessageStatus> {
+    try {
       const { status, error, ...rest } = await this.attempt(id).catch((e): Outcome => ({ status: 'FAILED', error: scrub(e) }));
       const record = () =>
         this.prisma.spinMessage.update({
@@ -97,9 +117,57 @@ export class SpinMessengerService {
       // The provider has answered: one more try, so a brief database fault does not lose the outcome.
       await record().catch(record);
       if (status !== 'SENT') this.logger.warn(`Wheel message ${id} ${status}: ${error ? scrub(error) : ''}`);
+      return status;
     } catch (e) {
       this.logger.error(`Wheel message ${id} could not be recorded: ${scrub(e)}`);
+      return 'QUEUED';
     }
+  }
+
+  /** `sendWaiting` starts none after this time, then waits this long for those already started. The site's edge gives up at 100 s. */
+  private waitingMs = 40_000;
+  private graceMs = 15_000; // MSG91 gives up after 10 s
+
+  /** Which of the waiting kinds can go out now, and in plain words why the others cannot (null = all can). */
+  canSendNow(campaign: Parameters<typeof templateOf>[0], waiting: readonly { kind: SpinOutletMessageKind; n: number }[]): { ready: SpinOutletMessageKind[]; leftReason: string | null } {
+    if (!this.msg91.isWhatsappConfigured()) {
+      const n = waiting.reduce((sum, w) => sum + w.n, 0);
+      return { ready: [], leftReason: `WhatsApp is not set up on this server, so ${n === 1 ? 'the waiting message' : `the ${n} waiting messages`} cannot be sent.` };
+    }
+    const left = waiting.filter((w) => !templateOf(campaign, TEMPLATES[w.kind].key));
+    const why = left.map((w) => `The "${TEMPLATES[w.kind].label}" template is not set in the campaign, so ${w.n} waiting message${w.n === 1 ? '' : 's'} cannot be sent.`);
+    return { ready: waiting.filter((w) => !left.includes(w)).map((w) => w.kind), leftReason: why.join(' ') || null };
+  }
+
+  /**
+   * Sends a campaign's waiting rows of these kinds, oldest first, SENDERS at a time, also those just saved. `tried` counts the
+   * rows taken here; one without an outcome yet is in neither `sent` nor `failed`, and its row records the outcome when it comes.
+   */
+  async sendWaiting(clientId: string, campaignId: string, kinds: SpinOutletMessageKind[]): Promise<{ tried: number; sent: number; failed: number }> {
+    const until = Date.now() + this.waitingMs;
+    const rows = await this.prisma.spinMessage.findMany({
+      where: { clientId, campaignId, ...WAITING, kind: { in: kinds } },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      take: WAITING_BATCH,
+      select: { id: true },
+    });
+    const done = { tried: 0, sent: 0, failed: 0 };
+    let next = 0;
+    const sender = async () => {
+      while (next < rows.length && Date.now() < until) {
+        const { id } = rows[next++];
+        if (!(await this.take(id))) continue;
+        done.tried++;
+        const status = await this.sendTaken(id);
+        if (status === 'SENT') done.sent++;
+        else if (status !== 'QUEUED') done.failed++;
+      }
+    };
+    let timer: NodeJS.Timeout | undefined;
+    const timeUp = new Promise<void>((ok) => (timer = setTimeout(ok, until + this.graceMs - Date.now())));
+    await Promise.race([Promise.all(Array.from({ length: SENDERS }, sender)), timeUp]);
+    clearTimeout(timer);
+    return { ...done };
   }
 
   private lastSweep = 0;
@@ -120,7 +188,7 @@ export class SpinMessengerService {
   async drain(limit: number): Promise<void> {
     try {
       const rows = await this.prisma.spinMessage.findMany({
-        where: { status: 'QUEUED', kind: { in: Object.keys(TEMPLATES) as SpinOutletMessageKind[] }, attemptedAt: null, createdAt: { lt: new Date(Date.now() - DRAIN_MS) } },
+        where: { ...WAITING, createdAt: { lt: new Date(Date.now() - DRAIN_MS) } },
         orderBy: { createdAt: 'asc' },
         take: limit,
         select: { id: true },
@@ -134,7 +202,7 @@ export class SpinMessengerService {
   private async attempt(id: string): Promise<Outcome> {
     const m = await this.prisma.spinMessage.findUniqueOrThrow({
       where: { id },
-      include: { campaign: true, win: { select: { prizeName: true, claimStatus: true, sentBackReason: true } }, entry: { include: SPIN_ENTRY_LINKS } },
+      include: { campaign: true, win: { select: { prizeName: true, claimStatus: true, sentBackReason: true, messages: { select: { kind: true, dedupeKey: true } } } }, entry: { include: SPIN_ENTRY_LINKS } },
     });
     if (!m.entry || !m.win) return { status: 'FAILED', error: 'Not sent: the message has no claim.' };
     const switches = await wheelSwitches(this.prisma, m.clientId);
@@ -145,19 +213,25 @@ export class SpinMessengerService {
     const templateRef = templateOf(m.campaign, template.key);
     if (!templateRef) return { status: 'NOT_CONFIGURED', error: `Not sent: the "${template.label}" template is not set in the campaign.` };
 
+    // A late send must still be true: about the claim as it is now, and about its newest submission or send-back.
     const extra: string[] = [];
+    if (kind === 'CLAIM_SUBMITTED' && m.win.claimStatus !== 'SUBMITTED' && m.win.claimStatus !== 'CHECKED') {
+      return { status: 'FAILED', templateRef, error: 'Not sent: the claim is no longer submitted.' };
+    }
     if (kind === 'SENT_BACK') {
-      // A late send must not ask for a correction that was already made.
       if (m.win.claimStatus !== 'SENT_BACK') return { status: 'FAILED', templateRef, error: 'Not sent: the claim is no longer waiting for a correction.' };
       if (isCampaignStopped(m.campaign, await readDbClock(this.prisma))) return { status: 'FAILED', templateRef, error: 'Not sent: the campaign has stopped, so the outlet can no longer correct the details.' };
       extra.push(hidePan(m.win.sentBackReason ?? ''));
+    }
+    if (kind !== 'DISPATCHED' && m.win.messages.some((x) => x.kind === kind && versionOf(x.dedupeKey) > versionOf(m.dedupeKey))) {
+      return { status: 'FAILED', templateRef, error: 'Not sent: there is a newer message of this kind for this claim.' };
     }
     if (kind === 'DISPATCHED') {
       const { dispatchId } = m.bodyVarsRef as { dispatchId?: string };
       const parcel = dispatchId && (await this.prisma.spinDispatch.findFirst({ where: { id: dispatchId, winId: m.winId!, clientId: m.clientId } }));
       if (!parcel) return { status: 'FAILED', templateRef, error: 'Not sent: the parcel was not found.' };
       if (parcel.outcome) return { status: 'FAILED', templateRef, error: 'Not sent: the parcel is no longer on its way.' };
-      extra.push(parcel.courier ?? '', parcel.trackingNumber ?? '');
+      extra.push(hidePan(parcel.courier ?? ''), hidePan(parcel.trackingNumber ?? ''));
     }
     if (!this.msg91.isWhatsappConfigured()) return { status: 'NOT_CONFIGURED', templateRef, error: 'Not sent: MSG91 is not configured on this server.' };
     const phone = currentMobileOf(m.entry);
@@ -175,8 +249,16 @@ export class SpinMessengerService {
   }
 }
 
-/** A reason typed by Gifsy could quote a PAN. */
-const hidePan = (v: string): string => v.replace(/[A-Z]{5}\s*[0-9]{4}\s*[A-Z]/gi, '[PAN hidden]');
+/** The win's version in `<kind>:<winId>:<version>[:again:<n>]`: the event of a submission or a send-back. A resend keeps it. */
+const versionOf = (dedupeKey: string | null): number => Number(dedupeKey?.split(':')[2] ?? 0);
+
+/**
+ * Text typed by Gifsy could quote a PAN: joined, in its three parts ("ABCDE-1234-F"), or letter by letter ("A B C D E 1234 F").
+ * The parts must stand alone, so "photo 2024 and" stays. When in doubt it hides: "house 1234 F" looks like a PAN too.
+ */
+const GAP = String.raw`[\s._/\u2010-\u2015-]`;
+const SPACED_PAN = new RegExp(`(?<![A-Z0-9])(?:[A-Z]{5}${GAP}{0,3}|(?:[A-Z]${GAP}{1,3}){5})(?:[0-9]${GAP}{0,3}){4}[A-Z](?![A-Z0-9])`, 'gi');
+const hidePan = (v: string): string => oneLine(v).replace(/[A-Z]{5}[0-9]{4}[A-Z]/gi, '[PAN hidden]').replace(SPACED_PAN, '[PAN hidden]');
 
 /** WhatsApp refuses empty values, line breaks and runs of spaces in a template value. */
 const oneLine = (v: string): string => v.replace(/\s+/g, ' ').trim() || '-';

@@ -49,7 +49,7 @@ export function checkDispatch(x: {
   const reasons = step.ok ? [] : [...step.reasons];
   if (!x.courier) reasons.push('Enter the courier.');
   const after = latest?.outcomeAt && latest.outcomeAt > win.wonAt ? { at: latest.outcomeAt, event: 'the last parcel failed' } : { at: win.wonAt, event: 'the outlet won' };
-  const day = dayFault('The dispatch date', x.on, x.now, after);
+  const day = dayFault('The day it was sent', x.on, x.now, after);
   if (day) reasons.push(day);
   if (step.ok && (!win.prizeId || !win.claimantName?.trim() || !win.address?.trim())) reasons.push("The winner's name or address is missing.");
   const isReplacement = step.ok && step.needsNewUnit;
@@ -72,16 +72,36 @@ export function checkOutcome(x: { win: WinIn; latest: ParcelIn | null; outcome: 
   return reasons.length ? { ok: false, reasons } : { ok: true, warnings: [] };
 }
 
+/**
+ * Is a row of an outcome file about the claim's latest parcel? A gift that was sent again has more than one, and an old file must
+ * not decide about the newer one. `parcelNo` undefined = the file has no such column.
+ */
+export function checkSameParcel(row: { parcelNo?: number | null; tracking: string | null; sentOn: string | null }, latest: Pick<SpinDispatch, 'attemptNo' | 'trackingNumber' | 'dispatchedAt'>): string[] {
+  const again = 'Download the file again.';
+  const numbered = row.parcelNo !== undefined;
+  const reasons: string[] = [];
+  if (row.parcelNo === null) reasons.push(`The Parcel number is missing or is not a number. ${again}`);
+  else if (numbered && row.parcelNo !== latest.attemptNo) return [`This row is about parcel ${row.parcelNo}, but the latest parcel of this claim is parcel ${latest.attemptNo}. ${again}`];
+  if (numbered ? row.tracking && row.tracking !== latest.trackingNumber : row.tracking !== latest.trackingNumber) {
+    reasons.push(`The latest parcel of this claim has tracking number ${latest.trackingNumber ?? '(none)'}, not ${row.tracking ?? '(none)'}. ${again}`);
+  }
+  if (numbered) return reasons;
+  const sentOn = istDateKey(latest.dispatchedAt);
+  if (row.sentOn !== sentOn) reasons.push(`The latest parcel of this claim was sent on ${shownDay(sentOn)}, not ${row.sentOn ? shownDay(row.sentOn) : '(empty)'}. ${again}`);
+  if (!reasons.length && !row.tracking && latest.attemptNo > 1) reasons.push(`This gift was sent more than once, and the row does not show which parcel it means. ${again}`);
+  return reasons;
+}
+
 /** Correct the courier or tracking number. `isLatest` = it is the claim's newest parcel. Also used for `allowed.editParcel`. */
 export function checkEditParcel(x: { claimStatus: SpinClaimStatus; isLatest: boolean }): RuleCheck {
   if (!x.isLatest) return refuse('Only the latest parcel can be corrected.');
-  if (x.claimStatus === 'CANCELLED') return refuse('This win was cancelled.');
+  if (x.claimStatus === 'CANCELLED') return refuse('This claim was cancelled.');
   return { ok: true, warnings: [] };
 }
 
-/** Takes a wrong outcome back. After "returned" or "lost" it is refused: stock or a cancel may already depend on that. */
+/** Undoes a wrong outcome. After "returned" or "lost" it is refused: stock or a cancel may already depend on that. */
 export function checkUndoOutcome(w: { fulfilmentStatus: SpinFulfilmentStatus; failedParcel: SpinFailedParcel | null }): RuleCheck {
-  if (w.fulfilmentStatus !== 'DELIVERED' && w.fulfilmentStatus !== 'FAILED') return refuse('There is no delivery outcome to take back.');
-  if (w.failedParcel != null) return refuse(`This parcel was already marked as ${w.failedParcel.toLowerCase()}, so its outcome can no longer be taken back.`);
+  if (w.fulfilmentStatus !== 'DELIVERED' && w.fulfilmentStatus !== 'FAILED') return refuse('There is no outcome to undo.');
+  if (w.failedParcel != null) return refuse(`It is already recorded that this parcel ${w.failedParcel === 'LOST' ? 'is lost' : 'came back'}, so its outcome can no longer be undone.`);
   return { ok: true, warnings: [] };
 }

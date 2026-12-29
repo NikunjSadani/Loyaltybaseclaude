@@ -64,6 +64,13 @@ export function useFetch<T>(key: string, fetcher: () => Promise<Result<T>>): { l
   return { load: answer?.key === full ? answer.load : { status: 'loading' }, retry };
 }
 
+/** Keeps the last answer on screen while the same list is read again. `scope` = which list and page it is. */
+export function useKept<T>(load: Load<T>, scope: string): { load: Load<T>; refreshing: boolean } {
+  const [last, setLast] = useState<{ scope: string; data: T } | null>(null);
+  if (load.status === 'ready' && (last?.data !== load.data || last.scope !== scope)) setLast({ scope, data: load.data });
+  return load.status === 'loading' && last?.scope === scope ? { load: { status: 'ready', data: last.data }, refreshing: true } : { load, refreshing: false };
+}
+
 /** One lock for a button that is not tied to a record. */
 export function useBusy(): { busy: boolean; run: <T>(fn: () => Promise<T>) => Promise<T | null> } {
   const [busy, setBusy] = useState(false);

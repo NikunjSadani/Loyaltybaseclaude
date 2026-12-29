@@ -1,10 +1,10 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
-import type { Prisma, SpinMessageStatus } from '@prisma/client';
+import { Prisma, type SpinMessageStatus } from '@prisma/client';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../prisma/prisma.service';
 import { currentMobileOf, lockSpinRows, readDbClock } from '../core';
 import { maskMobile } from '../play/play-rules';
-import { SpinMessengerService, type SpinOutletMessageKind } from '../play/spin-messenger.service';
+import { SpinMessengerService, WAITING, type SpinOutletMessageKind } from '../play/spin-messenger.service';
 import { gifsyClientOf, needsConfirmation, refuseAll, spinChangeRow, spinWrite } from '../setup/spin-write';
 import type { SpinMessageListQueryDto, SpinResendDto } from './dto/spin-messages.dto';
 import { cannotResend, dispatchIdOf, eventOf, MESSAGE_SELECT, messageViews, type SpinMessageView } from './message-row';
@@ -17,22 +17,66 @@ export class SpinMessagesService {
     private readonly messenger: SpinMessengerService,
   ) {}
 
-  /** `counts` use the same kind and claim, whatever status is chosen. */
+  private async campaign(clientId: string, id: string) {
+    const c = await this.prisma.spinCampaign.findFirst({ where: { id, clientId } });
+    if (!c) throw new NotFoundException('Campaign not found.');
+    return c;
+  }
+
+  /**
+   * Sends what still waits, for example after a large delivery file. The caller repeats it while `waiting` is above 0. Two
+   * callers at once share the work: every message is taken by one of them.
+   *
+   * What cannot go out now (no template, no WhatsApp) stays waiting, because a try would end it and each would have to be sent
+   * again by hand. `leftReason` says why; when nothing can go, the call is refused with it.
+   */
+  async sendWaiting(user: JwtPayload, campaignId: string) {
+    const clientId = gifsyClientOf(user);
+    const campaign = await this.campaign(clientId, campaignId);
+    const where = { clientId, campaignId, ...WAITING };
+    const groups = await this.prisma.spinMessage.groupBy({ by: ['kind'], where, orderBy: { kind: 'asc' }, _count: { _all: true } });
+    const { ready, leftReason } = this.messenger.canSendNow(campaign, groups.map((g) => ({ kind: g.kind as SpinOutletMessageKind, n: g._count._all })));
+    if (!groups.length) return { tried: 0, sent: 0, failed: 0, waiting: 0, leftReason: null };
+    if (!ready.length) refuseAll([leftReason!]);
+    const done = await this.messenger.sendWaiting(clientId, campaignId, ready);
+    return { ...done, waiting: await this.prisma.spinMessage.count({ where }), leftReason };
+  }
+
+  /**
+   * `counts` use the same kind and claim, whatever status is chosen. `notDelivered` is a part of SENT; `waiting` (never tried)
+   * and `notConfirmed` (tried, no result) make up QUEUED.
+   */
   async list(user: JwtPayload, campaignId: string, q: SpinMessageListQueryDto) {
     const clientId = gifsyClientOf(user);
-    if (!(await this.prisma.spinCampaign.findFirst({ where: { id: campaignId, clientId }, select: { id: true } }))) throw new NotFoundException('Campaign not found.');
+    this.messenger.sweep('if due');
+    await this.campaign(clientId, campaignId);
     const page = q.page ?? 1;
     const pageSize = q.pageSize ?? 50;
     const all: Prisma.SpinMessageWhereInput = { clientId, campaignId, ...(q.kind ? { kind: q.kind } : {}), ...(q.winId ? { winId: q.winId } : {}) };
-    const where = { ...all, ...(q.status ? { status: q.status } : {}) };
-    const [groups, total, rows, now] = await Promise.all([
+    const where: Prisma.SpinMessageWhereInput = { ...all, ...(q.status ? { status: q.status } : {}), ...(q.tried ? { attemptedAt: q.tried === 'true' ? { not: null } : null } : {}) };
+    const skip = (page - 1) * pageSize;
+    const lost = await this.prisma.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n ${notDelivered(all)}`;
+    const lostOnly = q.delivery === 'FAILED';
+    // Which messages are on this page is decided in SQL, because the receipt is in another table.
+    const lostIds = lostOnly
+      ? await this.prisma.$queryRaw<{ id: string }[]>`SELECT m.id ${notDelivered(where)} ORDER BY m."createdAt" DESC, m.id DESC LIMIT ${pageSize} OFFSET ${skip}`
+      : [];
+    const [waiting, groups, total, rows, now] = await Promise.all([
+      this.prisma.spinMessage.count({ where: { AND: [all, WAITING] } }),
       this.prisma.spinMessage.groupBy({ by: ['status'], where: all, _count: { _all: true } }),
-      this.prisma.spinMessage.count({ where }),
-      this.prisma.spinMessage.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], skip: (page - 1) * pageSize, take: pageSize, select: MESSAGE_SELECT }),
+      lostOnly ? ((q.status && q.status !== 'SENT') || q.tried === 'false' ? 0 : lost[0].n) : this.prisma.spinMessage.count({ where }),
+      this.prisma.spinMessage.findMany({
+        where: lostOnly ? { AND: [where, { id: { in: lostIds.map((r) => r.id) } }] } : where,
+        skip: lostOnly ? 0 : skip,
+        take: pageSize,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        select: MESSAGE_SELECT,
+      }),
       readDbClock(this.prisma),
     ]);
-    const counts: Record<SpinMessageStatus, number> = { QUEUED: 0, SENT: 0, FAILED: 0, NOT_CONFIGURED: 0, INVALID_RECIPIENT: 0 };
+    const counts: Record<SpinMessageStatus | 'notDelivered' | 'waiting' | 'notConfirmed', number> = { QUEUED: 0, SENT: 0, FAILED: 0, NOT_CONFIGURED: 0, INVALID_RECIPIENT: 0, notDelivered: lost[0].n, waiting, notConfirmed: 0 };
     for (const g of groups) counts[g.status] = g._count._all;
+    counts.notConfirmed = Math.max(0, counts.QUEUED - waiting); // counted a moment apart
     return { items: await messageViews(this.prisma, clientId, rows, now), counts, page, pageSize, total };
   }
 
@@ -83,3 +127,12 @@ export class SpinMessagesService {
     return (await messageViews(this.prisma, clientId, [row], await readDbClock(this.prisma)))[0];
   }
 }
+
+/** FROM and WHERE of the messages that were sent, but whose receipt says they did not arrive. */
+const notDelivered = (q: { clientId?: unknown; campaignId?: unknown; kind?: unknown; winId?: unknown; status?: unknown }): Prisma.Sql => Prisma.sql`
+  FROM spin_messages m
+  JOIN message_delivery_receipts r ON r.id = m."receiptId" AND r."clientId" = m."clientId"
+ WHERE m."clientId" = ${q.clientId} AND m."campaignId" = ${q.campaignId} AND m.status = 'SENT' AND r.status = 'FAILED'
+   ${q.status ? Prisma.sql`AND m.status::text = ${q.status}` : Prisma.empty}
+   ${q.kind ? Prisma.sql`AND m.kind::text = ${q.kind}` : Prisma.empty}
+   ${q.winId ? Prisma.sql`AND m."winId" = ${q.winId}` : Prisma.empty}`;

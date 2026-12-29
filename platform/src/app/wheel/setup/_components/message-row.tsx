@@ -12,7 +12,7 @@ import { formatISTDateTime } from '@/lib/ist-date';
 import { cn } from '@/lib/utils';
 import { useBusy } from '../_lib/hooks';
 import { recordsApi, type Message, type MessageStatus } from '../_lib/records-api';
-import { deliveryStatusText, kindText, statusText, unsentReason } from '../_lib/records-text';
+import { deliveryStatusText, isWaiting, kindText, messageState, unsentReason, WAITING_TEXT } from '../_lib/records-text';
 import type { Failure } from '../_lib/setup-api';
 import { ConfirmDialog, DoneNote, FailureBox, Notice, useBringTo } from './setup-ui';
 
@@ -25,7 +25,10 @@ export interface Resend {
 
 type Said = { ok: true; text: string } | { ok: false; title: string; text: string };
 
-export function useResend(campaignId: string, onChanged: () => void): Resend {
+const mayHaveItText = (m: Message) => `It is not known whether "${kindText(m.kind)}"${m.outletName ? ` to ${m.outletName}` : ''} went out. If it did, the outlet gets it twice.`;
+
+/** `onChanged` gets the id of a message that was now sent again with success; without it, only the list has to be read again. */
+export function useResend(campaignId: string, onChanged: (sentAgain?: string) => void): Resend {
   const { busy, run } = useBusy();
   const [asking, setAsking] = useState<Message | null>(null);
   /** The API's own question: the outlet may already have it. */
@@ -37,14 +40,15 @@ export function useResend(campaignId: string, onChanged: () => void): Resend {
   const ask = (m: Message) => {
     setSaid(null);
     setFailure(null);
-    setMayHaveIt(null);
+    // The API would ask this about a message without an outcome, so it is asked at once.
+    setMayHaveIt(m.status === 'QUEUED' ? mayHaveItText(m) : null);
     setAsking(m);
   };
-  const finish = (s: Said) => {
+  const finish = (s: Said, sentAgain?: string) => {
     setAsking(null);
     setSaid(s);
     bring();
-    onChanged();
+    onChanged(sentAgain);
   };
   const send = async () => {
     const m = asking;
@@ -55,7 +59,8 @@ export function useResend(campaignId: string, onChanged: () => void): Resend {
     if (r.ok) {
       const why = unsentReason(r.data);
       const what = `"${kindText(r.data.kind)}"${m.outletName ? ` to ${m.outletName}` : ''}`;
-      return finish(why === null ? { ok: true, text: `${what} was sent again.` } : { ok: false, title: `${what} was not sent`, text: why });
+      if (why === null) return finish({ ok: true, text: isWaiting(r.data) ? `${what} is waiting to be sent. ${WAITING_TEXT}` : `${what} was sent again.` }, m.id);
+      return finish({ ok: false, title: r.data.status === 'QUEUED' ? `It is not known yet whether ${what} was sent` : `${what} was not sent`, text: why });
     }
     if (r.failure.kind === 'confirm') return setMayHaveIt(r.failure.message);
     // Another press could send it twice, so the question closes and the list shows what happened.
@@ -104,11 +109,13 @@ const TONE: Partial<Record<MessageStatus, string>> = {
 /** Draw it inside a list (`<ul>`). `hideOutlet` where every row is the same outlet. */
 export function MessageRow({ message: m, resend, hideOutlet = false }: { message: Message; resend: Resend; hideOutlet?: boolean }) {
   const why = unsentReason(m);
+  // Once a later one was made, this one is no longer something to act on.
+  const calm = m.sentAgain || why === null;
   return (
     <li className="space-y-1 px-4 py-3 text-sm text-gray-700">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <p className="font-semibold text-gray-900">{kindText(m.kind)}</p>
-        <span className={cn('rounded-full border px-2.5 py-0.5 text-xs font-semibold', TONE[m.status] ?? 'border-amber-300 bg-amber-50 text-amber-900')}>{statusText(m.status)}</span>
+        <span className={cn('rounded-full border px-2.5 py-0.5 text-xs font-semibold', calm ? (TONE[m.sentAgain ? 'QUEUED' : m.status] ?? TONE.QUEUED) : 'border-amber-300 bg-amber-50 text-amber-900')}>{messageState(m)}</span>
         {m.sentAgain && <span className="text-xs text-gray-600">A later message was made for it</span>}
       </div>
       <p className="break-words">
@@ -120,7 +127,7 @@ export function MessageRow({ message: m, resend, hideOutlet = false }: { message
         {m.sentAt && ` · Sent ${formatISTDateTime(m.sentAt)}`}
         {m.deliveryStatus && ` · ${deliveryStatusText(m.deliveryStatus)}`}
       </p>
-      {why && <p className="break-words font-medium text-amber-900">{why}</p>}
+      {why && <p className={cn('break-words', calm ? 'text-xs text-gray-600' : 'font-medium text-amber-900')}>{why}</p>}
       {m.canResend ? (
         <Button
           type="button"
@@ -133,7 +140,9 @@ export function MessageRow({ message: m, resend, hideOutlet = false }: { message
           Send again
         </Button>
       ) : (
-        m.cannotResendReason && <p className="break-words text-xs text-gray-600">Cannot be sent again: {m.cannotResendReason}</p>
+        // Nobody has to send a waiting one, so there is nothing to refuse.
+        (isWaiting(m) && <p className="text-xs text-gray-600">{WAITING_TEXT}</p>) ||
+        (m.cannotResendReason && <p className="break-words text-xs text-gray-600">Cannot be sent again: {m.cannotResendReason}</p>)
       )}
     </li>
   );

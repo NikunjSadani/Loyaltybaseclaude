@@ -641,12 +641,13 @@ d('Spin wheel, outlet side × real Postgres', () => {
     const o = await w.outlet();
     await spin(o);
     await play.chooseGift(o.actor, o.id, w.gifts[0]);
+    await claim(o); // its own message cannot go out: the template is not set yet
     await prisma.spinCampaign.update({ where: { id: w.c.id }, data: { templates: { claimSubmitted: 'tpl' } } });
     const win = await prisma.spinWin.findUniqueOrThrow({ where: { entryId: o.id } });
     const send = jest.fn(async () => ({ receiptId: null, requestId: 'r', error: null }));
     const server = () => new SpinMessengerService(prisma as unknown as PrismaService, { sendTrackedWhatsappTemplate: send } as never, { isWhatsappConfigured: () => true } as never);
     const servers = [server(), server()];
-    const id = await servers[0].queueClaimSubmitted(prisma, { ...w.scope, entryId: o.id, winId: win.id, version: 1, mobile: o.mobile });
+    const id = await servers[0].queue(prisma, { kind: 'CLAIM_SUBMITTED', ...w.scope, entryId: o.id, winId: win.id, eventId: 99, mobile: o.mobile });
     await Promise.all(Array.from({ length: 20 }, (_, i) => servers[i % 2].deliver(id)));
     expect(send).toHaveBeenCalledTimes(1);
     expect(await prisma.spinMessage.findUniqueOrThrow({ where: { id } })).toMatchObject({ status: 'SENT', attempts: 1 });

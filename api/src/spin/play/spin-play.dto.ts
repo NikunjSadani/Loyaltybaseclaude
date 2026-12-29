@@ -61,7 +61,7 @@ export class SpinClaimDto {
   @Clean() @IsOptional() @IsString() @MaxLength(100)
   state?: string;
 
-  @Clean() @IsOptional() @IsString() @Matches(/^[1-9]\d{5}$/, { message: 'The PIN code must have 6 digits' })
+  @Clean() @IsOptional() @IsString() @Matches(/^[1-9]\d{5}$/, { message: 'The pincode must have 6 digits' })
   pincode?: string;
 
   @Clean()

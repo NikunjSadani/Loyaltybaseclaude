@@ -14,8 +14,9 @@ import { cn } from '@/lib/utils';
 import { ErrorBox, Loading } from '../../../../../../scratch/_components/scratch-shared';
 import { Empty, LINK, TableBox } from '../../../../../results/_components/results-ui';
 import { count, plural, readPage } from '../../../../../results/_lib/results-text';
-import { ConfirmDialog, DoneNote, failureText, Notice, PageButtons, Section, STACK, STACK_CELL, useBringTo, useSave, useUnsaved } from '../../../../../setup/_components/setup-ui';
-import { useFetch, useRecord, type RecordStore } from '../../../../../setup/_lib/hooks';
+import { SendWaiting } from '../../../../../setup/_components/send-waiting';
+import { ConfirmDialog, DoneNote, failureText, Notice, PageButtons, Section, STACK, STACK_CELL, useBringTo, useSave } from '../../../../../setup/_components/setup-ui';
+import { useFetch, useKept, useRecord, type RecordStore } from '../../../../../setup/_lib/hooks';
 import { paths, type UploadWarning } from '../../../../../setup/_lib/setup-api';
 import { DownloadButton } from '../../../../_components/download-button';
 import { claimPaths, claimsApi, ROW_STATUSES, xlsxUrls, type DeliveryRow, type DeliveryUpload, type RowStatus } from '../../../../_lib/claims-api';
@@ -66,9 +67,9 @@ function UploadView({ campaignId, initial }: { campaignId: string; initial: Deli
         </Notice>
       )}
       <div ref={ref} tabIndex={-1} className="scroll-mt-28 space-y-3">
-        <StatusNote campaignId={campaignId} upload={u} />
+        <StatusNote campaignId={campaignId} upload={u} savedHere={initial.status !== 'CONFIRMED'} />
       </div>
-      {badRows(u) > 0 && (
+      {badRows(u) > 0 && u.status !== 'DISCARDED' && (
         <DownloadButton url={xlsxUrls.rejected(campaignId, u.id)} fallbackName="wheel-rejected-rows.xlsx" label="Download rejected rows" then="Each row has its reason. Correct them and upload the file again." />
       )}
       {(u.status === 'PREVIEWED' || u.status === 'SAVING') && <Decide campaignId={campaignId} store={store} />}
@@ -77,9 +78,17 @@ function UploadView({ campaignId, initial }: { campaignId: string; initial: Deli
   );
 }
 
-function StatusNote({ campaignId, upload: u }: { campaignId: string; upload: DeliveryUpload }) {
+/** `savedHere` = the saving was finished while this page was open, so the messages follow by themselves. */
+function StatusNote({ campaignId, upload: u, savedHere }: { campaignId: string; upload: DeliveryUpload; savedHere: boolean }) {
   const bad = badRows(u);
-  if (u.status === 'DISCARDED') return <Notice tone="plain">This upload was discarded. Nothing from it was saved.</Notice>;
+  if (u.status === 'DISCARDED') {
+    return (
+      <Notice tone="plain">
+        <p>This upload was discarded, so its rows can no longer be downloaded.</p>
+        <p>Nothing from it was saved.</p>
+      </Notice>
+    );
+  }
   if (u.status === 'PREVIEWED') {
     return (
       <Notice tone={bad > 0 ? 'warning' : 'plain'}>
@@ -113,7 +122,7 @@ function StatusNote({ campaignId, upload: u }: { campaignId: string; upload: Del
         </div>
       )}
       {/* They are sent after the rows are saved, so how they went is not known here. */}
-      {u.type === 'DISPATCH' && u.counts.SAVED > 0 && (
+      {u.type === 'DISPATCH' && u.counts.SAVED > u.savedWithoutMessage && (
         <Notice tone="plain">
           The messages to the outlets go out after saving.{' '}
           <Link href={paths.messages(campaignId)} className="font-medium underline">
@@ -121,12 +130,19 @@ function StatusNote({ campaignId, upload: u }: { campaignId: string; upload: Del
           </Link>
         </Notice>
       )}
+      {/* Only when the whole file is saved: until then the saving sends them too. */}
+      {u.type === 'DISPATCH' && u.status === 'CONFIRMED' && u.counts.SAVED > u.savedWithoutMessage && <SendWaiting campaignId={campaignId} auto={savedHere} />}
       {bad > 0 && (
         <div role="alert">
           <Notice>
             {u.counts.REJECTED > 0 && <p>{plural(u.counts.REJECTED, 'row')} rejected.</p>}
-            {u.counts.NOT_SAVED > 0 && <p className="font-semibold">{plural(u.counts.NOT_SAVED, 'row')} could NOT be saved, because something changed after the preview.</p>}
-            <p>Each reason is in the list below.</p>
+            {u.counts.NOT_SAVED > 0 && <p className="font-semibold">{plural(u.counts.NOT_SAVED, 'row')} could NOT be saved.</p>}
+            <p>
+              Each reason is in the list below.{' '}
+              <Link href={claimPaths.upload(campaignId, u.id, `show=${u.counts.NOT_SAVED > 0 ? 'NOT_SAVED' : 'REJECTED'}`)} scroll={false} className="font-medium underline">
+                Show only these rows
+              </Link>
+            </p>
           </Notice>
         </div>
       )}
@@ -152,9 +168,9 @@ function Decide({ campaignId, store }: { campaignId: string; store: RecordStore<
     here.current = true;
     return () => void (here.current = false);
   }, []);
-  useUnsaved(saving);
   const busy = saving || store.busy;
   const started = u.status === 'SAVING';
+  const told = u.type === 'DISPATCH' ? u.remaining - u.readyWithoutMessage : 0;
   const warnings = [...late, ...u.warnings.filter((w) => !late.some((l) => l.code === w.code))];
   const open = warnings.filter((w) => !accepted.has(keyOf(w)));
   const why = unsure ? 'Load the latest version first, to see what was saved.' : !started && u.remaining === 0 ? 'There is nothing to save in this file.' : open.length > 0 ? 'Tick every warning to accept it first.' : null;
@@ -181,9 +197,21 @@ function Decide({ campaignId, store }: { campaignId: string; store: RecordStore<
   return (
     <Section title={started ? 'Continue saving' : 'Save or discard'}>
       <p className="text-sm text-gray-700">
-        {started ? 'Saving goes on with' : 'Saving records'} {whatText(u.type, u.remaining)}.{u.type === 'DISPATCH' && ' Each outlet gets a message with its courier and tracking number.'}
+        {started ? 'Saving goes on with' : 'Saving records'} {whatText(u.type, u.remaining)}.{u.type === 'DISPATCH' && ' It cannot be removed afterwards.'}
+        {told > 0 && ` ${plural(told, 'outlet')} will get a message with the courier and tracking number. After a large file this can take a while.`}
         {u.counts.NOT_FILLED > 0 && ` ${plural(u.counts.NOT_FILLED, 'row')} not filled in: nothing happens to ${u.counts.NOT_FILLED === 1 ? 'it' : 'them'}.`}
       </p>
+      {u.readyWithoutMessage > 0 && (
+        <Notice>
+          <p className="font-semibold">{plural(u.readyWithoutMessage, 'outlet')} will get NO message.</p>
+          <p>
+            You can still save. Each reason is in the list below.{' '}
+            <Link href={claimPaths.upload(campaignId, u.id, 'show=READY')} scroll={false} className="font-medium underline">
+              Show the rows to save
+            </Link>
+          </p>
+        </Notice>
+      )}
       {warnings.length > 0 && (
         <fieldset className="min-w-0 space-y-1 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900" disabled={busy}>
           <legend className="px-1 font-semibold">Warnings to accept</legend>
@@ -209,7 +237,7 @@ function Decide({ campaignId, store }: { campaignId: string; store: RecordStore<
           ))}
         </fieldset>
       )}
-      <div role="status">{saving && <p className="text-sm font-medium text-gray-900">Saving… {plural(u.remaining, 'row')} left. Keep this page open.</p>}</div>
+      <div role="status">{saving && <p className="text-sm font-medium text-gray-900">Saving… {plural(u.remaining, 'row')} left. If you leave this page, the saving stops. Nothing is lost: open this upload again to continue.</p>}</div>
       {outcome}
       {why && !saving && <p className="text-sm text-gray-600">{why}</p>}
       <div className="flex flex-wrap gap-2">
@@ -245,17 +273,19 @@ function Rows({ campaignId, upload: u, revision }: { campaignId: string; upload:
   const router = useRouter();
   const params = useSearchParams();
   const asked = params.get('show');
-  const show: RowStatus | 'ALL' =
-    asked === 'ALL' || ROW_STATUSES.includes(asked as RowStatus) ? (asked as RowStatus | 'ALL') : u.counts.NOT_SAVED > 0 ? 'NOT_SAVED' : u.counts.REJECTED > 0 ? 'REJECTED' : 'ALL';
+  // Decided once: saving changes the counts, and the list must not jump to other rows while someone reads it.
+  const [first] = useState<RowStatus | 'ALL'>(u.counts.NOT_SAVED > 0 ? 'NOT_SAVED' : u.counts.REJECTED > 0 ? 'REJECTED' : 'ALL');
+  const show: RowStatus | 'ALL' = asked === 'ALL' || ROW_STATUSES.includes(asked as RowStatus) ? (asked as RowStatus | 'ALL') : first;
   const page = readPage(params);
   const query = new URLSearchParams({ ...(show === 'ALL' ? {} : { status: show }), page: String(page), pageSize: String(PAGE_SIZE) }).toString();
-  const { load, retry } = useFetch(`${revision} ${query}`, () => claimsApi.upload(campaignId, u.id, query));
+  const { load: latest, retry } = useFetch(`${revision} ${query}`, () => claimsApi.upload(campaignId, u.id, query));
+  const { load, refreshing } = useKept(latest, query);
   const go = (s: string, n = 1) => router.push(claimPaths.upload(campaignId, u.id, `show=${s}${n > 1 ? `&page=${n}` : ''}`), { scroll: false });
   const all = ROW_STATUSES.reduce((sum, s) => sum + u.counts[s], 0);
-  const filters: [RowStatus | 'ALL', string][] = [['ALL', `All (${count(all)})`], ...ROW_STATUSES.filter((s) => u.counts[s] > 0).map((s): [RowStatus, string] => [s, `${ROW_TEXT[s]} (${count(u.counts[s])})`])];
+  const filters: [RowStatus | 'ALL', string][] = [['ALL', `All (${count(all)})`], ...ROW_STATUSES.filter((s) => u.counts[s] > 0 || s === show).map((s): [RowStatus, string] => [s, `${ROW_TEXT[s]} (${count(u.counts[s])})`])];
 
   return (
-    <section aria-label="Rows of this file" className="space-y-3">
+    <section aria-label="Rows of this file" aria-busy={refreshing} className="space-y-3">
       <div role="group" aria-label="Show" className="flex flex-wrap gap-2">
         {filters.map(([s, text]) => (
           <button
@@ -285,7 +315,7 @@ function Rows({ campaignId, upload: u, revision }: { campaignId: string; upload:
                 <caption className="sr-only">Rows of this file</caption>
                 <thead {...STACK.head}>
                   <tr role="row" className="border-b border-gray-200 text-left text-xs font-medium text-gray-600">
-                    {['Row', 'Outlet and gift', 'Result', 'Details'].map((h) => (
+                    {['Row', 'Outlet and gift', 'Status', 'Details'].map((h) => (
                       <th key={h} scope="col" className="px-3 py-2">
                         {h}
                       </th>

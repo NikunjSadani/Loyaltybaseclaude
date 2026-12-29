@@ -33,16 +33,15 @@ export default function DeliveryPage() {
         waiting={data && `${plural(data.counts.TO_SEND, 'gift')} to send now.`}
         button="Download the gifts to send"
         fallbackName="wheel-to-send.xlsx"
-        fill="Fill in the courier, the tracking number and the date for each gift you have sent. Rows you leave empty are not changed."
-      />
+        fill="Fill in the courier, the tracking number and the date for each gift you have sent. Rows you leave empty are not changed."      />
       <FileSteps
         campaignId={campaignId}
         type="OUTCOME"
-        title="2. Record delivery results"
-        waiting={data && `${plural(data.counts.ON_THE_WAY, 'parcel')} on the way now.`}
+        title="2. Record outcomes"
+        waiting={data && `${plural(data.counts.ON_THE_WAY, 'parcel')} under "On the way" now. The file can hold more: it also has parcels whose details must be checked again, and those are counted under "To check".`}
         button="Download the parcels on the way"
         fallbackName="wheel-on-the-way.xlsx"
-        fill="Fill in the result and its date, and a note if the delivery failed. Rows you leave empty are not changed."
+        fill="Fill in the outcome and its date, and a note if the delivery failed. Rows you leave empty are not changed."
       />
       <Uploads campaignId={campaignId} />
     </div>
@@ -60,7 +59,8 @@ function FileSteps({ campaignId, type, title, waiting, button, fallbackName, fil
   /** The preview was made; its page is opening. */
   const [opening, setOpening] = useState(false);
   const begin = useNewAction();
-  useUnsaved(!!file && !opening);
+  // Stays on while the preview opens: turning it off goes one step back in the browser, which would cancel the page change.
+  useUnsaved(!!file);
 
   const submit = async () => {
     begin();
@@ -74,7 +74,7 @@ function FileSteps({ campaignId, type, title, waiting, button, fallbackName, fil
   return (
     <Section title={title} intro={waiting}>
       <DownloadButton url={xlsxUrls[type](campaignId)} fallbackName={fallbackName} label={button} then="It holds names and addresses: keep it safe." />
-      <p className="text-sm text-gray-700">{fill} Do not change the &quot;Claim ID&quot; column or the outlet name. One file holds up to 5,000 rows, oldest first.</p>
+      <p className="text-sm text-gray-700">{fill} Do not change or remove the other columns{type === 'OUTCOME' && ', above all "Claim ID" and "Parcel number"'}. One file holds up to 5,000 rows, oldest first.</p>
       <form
         ref={formRef}
         noValidate

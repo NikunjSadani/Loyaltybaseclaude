@@ -15,10 +15,10 @@ import { summaryUrl, useLoad, type SummaryReply } from '../../results/_lib/resul
 import { count, plural } from '../../results/_lib/results-text';
 import { failureText, PageButtons, SelectField, STACK, STACK_CELL, TextField } from '../../setup/_components/setup-ui';
 import { useFetch } from '../../setup/_lib/hooks';
-import { kindText, statusText } from '../../setup/_lib/records-text';
+import { isWaiting, kindText, messageState, WAITING_TEXT } from '../../setup/_lib/records-text';
 import { ClaimsHeader } from '../_components/claims-ui';
 import { claimPaths, claimsApi, VIEWS, type ClaimRow, type Queue, type View } from '../_lib/claims-api';
-import { nextStep, PAGE_SIZE, queueApiQuery, queueQuery, readQueue, VIEW_TEXT, waitingSince, type QueueFilters } from '../_lib/claims-text';
+import { claimQuery, nextStep, PAGE_SIZE, queueApiQuery, queueQuery, readQueue, viewText, waitingText, type QueueFilters } from '../_lib/claims-text';
 
 /** Someone at Gifsy has to do something about these. */
 const WORK: readonly View[] = ['TO_CHECK', 'TO_SEND', 'FAILED'];
@@ -36,6 +36,9 @@ export default function ClaimQueuePage() {
   const campaign = last?.data.campaign.id === campaignId ? last.data.campaign : undefined;
   const counts = last?.search === search ? last.data.counts : undefined;
   const go = (f: Partial<QueueFilters>) => router.push(claimPaths.queue(campaignId, queueQuery({ ...filters, page: 1, ...f })), { scroll: false });
+  const stopped = campaign?.stopped ?? false;
+  // After the stop, nobody but Gifsy can finish these.
+  const work = (v: View) => WORK.includes(v) || (stopped && v === 'WAITING_OUTLET');
   const filtered = !!(filters.q || filters.tierId || filters.zone);
 
   return (
@@ -53,21 +56,21 @@ export default function ClaimQueuePage() {
               aria-current={v === filters.view ? 'page' : undefined}
               className={cn(
                 'inline-flex min-h-11 items-center gap-1.5 rounded-full border px-3 text-sm',
-                v === filters.view ? 'border-gray-900 bg-gray-900 text-white' : n && WORK.includes(v) ? 'border-amber-400 bg-amber-50 font-semibold text-amber-900' : 'border-gray-300 bg-white text-gray-700',
+                v === filters.view ? 'border-gray-900 bg-gray-900 text-white' : n && work(v) ? 'border-amber-400 bg-amber-50 font-semibold text-amber-900' : 'border-gray-300 bg-white text-gray-700',
               )}
             >
-              {VIEW_TEXT[v].tab} {n !== undefined && <span className="tabular-nums">({count(n)})</span>}
+              {viewText(v, stopped).tab} {n !== undefined && <span className="tabular-nums">({count(n)})</span>}
             </Link>
           );
         })}
       </nav>
-      <p className="text-sm text-gray-700">{VIEW_TEXT[filters.view].todo}</p>
+      <p className="text-sm text-gray-700">{viewText(filters.view, stopped).todo}</p>
 
       {load.status === 'loading' && <Loading label="Loading claims…" />}
       {load.status === 'error' && <ErrorBox message={`Couldn't load the claims: ${failureText(load.failure)}`} onRetry={retry} />}
       {load.status === 'ready' &&
         (load.data.total === 0 ? (
-          <Empty title={filtered ? 'No claim here matches your search' : VIEW_TEXT[filters.view].empty}>
+          <Empty title={filtered ? 'No claim here matches your search' : viewText(filters.view, stopped).empty}>
             {filtered && (
               <Button variant="outline" className="mt-2 min-h-11" onClick={() => go({ q: '', tierId: '', zone: '' })}>
                 Clear the search
@@ -85,7 +88,7 @@ export default function ClaimQueuePage() {
             <p role="status" className="text-sm text-gray-600">
               {plural(load.data.total, 'claim')}, oldest first
             </p>
-            <Rows campaignId={campaignId} query={query} items={load.data.items} />
+            <Rows campaignId={campaignId} filters={filters} stopped={stopped} items={load.data.items} />
             <PageButtons page={filters.page} pages={Math.ceil(load.data.total / PAGE_SIZE)} onPage={(page) => go({ page })} />
           </>
         ))}
@@ -93,7 +96,7 @@ export default function ClaimQueuePage() {
   );
 }
 
-function Rows({ campaignId, query, items }: { campaignId: string; query: string; items: ClaimRow[] }) {
+function Rows({ campaignId, filters, stopped, items }: { campaignId: string; filters: QueueFilters; stopped: boolean; items: ClaimRow[] }) {
   return (
     <TableBox label="Claims">
       <table {...STACK.table}>
@@ -111,7 +114,7 @@ function Rows({ campaignId, query, items }: { campaignId: string; query: string;
           {items.map((r) => (
             <tr key={r.winId} {...STACK.row}>
               <th scope="row" role="rowheader" className={cn(STACK_CELL, 'font-normal')}>
-                <Link href={claimPaths.claim(campaignId, r.winId, query)} className={cn(LINK, 'inline-block break-words py-2 md:py-1')}>
+                <Link href={claimPaths.claim(campaignId, r.winId, claimQuery(filters, r))} className={cn(LINK, 'inline-block break-words py-2 md:py-1')}>
                   {r.outletName}
                 </Link>
                 <span className="block break-words text-xs text-gray-600">
@@ -120,11 +123,12 @@ function Rows({ campaignId, query, items }: { campaignId: string; query: string;
                 </span>
               </th>
               <td role="cell" data-label="Next step" className={STACK_CELL}>
-                <span className={r.recheckNeeded ? 'font-semibold text-amber-800' : 'font-medium text-gray-900'}>{nextStep(r)}</span>
-                <span className="block text-xs text-gray-600">{waitingSince(r)}</span>
-                {r.lastMessage && r.lastMessage.status !== 'SENT' && (
-                  <span className="block text-xs font-medium text-amber-800">
-                    Message &quot;{kindText(r.lastMessage.kind)}&quot;: {statusText(r.lastMessage.status)}
+                <span className={r.recheckNeeded ? 'font-semibold text-amber-800' : 'font-medium text-gray-900'}>{nextStep(r, stopped)}</span>
+                <span className="block text-xs text-gray-600">{waitingText(r, filters.view)}</span>
+                {r.lastMessage && (r.lastMessage.status !== 'SENT' || r.lastMessage.deliveryStatus === 'FAILED') && (
+                  <span className={cn('block text-xs', isWaiting(r.lastMessage) ? 'text-gray-600' : 'font-medium text-amber-800')}>
+                    Message &quot;{kindText(r.lastMessage.kind)}&quot;: {messageState(r.lastMessage)}
+                    {isWaiting(r.lastMessage) && `. ${WAITING_TEXT}`}
                   </span>
                 )}
               </td>

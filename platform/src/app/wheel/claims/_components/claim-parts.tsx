@@ -1,30 +1,90 @@
 'use client';
 
 /** Building blocks of the claim page: lines, the action buttons with their reasons, and a form that opens under them. */
-import React, { useEffect } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { EditForm, type EditFormProps } from '../../setup/_components/edit-form';
-import { Notice, useBringTo, type Done } from '../../setup/_components/setup-ui';
+import { ConfirmDialog, Notice, useBringTo, type Done } from '../../setup/_components/setup-ui';
 import type { RecordStore } from '../../setup/_lib/hooks';
 import { kindText, unsentReason } from '../../setup/_lib/records-text';
+import type { MessageKind } from '../../setup/_lib/records-api';
 import type { Allowed, ClaimDetail } from '../_lib/claims-api';
 
 export interface PartProps {
   campaignId: string;
   store: RecordStore<ClaimDetail>;
-  /** A step was saved: shown at the top of the page. `next` = this claim is dealt with, offer the next one. */
-  onDone: (done: Done, next: boolean) => void;
+  /** A step was saved: shown at the top of the page, with the next claim. */
+  onDone: (done: ClaimDone) => void;
+  desk: Desk;
+}
+
+/** The one form that is open on the claim page. What is typed in it is never dropped without asking. */
+export interface Desk {
+  open: string | null;
+  /** The name of the open form while it holds unsaved typing. */
+  unsaved: string | null;
+  /** Opens the form, or closes it when it is the open one. */
+  press: (key: string, label: string) => void;
+  /** Asks first when something would be lost. */
+  leave: () => void;
+  /** The form was saved: nothing is left to lose. */
+  close: () => void;
+  onDirty: (dirty: boolean) => void;
+}
+const buttonId = (key: string) => `claim-action-${key}`;
+/** The form that had the keyboard is gone, so it goes back to the button that opened it. */
+const focusButton = (key: string) => setTimeout(() => document.getElementById(buttonId(key))?.focus({ preventScroll: true }), 0);
+
+export function useDesk(): { desk: Desk; dialog: React.ReactNode } {
+  type Form = { key: string; label: string };
+  const [open, setOpen] = useState<Form | null>(null);
+  const [dirty, setDirty] = useState(false);
+  const [asking, setAsking] = useState<{ to: Form | null } | null>(null);
+  const go = (to: Form | null) => {
+    setAsking(null);
+    setOpen(to);
+    if (!to && open) focusButton(open.key);
+  };
+  const tryTo = (to: Form | null) => (dirty ? setAsking({ to }) : go(to));
+  const close = useCallback(() => setOpen(null), []);
+  return {
+    desk: {
+      open: open?.key ?? null,
+      unsaved: dirty && open ? open.label : null,
+      press: (key, label) => tryTo(open?.key === key ? null : { key, label }),
+      leave: () => tryTo(null),
+      close,
+      onDirty: setDirty,
+    },
+    dialog: asking && open && (
+      <ConfirmDialog
+        title="Discard what you typed?"
+        description={`What you typed in "${open.label}" is not saved. It is lost if you go on.`}
+        confirmText="Yes, discard it"
+        destructive
+        busy={false}
+        onConfirm={() => go(asking.to)}
+        onCancel={() => setAsking(null)}
+      />
+    ),
+  };
+}
+
+/** `unsent`: the note about each message that did not go out, so it can go once that message is sent again. */
+export interface ClaimDone extends Done {
+  unsent: Partial<Record<MessageKind, string>>;
 }
 
 /** What was saved, the API's warnings, and every message of this step that did not go out. */
-export function doneOf(text: string, before: ClaimDetail, after: ClaimDetail): Done {
+export function doneOf(text: string, before: ClaimDetail, after: ClaimDetail): ClaimDone {
   const old = new Set(before.messages.map((m) => m.id));
-  const unsent = after.messages.flatMap((m) => {
+  const unsent: ClaimDone['unsent'] = {};
+  for (const m of after.messages) {
     const why = old.has(m.id) ? null : unsentReason(m);
-    return why ? [`The message "${kindText(m.kind)}" is not known to have reached the outlet: ${why}`] : [];
-  });
-  return { text, notes: [...new Set([...(after.warnings ?? []), ...unsent])] };
+    if (why) unsent[m.kind] = `The message "${kindText(m.kind)}" is not known to have reached the outlet: ${why}`;
+  }
+  return { text, notes: [...new Set([...(after.warnings ?? []), ...Object.values(unsent)])], unsent };
 }
 
 export const Lines = ({ children, className }: { children: React.ReactNode; className?: string }) => <dl className={cn('grid gap-x-6 gap-y-3 sm:grid-cols-2 lg:grid-cols-3', className)}>{children}</dl>;
@@ -49,7 +109,7 @@ export interface ActionButton<K extends string> {
 }
 
 /** Buttons follow the API's rules. For each one that is off, its reasons are written below; equal ones are written once. */
-export function ActionBar<K extends string>({ label, actions, open, busy, onPress }: { label: string; actions: ActionButton<K>[]; open: K | null; busy: boolean; onPress: (key: K) => void }) {
+export function ActionBar<K extends string>({ label, actions, open, busy, onPress }: { label: string; actions: ActionButton<K>[]; open: string | null; busy: boolean; onPress: (key: K, label: string) => void }) {
   const off = new Map<string, string[]>();
   for (const a of actions) {
     if (!a.allowed || a.allowed.ok) continue;
@@ -62,12 +122,13 @@ export function ActionBar<K extends string>({ label, actions, open, busy, onPres
         {actions.map((a) => (
           <Button
             key={a.key}
+            id={buttonId(a.key)}
             type="button"
             variant={a.primary ? 'primary' : 'outline'}
             className="min-h-11"
             disabled={busy || a.off || (a.allowed && !a.allowed.ok)}
             aria-expanded={a.primary ? undefined : a.key === open}
-            onClick={() => onPress(a.key)}
+            onClick={() => onPress(a.key, a.label)}
           >
             {a.label}
           </Button>
@@ -93,13 +154,13 @@ export function ActionBar<K extends string>({ label, actions, open, busy, onPres
 export function ClaimForm<V extends Record<string, string>>({
   store,
   onDone,
-  onClose,
+  desk,
   allowed,
-  next = false,
   doneText,
   intro,
+  fields,
   ...form
-}: Omit<EditFormProps<ClaimDetail, V>, 'done' | 'bringTo' | 'store'> & Pick<PartProps, 'store' | 'onDone'> & { onClose: () => void; allowed?: Allowed; next?: boolean; doneText: string | ((c: ClaimDetail) => string); intro?: React.ReactNode }) {
+}: Omit<EditFormProps<ClaimDetail, V>, 'done' | 'bringTo' | 'store' | 'onDirty' | 'onSaved'> & Pick<PartProps, 'store' | 'onDone' | 'desk'> & { allowed?: Allowed; doneText: string | ((c: ClaimDetail) => string); intro?: React.ReactNode }) {
   const { ref, bring } = useBringTo<HTMLDivElement>();
   useEffect(() => bring(), [bring]);
   const before = store.data;
@@ -107,7 +168,7 @@ export function ClaimForm<V extends Record<string, string>>({
     <div ref={ref} tabIndex={-1} role="region" aria-label={form.label} className="scroll-mt-28 space-y-4 rounded-xl border border-gray-300 bg-gray-50 p-4">
       <div className="flex items-start justify-between gap-3">
         <h3 className="pt-2 text-base font-semibold text-gray-900">{form.label}</h3>
-        <Button type="button" variant="ghost" className="min-h-11" disabled={store.busy} onClick={onClose} aria-label={`Close: ${form.label}`}>
+        <Button type="button" variant="ghost" className="min-h-11" disabled={store.busy} onClick={desk.leave} aria-label={`Close: ${form.label}`}>
           Close
         </Button>
       </div>
@@ -122,10 +183,17 @@ export function ClaimForm<V extends Record<string, string>>({
         {...form}
         store={store}
         bringTo
+        onDirty={desk.onDirty}
+        // Nothing can be typed while it is saved: the form closes then, and the new typing would be lost.
+        fields={(d, errors) => (
+          <fieldset disabled={store.busy} className="min-w-0 space-y-4">
+            {fields(d, errors)}
+          </fieldset>
+        )}
         done={typeof doneText === 'string' ? doneText : (c) => ({ text: doneText(c) })}
         onSaved={(after) => {
-          onDone(doneOf(typeof doneText === 'string' ? doneText : doneText(after), before, after), next);
-          onClose();
+          onDone(doneOf(typeof doneText === 'string' ? doneText : doneText(after), before, after));
+          desk.close();
         }}
       />
     </div>

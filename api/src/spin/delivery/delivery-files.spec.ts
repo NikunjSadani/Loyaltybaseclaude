@@ -1,6 +1,6 @@
 import * as XLSX from 'xlsx';
 import { istDateKey } from '../../common/ist-date';
-import { addressKey, dayOfCell, DELIVERY_MAX_ROWS, onTheWayWorkbook, parseDeliveryFile, rejectedWorkbook, toSendWorkbook, trackingText, type ToSendRow } from './delivery-files';
+import { dayOfCell, DELIVERY_MAX_ROWS, onTheWayWorkbook, parseDeliveryFile, recipientKeys, rejectedWorkbook, toSendWorkbook, trackingText, type ToSendRow } from './delivery-files';
 import { checkUndoOutcome, dayStart } from './delivery-rules';
 
 const book = (rows: unknown[][], opts: XLSX.AOA2SheetOpts = {}): Buffer => {
@@ -9,6 +9,7 @@ const book = (rows: unknown[][], opts: XLSX.AOA2SheetOpts = {}): Buffer => {
   return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
 };
 const HEAD = ['Claim ID', 'Outlet name', 'Courier', 'Tracking number', 'Dispatched on'];
+const WAY = { claimId: 'w1', outletCode: null, outletName: 'Shop', gift: 'Mixer', recipientName: 'A', recipientMobile: '9876543210', city: null, attemptNo: 2, courier: 'BD', tracking: '007', dispatchedAt: dayStart('2027-01-05')! };
 const send: ToSendRow = {
   claimId: 'w1', outletCode: '0045', outletName: '=HYPERLINK("x")', tier: 'Gold', zone: 'North', gift: 'Mixer', recipientName: '+Asha', recipientMobile: '9876543210',
   address: '-1 Main Rd', city: 'Pune', state: 'MH', pincode: '011001', lastParcel: 'LOST',
@@ -53,13 +54,13 @@ describe('the files we write', () => {
     expect([ws.B2.v, ws.L2.v]).toEqual(['0045', '011001']);
     expect(['N2', 'O2', 'P2'].map((a) => (ws[a] as XLSX.CellObject).z)).toEqual(['@', '@', '@']);
     const p = parseDeliveryFile('DISPATCH', buf);
-    expect(p).toMatchObject({ fileError: null, ignoredColumns: [], rows: [{ claimId: 'w1', outletName: '=HYPERLINK("x")', notFilled: true, reasons: [], address: addressKey(['-1 Main Rd', 'Pune', 'MH', '011001']) }] });
+    expect(p).toMatchObject({ fileError: null, ignoredColumns: [], rows: [{ claimId: 'w1', outletName: '=HYPERLINK("x")', notFilled: true, reasons: [], recipient: recipientKeys('+Asha', '+91 98765 43210', ['-1 Main Rd', 'Pune', 'MH', '011001']) }] });
   });
 
   it('on the way: nothing is unknown when it comes back', () => {
-    const buf = onTheWayWorkbook([{ claimId: 'w1', outletCode: null, outletName: 'Shop', gift: 'Mixer', recipientName: 'A', recipientMobile: '9876543210', city: null, courier: 'BD', tracking: '007', dispatchedAt: dayStart('2027-01-05')! }], 1);
+    const buf = onTheWayWorkbook([WAY], 1);
     expect(XLSX.utils.sheet_to_json<string[]>(XLSX.read(buf).Sheets['On the way'], { header: 1 })[1]).toContain('05-01-2027');
-    expect(parseDeliveryFile('OUTCOME', buf)).toMatchObject({ ignoredColumns: [], rows: [{ tracking: '007', notFilled: true }] });
+    expect(parseDeliveryFile('OUTCOME', buf)).toMatchObject({ ignoredColumns: [], rows: [{ tracking: '007', parcelNo: 2, sentOn: '2027-01-05', notFilled: true }] });
   });
 
   it('says so when not every claim fits', () => {
@@ -70,9 +71,12 @@ describe('the files we write', () => {
 
   it('rejected rows come back with the reason and can be uploaded again', () => {
     const bad = parseDeliveryFile('DISPATCH', book([HEAD, ['w1', 'Shop', 'BD', '00123', 'soon']])).rows[0];
-    expect(bad.reasons).toEqual(['Dispatched on is not a date. Use DD-MM-YYYY.']);
+    expect(bad.reasons).toEqual(['Sent on is not a date. Use DD-MM-YYYY.']);
     const again = parseDeliveryFile('DISPATCH', rejectedWorkbook('DISPATCH', [bad]));
-    expect(again).toMatchObject({ fileError: null, rows: [{ claimId: 'w1', outletName: 'Shop', courier: 'BD', tracking: '00123', address: null, cells: { on: 'soon' } }] });
+    expect(again).toMatchObject({ fileError: null, rows: [{ claimId: 'w1', outletName: 'Shop', courier: 'BD', tracking: '00123', recipient: { name: null, mobile: null, address: null }, cells: { on: 'soon' } }] });
+    // The parcel an outcome row is about comes back too.
+    const way = parseDeliveryFile('OUTCOME', onTheWayWorkbook([WAY], 1)).rows[0];
+    expect(parseDeliveryFile('OUTCOME', rejectedWorkbook('OUTCOME', [way])).rows[0]).toMatchObject({ parcelNo: 2, tracking: '007', sentOn: '2027-01-05' });
   });
 });
 
@@ -85,14 +89,26 @@ describe('reading a file', () => {
     expect(p.rows[1].reasons).toHaveLength(4);
   });
 
+  it('takes the headings of today and those of before', () => {
+    const on = (h: string) => parseDeliveryFile('DISPATCH', book([[...HEAD.slice(0, 4), h], ['w1', 'S', 'BD', 'T', '05-01-2027']])).rows[0]?.on;
+    expect(['Sent on (DD-MM-YYYY)', 'Sent on', 'Dispatched on (DD-MM-YYYY)', 'Dispatch date'].map(on)).toEqual(Array(4).fill('2027-01-05'));
+    for (const pin of ['Pincode', 'PIN code']) {
+      const { rows } = parseDeliveryFile('DISPATCH', book([[...HEAD, 'Address', 'City', 'State', pin], ['w1', 'S', '', '', '', 'A', 'B', 'C', '011001']]));
+      expect(rows[0].recipient.address).toBe('A B C 011001');
+    }
+    const p = parseDeliveryFile('OUTCOME', book([['Claim ID', 'Outlet name', 'Parcel number', 'Outcome (Delivered or Failed)', 'Outcome date (DD-MM-YYYY)', 'Note'], ['w1', 'S', 1, 'Failed', '05-01-2027', 'x']]));
+    expect(p.rows[0]).toMatchObject({ parcelNo: 1, outcome: 'FAILED', on: '2027-01-05', reasons: [] });
+  });
+
   it('outcomes', () => {
-    const p = parseDeliveryFile('OUTCOME', book([['Claim ID', 'Outlet name', 'Outcome', 'Outcome date', 'Note'], ['w1', 'S', 'delivered', '05-01-2027', ''], ['w2', 'S', 'maybe', '05-01-2027', ''], ['w3', 'S', '', '', '']]));
+    const p = parseDeliveryFile('OUTCOME', book([['Claim ID', 'Outlet name', 'Outcome', 'Outcome date', 'Note', 'Parcel number'], ['w1', 'S', 'delivered', '05-01-2027', '', 1], ['w2', 'S', 'maybe', '05-01-2027', '', 1], ['w3', 'S', '', '', '', 1]]));
     expect(p.rows.map((r) => [r.outcome, r.notFilled, r.reasons.length])).toEqual([['DELIVERED', false, 0], [null, false, 1], [null, true, 0]]);
   });
 
   it('refuses the wrong file with a clear reason', () => {
     expect(parseDeliveryFile('DISPATCH', book([['Name'], ['x']])).fileError).toMatch(/"Claim ID", "Outlet name"/);
     expect(parseDeliveryFile('OUTCOME', toSendWorkbook([send], 1)).fileError).toMatch(/"Outcome"/);
+    expect(parseDeliveryFile('DISPATCH', onTheWayWorkbook([WAY], 1)).fileError).toMatch(/This is the "On the way" file/);
     expect(parseDeliveryFile('DISPATCH', book([HEAD])).fileError).toMatch(/no rows/);
     expect(parseDeliveryFile('DISPATCH', book([HEAD, ...Array.from({ length: DELIVERY_MAX_ROWS + 1 }, () => ['w', 's'])])).fileError).toMatch(/more than 5000/);
   });

@@ -63,7 +63,7 @@ export class SpinDeliveryService {
   /** The entry of a win never changes, so it may be read before the locks, which need it. */
   private async entryIdOf(clientId: string, campaignId: string, winId: string): Promise<string> {
     const w = await this.prisma.spinWin.findFirst({ where: { id: winId, clientId, campaignId }, select: { entryId: true } });
-    if (!w) throw new NotFoundException('Win not found.');
+    if (!w) throw new NotFoundException('Claim not found.');
     return w.entryId;
   }
 
@@ -248,7 +248,7 @@ export class SpinDeliveryService {
     try {
       await this.onWin(user, campaignId, winId, false, async (tx, l) => {
         if (l.latest?.proofKeys.includes(keys[0])) return;
-        const reason = 'The delivery outcome was not saved. Its proof files are not used and wait for clean-up.';
+        const reason = 'The outcome was not saved. Its proof files are not used and wait for clean-up.';
         await this.record(tx, user, l, { action: 'CLAIM_FILE_KEPT', entityType: 'WIN', entityId: winId, reason }, { replacedFileKeys: keys, filesDeleteAfter: new Date(l.now.getTime() + SPIN_PII_RETENTION_MS) });
       });
     } catch (e) {
@@ -306,7 +306,7 @@ export class SpinDeliveryService {
     const clientId = gifsyClientOf(user);
     const treatment = cleanText(dto.treatment);
     const note = dto.note.trim();
-    if (!treatment || !note) refuseAll(['Enter the tax treatment and a note.']);
+    if (!treatment || !note) refuseAll(['Enter the tax decision and a note.']);
     const saved = await spinWrite(this.prisma, clientId, async (tx) => {
       const { campaign: c, now } = await lockSpinRows(tx, { clientId, campaignId, mode: 'UPDATE' });
       assertFresh(c.version, dto.version);
@@ -316,7 +316,7 @@ export class SpinDeliveryService {
       if (dto.confirm !== true) {
         needsConfirmation(
           c.taxRecordedAt
-            ? 'The tax setting of this campaign is already recorded. The change applies to gifts sent from now on and is kept in the history.'
+            ? 'The tax decision of this campaign is already recorded. The change applies to gifts sent from now on and is kept in the history.'
             : 'After this is recorded, checked gifts of this campaign can be sent. Record it only when the CA has answered.',
           'confirm',
         );

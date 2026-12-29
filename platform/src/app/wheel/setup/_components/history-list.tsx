@@ -10,7 +10,7 @@ import { formatISTDateTime } from '@/lib/ist-date';
 import { ErrorBox, Loading } from '../../../scratch/_components/scratch-shared';
 import { Empty } from '../../results/_components/results-ui';
 import { count } from '../../results/_lib/results-text';
-import { useFetch } from '../_lib/hooks';
+import { useFetch, useKept } from '../_lib/hooks';
 import { queryOf, recordsApi, type HistoryGroup, type HistoryItem } from '../_lib/records-api';
 import { changeText, groupText, whoText } from '../_lib/records-text';
 import { failureText, PageButtons } from './setup-ui';
@@ -29,6 +29,8 @@ interface HistoryListProps {
   revision?: string | number;
   /** Draws what belongs under one item, for example buttons to open its files. */
   extra?: (item: HistoryItem) => React.ReactNode;
+  /** Leave out the "file opened" lines until a person asks for them. */
+  foldViews?: boolean;
 }
 
 export function HistoryList(props: HistoryListProps) {
@@ -36,12 +38,14 @@ export function HistoryList(props: HistoryListProps) {
   return <Pages key={queryOf({ c: props.campaignId, w: props.winId, e: props.entryId, g: props.group })} {...props} />;
 }
 
-function Pages({ campaignId, winId, entryId, group, page: asked, onPage, revision = 0, extra }: HistoryListProps) {
+function Pages({ campaignId, winId, entryId, group, page: asked, onPage, revision = 0, extra, foldViews = false }: HistoryListProps) {
+  const [showViews, setShowViews] = useState(false);
   const [own, setOwn] = useState(1);
   const page = asked ?? own;
   const go = onPage ?? setOwn;
   const query = queryOf({ winId, entryId, group, page, pageSize: PAGE_SIZE });
-  const { load, retry } = useFetch(`${revision} ${campaignId} ${query}`, () => recordsApi.history(campaignId, query));
+  const { load: latest, retry } = useFetch(`${revision} ${campaignId} ${query}`, () => recordsApi.history(campaignId, query));
+  const { load } = useKept(latest, `${campaignId} ${query}`);
 
   if (load.status === 'loading') return <Loading label="Loading the history…" />;
   if (load.status === 'error') return <ErrorBox message={`Couldn't load the history: ${failureText(load.failure)}`} onRetry={retry} />;
@@ -57,12 +61,21 @@ function Pages({ campaignId, winId, entryId, group, page: asked, onPage, revisio
       <Empty title="Nothing in the history here" />
     );
   }
+  const views = foldViews ? items.filter((h) => h.action === 'PAN_PHOTO_VIEW').length : 0;
+  const shown = views > 0 && !showViews ? items.filter((h) => h.action !== 'PAN_PHOTO_VIEW') : items;
   return (
     <div className="space-y-3">
       <p role="status" className="text-sm text-gray-600">
         {count(total)} {total === 1 ? 'entry' : 'entries'}, newest first. All times are India time.
+        {shown !== items && ` ${count(views)} of them on this page only say that a file was opened, and ${views === 1 ? 'is' : 'are'} not shown.`}
       </p>
-      <HistoryItems items={items} extra={extra} />
+      {views > 0 && (
+        <label className="flex min-h-11 items-center gap-2 text-sm text-gray-800">
+          <input type="checkbox" checked={showViews} onChange={(e) => setShowViews(e.target.checked)} />
+          Show file views ({count(views)})
+        </label>
+      )}
+      {shown.length > 0 && <HistoryItems items={shown} extra={extra} />}
       <PageButtons page={page} pages={Math.ceil(total / PAGE_SIZE)} onPage={go} />
     </div>
   );

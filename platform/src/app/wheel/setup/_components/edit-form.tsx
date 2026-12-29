@@ -4,7 +4,7 @@
  * Every form of the setup screens: draft, checks before sending, one save at a time, and every answer the API can give
  * (saved, refused with reasons, someone else saved first, "are you sure?", no answer). What was typed stays until saved.
  */
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { useDraft, type Draft, type RecordStore } from '../_lib/hooks';
 import type { Failure, Result } from '../_lib/setup-api';
@@ -45,13 +45,15 @@ export interface EditFormProps<T, V extends Record<string, string>> {
   submitText?: string;
   confirm?: (f: ConfirmFailure, values: V) => ConfirmSpec;
   onSaved?: (data: T) => void;
+  /** Told when unsaved typing appears or goes. Must stay the same function. */
+  onDirty?: (dirty: boolean) => void;
   /** Take the view and the keyboard to the result, see `useSave`. */
   bringTo?: boolean;
 }
 
 const plainQuestion = (f: ConfirmFailure): ConfirmSpec => ({ title: 'Please confirm', confirmText: 'Yes, save', description: f.message });
 
-export function EditForm<T, V extends Record<string, string>>({ store, label, saved, names, fields, validate, send, done, submitText = 'Save', confirm = plainQuestion, onSaved, bringTo }: EditFormProps<T, V>) {
+export function EditForm<T, V extends Record<string, string>>({ store, label, saved, names, fields, validate, send, done, submitText = 'Save', confirm = plainQuestion, onSaved, onDirty, bringTo }: EditFormProps<T, V>) {
   const draft = useDraft(saved);
   const { formRef, errors, check } = useErrors();
   const { save, outcome, unsure } = useSave(store, { bringTo });
@@ -60,6 +62,10 @@ export function EditForm<T, V extends Record<string, string>>({ store, label, sa
   const [ask, setAsk] = useState<ConfirmFailure | null>(null);
   const [reason, setReason] = useState('');
   useUnsaved(draft.dirty);
+  useEffect(() => {
+    onDirty?.(draft.dirty);
+    return () => onDirty?.(false);
+  }, [onDirty, draft.dirty]);
 
   const submit = async (confirmed: boolean) => {
     const { values, changed } = draft;

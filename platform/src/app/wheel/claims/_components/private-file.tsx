@@ -31,7 +31,7 @@ async function fetchFile(campaignId: string, winId: string, fileId: string): Pro
   }
 }
 
-export function PrivateFile({ campaignId, winId, fileId, name, openAtOnce = false }: { campaignId: string; winId: string; fileId: string; name: string; openAtOnce?: boolean }) {
+export function PrivateFile({ campaignId, winId, fileId, name, openAtOnce = false, onSeen }: { campaignId: string; winId: string; fileId: string; name: string; openAtOnce?: boolean; onSeen?: () => void }) {
   const [shown, setShown] = useState<Shown>({ step: openAtOnce ? 'loading' : 'closed' });
   const src = useRef<string | undefined>(undefined);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -92,6 +92,7 @@ export function PrivateFile({ campaignId, winId, fileId, name, openAtOnce = fals
               src={shown.src}
               alt={name}
               className="max-h-[60vh] max-w-full rounded-lg border border-gray-200 bg-gray-50 object-contain"
+              onLoad={onSeen}
               onError={() => {
                 drop();
                 setShown({ step: 'error', message: 'The file could not be shown as a picture. It may be damaged.' });
@@ -100,13 +101,13 @@ export function PrivateFile({ campaignId, winId, fileId, name, openAtOnce = fals
           </a>
         ) : shown.type === 'application/pdf' ? (
           <>
-            <iframe src={shown.src} title={name} className="hidden h-[60vh] w-full rounded-lg border border-gray-200 md:block" />
-            <a href={shown.src} target="_blank" rel="noreferrer" className="inline-flex min-h-11 items-center text-sm font-medium underline">
+            <iframe src={shown.src} title={name} onLoad={(e) => e.currentTarget.offsetParent && onSeen?.()} className="hidden h-[60vh] w-full rounded-lg border border-gray-200 md:block" />
+            <a href={shown.src} target="_blank" rel="noreferrer" onClick={onSeen} className="inline-flex min-h-11 items-center text-sm font-medium underline">
               Open the PDF in a new tab
             </a>
           </>
         ) : (
-          <a href={shown.src} download={shown.fileName} className="inline-flex min-h-11 items-center text-sm font-medium underline">
+          <a href={shown.src} download={shown.fileName} onClick={onSeen} className="inline-flex min-h-11 items-center text-sm font-medium underline">
             This file cannot be shown here. Download it
           </a>
         ))}

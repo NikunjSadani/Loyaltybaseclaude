@@ -22,6 +22,8 @@ export type SpinMessageView = {
   winId: string | null;
   createdAt: Date;
   sentAt: Date | null;
+  /** Sending was started. A QUEUED one never tried goes out by itself; a tried one is never sent again by itself. */
+  tried: boolean;
   /** What the provider reported afterwards; null without a receipt. */
   deliveryStatus: MessageDeliveryStatus | null;
   /** A later message for the same event exists. */
@@ -103,26 +105,34 @@ export function cannotResend(m: SpinMessageIn, now: Date): string | null {
 
 export const dispatchIdOf = (m: Pick<SpinMessageIn, 'bodyVarsRef'>): string | undefined => (m.bodyVarsRef as { dispatchId?: string } | null)?.dispatchId;
 
+/** One query for all rows of a page. A receipt of another client is never read. */
+export async function receiptsOf(db: ReceiptDb, clientId: string, receiptIds: readonly (string | null | undefined)[]) {
+  const ids = receiptIds.filter((id): id is string => id != null);
+  const receipts = ids.length ? await db.messageDeliveryReceipt.findMany({ where: { id: { in: ids }, clientId }, select: { id: true, status: true, failureReason: true } }) : [];
+  return new Map(receipts.map((r) => [r.id, r]));
+}
+
 /** `now` = the database clock. */
 export async function messageViews(db: ReceiptDb, clientId: string, rows: readonly SpinMessageIn[], now: Date): Promise<SpinMessageView[]> {
-  const ids = rows.flatMap((r) => r.receiptId ?? []);
-  const receipts = ids.length ? await db.messageDeliveryReceipt.findMany({ where: { id: { in: ids }, clientId }, select: { id: true, status: true, failureReason: true } }) : [];
-  const byId = new Map(receipts.map((r) => [r.id, r]));
+  const byId = await receiptsOf(db, clientId, rows.map((r) => r.receiptId));
   return rows.map((m) => {
     const receipt = m.receiptId ? byId.get(m.receiptId) : undefined;
     const undelivered = receipt?.status === 'FAILED' ? `It did not reach the phone${receipt.failureReason ? `: ${scrub(receipt.failureReason)}` : '.'}` : null;
+    const cutOff = m.status === 'QUEUED' && m.attemptedAt && now.getTime() - m.attemptedAt.getTime() >= SENDING_MS;
+    const unknown = cutOff ? 'It is not known if this was sent: the server stopped while sending it.' : null;
     const reason = cannotResend(m, now);
     return {
       id: m.id,
       kind: m.kind,
       status: m.status,
-      error: m.error ?? undelivered,
+      error: m.error ?? undelivered ?? unknown,
       phoneMasked: m.phoneMasked,
       outletName: m.entry?.name ?? null,
       entryId: m.entryId,
       winId: m.winId,
       createdAt: m.createdAt,
       sentAt: m.sentAt,
+      tried: m.attemptedAt != null,
       deliveryStatus: receipt?.status ?? null,
       sentAgain: isSentAgain(m),
       canResend: reason === null,

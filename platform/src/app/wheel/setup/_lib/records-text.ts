@@ -51,12 +51,21 @@ export const STATUS_TEXT: Record<MessageStatus, string> = {
   INVALID_RECIPIENT: 'Mobile not usable',
 };
 export const statusText = (s: string) => say(STATUS_TEXT, s);
+export const NOT_DELIVERED_TEXT = 'Not delivered';
+/** Never tried yet. Only when the API says so: one that was cut off while sending never goes out by itself. */
+export const isWaiting = (m: { status: string; tried: boolean }) => m.status === 'QUEUED' && m.tried === false;
+export const WAITING_TEXT = 'It goes out by itself.';
+export const WAITING_STATE = 'Waiting to be sent';
+/** "Sent" only while nobody has reported that it did not arrive. */
+export const messageState = (m: { status: string; tried: boolean; deliveryStatus: string | null }) =>
+  isWaiting(m) ? WAITING_STATE : m.status === 'SENT' && m.deliveryStatus === 'FAILED' ? NOT_DELIVERED_TEXT : statusText(m.status);
 
-/** Why a message is not known to have reached the outlet; null when nothing is wrong. */
-export function unsentReason(m: Pick<Message, 'status' | 'error' | 'deliveryStatus'>): string | null {
+/** Why a message is not known to have reached the outlet; null when nothing is wrong, also while it is only waiting. */
+export function unsentReason(m: Pick<Message, 'status' | 'tried' | 'error' | 'deliveryStatus'>): string | null {
+  if (isWaiting(m)) return null;
   if (m.status === 'SENT') return m.deliveryStatus === 'FAILED' ? m.error || 'It was sent, but it did not reach the phone.' : null;
   if (m.error) return m.error;
-  return m.status === 'QUEUED' ? 'It is waiting to be sent, or the server stopped while sending it.' : 'No reason was recorded.';
+  return m.status === 'QUEUED' ? 'It is not known yet if this was sent. The outlet may already have it.' : 'No reason was recorded.';
 }
 
 export const deliveryStatusText = (s: string) =>

@@ -99,13 +99,15 @@ export class SpinPanService {
       return key;
     } catch (e) {
       this.logger.error(`${kind === 'pan' ? 'PAN card' : kind} file for win ${where.winId} was not stored: ${scrub(e)}`);
+      // It may be there all the same, and nothing would ever point to it.
+      await this.discard(key);
       throw new SpinRefusal(HttpStatus.BAD_GATEWAY, 'UPLOAD_FAILED', `The ${FILE_KINDS[kind].name} could not be saved, so nothing was ${kind === 'pan' ? 'submitted' : 'changed'}. Please try again.`);
     }
   }
 
-  /** Removes a file `store` made for a claim that was then refused. Never call it unless the claim was surely not saved. */
+  /** Removes a file `store` made that no claim uses. Never call it unless the claim was surely not saved. */
   async discard(key: string): Promise<void> {
     if (!key.startsWith(SPIN_PRIVATE_PREFIX)) throw new Error('Only wheel-owned files may be removed here');
-    await this.storage.deleteFile(key).catch((e: unknown) => this.logger.warn(`Unused wheel file ${key} was not removed: ${scrub(e)}`));
+    await this.storage.deleteFile(key).catch(() => this.logger.warn(`Unused wheel file ${key} was not removed.`));
   }
 }

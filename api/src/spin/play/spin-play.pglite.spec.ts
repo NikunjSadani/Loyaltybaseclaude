@@ -239,6 +239,8 @@ function claim(w: World, id: string, h: Record<string, string>, version: number,
   return r;
 }
 const win = (entryId: string) => pg.prisma.spinWin.findUniqueOrThrow({ where: { entryId } });
+/** The claim as submitted, without its own message: only then is a waiting "claim submitted" message still true. */
+const submitted = (winId: string) => pg.prisma.spinWin.update({ where: { id: winId }, data: { claimStatus: 'SUBMITTED', claimantName: 'Asha', address: '1 Main Rd', panNumber: PAN, panImageKey: 'spin-private/x.jpg', submittedAt: new Date() } });
 const stop = (w: World) => pg.prisma.spinCampaign.update({ where: { id: w.c.id }, data: { endAt: new Date(Date.now() - 1000) } });
 
 type RunTx = (fn: unknown, options: unknown) => Promise<unknown>;
@@ -1677,6 +1679,8 @@ describe('claim', () => {
     expect(now.panImageKey).not.toBe(old.panImageKey);
     const change = await pg.prisma.spinChange.findFirstOrThrow({ where: { winId: old.id } });
     expect(change).toMatchObject({ action: 'CLAIM_EDIT', replacedFileKeys: [old.panImageKey], before: { consentAt: old.consentAt!.toISOString(), consentText: old.consentText } });
+    // The agreement did not change, and the history must not look as if it was removed.
+    expect(change.after).toMatchObject({ consentAt: now.consentAt!.toISOString(), consentText: now.consentText, panSource: 'OUTLET' });
     expect(change.filesDeleteAfter!.getTime()).toBeGreaterThan(Date.now() + 360 * 24 * HOUR);
     expect(files.has(old.panImageKey!)).toBe(true);
     expect(await pg.prisma.spinMessage.count({ where: { winId: old.id, status: 'SENT' } })).toBe(2);
@@ -1726,6 +1730,7 @@ describe('claim', () => {
       const { e } = await chosen(w);
       const messenger = app.get(SpinMessengerService);
       const { id: winId } = await win(e.id);
+      await submitted(winId);
       const id = await messenger.queue(pg.prisma, { kind: 'CLAIM_SUBMITTED', ...w.scope, entryId: e.id, winId, eventId: 9, mobile: e.mobile });
       await messenger.drain(50);
       expect(notifications.sendTrackedWhatsappTemplate).not.toHaveBeenCalled(); // still fresh: its own sender has it
@@ -1742,6 +1747,7 @@ describe('claim', () => {
     async function leftBehind(w: World) {
       const a = await chosen(w);
       const { id: winId } = await win(a.e.id);
+      await submitted(winId);
       const id = await app.get(SpinMessengerService).queue(pg.prisma, { kind: 'CLAIM_SUBMITTED', ...w.scope, entryId: a.e.id, winId, eventId: 9, mobile: a.e.mobile });
       await pg.prisma.spinMessage.update({ where: { id }, data: { createdAt: new Date(Date.now() - 5 * 60_000) } });
       return { ...a, id };
@@ -1787,6 +1793,7 @@ describe('claim', () => {
       const { e } = await chosen(w);
       const messenger = app.get(SpinMessengerService);
       const { id: winId } = await win(e.id);
+      await submitted(winId);
       const id = await messenger.queue(pg.prisma, { kind: 'CLAIM_SUBMITTED', ...w.scope, entryId: e.id, winId, eventId: 9, mobile: e.mobile });
       const old = new Date(Date.now() - 5 * 60_000);
       await pg.prisma.spinMessage.update({ where: { id }, data: { createdAt: old, attemptedAt: old } });

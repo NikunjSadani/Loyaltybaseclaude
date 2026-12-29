@@ -51,10 +51,10 @@ describe('what the writers save', () => {
     expect(lines({ logoKey: null }, { logoKey: 'spin-public/a/2.png' })).toEqual([['Logo', null, 'Image']]);
     expect(lines({ logoKey: 'spin-public/a/1.png' }, { logoKey: 'spin-public/a/2.png' })).toEqual([['Logo', 'Image', 'Image (changed)']]);
     expect(lines({ taxTreatment: null, taxDetails: null }, { taxTreatment: 'Gross up', taxDetails: { note: 'CA said so' } })).toEqual([
-      ['Tax treatment', null, 'Gross up'],
+      ['Tax decision', null, 'Gross up'],
       ['Tax note', null, 'CA said so'],
     ]);
-    expect(lines({ treatment: 'TDS 194R', note: 'a' }, { treatment: 'Gross up', note: 'b' }, 'CAMPAIGN_TAX')).toEqual([['Tax treatment', 'TDS 194R', 'Gross up'], ['Tax note', 'a', 'b']]);
+    expect(lines({ treatment: 'TDS 194R', note: 'a' }, { treatment: 'Gross up', note: 'b' }, 'CAMPAIGN_TAX')).toEqual([['Tax decision', 'TDS 194R', 'Gross up'], ['Tax note', 'a', 'b']]);
     expect(lines({ status: 'LIVE' }, { status: 'CLOSED', forfeited: 2, forfeitedWinIds: ['w1', 'w2'] })).toEqual([['Status', 'Live', 'Closed'], ['Winners who lost their gift', null, 2]]);
   });
 
@@ -80,6 +80,8 @@ describe('what the writers save', () => {
       ['Taken from', null, 'Excel file'], ['File', null, 'list.xlsx'], ['Spins in the file', null, 'Added to the present spins'],
       ['Outlets added', null, 3], ['Outlets changed', null, 1], ['Rows rejected', null, 0],
     ]);
+    expect(lines(null, { uploadType: 'OUTLETS', source: 'PICKER', fileName: null, rowsInFile: 12 }, 'UPLOAD_DISCARD')).toEqual([['Upload', null, 'Outlet list'], ['Taken from', null, 'Registered outlets'], ['Rows in the file', null, 12]]);
+    expect(lines(null, { uploadType: 'OUTCOME', fileName: 'd.xlsx', rowsInFile: 3 }, 'UPLOAD_DISCARD')).toEqual([['Upload', null, 'Outcomes'], ['File', null, 'd.xlsx'], ['Rows in the file', null, 3]]);
     expect(lines({ termsHash: 'h1', termsMobile: '9811111191', termsAcceptedAt: '2026-12-01T00:00:00.000Z' }, { termsHash: 'h2', termsMobile: '9811111192', termsAcceptedAt: '2026-12-02T00:00:00.000Z' }, 'TERMS_REPLACED')).toEqual([
       ['Terms accepted at', '2026-12-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z'],
     ]);
@@ -92,13 +94,19 @@ describe('what the writers save', () => {
         { city: 'Pune', panImageKey: 'spin-private/a/1.jpg', otherImages: [image('x', 'Shop')], prizeId: null, claimStatus: 'CHECKED' },
         { city: 'Pune', panImageKey: 'spin-private/a/2.jpg', otherImages: [image('y', 'Shop')], prizeId: 'p1', claimStatus: 'SUBMITTED' },
       ),
-    ).toEqual([['Gift', null, 'Mixer'], ['Claim', 'Checked', 'Submitted'], ['PAN card photo', 'Photo', 'Photo (changed)'], ['Other images', 'Shop', 'Shop (changed)']]);
+    ).toEqual([['Gift', null, 'Mixer'], ['Claim', 'Checked', 'Submitted'], ['PAN card photo', 'Photo', 'Photo (changed)'], ['Other image', null, 'Replaced']]);
     // 18:30 UTC is the next day in India.
     expect(lines(null, { dispatchedAt: '2026-12-28T18:30:00.000Z', outcome: 'FAILED', failedParcel: 'LOST', proofKeys: ['a', 'b'] })).toEqual([
       ['Sent on', null, '29 Dec 2026'], ['Proof files', null, 2], ['Result', null, 'Not delivered'], ['Failed parcel', null, 'Lost'],
     ]);
     // As spin-claims.service.ts and spin-delivery.service.ts write them.
     expect(lines({ otherImages: ['Shop'] }, { otherImages: ['Shop', 'Bill'] }, 'CLAIM_EDIT')).toEqual([['Other images', 'Shop', 'Shop, Bill']]);
+    // Only the labels are saved, and only when an image changed: the same labels mean one was replaced.
+    expect(lines({ otherImages: ['Shop'] }, { otherImages: ['Shop'] }, 'CLAIM_EDIT')).toEqual([['Other image', null, 'Replaced']]);
+    expect(lines({ otherImages: ['Shop', 'Bill'] }, { otherImages: ['Bill', 'Shop'] }, 'CLAIM_EDIT')).toEqual([['Other image', null, 'Replaced']]);
+    expect(lines({ otherImages: [] }, { otherImages: [] }, 'CLAIM_EDIT')).toEqual([]);
+    expect(lines({ panSource: 'OUTLET' }, { panSource: 'KYC' }, 'CLAIM_EDIT')).toEqual([['PAN taken from', 'The outlet', 'Approved KYC']]);
+    expect(lines({}, { panSource: 'KYC' }, 'CLAIM_EDIT')).toEqual([['PAN taken from', null, 'Approved KYC']]);
     expect(
       lines({ fulfilmentStatus: 'NOT_SENT' }, { fulfilmentStatus: 'DISPATCHED', attemptNo: 1, giftName: 'Mixer', isReplacement: false, courier: 'BlueDart', trackingNumber: null, dispatchedOn: '2026-12-29', uploadId: 'u1' }, 'DISPATCH_CREATE'),
     ).toEqual([['Gift', null, 'Mixer'], ['Delivery', 'Not sent', 'On the way'], ['Parcel number', null, 1], ['Another unit, because the last one was lost', null, false], ['Courier', null, 'BlueDart'], ['Sent on', null, '29 Dec 2026']]);
@@ -107,6 +115,31 @@ describe('what the writers save', () => {
     ]);
     expect(lines(null, { kind: 'OLD', label: 'Earlier PAN card photo' }, 'PAN_PHOTO_VIEW')).toEqual([['File', null, 'Earlier PAN card photo'], ['Kind of file', null, 'Earlier file']]);
     expect(actionWords('PAN_PHOTO_VIEW', 'WIN', null).text).toBe('PAN card photo opened');
+  });
+});
+
+describe('the terms an outlet agreed to', () => {
+  const at = '2026-12-01T00:00:00.000Z';
+  it('are named as such on a claim; on a campaign it is the PAN wording', () => {
+    expect(lines({ consentText: null }, { consentText: 'I agree.' }, 'CLAIM_EDIT')).toEqual([['Terms agreed to', null, 'I agree.']]);
+    expect(lines({ consentText: null }, { consentText: 'I agree.' })).toEqual([['PAN wording', null, 'I agree.']]);
+  });
+
+  it('are shortened after a whole word, and a change further down is still said', () => {
+    const terms = 'One gift for each outlet.\n\n'.repeat(100);
+    const [[, before, after]] = lines({ consentText: `${terms}A` }, { consentText: `${terms}B` }, 'CLAIM_EDIT') as string[][];
+    expect(before).toMatch(/^One gift for each outlet\. One gift .*(One|gift|for|each|outlet\.)… \(shortened\)$/);
+    expect(before.length).toBeLessThan(230);
+    expect(after).toBe(`${before} (changed)`);
+    const unbroken = lines({}, { consentText: 'x'.repeat(5000) }, 'CLAIM_EDIT')[0][2] as string;
+    expect(unbroken.length).toBeLessThan(230);
+  });
+
+  it('an older row that does not hold them afterwards does not say they were emptied', () => {
+    expect(lines({ city: 'Pune', consentAt: at, consentText: 'I agree.' }, { city: 'Nashik' }, 'CLAIM_EDIT')).toEqual([['City', 'Pune', 'Nashik']]);
+    // Really emptied: the row says so itself.
+    expect(lines({ consentText: 'I agree.' }, { consentText: null }, 'CLAIM_EDIT')).toEqual([['Terms agreed to', 'I agree.', null]]);
+    expect(lines({ consentAt: at, consentText: 'I agree.', panSource: 'KYC' }, { consentAt: at, consentText: 'I agree.', panSource: 'KYC' }, 'CLAIM_EDIT')).toEqual([]);
   });
 });
 

@@ -1,6 +1,6 @@
 'use client';
 
-/** The gift, its parcels, and the delivery steps: send, record the result, correct the tracking, undo, returned or lost. */
+/** The gift, its parcels, and the delivery steps: send, record the outcome, correct the tracking, undo, returned or lost. */
 import React, { useRef, useState } from 'react';
 import { formatISTDate, istDateKey } from '@/lib/ist-date';
 import { deliveryText, failedParcelText, parcelText, rupees } from '../../results/_lib/results-text';
@@ -18,12 +18,12 @@ function actionsOf(c: ClaimDetail): ActionButton<Key>[] {
   const { allowed: a } = c;
   const last = latestOf(c);
   const track: ActionButton<Key>[] = last ? [{ key: 'track', label: 'Correct the courier or tracking number', allowed: a.editParcel }] : [];
-  const undo: ActionButton<Key> = { key: 'undo', label: 'Undo the delivery result', allowed: a.undoOutcome };
+  const undo: ActionButton<Key> = { key: 'undo', label: 'Undo the outcome', allowed: a.undoOutcome };
   switch (c.fulfilmentStatus) {
     case 'NOT_SENT':
       return [{ key: 'send', label: 'Record that the gift was sent', allowed: a.dispatch }];
     case 'DISPATCHED':
-      return [{ key: 'outcome', label: 'Record the delivery result', allowed: a.markDelivered.ok ? a.markDelivered : a.markFailed }, ...track];
+      return [{ key: 'outcome', label: 'Record the outcome', allowed: a.markDelivered.ok ? a.markDelivered : a.markFailed }, ...track];
     case 'FAILED':
       return last?.failedParcel
         ? [{ key: 'send', label: 'Record that the gift was sent again', allowed: a.resend }, ...track]
@@ -33,10 +33,10 @@ function actionsOf(c: ClaimDetail): ActionButton<Key>[] {
   }
 }
 
-export function DeliverySection({ campaignId, store, onDone }: PartProps) {
+export function DeliverySection(form: PartProps) {
+  const { store, desk } = form;
+  const { open } = desk;
   const c = store.data;
-  const [open, setOpen] = useState<Key | null>(null);
-  const form = { campaignId, store, onDone, onClose: () => setOpen(null) };
   const last = latestOf(c);
   return (
     <Section title="Gift and delivery">
@@ -54,7 +54,7 @@ export function DeliverySection({ campaignId, store, onDone }: PartProps) {
           ))}
         </ol>
       )}
-      <ActionBar label="Actions for the delivery" actions={actionsOf(c)} open={open} busy={store.busy} onPress={(key) => setOpen(open === key ? null : key)} />
+      <ActionBar label="Actions for the delivery" actions={actionsOf(c)} open={open} busy={store.busy} onPress={desk.press} />
       {open === 'send' && <SendForm {...form} />}
       {open === 'outcome' && <OutcomeForm {...form} last={last} />}
       {open === 'parcel' && <ParcelForm {...form} />}
@@ -87,13 +87,12 @@ function Parcel({ d }: { d: Dispatch }) {
   );
 }
 
-type FormProps = PartProps & { onClose: () => void };
 const today = () => istDateKey(new Date());
 
 /** Only https and localhost have randomUUID. */
 const newKey = () => (typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join(''));
 
-function SendForm({ campaignId, store, ...rest }: FormProps) {
+function SendForm({ campaignId, store, ...rest }: PartProps) {
   const c = store.data;
   const again = c.fulfilmentStatus === 'FAILED';
   const failedAt = again ? latestOf(c)?.outcomeAt : null;
@@ -108,14 +107,21 @@ function SendForm({ campaignId, store, ...rest }: FormProps) {
       store={store}
       label={again ? 'Record that the gift was sent again' : 'Record that the gift was sent'}
       allowed={again ? c.allowed.resend : c.allowed.dispatch}
-      next
       doneText="The parcel is recorded as sent."
       submitText="Save as sent"
       intro={
         <>
           <p className="break-words text-sm text-gray-700">
-            {c.giftName} goes to <strong>{c.claimantName}</strong>, {c.mobile || 'no usable mobile'}, {place}. The outlet gets a message with the courier and tracking number.
+            {c.giftName} goes to <strong>{c.claimantName}</strong>, {c.mobile || 'no usable mobile'}, {place}.
           </p>
+          <Notice>
+            <p className="font-semibold">A parcel cannot be removed after you save it. Only its courier and tracking number can be corrected.</p>
+            {c.mobileProblem !== null ? (
+              <p className="break-words">The outlet gets NO message: {c.mobileProblem} Tell it another way.</p>
+            ) : (
+              <p>The outlet is told at once, with the courier and tracking number, if that message is set up.</p>
+            )}
+          </Notice>
           {again && latestOf(c)?.failedParcel === 'LOST' && <Notice>The first parcel was lost, so this uses another unit of the gift.</Notice>}
         </>
       }
@@ -134,7 +140,7 @@ function SendForm({ campaignId, store, ...rest }: FormProps) {
       fields={(d, errors) => (
         <div className="grid gap-4 sm:grid-cols-3">
           <TextField label="Courier" required maxLength={100} value={d.values.courier} onChange={(v) => d.set('courier', v)} error={errors.courier} />
-          <TextField label="Tracking number" maxLength={100} value={d.values.trackingNumber} onChange={(v) => d.set('trackingNumber', v)} help="Can be added later, but the message to the outlet goes out now." />
+          <TextField label="Tracking number" maxLength={100} value={d.values.trackingNumber} onChange={(v) => d.set('trackingNumber', v)} help={c.mobileProblem !== null ? 'Can be added later.' : 'Can be added later, but the outlet gets no second message.'} />
           <DateField label="Sent on" min={min} max={today()} value={d.values.on} onChange={(v) => d.set('on', v)} error={errors.on} />
         </div>
       )}
@@ -142,7 +148,7 @@ function SendForm({ campaignId, store, ...rest }: FormProps) {
   );
 }
 
-function OutcomeForm({ campaignId, store, last, ...rest }: FormProps & { last?: Dispatch }) {
+function OutcomeForm({ campaignId, store, last, ...rest }: PartProps & { last?: Dispatch }) {
   const { allowed } = store.data;
   const [proof, setProof] = useState<File[]>([]);
   const min = last ? istDateKey(last.dispatchedAt) : '';
@@ -150,15 +156,14 @@ function OutcomeForm({ campaignId, store, last, ...rest }: FormProps & { last?: 
     <ClaimForm
       {...rest}
       store={store}
-      label="Record the delivery result"
+      label="Record the outcome"
       allowed={allowed.markDelivered.ok ? allowed.markDelivered : allowed.markFailed}
-      next
       doneText={(after) => (after.fulfilmentStatus === 'DELIVERED' ? 'The gift is recorded as delivered.' : 'The delivery is recorded as failed.')}
-      submitText="Save the result"
+      submitText="Save the outcome"
       saved={{ outcome: '', on: today(), note: '', proof: '' }}
-      names={{ outcome: 'Result', on: 'Date', note: 'Note', proof: 'Proof' }}
+      names={{ outcome: 'Outcome', on: 'Date', note: 'Note', proof: 'Proof' }}
       validate={(v) => ({
-        outcome: !v.outcome && 'Choose the result.',
+        outcome: !v.outcome && 'Choose the outcome.',
         on: dayError(v.on, min, today(), 'the day it was sent'),
         note: v.outcome === 'FAILED' && !v.note.trim() && 'Say why the delivery failed.',
         proof: !!v.proof && (proof.length > 3 ? 'Choose at most 3 files.' : fileError(proof, 'One of the files')),
@@ -174,7 +179,7 @@ function OutcomeForm({ campaignId, store, last, ...rest }: FormProps & { last?: 
       fields={(d, errors) => (
         <>
           <RadioField
-            legend="What happened?"
+            legend="Outcome"
             value={d.values.outcome}
             onChange={(v) => d.set('outcome', v)}
             error={errors.outcome}
@@ -184,7 +189,7 @@ function OutcomeForm({ campaignId, store, last, ...rest }: FormProps & { last?: 
             ]}
           />
           <div className="grid gap-4 sm:grid-cols-2">
-            <DateField label="On which day?" min={min} max={today()} value={d.values.on} onChange={(v) => d.set('on', v)} error={errors.on} />
+            <DateField label="Outcome date" min={min} max={today()} value={d.values.on} onChange={(v) => d.set('on', v)} error={errors.on} />
             <TextField label={d.values.outcome === 'FAILED' ? 'Why did it fail?' : 'Note (optional)'} required={d.values.outcome === 'FAILED'} maxLength={500} value={d.values.note} onChange={(v) => d.set('note', v)} error={errors.note} />
           </div>
           <FileField
@@ -206,7 +211,7 @@ function OutcomeForm({ campaignId, store, last, ...rest }: FormProps & { last?: 
   );
 }
 
-function ParcelForm({ campaignId, store, ...rest }: FormProps) {
+function ParcelForm({ campaignId, store, ...rest }: PartProps) {
   const { allowed } = store.data;
   return (
     <ClaimForm
@@ -246,16 +251,16 @@ function ParcelForm({ campaignId, store, ...rest }: FormProps) {
   );
 }
 
-function UndoForm({ campaignId, store, ...rest }: FormProps) {
+function UndoForm({ campaignId, store, ...rest }: PartProps) {
   return (
     <ClaimForm
       {...rest}
       store={store}
-      label="Undo the delivery result"
+      label="Undo the outcome"
       allowed={store.data.allowed.undoOutcome}
-      doneText="The result is undone. The parcel is on its way again."
-      submitText="Undo the result"
-      intro={<p className="text-sm text-gray-700">Use this when the result was recorded by mistake. The parcel then counts as on its way.</p>}
+      doneText="The outcome is undone. The parcel is on its way again."
+      submitText="Undo the outcome"
+      intro={<p className="text-sm text-gray-700">Use this when the outcome was recorded by mistake. The parcel then counts as on its way.</p>}
       saved={{ reason: '' }}
       names={{ reason: 'Reason' }}
       validate={(v) => ({ reason: reasonError(v) })}
@@ -265,7 +270,7 @@ function UndoForm({ campaignId, store, ...rest }: FormProps) {
   );
 }
 
-function TrackForm({ campaignId, store, last, ...rest }: FormProps & { last: Dispatch }) {
+function TrackForm({ campaignId, store, last, ...rest }: PartProps & { last: Dispatch }) {
   return (
     <ClaimForm
       {...rest}

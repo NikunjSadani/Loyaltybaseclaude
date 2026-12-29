@@ -43,14 +43,20 @@ export interface ClaimRow {
   courier: string | null;
   trackingNumber: string | null;
   dispatchedAt: string | null;
-  lastMessage: { kind: string; status: string } | null;
+  /** The date the asked view sorts by. */
+  waitingSince: string;
+  /** Only while the claim is sent back. */
+  sentBackAt: string | null;
+  /** Of the latest parcel; null = it did not fail, or nobody has said where it is. */
+  failedParcel: 'RETURNED' | 'LOST' | null;
+  lastMessage: { kind: string; status: string; tried: boolean; deliveryStatus: string | null } | null;
 }
 export interface Queue extends Page<ClaimRow> {
   campaign: QueueCampaign;
   counts: Record<View, number>;
 }
 
-export type Action = 'edit' | 'check' | 'sendBack' | 'cancel' | 'dispatch' | 'resend' | 'markDelivered' | 'markFailed' | 'markReturned' | 'markLost' | 'undoOutcome' | 'editParcel';
+export type Action = 'edit' | 'check' | 'sendBack' | 'cancel' | 'dispatch' | 'resend' | 'markDelivered' | 'markFailed' | 'markReturned' | 'markLost' | 'undoOutcome' | 'editParcel' | 'confirmUnchanged';
 export interface Allowed {
   ok: boolean;
   reasons: string[];
@@ -98,7 +104,6 @@ export interface ClaimDetail extends ClaimRow {
   /** The outlet has an approved PAN in Loyaltybase that can be copied to this claim. */
   kycPan: { available: true } | null;
   chosenAt: string | null;
-  sentBackAt: string | null;
   sentBackReason: string | null;
   cancelledAt: string | null;
   cancelReason: string | null;
@@ -151,6 +156,8 @@ export interface DeliveryUpload {
   counts: Record<RowStatus, number>;
   /** Rows still to save. */
   remaining: number;
+  /** Rows still to save whose outlet will get no message; the reason is in the row's warnings. Always 0 for outcomes. */
+  readyWithoutMessage: number;
   /** Saved rows whose outlet gets no message; the reason is in the row's warnings. */
   savedWithoutMessage: number;
   warnings: UploadWarning[];
@@ -211,6 +218,8 @@ export interface ClaimEdit extends Partial<Record<DetailField, string>> {
   removeOtherImage?: string;
   /** Copy the approved PAN instead of sending `panNumber` and `panPhoto`. */
   useKycPan?: 'true';
+  /** Only for a claim that was sent back, and only alone: its details were right after all. */
+  confirmUnchanged?: 'true';
 }
 
 export const claimsApi = {

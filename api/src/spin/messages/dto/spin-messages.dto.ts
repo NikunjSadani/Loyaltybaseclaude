@@ -11,6 +11,10 @@ class PageDto {
 
 export class SpinMessageListQueryDto extends PageDto {
   @IsOptional() @IsIn(Object.values(SpinMessageStatus)) status?: SpinMessageStatus;
+  /** Sent, but the provider reports that it did not arrive. */
+  @IsOptional() @IsIn(['FAILED']) delivery?: 'FAILED';
+  /** Sending was started. With status QUEUED: false = still waiting, true = the result is not known. */
+  @IsOptional() @IsIn(['true', 'false']) tried?: 'true' | 'false';
   @IsOptional() @IsIn(Object.values(SpinMessageKind)) kind?: SpinMessageKind;
   @IsOptional() @IsString() @MaxLength(64) winId?: string;
 }
