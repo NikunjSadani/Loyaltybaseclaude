@@ -39,6 +39,7 @@ describe('session cookie', () => {
 
 it('hides numbers and PANs in provider and database texts', () => {
   expect(scrub(new Error('to 919876543210 otp 123456 pan ABCDE1234F'))).toBe('to [hidden] otp [hidden] pan [hidden]');
+  expect(scrub('pan ABCDE-1234-F or A B C D E 12 34 F')).toBe('pan [hidden] or [hidden]');
 });
 
 it("one network's allowance is always smaller than the mobile's total, so a stranger cannot use it up alone", () => {

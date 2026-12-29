@@ -87,6 +87,7 @@ export class SpinClaimsService {
       },
       { maxWait: 20_000, timeout: 30_000 },
     );
+    const holds = await this.messenger.holdsOf(campaign);
     return {
       campaign: {
         id: campaign.id,
@@ -99,7 +100,7 @@ export class SpinClaimsService {
         taxRecorded: campaign.taxRecordedAt != null,
       },
       counts,
-      items: rows.map((w) => claimRow(w, w.dispatches[0], campaign, now, receipts, view)),
+      items: rows.map((w) => claimRow(w, w.dispatches[0], campaign, now, { receipts, holds }, view)),
       page,
       pageSize,
       total: counts[view],
@@ -303,7 +304,9 @@ export class SpinClaimsService {
 
   private async answer(user: JwtPayload, campaignId: string, winId: string, { warnings, messageId }: Done): Promise<ClaimAnswer> {
     if (messageId) await this.messenger.deliver(messageId); // never throws
-    return { claim: await this.details.detail(user, campaignId, winId), warnings };
+    const claim = await this.details.detail(user, campaignId, winId);
+    const waits = messageId && claim.lastMessage?.waitingReason;
+    return { claim, warnings: waits ? [...warnings, `The outlet has not got the message yet. ${waits}`] : warnings };
   }
 
   private async record(tx: Tx, user: JwtPayload, win: SpinWin, now: Date, c: Omit<SpinChangeInput, 'entityType' | 'entityId'> & { replaced?: string[] }): Promise<void> {

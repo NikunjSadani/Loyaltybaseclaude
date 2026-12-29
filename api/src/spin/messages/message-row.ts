@@ -9,6 +9,7 @@ import type { MessageDeliveryStatus, Prisma, SpinMessageKind, SpinMessageStatus 
 import type { PrismaService } from '../../prisma/prisma.service';
 import { entryMobile, isCampaignStopped, readDbClock, SPIN_ENTRY_LINKS } from '../core';
 import { scrub } from '../play/play-rules';
+import type { SpinHold, SpinHolds } from '../play/spin-messenger.service';
 
 export type SpinMessageView = {
   id: string;
@@ -24,6 +25,9 @@ export type SpinMessageView = {
   sentAt: Date | null;
   /** Sending was started. A QUEUED one never tried goes out by itself; a tried one is never sent again by itself. */
   tried: boolean;
+  /** Set while it was never tried and cannot go out now, with the plain reason. */
+  waitingFor: SpinHold['waitingFor'] | null;
+  waitingReason: string | null;
   /** What the provider reported afterwards; null without a receipt. */
   deliveryStatus: MessageDeliveryStatus | null;
   /** A later message for the same event exists. */
@@ -78,14 +82,20 @@ export const isSentAgain = (m: SpinMessageIn): boolean => {
   });
 };
 
+/** `holds` = the messenger's `holdsOf` for this campaign. */
+export function waitingOf(m: Pick<SpinMessageIn, 'kind' | 'status' | 'attemptedAt'>, holds: SpinHolds): Pick<SpinMessageView, 'waitingFor' | 'waitingReason'> {
+  const hold = m.status === 'QUEUED' && !m.attemptedAt ? holds[m.kind] : undefined;
+  return { waitingFor: hold?.waitingFor ?? null, waitingReason: hold?.reason ?? null };
+}
+
 /** Null = it may be sent again. */
-export function cannotResend(m: SpinMessageIn, now: Date): string | null {
+export function cannotResend(m: SpinMessageIn, now: Date, holds: SpinHolds): string | null {
   if (m.kind === 'OTP') return 'An OTP is sent only when the outlet asks for one.';
   if (m.kind === 'TEST' || !m.win || !m.entry) return 'Only messages about a claim can be sent again.';
   if (isSentAgain(m)) return 'This message was already sent again. Use the newest one.';
   const own = eventOf(m).event;
   if (m.win.messages.some((x) => x.kind === m.kind && x.createdAt > m.createdAt && eventOf(x).event !== own)) return 'There is a newer message of this kind for this claim.';
-  if (m.status === 'QUEUED' && !m.attemptedAt) return 'This message is still waiting and will be sent by itself.';
+  if (m.status === 'QUEUED' && !m.attemptedAt) return waitingOf(m, holds).waitingReason ?? 'This message is still waiting and will be sent by itself.';
   if (m.status === 'QUEUED' && now.getTime() - m.attemptedAt!.getTime() < SENDING_MS) return 'This message is being sent right now. Reload in a minute.';
 
   const { claimStatus } = m.win;
@@ -113,14 +123,14 @@ export async function receiptsOf(db: ReceiptDb, clientId: string, receiptIds: re
 }
 
 /** `now` = the database clock. */
-export async function messageViews(db: ReceiptDb, clientId: string, rows: readonly SpinMessageIn[], now: Date): Promise<SpinMessageView[]> {
+export async function messageViews(db: ReceiptDb, clientId: string, rows: readonly SpinMessageIn[], now: Date, holds: SpinHolds): Promise<SpinMessageView[]> {
   const byId = await receiptsOf(db, clientId, rows.map((r) => r.receiptId));
   return rows.map((m) => {
     const receipt = m.receiptId ? byId.get(m.receiptId) : undefined;
     const undelivered = receipt?.status === 'FAILED' ? `It did not reach the phone${receipt.failureReason ? `: ${scrub(receipt.failureReason)}` : '.'}` : null;
     const cutOff = m.status === 'QUEUED' && m.attemptedAt && now.getTime() - m.attemptedAt.getTime() >= SENDING_MS;
     const unknown = cutOff ? 'It is not known if this was sent: the server stopped while sending it.' : null;
-    const reason = cannotResend(m, now);
+    const reason = cannotResend(m, now, holds);
     return {
       id: m.id,
       kind: m.kind,
@@ -133,6 +143,7 @@ export async function messageViews(db: ReceiptDb, clientId: string, rows: readon
       createdAt: m.createdAt,
       sentAt: m.sentAt,
       tried: m.attemptedAt != null,
+      ...waitingOf(m, holds),
       deliveryStatus: receipt?.status ?? null,
       sentAgain: isSentAgain(m),
       canResend: reason === null,
@@ -146,7 +157,8 @@ export async function claimMessages(
   prisma: Pick<PrismaService, 'spinMessage' | 'messageDeliveryReceipt' | '$queryRaw'>,
   clientId: string,
   winId: string,
+  holds: SpinHolds,
 ): Promise<SpinMessageView[]> {
   const rows = await prisma.spinMessage.findMany({ where: { clientId, winId }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: MESSAGE_SELECT });
-  return rows.length ? messageViews(prisma, clientId, rows, await readDbClock(prisma)) : [];
+  return rows.length ? messageViews(prisma, clientId, rows, await readDbClock(prisma), holds) : [];
 }

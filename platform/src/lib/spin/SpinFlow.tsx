@@ -35,7 +35,7 @@ import {
 } from '@/components/spin';
 import { ChosenGift, LoadingPage, MessagePage, OutletListPage, waitingGift, type PageAction, type SiblingOutlet } from './FlowPages';
 import { pendingSpinKey, settlePendingSpin, spinResultArrived } from './pending-spin';
-import { campaignStateOf, campaignWords, explain, screenError, type Explanation, type SpinAction } from './refusals';
+import { campaignStateOf, campaignWords, explain, screenError, stillUnsure, type Explanation, type SpinAction } from './refusals';
 import {
   codeOf,
   SpinApiError,
@@ -103,12 +103,38 @@ type View =
       /** The end was reached on this visit: thank-you page. An outlet that comes back later sees the wheel page, 0 left. */
       ended: boolean;
       delivery: DeliverySummary | null;
-      /** The claim moved on elsewhere while this page had unsaved changes: says so, and never that they were submitted. */
-      unsaved: boolean;
+      /** The claim is over, but not (or not surely) with what was entered here: the page says so instead of a success. */
+      loss: Loss | null;
     };
+
+/**
+ * changes = what was entered here was not saved · later = the outlet's details were received, and what it changed after
+ * that was not saved · unknown = nobody can tell
+ */
+type Loss = 'changes' | 'later' | 'unknown';
 
 const ALREADY_COMPLETED =
   'Your last changes were not saved: these details were already completed, by our team or from another page. If something needs to be corrected, please contact support.';
+/** Sent before without a clear answer, and the present state cannot be read. */
+const ALREADY_THERE =
+  'Details for this prize were received, but we could not check whether they include your last changes. Please check your connection and tap Submit Details again.';
+const LOSS_PAGES: Record<Loss, { title: string; text: string; closed: string }> = {
+  changes: { title: 'Already Completed', text: ALREADY_COMPLETED, closed: 'Your last changes were not saved: your' },
+  later: {
+    title: 'Details Received',
+    text: 'Your details were received, but the change you made afterwards was not saved. If something needs to be corrected, please contact support.',
+    closed: 'Your last changes were not saved: your',
+  },
+  unknown: {
+    title: 'Already Completed',
+    text: 'Your claim is complete, but we could not confirm that your last details are the ones that were saved. Please contact support to check them.',
+    closed: 'We could not confirm whether your last details were saved, but your',
+  },
+};
+
+/** The same details, as they would be sent. */
+const sameDraft = (a: ClaimDraft, b: ClaimDraft): boolean =>
+  a.photo === b.photo && (Object.keys(a.values) as (keyof ClaimDraft['values'])[]).every((k) => a.values[k].trim() === b.values[k].trim());
 
 /** Same screen with the same content: nothing on it needs to change. */
 function sameState(a: EntryState, b: EntryState): boolean {
@@ -121,7 +147,7 @@ function sameState(a: EntryState, b: EntryState): boolean {
 }
 
 const arrive = (entry: EntryRow, state: EntryState, serial: number): Extract<View, { kind: 'entry' }> => ({
-  kind: 'entry', entry, state, serial, giftChosen: state.step === 'CLAIM', justChosen: false, ended: false, delivery: null, unsaved: false,
+  kind: 'entry', entry, state, serial, giftChosen: state.step === 'CLAIM', justChosen: false, ended: false, delivery: null, loss: null,
 });
 
 const isClaiming = (step: EntryState['step']) => step === 'CHOOSE_GIFT' || step === 'CLAIM';
@@ -224,10 +250,10 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
   /** The number of this visit's sign-in; an unfinished form is never carried over to another one. */
   const signedInWith = useRef<string | null>(null);
   /**
-   * The claim version whose details were sent without a clear answer. If the server then says that they are complete, it
-   * was this page that completed them.
+   * The claim version for which details were sent without a clear answer, and those details, to see later what became of
+   * them. They hold PAN details, so they go when the unfinished form goes.
    */
-  const maybeSent = useRef<{ entryId: string; version: number } | null>(null);
+  const maybeSent = useRef<{ entryId: string; version: number; drafts: ClaimDraft[] } | null>(null);
   /** The page behind "Event Not Active". */
   const notActivePage = useRef<View | null>(null);
   const shown = useRef<View>(view);
@@ -242,6 +268,10 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
     (next: View) => {
       if (stepOf(next) !== stepOf(shown.current)) dismiss();
       drafts.onPage(next);
+      const sent = maybeSent.current;
+      // Once the end is on the screen, the page itself remembers what it has to say.
+      if (sent && next.kind === 'entry' && next.entry.entryId === sent.entryId && isOver(next.state.step)) maybeSent.current = null;
+      else if (sent && !drafts.of(sent.entryId)) maybeSent.current = { ...sent, drafts: [] };
       shown.current = next;
       setView(next);
     },
@@ -256,15 +286,25 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
     return words.go === 'login' && doorRef.current.link ? { kind: 'login' } : { kind: 'message', words };
   }, []);
 
-  /** The claim is over, and not by what this page sent: is something lost that was typed, or (`refused`) sent? */
-  const losesChanges = useCallback(
-    ({ entryId, step, claim }: EntryState, refused: boolean): boolean => {
-      const sent = maybeSent.current;
+  /**
+   * What a claim that is over does not have of what was entered here. `refused`: the details, or another gift, were just
+   * refused. Another tab of the outlet cannot be told apart from this one: every page that follows is true for both.
+   */
+  const lossIn = useCallback(
+    ({ entryId, step, claim }: EntryState, refused: 'details' | 'gift' | null): Loss | null => {
       // Sent back or edited since: a later end is not from that sending.
-      if (sent?.entryId === entryId && step === 'CLAIM' && claim?.version !== sent.version) maybeSent.current = null;
-      if (!isOver(step) || maybeSent.current?.entryId === entryId) return false;
+      if (maybeSent.current?.entryId === entryId && step === 'CLAIM' && claim?.version !== maybeSent.current.version) maybeSent.current = null;
+      if (!isOver(step)) return null;
+      const sent = maybeSent.current?.entryId === entryId ? maybeSent.current : null;
       const draft = drafts.of(entryId);
-      return refused || (draft !== null && isDraftChanged(draft));
+      if (!sent) return refused || (draft && isDraftChanged(draft)) ? 'changes' : null;
+      // The first change after that version was somebody else's, so nothing sent from here was saved.
+      if (claim && claim.version <= sent.version + 1 && (step === 'CLOSED' || claim.detailsBy === 'GIFSY')) return 'changes';
+      if (step === 'CLOSED' || claim?.detailsBy !== 'OUTLET') return 'unknown';
+      if (refused === 'gift') return 'later';
+      const same = draft ? sent.drafts.filter((d) => sameDraft(d, draft)).length : 0;
+      if (!draft || same === sent.drafts.length) return null;
+      return same === 0 ? 'later' : 'unknown';
     },
     [drafts],
   );
@@ -307,13 +347,14 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
         if (known.state !== 'LIVE') return { kind: 'campaign', campaign: known, state: known.state };
         const state = await d.api.state(entry.entryId);
         settlePendingSpin(entry.entryId, state.spinsUsed);
-        const unsaved = losesChanges(state, false);
-        return { ...arrive(entry, state, ++serial.current), unsaved, ended: unsaved };
+        const wasSent = maybeSent.current?.entryId === entry.entryId;
+        const loss = lossIn(state, null);
+        return { ...arrive(entry, state, ++serial.current), loss, ended: loss !== null || (wasSent && isOver(state.step)) };
       } catch (err) {
         return pageFor(err, 'load', known);
       }
     },
-    [losesChanges, onBrand, pageFor],
+    [lossIn, onBrand, pageFor],
   );
 
   const load = useCallback(
@@ -336,7 +377,8 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
       const isNews = Object.keys(more).length === 0;
       if (isNews && sameState(now.state, state)) return;
       // Read while a choice or the details were being sent: that was refused.
-      const unsaved = isNews && isClaiming(now.state.step) && losesChanges(state, busy.current > 0);
+      const refused = busy.current === 0 ? null : now.state.step === 'CLAIM' && (now.giftChosen || !now.state.gifts) ? 'details' : 'gift';
+      const loss = isOver(now.state.step) && isOver(state.step) ? now.loss : isNews && isClaiming(now.state.step) ? lossIn(state, refused) : null;
       show({
         ...now,
         state,
@@ -346,10 +388,10 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
         // Also when another tab sent the details while this one had the gifts or the form open.
         ended: (more.ended ?? now.ended) || (isClaiming(now.state.step) && state.step === 'THANK_YOU'),
         delivery: more.delivery ?? now.delivery,
-        unsaved,
+        loss,
       });
     },
-    [losesChanges, show],
+    [lossIn, show],
   );
 
   /** Reads the open outlet again. Without a connection the current screen stays as it is, and also when `keep` says so. */
@@ -473,7 +515,10 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
     if (!link) return;
     await act('verify', campaign, () => link.verifyOtp(mobile, otpRef.current, otp));
     otpRef.current = '';
-    if (signedInWith.current !== null && signedInWith.current !== mobile) drafts.clear();
+    if (signedInWith.current !== null && signedInWith.current !== mobile) {
+      drafts.clear();
+      maybeSent.current = null;
+    }
     signedInWith.current = mobile;
     // The box on the sign-in page was ticked for the terms shown there, which may differ from those that load now.
     setTicks({ ...NO_TICKS, signIn: campaign?.termsHash ?? null });
@@ -496,6 +541,7 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
       throw screenError(err, 'load');
     }
     drafts.clear();
+    maybeSent.current = null;
     signedInWith.current = null;
     if (id !== run.current) return;
     setEntries([]);
@@ -767,24 +813,45 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
           panPhoto: d.panPhoto,
           termsHash: terms.hash,
         });
+      const draft = drafts.of(entryId);
+      const mayBeSaved = () => {
+        const before = maybeSent.current;
+        const earlier = before?.entryId === entryId && before.version === version ? before.drafts : [];
+        maybeSent.current = { entryId, version, drafts: draft ? [...earlier, draft] : earlier };
+      };
+      /** Of the sending, and the last one: that of the look afterwards, if that was refused. */
       let refusal: unknown;
+      let failure: unknown;
       try {
-        const next = await act('claim', entry.campaign, () =>
-          certain(send, (s) => (s.step === 'THANK_YOU' ? s : null)).catch((err: unknown) => {
-            refusal = err;
+        await act('claim', entry.campaign, async () => {
+          try {
+            const next = await send();
+            apply(next, { ended: true, delivery: { name: d.fullName, address: formatClaimAddress(d) } });
+          } catch (err) {
+            refusal = failure = err;
             const code = codeOf(err);
-            if (code === 'NETWORK' || code === 'SERVER') maybeSent.current = { entryId, version };
-            else if (code === 'NOT_SAVED') maybeSent.current = null;
-            throw err;
-          }),
-        );
-        apply(next, { ended: true, delivery: { name: d.fullName, address: formatClaimAddress(d) } });
+            if (code === 'NETWORK' || code === 'SERVER' || code === 'MAYBE_SAVED') mayBeSaved();
+            if (code !== 'MAYBE_SAVED') throw err;
+            const now = await door.api.state(entryId).catch((e: unknown) => {
+              failure = e;
+              throw e;
+            });
+            if (isOver(now.step)) return apply(now);
+            // The same version still waits for its details, so nothing was saved. Another one: it went on since.
+            const waits = now.claim?.version === version;
+            if (waits) maybeSent.current = null;
+            throw new SpinApiError(waits ? 'NOT_SAVED' : 'DETAILS_CHANGED');
+          }
+        });
       } catch (err) {
         const now = shown.current;
         if (now.kind !== 'entry' || now.entry.entryId !== entryId) throw err;
         if (isOver(now.state.step)) return orPageShown(err);
         // The present state could not be read, so the form is still there.
-        if (codeOf(refusal) === 'ALREADY_SUBMITTED' && maybeSent.current?.entryId !== entryId) throw new SpinScreenError('other', ALREADY_COMPLETED);
+        const unsure = maybeSent.current?.entryId === entryId;
+        if (codeOf(refusal) === 'ALREADY_SUBMITTED') throw new SpinScreenError('other', unsure ? ALREADY_THERE : ALREADY_COMPLETED);
+        const words = unsure ? stillUnsure(failure) : null;
+        if (words) throw new SpinScreenError('other', words);
         // The PAN was approved in the outlet's registration meanwhile; it is used, and the fields for it are gone.
         const typedPan = d.pan !== null || d.panPhoto !== null;
         const { claim } = now.state;
@@ -892,11 +959,11 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
       }
 
       case 'THANK_YOU':
-        if (v.unsaved) {
+        if (v.loss) {
           return (
             <MessagePage
-              title="Already Completed"
-              text={ALREADY_COMPLETED}
+              title={LOSS_PAGES[v.loss].title}
+              text={LOSS_PAGES[v.loss].text}
               actions={[{ label: 'Exit', onClick: () => reportFailure(exit()) }]}
             />
           );
@@ -912,7 +979,7 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
         return (
           <MessagePage
             title="Claim Closed"
-            text={`${v.unsaved ? 'Your last changes were not saved: your' : 'Your'} prize claim is closed. Please contact support if you have a question.`}
+            text={`${v.loss ? LOSS_PAGES[v.loss].closed : 'Your'} prize claim is closed. Please contact support if you have a question.`}
             actions={[{ label: 'Exit', onClick: () => reportFailure(exit()) }]}
           />
         );

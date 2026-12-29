@@ -35,7 +35,7 @@ export function checkCapEdit(input: {
   return { ok: true, warnings: [] };
 }
 
-/** Change a gift's `stock` (units ever supplied). Raising it is always allowed. */
+/** Change a gift's `stock` (units ever supplied). Raising it is always allowed. A retired gift does not count for the tier. */
 export function checkStockEdit(input: {
   campaign: SpinCampaignTimes;
   now: Date;
@@ -51,7 +51,7 @@ export function checkStockEdit(input: {
   if (!p) return refuse('This gift was not found.');
   if (!isCount(input.newStock)) return refuse('Stock must be a whole number, 0 or more.');
   if (input.newStock < p.reserved) return refuse(`Stock cannot go below the ${p.reserved} unit(s) already taken by winners.`);
-  if (input.newStock >= p.stock) return { ok: true, warnings: [] };
+  if (input.newStock >= p.stock || p.retiredAt != null) return { ok: true, warnings: [] };
   return checkTierAfter(input, input.prizes.map((x) => (x.id === p.id ? { ...x, stock: input.newStock } : x)));
 }
 

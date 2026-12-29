@@ -36,12 +36,17 @@ export type MessageStatus = (typeof MESSAGE_STATUSES)[number];
 export const MESSAGE_KINDS = ['OTP', 'CLAIM_SUBMITTED', 'SENT_BACK', 'DISPATCHED', 'TEST'] as const;
 export type MessageKind = (typeof MESSAGE_KINDS)[number];
 
+export type WaitingFor = 'TEMPLATE' | 'WHATSAPP' | 'PROVIDER';
 export interface Message {
   id: string;
   kind: MessageKind;
   status: MessageStatus;
   /** False = sending was never tried. A QUEUED one then goes out by itself; one that was tried is never sent again by itself. */
   tried: boolean;
+  /** Set only while it waits and cannot go out now. PROVIDER = the last ones failed, so sending is paused for a while. */
+  waitingFor: WaitingFor | null;
+  /** Why, in plain words. */
+  waitingReason: string | null;
   /** Why it was not sent. */
   error: string | null;
   phoneMasked: string;
@@ -72,6 +77,8 @@ export interface SendWaitingAnswer {
   waiting: number;
   /** Why some of the waiting ones cannot go out now. The others can, so a later call may still send. */
   leftReason: string | null;
+  /** The provider refused, and nothing else can go: do not call again. */
+  stopped: boolean;
 }
 
 /** Only what is set goes into the address. */

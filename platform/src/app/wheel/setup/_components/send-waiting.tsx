@@ -31,8 +31,26 @@ export function SendWaiting({ campaignId, auto = false, revision = 0, onAnswer }
   const [known, setKnown] = useState<{ from: MessagePage | null; waiting: number } | null>(null);
   if (load.status === 'ready' && known?.from !== load.data) setKnown({ from: load.data, waiting: load.data.counts.waiting ?? 0 });
   // Once known it stays on screen, so counting again never interrupts a run.
-  if (known) return <Sender campaignId={campaignId} auto={auto} waiting={known.waiting} onAnswer={(waiting) => { setKnown((k) => ({ from: k?.from ?? null, waiting })); onAnswer?.(); }} />;
-  return load.status === 'error' ? <ErrorBox message={`Couldn't see if messages are still waiting: ${failureText(load.failure)}`} onRetry={retry} /> : null;
+  return (
+    <>
+      {known && (
+        <Sender
+          campaignId={campaignId}
+          auto={auto}
+          waiting={known.waiting}
+          onAnswer={(waiting) => {
+            setKnown((k) => ({ from: k?.from ?? null, waiting }));
+            onAnswer?.();
+          }}
+          onLost={() => {
+            retry();
+            onAnswer?.();
+          }}
+        />
+      )}
+      {load.status === 'error' && <ErrorBox message={`Couldn't see ${known ? 'how many' : 'if'} messages are still waiting: ${failureText(load.failure)}`} onRetry={retry} />}
+    </>
+  );
 }
 
 interface End {
@@ -44,7 +62,8 @@ interface End {
 }
 const LATER = 'The rest go out later, more slowly.';
 
-function Sender({ campaignId, auto, waiting, onAnswer }: { campaignId: string; auto: boolean; waiting: number; onAnswer: (waiting: number) => void }) {
+/** `onLost` = no answer came, so the number that waits has to be read again. */
+function Sender({ campaignId, auto, waiting, onAnswer, onLost }: { campaignId: string; auto: boolean; waiting: number; onAnswer: (waiting: number) => void; onLost: () => void }) {
   const [atOnce] = useState(auto && waiting > 0);
   const [running, setRunning] = useState(atOnce);
   const [stopping, setStopping] = useState(false);
@@ -71,9 +90,11 @@ function Sender({ campaignId, auto, waiting, onAnswer }: { campaignId: string; a
         all.failed += r.data.failed;
         onAnswer(r.data.waiting);
       }
+      const lost = !r.ok && r.failure.kind === 'unknown';
+      if (lost) onLost();
       const unclear = all.tried - all.sent - all.failed;
       const soFar = [
-        `${plural(all.sent, 'message')} sent.`,
+        lost ? `${all.sent > 0 ? `At least ${plural(all.sent, 'message')} sent; the` : 'The'} result of the last try is not known, and it may still be sending for up to a minute.` : `${plural(all.sent, 'message')} sent.`,
         all.failed > 0 && `${plural(all.failed, 'message')} could NOT be sent: each reason is on the Messages page.`,
         unclear > 0 && `For ${plural(unclear, 'message')} the result is not known yet.`,
       ]
@@ -83,7 +104,7 @@ function Sender({ campaignId, auto, waiting, onAnswer }: { campaignId: string; a
       setBlocked(left);
       // Not set up: they would not go out later either, so that is not promised.
       if (!r.ok && r.failure.kind === 'refused') result = { ok: false, title: all.tried > 0 ? 'The other messages cannot be sent now' : 'The messages cannot be sent', text: `${all.tried > 0 ? `${soFar} ` : ''}${failureText(r.failure)}`, setUp: true };
-      else if (r.ok && left && r.data.waiting > 0 && (r.data.sent === 0 || stop.current)) result = { ok: false, title: `The sending has stopped. ${plural(r.data.waiting, 'message')} still waiting.`, text: `${soFar} ${left}`, setUp: true };
+      else if (r.ok && left && r.data.waiting > 0 && (r.data.sent === 0 || r.data.stopped || stop.current)) result = { ok: false, title: `The sending has stopped. ${plural(r.data.waiting, 'message')} still waiting.`, text: `${soFar} ${left}`, setUp: true };
       else if (!r.ok) result = { ok: false, title: 'The sending has stopped', text: `${failureText(r.failure)} ${soFar} ${LATER}` };
       else if (r.data.waiting === 0) result = { ok: all.failed === 0 && unclear <= 0, title: 'No message is waiting any more.', text: soFar };
       else if (r.data.sent === 0) result = { ok: false, title: `The sending has stopped, because the last try sent nothing. ${plural(r.data.waiting, 'message')} still waiting.`, text: `${soFar} ${LATER}` };
@@ -108,7 +129,7 @@ function Sender({ campaignId, auto, waiting, onAnswer }: { campaignId: string; a
       <div role="status">
         {running && (
           <p className="text-sm font-medium text-gray-900">
-            Sending messages: {count(waiting)} still waiting. {stopping ? 'It stops after the messages being sent now.' : 'You can leave; the rest go out later, more slowly.'}
+            Sending messages: {count(waiting)} still waiting. {stopping ? 'Stopping: this can take up to a minute, and more messages go out until then.' : 'You can leave; the rest go out later, more slowly.'}
           </p>
         )}
         {running && blocked && <p className="break-words text-sm font-medium text-amber-900">{blocked}</p>}

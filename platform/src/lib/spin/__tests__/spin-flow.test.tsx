@@ -243,7 +243,7 @@ class Server {
       if (this.kycApproved && (form.has('panNumber') || form.has('panPhoto'))) return { status: 409, code: 'DETAILS_CHANGED' };
       const refused = this.refuseTerms(id, form.get('termsHash') as string | null);
       if (refused) return refused;
-      Object.assign(e, { step: 'THANK_YOU', gifts: null, claim: claimOf({ status: 'SUBMITTED', details: null }) });
+      Object.assign(e, { step: 'THANK_YOU', gifts: null, claim: claimOf({ status: 'SUBMITTED', version: (e.claim?.version ?? 0) + 1, detailsBy: 'OUTLET', details: null }) });
     }
     return { data: structuredClone(e) };
   }
@@ -960,7 +960,8 @@ describe('gift and claim', () => {
     expect(await screen.findByText('This was not saved. Please try again.')).toBeInTheDocument();
     expect(screen.getByLabelText('Full Name *')).toHaveValue('New Name');
     await submit();
-    expect(await screen.findByText('Thank You, New Name!')).toBeInTheDocument();
+    // Not the typed name and address: another tab may have been first, with others.
+    expect(await screen.findByText('Thank You, Kumar Stores!')).toBeInTheDocument();
     expect(server.calls('/claim')).toHaveLength(2);
   });
 
@@ -1097,8 +1098,10 @@ describe('gift and claim', () => {
     const notSaved = /^Your last changes were not saved: these details were already completed/;
     const correcting = () => (server.entries = [claiming({ status: 'SENT_BACK', sentBackReason: 'x', ...ready })]);
     const type = async () => fireEvent.change(await screen.findByLabelText('Full Name *'), { target: { value: 'New Name' } });
-    /** Gifsy, or another page of the outlet, completed the details. */
-    const completed = () => Object.assign(server.entries[0], { step: 'THANK_YOU', gifts: null, claim: claimOf({ status: 'SUBMITTED', version: 4, details: null }) });
+    const over = (claim: Partial<NonNullable<EntryState['claim']>>) =>
+      Object.assign(server.entries[0], { step: 'THANK_YOU', gifts: null, claim: claimOf({ status: 'SUBMITTED', version: 4, details: null, ...claim }) });
+    const completed = () => over({ detailsBy: 'GIFSY' });
+    const byOtherTab = () => over({ detailsBy: 'OUTLET' });
     const cancelled = () => Object.assign(server.entries[0], { step: 'CLOSED', gifts: null, claim: null });
     const settled = () => act(async () => {});
     const expectOneMessage = () => {
@@ -1198,6 +1201,207 @@ describe('gift and claim', () => {
       move();
       await comeBack();
       expect(await screen.findByText(words)).toBeInTheDocument();
+      expectOneMessage();
+    });
+
+    describe('after a reply that was lost or unclear', () => {
+      const later = /^Your details were received, but the change you made afterwards was not saved/;
+      const unknown = /^Your claim is complete, but we could not confirm that your last details/;
+      const typeCity = () => fireEvent.change(screen.getByLabelText('City *'), { target: { value: 'Nagpur' } });
+      /** Sends once, without a clear answer. */
+      const unsureOnce = async (reply: Reply, start = () => void (server.entries = [claiming(ready)])) => {
+        start();
+        server.next('/claim', reply);
+        openLink();
+        await type();
+        await submit();
+        await screen.findByText(/cannot be sent twice/);
+      };
+      const expectOnly = async (words: RegExp) => {
+        expect(await screen.findByText(words)).toBeInTheDocument();
+        await settled();
+        expect(screen.queryByText('SUCCESS!')).toBeNull();
+        expect(screen.queryByText('Error')).toBeNull();
+        expect(screen.getAllByText(/not saved|not confirm/)).toHaveLength(1);
+      };
+      const expectSuccess = async () => {
+        expect(await screen.findByText('SUCCESS!')).toBeInTheDocument();
+        await settled();
+        expect(screen.queryByText(/not saved|not confirm/)).toBeNull();
+      };
+
+      it.each(['a field', 'the photo'])('%s changed afterwards: received, but that change is not saved', async (what) => {
+        await unsureOnce('LOST', () => void correcting());
+        if (what === 'a field') typeCity();
+        else await userEvent.upload(screen.getByLabelText(/New PAN card photo/), photo());
+        await submit();
+        await expectOnly(later);
+      });
+
+      it('changed afterwards and seen when coming back to the tab', async () => {
+        await unsureOnce('LOST');
+        typeCity();
+        await comeBack();
+        await expectOnly(later);
+      });
+
+      it('changed and sent again without an answer: which of the two was saved is not known', async () => {
+        await unsureOnce({ status: 500 });
+        typeCity();
+        server.next('/claim', 'LOST');
+        await submit();
+        await waitFor(() => expect(server.calls('/claim')).toHaveLength(2));
+        await settled();
+        await submit();
+        await expectOnly(unknown);
+      });
+
+      it('another gift chosen afterwards is not saved', async () => {
+        await unsureOnce('LOST');
+        fireEvent.click(await button('Change gift'));
+        fireEvent.click(await button('Select prize Watch'));
+        server.next('/gift', { status: 409, code: 'ALREADY_SUBMITTED' });
+        fireEvent.click(await button('Claim Your Prize'));
+        await expectOnly(later);
+      });
+
+      it('not saved, and Gifsy completed the claim before the next try', async () => {
+        await unsureOnce({ status: 500 });
+        completed();
+        await submit();
+        await expectOnly(notSaved);
+      });
+
+      it.each([
+        ['Gifsy changed it since', { version: 5, detailsBy: 'GIFSY' as const }],
+        ['an API that does not tell', { version: 4 }],
+      ])('not known whose details these are (%s)', async (_, claim) => {
+        await unsureOnce({ status: 500 });
+        over(claim);
+        await submit();
+        await expectOnly(unknown);
+      });
+
+      it('another tab was first: received, without the address typed here', async () => {
+        await unsureOnce({ status: 500 });
+        byOtherTab();
+        await submit();
+        await expectSuccess();
+        expect(screen.queryByText('Delivery Details')).toBeNull();
+      });
+
+      it('saved and already checked by Gifsy is a success', async () => {
+        await unsureOnce('LOST');
+        server.entries[0].claim!.version += 1;
+        await comeBack();
+        await expectSuccess();
+      });
+
+      it('unclear, and by now completed by Gifsy: no success', async () => {
+        server.entries = [claiming(ready)];
+        openLink();
+        await type();
+        server.next('/claim', { status: 409, code: 'MAYBE_SAVED' });
+        completed();
+        await submit();
+        await expectOnly(notSaved);
+      });
+
+      it('saved, then sent back before the page could look: asks to check, and does not say that it was not saved', async () => {
+        server.entries = [claiming(ready)];
+        openLink();
+        await type();
+        server.next('/claim', { status: 409, code: 'MAYBE_SAVED' });
+        server.entries = [claiming({ status: 'SENT_BACK', sentBackReason: 'Blurred', version: 5, ...ready })];
+        await submit();
+        expect(await screen.findByText(/details changed after you opened/)).toBeInTheDocument();
+        expect(await screen.findByText('Blurred')).toBeInTheDocument();
+        expect(screen.queryByText(/not saved/)).toBeNull();
+      });
+
+      it.each([
+        [{ status: 429, code: 'TOO_MANY' }, /could not confirm that your details were saved. Please wait a few minutes/],
+        [{ status: 409, code: 'BUSY' }, /cannot be sent twice/],
+      ])('the look afterwards is refused (%#): not known, and a success once it is', async (refusal, words) => {
+        server.entries = [claiming(ready)];
+        openLink();
+        await type();
+        server.next('/claim', 'SAVED_BUT_UNSURE');
+        server.next(`GET ${LINK}/outlets/e1`, refusal);
+        await submit();
+        expect(await screen.findByText(words)).toBeInTheDocument();
+        expect(screen.queryByText(/nothing was saved|not saved/)).toBeNull();
+        await comeBack();
+        await expectSuccess();
+      });
+
+      it('BUSY on the second try does not say that nothing was saved', async () => {
+        await unsureOnce('LOST');
+        server.next('/claim', { status: 409, code: 'BUSY' });
+        await submit();
+        await settled();
+        expect(screen.queryByText(/nothing was saved/)).toBeNull();
+        expect(screen.getByText(/cannot be sent twice/)).toBeInTheDocument();
+      });
+
+      it.each(['LOST', 'SAVED_BUT_UNSURE'] as const)('a pause after it (%s): the thank-you page, not the wheel', async (reply) => {
+        server.entries = [claiming(ready)];
+        openLink();
+        await type();
+        server.next('/claim', reply);
+        server.next(`GET ${LINK}/outlets/e1`, { status: 409, code: 'CAMPAIGN_PAUSED' });
+        server.campaign = campaign({ state: 'PAUSED' });
+        await submit();
+        if (reply === 'LOST') {
+          await screen.findByText(/cannot be sent twice/);
+          await comeBack();
+        }
+        await screen.findByRole('heading', { name: 'Campaign Paused' });
+        server.campaign = campaign();
+        fireEvent.click(await button('Check Again'));
+        await expectSuccess();
+      });
+
+      it('a new sign-in after it: the thank-you page, not the wheel', async () => {
+        server.entries = [claiming(ready)];
+        server.signedIn = false;
+        openLink();
+        await signIn();
+        await enterOtp();
+        await type();
+        server.next('/claim', 'SAVED_BUT_UNSURE');
+        server.next(`GET ${LINK}/outlets/e1`, { status: 401, code: 'SESSION_ENDED' });
+        await submit();
+        await signIn();
+        await enterOtp();
+        expect(await screen.findByText('SUCCESS!', {}, { timeout: 5000 })).toBeInTheDocument();
+      });
+
+      it.each([
+        [{ version: 4 }, /^Your last changes were not saved: your prize claim is closed/],
+        [{ version: 5 }, /^We could not confirm whether your last details were saved, but your prize claim is closed/],
+      ])('cancelled since (%#)', async (claim, words) => {
+        await unsureOnce({ status: 500 });
+        over({ status: 'CANCELLED', ...claim });
+        server.entries[0].step = 'CLOSED';
+        await comeBack();
+        await expectOnly(words);
+      });
+    });
+
+    it.each([
+      ['checked', () => over({ version: 5, detailsBy: 'GIFSY' })],
+      ['cancelled', cancelled],
+    ])('the page stays honest when the claim is %s later', async (_, move) => {
+      correcting();
+      openLink();
+      await type();
+      completed();
+      await submit();
+      await screen.findByText(notSaved);
+      move();
+      await comeBack();
+      await settled();
       expectOneMessage();
     });
 

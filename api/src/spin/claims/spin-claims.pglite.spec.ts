@@ -372,7 +372,7 @@ describe('queue', () => {
     const { body } = okd(await http().get(url(w)));
     expect(spy.mock.calls.length).toBeLessThanOrEqual(1);
     spy.mockRestore();
-    expect(body.items.map((i: { lastMessage: unknown }) => i.lastMessage)).toEqual([{ kind: 'SENT_BACK', status: 'SENT', tried: true, deliveryStatus: 'FAILED' }, { kind: 'SENT_BACK', status: 'SENT', tried: false, deliveryStatus: null }, null]);
+    expect(body.items.map((i: { lastMessage: unknown }) => i.lastMessage)).toMatchObject([{ kind: 'SENT_BACK', status: 'SENT', tried: true, waitingFor: null, waitingReason: null, deliveryStatus: 'FAILED' }, { kind: 'SENT_BACK', status: 'SENT', tried: false, waitingFor: null, waitingReason: null, deliveryStatus: null }, null]);
     expect(okd(await http().get(url(w, wins[0].id))).body.lastMessage).toMatchObject({ deliveryStatus: 'FAILED' });
   });
 
@@ -428,7 +428,9 @@ describe('queue', () => {
       expect((await next(w, 'TO_CHECK', { winId: never.id })).status).toBe(422);
       expect((await next(w, 'TO_CHECK', { winId: foreign.id })).status).toBe(404);
       expect((await next(w, 'TO_CHECK', { winId: never.id }, '&page=2')).status).toBe(400);
-      expect((await next(w, 'TO_CHECK', { winId: never.id, waitingSince: 'yesterday' })).status).toBe(400);
+      for (const waitingSince of ['yesterday', '2026-12-29T10Z', '2026-W52-2T10:00:00Z', '2026-363T10:00:00Z', '2026-02-30T10:00:00Z', '2026-12-29T23:59:60Z', '2026-12-29']) {
+        expect([waitingSince, (await next(w, 'TO_CHECK', { winId: never.id, waitingSince })).status]).toEqual([waitingSince, 400]);
+      }
       expect((await http().get(`${url(w)}?afterSince=${new Date().toISOString()}`)).status).toBe(400);
     });
   });
@@ -918,6 +920,18 @@ describe('send back', () => {
     const win = await claim(w, 'SUBMITTED');
     send.mockRejectedValueOnce(new Error('down'));
     expect(okd(await post(w, win.id, 'send-back', { version: 3, reason: 'x' })).body.claim).toMatchObject({ claimStatus: 'SENT_BACK', lastMessage: { status: 'FAILED' } });
+  });
+
+  it('without the template the message waits, and the answer, the claim page and the queue say why', async () => {
+    const w = await world();
+    await pg.prisma.spinCampaign.update({ where: { id: w.c.id }, data: { templates: {} } });
+    const win = await claim(w, 'SUBMITTED');
+    const { body } = okd(await post(w, win.id, 'send-back', { version: 3, reason: 'x' }));
+    const waits = { kind: 'SENT_BACK', status: 'QUEUED', tried: false, waitingFor: 'TEMPLATE', waitingReason: expect.stringContaining('"sent back" template is not set') };
+    expect(body.claim).toMatchObject({ claimStatus: 'SENT_BACK', lastMessage: waits, messages: [waits] });
+    expect(body.warnings).toEqual([expect.stringMatching(/has not got the message yet.*"sent back" template is not set/)]);
+    expect(okd(await http().get(`${url(w)}?view=ALL`)).body.items[0].lastMessage).toMatchObject(waits);
+    expect(send).not.toHaveBeenCalled();
   });
 
   it('with a blocked mobile it is saved without a message, and says so', async () => {

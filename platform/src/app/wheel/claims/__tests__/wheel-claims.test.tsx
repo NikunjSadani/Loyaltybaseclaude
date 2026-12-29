@@ -12,8 +12,8 @@ vi.mock('next/link', () => ({
 const who = vi.hoisted(() => ({ role: 'GIFSY_ADMIN', unassumed: 'no' }));
 vi.mock('@/lib/auth-client', async (orig) => ({ ...(await orig<typeof import('@/lib/auth-client')>()), getStoredUser: () => ({ role: who.role }) }));
 vi.mock('@/app/scratch/_components/scratch-client-picker', () => ({ useUnassumedGifsy: () => who.unassumed }));
-const guard = vi.hoisted(() => ({ dirty: false }));
-vi.mock('@/lib/use-unsaved-changes-guard', () => ({ useUnsavedChangesGuard: (d: boolean) => void (guard.dirty = d) }));
+const guard = vi.hoisted(() => ({ dirty: false, message: '' }));
+vi.mock('@/lib/use-unsaved-changes-guard', () => ({ useUnsavedChangesGuard: (d: boolean, message: string) => void Object.assign(guard, { dirty: d, message }) }));
 
 import ClaimsLayout from '../layout';
 import CampaignPickPage from '../page';
@@ -46,7 +46,7 @@ const queue = (items: ClaimRow[], campaign: Partial<Queue['campaign']> = {}, cou
 const ACTIONS: Action[] = ['edit', 'check', 'sendBack', 'cancel', 'dispatch', 'resend', 'markDelivered', 'markFailed', 'markReturned', 'markLost', 'undoOutcome', 'editParcel', 'confirmUnchanged'];
 const allow = (...on: Action[]) => Object.fromEntries(ACTIONS.map((a): [Action, Allowed] => [a, on.includes(a) ? { ok: true, reasons: [] } : { ok: false, reasons: [`No ${a} now.`] }])) as ClaimDetail['allowed'];
 const message = (m: Partial<Message> = {}): Message => ({
-  id: 'm1', kind: 'SENT_BACK', status: 'FAILED', tried: true, error: 'Template paused', phoneMasked: '******0001', outletName: 'Asha Stores', entryId: 'e1', winId: 'w1', createdAt: at(-1), sentAt: null, deliveryStatus: null, sentAgain: false, canResend: true, cannotResendReason: null, ...m,
+  id: 'm1', kind: 'SENT_BACK', status: 'FAILED', waitingFor: null, waitingReason: null, tried: true, error: 'Template paused', phoneMasked: '******0001', outletName: 'Asha Stores', entryId: 'e1', winId: 'w1', createdAt: at(-1), sentAt: null, deliveryStatus: null, sentAgain: false, canResend: true, cannotResendReason: null, ...m,
 });
 const parcel = (d: Partial<Dispatch> = {}): Dispatch => ({
   id: 'd1', attemptNo: 1, giftName: 'TV', isReplacement: false, courier: 'Blue Dart', trackingNumber: 'BD1', dispatchedAt: at(-3), recipientName: 'Asha Rao', recipientMobile: '9000000001', recipientAddress: '1 Main Road', recipientCity: 'Pune', recipientState: 'MH', recipientPincode: '411001',
@@ -59,7 +59,7 @@ const claim = (c: Partial<ClaimDetail> = {}): ClaimDetail => ({
 });
 const checked = (c: Partial<ClaimDetail> = {}) => claim({ version: 4, claimStatus: 'CHECKED', checkedAt: at(0), checkedByName: 'Gita', allowed: allow('edit', 'cancel', 'dispatch'), ...c });
 const upload = (u: Partial<DeliveryUpload> = {}, counts: Partial<DeliveryUpload['counts']> = {}): DeliveryUpload => ({
-  id: 'u1', type: 'DISPATCH', fileName: 'sent.xlsx', status: 'PREVIEWED', rowsInFile: 3, blankRows: 0, ignoredColumns: [], counts: { READY: 2, NOT_FILLED: 0, REJECTED: 1, SAVED: 0, NOT_SAVED: 0, ...counts }, remaining: 2, readyWithoutMessage: 0, savedWithoutMessage: 0, warnings: [],
+  id: 'u1', type: 'DISPATCH', fileName: 'sent.xlsx', status: 'PREVIEWED', rowsInFile: 3, blankRows: 0, ignoredColumns: [], counts: { READY: 2, NOT_FILLED: 0, REJECTED: 1, SAVED: 0, NOT_SAVED: 0, ...counts }, remaining: 2, readyWithoutMessage: 0, savedWithoutMessage: 0, readyMessagesHeld: 0, messagesHeld: 0, messagesHeldReason: null, warnings: [],
   canConfirm: true, canDiscard: true, createdAt: at(0), confirmedAt: null, rows: [], page: 1, pageSize: 50, total: 0, ...u,
 });
 const drow = (r: Partial<DeliveryRow> = {}): DeliveryRow => ({ rowNumber: 2, claimId: 'w1', winId: 'w1', outletName: 'Asha Stores', giftName: 'TV', status: 'READY', reasons: [], warnings: [], courier: 'DTDC', trackingNumber: 'T1', on: today, outcome: null, note: null, ...r });
@@ -163,7 +163,7 @@ describe('queue', () => {
   });
   it('shows every view with its count, the next step, and carries the list into the claim', async () => {
     nav.query = 'view=TO_CHECK&q=asha';
-    server[`GET ${Q}`] = ok(queue([row({ lastMessage: { kind: 'CLAIM_SUBMITTED', status: 'SENT', tried: true, deliveryStatus: 'FAILED' } }), row({ winId: 'w2', outletName: 'Bina Mart', recheckNeeded: true, lastMessage: { kind: 'DISPATCHED', status: 'SENT', tried: true, deliveryStatus: 'READ' } })], {}, { TO_SEND: 7 }));
+    server[`GET ${Q}`] = ok(queue([row({ lastMessage: { kind: 'CLAIM_SUBMITTED', status: 'SENT', waitingFor: null, waitingReason: null, tried: true, deliveryStatus: 'FAILED' } }), row({ winId: 'w2', outletName: 'Bina Mart', recheckNeeded: true, lastMessage: { kind: 'DISPATCHED', status: 'SENT', waitingFor: null, waitingReason: null, tried: true, deliveryStatus: 'READ' } })], {}, { TO_SEND: 7 }));
     open(QueuePage);
     expect(await screen.findByRole('link', { name: /To send \(7\)/ })).toHaveAttribute('href', '/wheel/claims/c1?view=TO_SEND&q=asha');
     expect(screen.getByRole('link', { name: 'Asha Stores' })).toHaveAttribute('href', `/wheel/claims/c1/wins/w1?view=TO_CHECK&q=asha${since()}`);
@@ -174,12 +174,13 @@ describe('queue', () => {
     expect(calls.find((c) => c.key === `GET ${Q}`)!.url).toBe(`${Q}?view=TO_CHECK&q=asha&pageSize=25`);
   });
   it('a message that was never tried is waiting, not a warning; one cut off while sending is', async () => {
-    const queued = { kind: 'DISPATCHED', status: 'QUEUED', deliveryStatus: null };
+    const queued = { kind: 'DISPATCHED', status: 'QUEUED', waitingFor: null, waitingReason: null, deliveryStatus: null };
     // The last one: an API that does not say it. Then it must not promise anything.
     const old = { ...queued, kind: 'SENT_BACK' } as unknown as ClaimRow['lastMessage'];
-    server[`GET ${Q}`] = ok(queue([row({ lastMessage: { ...queued, tried: false } }), row({ winId: 'w2', lastMessage: { ...queued, kind: 'CLAIM_SUBMITTED', tried: true } }), row({ winId: 'w3', lastMessage: old })]));
+    server[`GET ${Q}`] = ok(queue([row({ lastMessage: { ...queued, tried: false } }), row({ winId: 'w2', lastMessage: { ...queued, kind: 'CLAIM_SUBMITTED', tried: true } }), row({ winId: 'w3', lastMessage: old }), row({ winId: 'w4', lastMessage: { ...queued, kind: 'TEST', tried: false, waitingFor: 'TEMPLATE', waitingReason: 'No template.' } })]));
     open(QueuePage);
     expect(await screen.findByText('Message "Gift sent": Waiting to be sent. It goes out by itself.')).not.toHaveClass('text-amber-800');
+    expect(screen.getByText(/Waiting to be sent\. No template\./)).toHaveClass('text-amber-800');
     expect(screen.getByText('Message "Claim submitted": Not confirmed')).toHaveClass('text-amber-800');
     expect(screen.getByText('Message "Details sent back": Not confirmed')).toHaveClass('text-amber-800');
   });
@@ -344,6 +345,8 @@ describe('checking', () => {
     expect(await screen.findByText(/The next claim is offered when this is finished/)).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /Next claim/ })).toBeNull();
     expect(guard.dirty).toBe(true);
+    expect(guard.message).toMatch(/still being saved.*the saving goes on/);
+    expect(guard.message).not.toMatch(/lose/);
     await act(async () => answer(refused('The PAN photo is missing.')));
     expect(await screen.findByText('The PAN photo is missing.')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Next claim/ })).toBeInTheDocument();
@@ -643,6 +646,15 @@ describe('messages', () => {
     expect(await screen.findByText(/was sent again\./)).toBeInTheDocument();
     await waitFor(() => expect(within(screen.getByRole('list', { name: 'Messages' })).getAllByRole('listitem')).toHaveLength(2));
   });
+  it('a message that waits is told once after a step, also when the API warns about it too', async () => {
+    const m = message({ id: 'm9', status: 'QUEUED', tried: false, error: null, waitingFor: 'TEMPLATE', waitingReason: 'The template is missing.' });
+    server[`POST ${W}/check`] = wrote(claim({ version: 4, claimStatus: 'CHECKED', messages: [m], warnings: ['Saved, but the message to the outlet waits. The template is missing, so 1 waiting message cannot be sent.'] }));
+    open(ClaimPage);
+    await seePhoto();
+    await press('Details are correct');
+    const done = within(await screen.findByTestId('claim-done'));
+    expect(done.getAllByText(/The template is missing/)).toHaveLength(1);
+  });
   it('the warning about an unsent message goes once that message is sent again', async () => {
     const back = claim({ version: 4, claimStatus: 'SENT_BACK', messages: [message()], allowed: allow('edit') });
     server[`POST ${W}/send-back`] = wrote(back);
@@ -815,6 +827,26 @@ describe('many at once', () => {
     expect(await screen.findByRole('heading', { level: 1, name: 'sent.xlsx' })).toBeInTheDocument();
     await screen.findByText('No rows here');
     expect(calls.some((c) => c.url.startsWith(M))).toBe(false);
+  });
+  it.each([
+    ['none can go: the sending does not start', 2, 0],
+    ['one can go: it starts', 1, 1],
+  ])('messages that wait for their template are told before and after saving; %s', async (_what, held, times) => {
+    const why = 'The dispatched template is not set in the campaign.';
+    server[`GET ${U}`] = ok(upload({ readyMessagesHeld: held, messagesHeldReason: why }));
+    server[`POST ${U}/confirm`] = saved({ messagesHeld: held, messagesHeldReason: why });
+    server[`GET ${M}`] = waiting(2);
+    server[`POST ${M}/send-waiting`] = refused(why);
+    open(UploadPage);
+    expect(await screen.findByText(/cannot go out now: it will wait/)).toBeInTheDocument();
+    expect(screen.getByText(why)).toBeInTheDocument();
+    expect(screen.queryAllByText(/will get a message/)).toHaveLength(times);
+    await press('Save 2 rows');
+    expect(await screen.findByText(/saved, but the message to the outlet has NOT gone out/)).toBeInTheDocument();
+    expect(screen.getAllByRole('link', { name: 'Open the message templates of this campaign' })[0]).toHaveAttribute('href', '/wheel/setup/c1#messages');
+    expect(await screen.findByRole('button', { name: /^Send waiting messages now/ })).toBeInTheDocument();
+    await waitFor(() => expect(sent(`POST ${M}/send-waiting`)).toHaveLength(times));
+    expect(screen.queryAllByText(/go out after saving/)).toHaveLength(times);
   });
   it('an upload that was saved before only offers the button, with the number that waits', async () => {
     server[`GET ${U}`] = saved();

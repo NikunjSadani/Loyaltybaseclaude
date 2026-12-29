@@ -15,7 +15,7 @@ import { summaryUrl, useLoad, type SummaryReply } from '../../results/_lib/resul
 import { count, plural } from '../../results/_lib/results-text';
 import { failureText, PageButtons, SelectField, STACK, STACK_CELL, TextField } from '../../setup/_components/setup-ui';
 import { useFetch } from '../../setup/_lib/hooks';
-import { isWaiting, kindText, messageState, WAITING_TEXT } from '../../setup/_lib/records-text';
+import { heldReason, isWaiting, kindText, messageState, WAITING_TEXT } from '../../setup/_lib/records-text';
 import { ClaimsHeader } from '../_components/claims-ui';
 import { claimPaths, claimsApi, VIEWS, type ClaimRow, type Queue, type View } from '../_lib/claims-api';
 import { claimQuery, nextStep, PAGE_SIZE, queueApiQuery, queueQuery, readQueue, viewText, waitingText, type QueueFilters } from '../_lib/claims-text';
@@ -126,9 +126,9 @@ function Rows({ campaignId, filters, stopped, items }: { campaignId: string; fil
                 <span className={r.recheckNeeded ? 'font-semibold text-amber-800' : 'font-medium text-gray-900'}>{nextStep(r, stopped)}</span>
                 <span className="block text-xs text-gray-600">{waitingText(r, filters.view)}</span>
                 {r.lastMessage && (r.lastMessage.status !== 'SENT' || r.lastMessage.deliveryStatus === 'FAILED') && (
-                  <span className={cn('block text-xs', isWaiting(r.lastMessage) ? 'text-gray-600' : 'font-medium text-amber-800')}>
+                  <span className={cn('block text-xs', isWaiting(r.lastMessage) && !heldReason(r.lastMessage) ? 'text-gray-600' : 'font-medium text-amber-800')}>
                     Message &quot;{kindText(r.lastMessage.kind)}&quot;: {messageState(r.lastMessage)}
-                    {isWaiting(r.lastMessage) && `. ${WAITING_TEXT}`}
+                    {isWaiting(r.lastMessage) && `. ${heldReason(r.lastMessage) ?? WAITING_TEXT}`}
                   </span>
                 )}
               </td>

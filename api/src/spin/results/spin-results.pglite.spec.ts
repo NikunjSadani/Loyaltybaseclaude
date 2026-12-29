@@ -199,7 +199,7 @@ async function seed(): Promise<void> {
     data: { clientId: 'a', campaignId: 'c1', winId: 'w-e2', attemptNo: 1, prizeId: 'c1-gold-p', courier: 'BlueDart', trackingNumber: 'T1', dispatchedAt: at(-1), dispatchedById: 'gifsy', recipientName: 'Asha', recipientMobile: '9876543210', recipientAddress: '1 Main Rd' },
   });
   await win('e5', 'c1', 'a', { ...gift('c1'), claimStatus: 'CHOSEN' }, 'gold', 'South');
-  await win('e7', 'c1', 'a', { ...gift('c1', 'silver'), claimStatus: 'SENT_BACK', sentBackAt: at(-1), sentBackReason: `PAN ${PAN.toLowerCase()} is unclear` }, 'silver');
+  await win('e7', 'c1', 'a', { ...gift('c1', 'silver'), claimStatus: 'SENT_BACK', sentBackAt: at(-1), sentBackReason: `PAN ${PAN.toLowerCase()} is unclear`, cancelReason: 'Card says ABCDE-1234-F or A B C D E 1234 F' }, 'silver');
   await win('old1', 'ended', 'a', { claimStatus: 'WON' });
   await win('old2', 'ended', 'a', { ...gift('ended'), claimStatus: 'CHOSEN' });
   await win('other', 'b1', 'b', { ...gift('b1'), ...details, claimStatus: 'SUBMITTED' });
@@ -385,6 +385,7 @@ describe('fields per role', () => {
     if (kind === 'GIFSY') expect(text).toContain(PAN);
     else {
       expect(text).not.toMatch(new RegExp(PAN, 'i')); // not even inside the reason Gifsy typed
+      expect(text).not.toMatch(/1234.?F/i); // nor typed apart
       expect(text).not.toMatch(/chance|forced|lossReason|ALREADY_WON|panImageKey|spin-private/i);
     }
   });
@@ -500,6 +501,8 @@ describe('Excel', () => {
     expect(about.find((r) => r.Item === 'Outlets in this file')?.Value).toBe(8);
     const text = JSON.stringify([outlets, winners, about]);
     expect(text).not.toMatch(new RegExp(PAN, 'i'));
+    expect(text).not.toMatch(/1234.?F/i);
+    expect(winners.find((r) => r['Outlet ID'] === 'E7')).toMatchObject({ 'Reason sent back': 'PAN [PAN hidden] is unclear', 'Reason cancelled': 'Card says [PAN hidden] or [PAN hidden]' });
     expect(Object.keys({ ...outlets[0], ...winners[0] }).join()).not.toMatch(/PAN|chance|lost|Re-check/i);
   });
 

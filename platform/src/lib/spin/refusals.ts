@@ -106,6 +106,14 @@ const UNSURE: Partial<Record<SpinAction, string>> = {
   claim: 'We could not confirm that your details were saved. Please tap Submit Details again: they cannot be sent twice.',
 };
 
+/** The same for a later refusal that says nothing about what was sent before it. */
+export function stillUnsure(err: unknown): string | null {
+  const code = codeOf(err);
+  if (code === 'BUSY') return UNSURE.claim!;
+  if (code === 'TOO_MANY') return 'We could not confirm that your details were saved. Please wait a few minutes, then tap Submit Details again: they cannot be sent twice.';
+  return null;
+}
+
 /** As named by the API (api/src/spin/core/transitions.ts). */
 const MISSING = ['name', 'address', 'PAN number', 'PAN card photo'];
 

@@ -7,13 +7,14 @@
  * Keep `outcome` outside anything that disappears while the list loads again.
  */
 import React, { useState } from 'react';
+import Link from 'next/link';
 import { Button } from '@/components/ui/button';
 import { formatISTDateTime } from '@/lib/ist-date';
 import { cn } from '@/lib/utils';
 import { useBusy } from '../_lib/hooks';
 import { recordsApi, type Message, type MessageStatus } from '../_lib/records-api';
 import { deliveryStatusText, isWaiting, kindText, messageState, unsentReason, WAITING_TEXT } from '../_lib/records-text';
-import type { Failure } from '../_lib/setup-api';
+import { paths, type Failure } from '../_lib/setup-api';
 import { ConfirmDialog, DoneNote, FailureBox, Notice, useBringTo } from './setup-ui';
 
 export interface Resend {
@@ -21,9 +22,17 @@ export interface Resend {
   busy: boolean;
   outcome: React.ReactNode;
   dialog: React.ReactNode;
+  /** Where the message templates of the campaign are set. */
+  templates: string;
 }
 
-type Said = { ok: true; text: string } | { ok: false; title: string; text: string };
+const TemplatesLink = ({ href }: { href: string }) => (
+  <Link href={href} className="inline-block py-1 font-medium underline">
+    Open the message templates of this campaign
+  </Link>
+);
+
+type Said = { ok: true; text: string } | { ok: false; title: string; text: string; noTemplate?: boolean };
 
 const mayHaveItText = (m: Message) => `It is not known whether "${kindText(m.kind)}"${m.outletName ? ` to ${m.outletName}` : ''} went out. If it did, the outlet gets it twice.`;
 
@@ -36,6 +45,7 @@ export function useResend(campaignId: string, onChanged: (sentAgain?: string) =>
   const [failure, setFailure] = useState<Failure | null>(null);
   const [said, setSaid] = useState<Said | null>(null);
   const { ref, bring } = useBringTo<HTMLDivElement>();
+  const templates = `${paths.campaign(campaignId)}#messages`;
 
   const ask = (m: Message) => {
     setSaid(null);
@@ -60,6 +70,7 @@ export function useResend(campaignId: string, onChanged: (sentAgain?: string) =>
       const why = unsentReason(r.data);
       const what = `"${kindText(r.data.kind)}"${m.outletName ? ` to ${m.outletName}` : ''}`;
       if (why === null) return finish({ ok: true, text: isWaiting(r.data) ? `${what} is waiting to be sent. ${WAITING_TEXT}` : `${what} was sent again.` }, m.id);
+      if (isWaiting(r.data)) return finish({ ok: false, title: `${what} was not sent yet: it waits`, text: why, noTemplate: r.data.waitingFor === 'TEMPLATE' }, m.id);
       return finish({ ok: false, title: r.data.status === 'QUEUED' ? `It is not known yet whether ${what} was sent` : `${what} was not sent`, text: why });
     }
     if (r.failure.kind === 'confirm') return setMayHaveIt(r.failure.message);
@@ -71,6 +82,7 @@ export function useResend(campaignId: string, onChanged: (sentAgain?: string) =>
   return {
     ask,
     busy,
+    templates,
     outcome: said && (
       <div ref={ref} tabIndex={-1} className="scroll-mt-28">
         {said.ok ? (
@@ -80,6 +92,7 @@ export function useResend(campaignId: string, onChanged: (sentAgain?: string) =>
             <Notice>
               <p className="font-semibold">{said.title}</p>
               <p className="break-words">{said.text}</p>
+              {said.noTemplate && <TemplatesLink href={templates} />}
             </Notice>
           </div>
         )}
@@ -128,6 +141,7 @@ export function MessageRow({ message: m, resend, hideOutlet = false }: { message
         {m.deliveryStatus && ` · ${deliveryStatusText(m.deliveryStatus)}`}
       </p>
       {why && <p className={cn('break-words', calm ? 'text-xs text-gray-600' : 'font-medium text-amber-900')}>{why}</p>}
+      {isWaiting(m) && m.waitingFor === 'TEMPLATE' && <TemplatesLink href={resend.templates} />}
       {m.canResend ? (
         <Button
           type="button"
@@ -141,8 +155,8 @@ export function MessageRow({ message: m, resend, hideOutlet = false }: { message
         </Button>
       ) : (
         // Nobody has to send a waiting one, so there is nothing to refuse.
-        (isWaiting(m) && <p className="text-xs text-gray-600">{WAITING_TEXT}</p>) ||
-        (m.cannotResendReason && <p className="break-words text-xs text-gray-600">Cannot be sent again: {m.cannotResendReason}</p>)
+        (isWaiting(m) && why === null && <p className="text-xs text-gray-600">{WAITING_TEXT}</p>) ||
+        (!isWaiting(m) && m.cannotResendReason && <p className="break-words text-xs text-gray-600">Cannot be sent again: {m.cannotResendReason}</p>)
       )}
     </li>
   );

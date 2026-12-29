@@ -37,6 +37,7 @@ let pg: PglitePrisma;
 let app: INestApplication;
 let login: object = gifsy();
 let n = 0;
+let whatsapp = true;
 const logged: string[] = [];
 
 const stored = new Map<string, { size: number; contentType: string }>();
@@ -66,7 +67,7 @@ beforeAll(async () => {
     providers: [
       { provide: PrismaService, useValue: pg.prisma },
       { provide: StorageService, useValue: storage },
-      { provide: Msg91Service, useValue: { isWhatsappConfigured: () => true } },
+      { provide: Msg91Service, useValue: { isWhatsappConfigured: () => whatsapp } },
       { provide: NotificationsService, useValue: { sendTrackedWhatsappTemplate: send } },
     ],
     exports: [PrismaService, StorageService, Msg91Service, NotificationsService],
@@ -97,6 +98,7 @@ afterAll(async () => {
 
 beforeEach(() => {
   login = gifsy();
+  whatsapp = true;
   jest.clearAllMocks();
 });
 
@@ -840,11 +842,70 @@ describe('Excel', () => {
     const done = okd(await confirm(w, p.id)).body;
     expect(done).toMatchObject({ readyWithoutMessage: 0, savedWithoutMessage: 1 });
     expect(done.rows[1].warnings).toHaveLength(1);
+    expect(done).toMatchObject({ messagesHeld: 0, readyMessagesHeld: 0, messagesHeldReason: null });
+  });
 
-    const bare = await world({ campaign: { templates: {} } });
-    const cs = [await claim(bare), await claim(bare)];
-    const q = okd(await upload(bare, 'DISPATCH', cs.map((c) => sent(c)))).body;
-    expect(q).toMatchObject({ readyWithoutMessage: 2, rows: [{ warnings: [expect.stringMatching(/template is not set/)] }, {}] });
+  it.each([
+    ['the template is missing', {}, true, /"dispatched" template is not set/],
+    ['WhatsApp is not set up', { dispatched: 'tpl-sent' }, false, /WhatsApp is not set up/],
+  ])('when %s, the messages wait untried, the upload says so, and they go out later', async (_name, templates, on, reason) => {
+    whatsapp = on;
+    const w = await world({ campaign: { templates } });
+    const cs = [await claim(w), await claim(w), await claim(w, {}, { outletId: 'gone' })];
+    const waits = { warnings: [expect.stringMatching(reason)] };
+    const never = { warnings: [expect.stringMatching(/no message/)] };
+    const p = okd(await upload(w, 'DISPATCH', cs.map((c) => sent(c)))).body;
+    expect(p).toMatchObject({ readyWithoutMessage: 1, readyMessagesHeld: 2, messagesHeld: 0, messagesHeldReason: expect.stringMatching(reason), warnings: [], rows: [waits, waits, never] });
+
+    const done = okd(await confirm(w, p.id)).body;
+    expect(done).toMatchObject({ status: 'CONFIRMED', counts: { SAVED: 3 }, savedWithoutMessage: 1, readyMessagesHeld: 0, messagesHeld: 2, messagesHeldReason: expect.stringMatching(reason), rows: [waits, waits, never] });
+    expect(done.rows[2].warnings.join()).not.toMatch(reason);
+    expect(send).not.toHaveBeenCalled();
+    expect((await messages(w)).map((m) => [m.status, m.attempts, m.attemptedAt])).toEqual([['QUEUED', 0, null], ['QUEUED', 0, null]]);
+
+    whatsapp = true;
+    await pg.prisma.spinCampaign.update({ where: { id: w.c.id }, data: { templates: { dispatched: 'tpl-sent' } } });
+    expect(await app.get(SpinMessengerService).sendWaiting('a', w.c.id, ['DISPATCHED'])).toEqual({ tried: 2, sent: 2, failed: 0 });
+    const after = okd(await http().get(`${base(w)}/uploads/${p.id}`)).body;
+    expect(after).toMatchObject({ savedWithoutMessage: 1, messagesHeld: 0, messagesHeldReason: null, rows: [{ warnings: [] }, { warnings: [] }, never] });
+  });
+
+  it("a linked outlet's mobile that changed after the preview: not saved, with a plain reason", async () => {
+    const w = await world();
+    const id = `o${++n}`;
+    await pg.prisma.outlet.create({ data: { id, clientId: 'a', outletTypeId: 'ot', outletCode: id, name: id, city: 'Pune', state: 'MH', phone: '9810000501' } });
+    const [moved, same] = [await claim(w, {}, { outletId: id }), await claim(w)];
+    const p = okd(await upload(w, 'DISPATCH', [sent(moved, { 'Recipient mobile': '9810000501' }), sent(same)])).body;
+    expect(p).toMatchObject({ warnings: [], counts: { READY: 2 } });
+    expect(JSON.stringify(p)).not.toContain('mobileHash');
+    await pg.prisma.outlet.update({ where: { id }, data: { phone: '9810000502' } });
+    const done = okd(await confirm(w, p.id)).body;
+    expect(done).toMatchObject({ status: 'CONFIRMED', counts: { SAVED: 1, NOT_SAVED: 1 }, rows: [{ status: 'NOT_SAVED', reasons: [expect.stringMatching(/mobile number changed after the preview/)] }, { status: 'SAVED' }] });
+    expect(await parcels(moved.id)).toHaveLength(0);
+    expect((await row(moved.id)).fulfilmentStatus).not.toBe('DISPATCHED');
+    expect(JSON.stringify((await pg.prisma.spinListUpload.findUniqueOrThrow({ where: { id: p.id } })).rows)).not.toContain('mobileHash');
+  });
+
+  it('a message already sent is not called waiting when the template is removed later', async () => {
+    const w = await world();
+    const c = await claim(w);
+    const p = okd(await upload(w, 'DISPATCH', [sent(c)])).body;
+    okd(await confirm(w, p.id));
+    await pg.prisma.spinCampaign.update({ where: { id: w.c.id }, data: { templates: {} } });
+    expect(okd(await http().get(`${base(w)}/uploads/${p.id}`)).body).toMatchObject({ messagesHeld: 0, messagesHeldReason: null, rows: [{ warnings: [] }] });
+  });
+
+  it('one gift: without a template the message waits untried, and the answer says why, also when repeated', async () => {
+    const w = await world({ campaign: { templates: {} } });
+    const c = await claim(w);
+    const body = { requestKey: `key-${++n}-xxxx` };
+    for (let i = 0; i < 2; i++) {
+      expect(okd(await dispatch(w, c.id, body)).body.warnings).toEqual([expect.stringMatching(/message to the outlet waits.*"dispatched" template is not set/)]);
+    }
+    expect(send).not.toHaveBeenCalled();
+    expect(await messages(w)).toMatchObject([{ status: 'QUEUED', attempts: 0, attemptedAt: null }]);
+    const blocked = await claim(w, {}, { outletId: 'gone' });
+    expect(okd(await dispatch(w, blocked.id)).body.warnings).toEqual([expect.stringMatching(/gets no message/)]);
   });
 
   it('a discard is in the history once, and the names, mobiles and addresses of the file are dropped', async () => {

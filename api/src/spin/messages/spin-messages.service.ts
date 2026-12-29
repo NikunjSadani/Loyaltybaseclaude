@@ -27,19 +27,17 @@ export class SpinMessagesService {
    * Sends what still waits, for example after a large delivery file. The caller repeats it while `waiting` is above 0. Two
    * callers at once share the work: every message is taken by one of them.
    *
-   * What cannot go out now (no template, no WhatsApp) stays waiting, because a try would end it and each would have to be sent
-   * again by hand. `leftReason` says why; when nothing can go, the call is refused with it.
+   * What cannot go out now (no template, no WhatsApp, MSG91 refuses everything) stays waiting, because a try would end it and
+   * each would have to be sent again by hand. `leftReason` says why, also when nothing could be sent.
+   * `stopped` = MSG91 keeps failing and nothing else can go: do not call again.
    */
   async sendWaiting(user: JwtPayload, campaignId: string) {
     const clientId = gifsyClientOf(user);
     const campaign = await this.campaign(clientId, campaignId);
-    const where = { clientId, campaignId, ...WAITING };
-    const groups = await this.prisma.spinMessage.groupBy({ by: ['kind'], where, orderBy: { kind: 'asc' }, _count: { _all: true } });
-    const { ready, leftReason } = this.messenger.canSendNow(campaign, groups.map((g) => ({ kind: g.kind as SpinOutletMessageKind, n: g._count._all })));
-    if (!groups.length) return { tried: 0, sent: 0, failed: 0, waiting: 0, leftReason: null };
-    if (!ready.length) refuseAll([leftReason!]);
-    const done = await this.messenger.sendWaiting(clientId, campaignId, ready);
-    return { ...done, waiting: await this.prisma.spinMessage.count({ where }), leftReason };
+    const done = await this.messenger.sendWaiting(clientId, campaignId, [...WAITING.kind.in]);
+    const groups = await this.prisma.spinMessage.groupBy({ by: ['kind'], where: { clientId, campaignId, ...WAITING }, orderBy: { kind: 'asc' }, _count: { _all: true } });
+    const left = groups.map((g) => ({ kind: g.kind as SpinOutletMessageKind, n: g._count._all }));
+    return { ...done, waiting: left.reduce((sum, g) => sum + g.n, 0), ...(left.length ? await this.messenger.whyLeft(campaign, left) : { leftReason: null, stopped: false }) };
   }
 
   /**
@@ -49,7 +47,7 @@ export class SpinMessagesService {
   async list(user: JwtPayload, campaignId: string, q: SpinMessageListQueryDto) {
     const clientId = gifsyClientOf(user);
     this.messenger.sweep('if due');
-    await this.campaign(clientId, campaignId);
+    const campaign = await this.campaign(clientId, campaignId);
     const page = q.page ?? 1;
     const pageSize = q.pageSize ?? 50;
     const all: Prisma.SpinMessageWhereInput = { clientId, campaignId, ...(q.kind ? { kind: q.kind } : {}), ...(q.winId ? { winId: q.winId } : {}) };
@@ -77,7 +75,7 @@ export class SpinMessagesService {
     const counts: Record<SpinMessageStatus | 'notDelivered' | 'waiting' | 'notConfirmed', number> = { QUEUED: 0, SENT: 0, FAILED: 0, NOT_CONFIGURED: 0, INVALID_RECIPIENT: 0, notDelivered: lost[0].n, waiting, notConfirmed: 0 };
     for (const g of groups) counts[g.status] = g._count._all;
     counts.notConfirmed = Math.max(0, counts.QUEUED - waiting); // counted a moment apart
-    return { items: await messageViews(this.prisma, clientId, rows, now), counts, page, pageSize, total };
+    return { items: await messageViews(this.prisma, clientId, rows, now, await this.messenger.holdsOf(campaign)), counts, page, pageSize, total };
   }
 
   /**
@@ -90,13 +88,14 @@ export class SpinMessagesService {
     const found = await this.prisma.spinMessage.findFirst({ where, select: MESSAGE_SELECT });
     if (!found) throw new NotFoundException('Message not found.');
     const { entryId, winId } = found;
+    const holds = await this.messenger.holdsOf(await this.campaign(clientId, campaignId));
     // Without a claim there is nothing to lock, and the rule always refuses.
-    if (!entryId || !winId) refuseAll([cannotResend(found, new Date()) ?? 'This message cannot be sent again.']);
+    if (!entryId || !winId) refuseAll([cannotResend(found, new Date(), holds) ?? 'This message cannot be sent again.']);
 
     const id = await spinWrite(this.prisma, clientId, async (tx) => {
       const { now } = await lockSpinRows(tx, { clientId, campaignId, mode: 'SHARE', entryId, winId });
       const m = await tx.spinMessage.findFirstOrThrow({ where, select: MESSAGE_SELECT });
-      const why = cannotResend(m, now);
+      const why = cannotResend(m, now, holds);
       if (why) refuseAll([why]);
       if (m.status === 'QUEUED' && dto.confirm !== true) {
         needsConfirmation('The server stopped while sending this message, so the outlet may already have it. Send it again?', 'confirm');
@@ -121,10 +120,10 @@ export class SpinMessagesService {
       });
       return newId;
     });
-    await this.messenger.deliver(id); // never throws; its outcome is in the answer
+    await this.messenger.deliver(id); // never throws; its outcome, or why it waits, is in the answer
 
     const row = await this.prisma.spinMessage.findFirstOrThrow({ where: { id, clientId }, select: MESSAGE_SELECT });
-    return (await messageViews(this.prisma, clientId, [row], await readDbClock(this.prisma)))[0];
+    return (await messageViews(this.prisma, clientId, [row], await readDbClock(this.prisma), await this.messenger.holdsOf(await this.campaign(clientId, campaignId))))[0];
   }
 }
 

@@ -12,7 +12,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { SpinClaimDetailService } from '../claims/claim-detail.service';
 import { checkFulfilmentStep, countUnchosenByTier, entryMobile, lockSpinRows, SPIN_ENTRY_LINKS, SpinBusyError, type SpinLockedRows } from '../core';
 import { cleanText } from '../list/spin-list.parse';
-import { scrub, SPIN_PII_RETENTION_MS } from '../play/play-rules';
+import { scrub, sha256, SPIN_PII_RETENTION_MS } from '../play/play-rules';
 import { SpinMessengerService } from '../play/spin-messenger.service';
 import { SpinPanService } from '../play/spin-pan.service';
 import { assertFresh, diffOf, gifsyClientOf, must, needsConfirmation, refuseAll, spinChangeRow, spinWrite, toJson, type SpinChangeInput, type Tx } from '../setup/spin-write';
@@ -29,6 +29,8 @@ export interface DispatchInput {
   /** India day. */
   on: string;
   uploadId?: string;
+  /** Hash of the mobile the preview showed. A linked outlet's mobile can change without changing the claim's version. */
+  mobileHash?: string;
 }
 export interface OutcomeInput {
   version: number;
@@ -96,7 +98,9 @@ export class SpinDeliveryService {
       on: dto.dispatchedOn,
     });
     if (saved.messageId) await this.messenger.deliver(saved.messageId);
-    return this.answer(user, campaignId, winId, saved.warnings);
+    const { claim, warnings } = await this.answer(user, campaignId, winId, saved.warnings);
+    const waits = saved.messageId && claim.lastMessage?.waitingReason;
+    return { claim, warnings: waits ? [...warnings, `Saved, but the message to the outlet waits. ${waits}`] : warnings };
   }
 
   /** The caller sends the message after this returns. `messageId` null = no message, because the mobile is blocked. */
@@ -119,10 +123,14 @@ export class SpinDeliveryService {
       assertFresh(win.version, x.version);
       const unchosen = lost ? ((await countUnchosenByTier(tx, { clientId, campaignId, tierId: win.tierId, now })).get(win.tierId) ?? 0) : 0;
       const ok = must(checkDispatch({ win, latest, taxRecorded: campaign.taxRecordedAt != null, courier: x.courier, on: x.on, now, prizes: l.prizes, unchosen }));
-
-      for (const c of ok.changes) await tx.spinPrize.update({ where: { id: c.prizeId }, data: { reserved: { increment: c.delta } } });
       const links = await tx.spinEntry.findUniqueOrThrow({ where: { id: entry.id }, include: SPIN_ENTRY_LINKS });
       const mobile = entryMobile(links);
+      const recipientMobile = mobile.state === 'BLOCKED' ? entry.mobile : mobile.mobile;
+      if (x.mobileHash && x.mobileHash !== sha256(recipientMobile)) {
+        refuseAll(["Not saved: the recipient's mobile number changed after the preview. Check where the parcel really went, then upload this row again."]);
+      }
+
+      for (const c of ok.changes) await tx.spinPrize.update({ where: { id: c.prizeId }, data: { reserved: { increment: c.delta } } });
       const parcel = await tx.spinDispatch.create({
         data: {
           clientId,
@@ -136,7 +144,7 @@ export class SpinDeliveryService {
           dispatchedAt: dayStart(x.on)!,
           dispatchedById: user.sub,
           recipientName: win.claimantName!,
-          recipientMobile: mobile.state === 'BLOCKED' ? entry.mobile : mobile.mobile,
+          recipientMobile,
           recipientAddress: win.address!,
           recipientCity: win.city,
           recipientState: win.state,

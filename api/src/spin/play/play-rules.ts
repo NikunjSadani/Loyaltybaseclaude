@@ -137,9 +137,18 @@ export function networkOf(ip: string | null): string | null {
   return groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(':');
 }
 
+const GAP = String.raw`[\s._/\u2010-\u2015-]`;
+const SPACED_PAN = new RegExp(`(?<![A-Z0-9])(?:[A-Z]{5}${GAP}{0,3}|(?:[A-Z]${GAP}{1,3}){5})(?:[0-9]${GAP}{0,3}){4}[A-Z](?![A-Z0-9])`, 'gi');
+const replacePan = (v: string, by: string): string => v.replace(/[A-Z]{5}[0-9]{4}[A-Z]/gi, by).replace(SPACED_PAN, by);
+
+/**
+ * Text typed by Gifsy could quote a PAN: joined, in its three parts ("ABCDE-1234-F"), or letter by letter ("A B C D E 1234 F").
+ * The parts must stand alone, so "photo 2024 and" stays. When in doubt it hides: "house 1234 F" looks like a PAN too.
+ */
+export const hidePan = (v: string): string => replacePan(v.replace(/\s+/g, ' ').trim(), '[PAN hidden]');
+
 /** Provider and database texts can repeat a mobile, an OTP or a PAN. Nothing like that may be stored or logged. */
 export const scrub = (v: unknown): string =>
-  String((v as Error)?.message ?? v)
-    .replace(/[A-Z]{5}\d{4}[A-Z]/gi, '[hidden]')
+  replacePan(String((v as Error)?.message ?? v), '[hidden]')
     .replace(/\d{4,}/g, '[hidden]')
     .slice(0, 300);

@@ -292,12 +292,19 @@ describe('tiers, win chances and gifts', () => {
     await svc.createPrize(user, id, d.tiers[0].id, { name: 'Lamp', valuePaise: 100, stock: 2 }, true);
     const c = await svc.retirePrize(user, id, fan.id, { version: 0, reason: 'broken' }, true);
     expect(c.tiers[0].units).toEqual({ stock: 2, reserved: 0, free: 2 });
-    // Retired: only more units, for a lost parcel. Nothing else, and never fewer.
-    for (const no of [{ name: 'Other' }, { stock: 0 }, { stock: 9, name: 'Other' }]) {
+    // Retired: only the stock, up for a lost parcel, or down again after a typing mistake.
+    for (const no of [{ name: 'Other' }, { valuePaise: 1 }, { stock: 9, name: 'Other' }]) {
       expect((await refusal(svc.updatePrize(user, id, fan.id, { version: 1, ...no }, true))).message).toMatch(/retired/);
     }
     await svc.updatePrize(user, id, fan.id, { version: 1, stock: 9 }, true);
     expect(await pg.prisma.spinPrize.findUnique({ where: { id: fan.id } })).toMatchObject({ stock: 9, retiredAt: expect.any(Date) });
+    await svc.updatePrize(user, id, fan.id, { version: 2, stock: 2 }, true);
+    await pg.prisma.spinPrize.update({ where: { id: fan.id }, data: { reserved: 1 } });
+    expect((await refusal(svc.updatePrize(user, id, fan.id, { version: 3, stock: 0 }, true))).message).toMatch(/cannot go below the 1 unit/);
+    // Also when the tier's other gifts are short: a retired gift does not count for them.
+    await pg.prisma.spinPrize.updateMany({ where: { tierId: d.tiers[0].id, id: { not: fan.id } }, data: { stock: 0 } });
+    await svc.updatePrize(user, id, fan.id, { version: 3, stock: 1 }, true);
+    expect(await pg.prisma.spinPrize.findUnique({ where: { id: fan.id } })).toMatchObject({ stock: 1, reserved: 1, retiredAt: expect.any(Date) });
     expect(await history(id, 'PRIZE_RETIRE')).toMatchObject([{ reason: 'broken' }]);
   });
 

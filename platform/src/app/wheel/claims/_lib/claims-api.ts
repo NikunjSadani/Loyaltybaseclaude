@@ -3,7 +3,7 @@
  * api/src/spin/delivery are the source of truth). Gifsy admin working inside a client only. Never throws.
  */
 import type { CampaignState, ClaimStatus, DeliveryStatus } from '../../results/_lib/results-api';
-import type { Message } from '../../setup/_lib/records-api';
+import type { Message, WaitingFor } from '../../setup/_lib/records-api';
 import { json, send, type Page, type Result, type UploadWarning } from '../../setup/_lib/setup-api';
 
 export const VIEWS = ['TO_CHECK', 'WAITING_OUTLET', 'TO_SEND', 'ON_THE_WAY', 'FAILED', 'DELIVERED', 'NO_GIFT_CHOSEN', 'FORFEITED', 'CANCELLED', 'ALL'] as const;
@@ -49,7 +49,7 @@ export interface ClaimRow {
   sentBackAt: string | null;
   /** Of the latest parcel; null = it did not fail, or nobody has said where it is. */
   failedParcel: 'RETURNED' | 'LOST' | null;
-  lastMessage: { kind: string; status: string; tried: boolean; deliveryStatus: string | null } | null;
+  lastMessage: { kind: string; status: string; tried: boolean; deliveryStatus: string | null; waitingFor: WaitingFor | null; waitingReason: string | null } | null;
 }
 export interface Queue extends Page<ClaimRow> {
   campaign: QueueCampaign;
@@ -160,6 +160,12 @@ export interface DeliveryUpload {
   readyWithoutMessage: number;
   /** Saved rows whose outlet gets no message; the reason is in the row's warnings. */
   savedWithoutMessage: number;
+  /** Rows still to save whose message would wait, because it cannot go out now. Not in `readyWithoutMessage`. */
+  readyMessagesHeld: number;
+  /** Saved rows whose message waits for the same reason. Not in `savedWithoutMessage`. */
+  messagesHeld: number;
+  /** Why they wait, in plain words. */
+  messagesHeldReason: string | null;
   warnings: UploadWarning[];
   canConfirm: boolean;
   canDiscard: boolean;

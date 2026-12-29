@@ -7,7 +7,7 @@ import { cn } from '@/lib/utils';
 import { EditForm, type EditFormProps } from '../../setup/_components/edit-form';
 import { ConfirmDialog, Notice, useBringTo, type Done } from '../../setup/_components/setup-ui';
 import type { RecordStore } from '../../setup/_lib/hooks';
-import { kindText, unsentReason } from '../../setup/_lib/records-text';
+import { isWaiting, kindText, unsentReason } from '../../setup/_lib/records-text';
 import type { MessageKind } from '../../setup/_lib/records-api';
 import type { Allowed, ClaimDetail } from '../_lib/claims-api';
 
@@ -82,7 +82,12 @@ export function doneOf(text: string, before: ClaimDetail, after: ClaimDetail): C
   const unsent: ClaimDone['unsent'] = {};
   for (const m of after.messages) {
     const why = old.has(m.id) ? null : unsentReason(m);
-    if (why) unsent[m.kind] = `The message "${kindText(m.kind)}" is not known to have reached the outlet: ${why}`;
+    if (!why) continue;
+    // The API may already say in a warning that it waits; the same thing is not said twice.
+    const said = isWaiting(m) && after.warnings?.find((w) => w.includes('the message to the outlet waits'));
+    if (said) unsent[m.kind] = said;
+    else if (isWaiting(m)) unsent[m.kind] = `The message "${kindText(m.kind)}" has not gone to the outlet: ${why}`;
+    else unsent[m.kind] = `The message "${kindText(m.kind)}" is not known to have reached the outlet: ${why}`;
   }
   return { text, notes: [...new Set([...(after.warnings ?? []), ...Object.values(unsent)])], unsent };
 }

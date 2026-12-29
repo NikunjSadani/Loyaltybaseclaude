@@ -13,10 +13,11 @@
  *     rowsInFile: number, blankRows: number, ignoredColumns: string[],
  *     counts: { READY, NOT_FILLED, REJECTED, SAVED, NOT_SAVED },      // numbers, over all rows
  *     remaining: number,                                              // rows still to save: 0 unless PREVIEWED or SAVING
- *     readyWithoutMessage: number,                                    // READY rows whose outlet will get no message: blocked mobile, or no
- *                                                                     // "dispatched" template; also in that row's `warnings`. DISPATCH only
- *     savedWithoutMessage: number,                                    // SAVED rows whose outlet got no message queued, e.g. blocked mobile;
- *                                                                     // the reason is in that row's `warnings`. Always 0 for OUTCOME files
+ *     readyWithoutMessage: number, savedWithoutMessage: number,       // rows whose outlet NEVER gets a message: blocked mobile, none is made
+ *     readyMessagesHeld: number, messagesHeld: number,                // READY / SAVED rows whose message waits, untried, because it cannot go
+ *                                                                     // out now. Never also counted above. Read now: 0 once it is set up
+ *     messagesHeldReason: string | null,                              // no "dispatched" template, WhatsApp is not set up, or sending is paused
+ *                                                                     // All five: 0 or null for OUTCOME files; also in the row's `warnings`
  *     warnings: { code: WarningCode, message: string, count: number }[],
  *                                                                     // WarningCode = 'REPEAT_FILE'
  *                                                                     //   | 'ADDRESS_CHANGED': name, mobile or address differs from the claim

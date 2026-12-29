@@ -49,7 +49,7 @@ const event = (h: Partial<HistoryItem> = {}): HistoryItem => ({
   id: 'h1', at: '2027-01-05T10:00:00.000Z', action: 'PRIZE_EDIT', actionText: 'Gift changed', group: 'SETUP', subject: 'TV', entryId: null, winId: null, byName: 'Ravi', byRole: 'GIFSY_ADMIN', reason: 'More came', changes: [{ field: 'Stock', before: 10, after: 1200 }], fileIds: [], ...h,
 });
 const message = (m: Partial<Message> = {}): Message => ({
-  id: 'm1', kind: 'SENT_BACK', status: 'FAILED', tried: true, error: 'Template not approved', phoneMasked: '******0001', outletName: 'Asha Stores', entryId: 'e1', winId: 'w1', createdAt: at(-1), sentAt: null, deliveryStatus: null, sentAgain: false, canResend: true, cannotResendReason: null, ...m,
+  id: 'm1', kind: 'SENT_BACK', status: 'FAILED', tried: true, waitingFor: null, waitingReason: null, error: 'Template not approved', phoneMasked: '******0001', outletName: 'Asha Stores', entryId: 'e1', winId: 'w1', createdAt: at(-1), sentAt: null, deliveryStatus: null, sentAgain: false, canResend: true, cannotResendReason: null, ...m,
 });
 const page = <T,>(items: T[], total = items.length) => ({ items, total, page: 1, pageSize: 50 });
 const messages = (items: Message[], total = items.length) => ({ ...page(items, total), counts: { QUEUED: 0, SENT: 4, FAILED: 1, NOT_CONFIGURED: 0, INVALID_RECIPIENT: 0 } });
@@ -349,7 +349,7 @@ describe('messages', () => {
 
   describe('sending the waiting ones', () => {
     const SEND = `POST ${MESSAGES}/send-waiting`;
-    const did = (n: { tried?: number; sent?: number; failed?: number; waiting: number; leftReason?: string }) => ok({ tried: (n.sent ?? 0) + (n.failed ?? 0), sent: 0, failed: 0, leftReason: null, ...n });
+    const did = (n: { tried?: number; sent?: number; failed?: number; waiting: number; leftReason?: string; stopped?: boolean }) => ok({ tried: (n.sent ?? 0) + (n.failed ?? 0), sent: 0, failed: 0, leftReason: null, ...n });
     const START = /^Send waiting messages now/;
     const start = async () => fireEvent.click(await screen.findByRole('button', { name: START }));
     beforeEach(() => {
@@ -382,7 +382,7 @@ describe('messages', () => {
       open(MessagesPage);
       await start();
       fireEvent.click(await screen.findByRole('button', { name: 'Stop sending' }));
-      expect(screen.getByText(/It stops after the messages being sent now/)).toBeInTheDocument();
+      expect(screen.getByText(/this can take up to a minute, and more messages go out until then/)).toBeInTheDocument();
       await act(async () => answer(did({ sent: 102, waiting: 2500 })));
       expect(await screen.findByText('Stopped. 2,500 messages still waiting.')).toBeInTheDocument();
       expect(sent(SEND)).toHaveLength(1);
@@ -407,7 +407,7 @@ describe('messages', () => {
       open(MessagesPage);
       await start();
       expect(await screen.findByText('The sending has stopped')).toBeInTheDocument();
-      expect(screen.getByText(/5 messages sent\. The rest go out later/)).toBeInTheDocument();
+      expect(screen.getByText(/At least 5 messages sent; the result of the last try is not known/)).toBeInTheDocument();
       expect(sent(SEND)).toHaveLength(2);
     });
     it('refused because nothing is set up: the reason and the way to the templates, one call, no promise', async () => {
@@ -419,6 +419,15 @@ describe('messages', () => {
       expect(screen.getByRole('link', { name: 'Open the message templates of this campaign' })).toHaveAttribute('href', '/wheel/setup/c1#messages');
       expect(screen.queryByText(/go out later/)).toBeNull();
       expect(sent(SEND)).toHaveLength(1);
+    });
+    it('no answer: the number sent is only a minimum, and what waits is counted again', async () => {
+      server[SEND] = [did({ sent: 5, waiting: 9 }), 'offline'];
+      server[COUNT] = [waiting(14), waiting(3)];
+      open(MessagesPage);
+      await start();
+      expect(await screen.findByText(/At least 5 messages sent; the result of the last try is not known/)).toBeInTheDocument();
+      expect(await screen.findByRole('button', { name: 'Send waiting messages now (3)' })).toBeEnabled();
+      expect(sent(SEND)).toHaveLength(2);
     });
     it('some cannot go out: said at once, the others go on, and the end tells what was sent', async () => {
       const why = 'The "dispatched" template is not set in the campaign, so 12 waiting messages cannot be sent.';
@@ -442,6 +451,14 @@ describe('messages', () => {
       expect(screen.queryByText(/go out later/)).toBeNull();
       expect(sent(SEND)).toHaveLength(1);
     });
+    it('the provider refuses everything: it ends there with the reason, also when some were sent before', async () => {
+      server[SEND] = did({ sent: 40, failed: 3, waiting: 2500, leftReason: 'Sending is paused: account blocked.', stopped: true });
+      open(MessagesPage);
+      await start();
+      expect(await screen.findByText('The sending has stopped. 2,500 messages still waiting.')).toBeInTheDocument();
+      expect(screen.getByText(/^40 messages sent.*Sending is paused: account blocked\.$/)).toBeInTheDocument();
+      expect(sent(SEND)).toHaveLength(1);
+    });
     it('no further call after leaving the page', async () => {
       let answer!: (r: Reply) => void;
       server[SEND] = [new Promise<Reply>((r) => (answer = r)), did({ sent: 1, waiting: 0 })];
@@ -451,6 +468,21 @@ describe('messages', () => {
       await act(async () => answer(did({ sent: 5, waiting: 9 })));
       expect(sent(SEND)).toHaveLength(1);
     });
+  });
+  it('one that cannot go out now says why, with the way to the templates only when a template is missing', async () => {
+    const held = { status: 'QUEUED' as const, tried: false, error: null, canResend: false, waitingReason: 'No template.', cannotResendReason: 'No template.' };
+    server[`GET ${MESSAGES}`] = ok(messages([message({ ...held, waitingFor: 'TEMPLATE' }), message({ ...held, id: 'm2', waitingFor: 'WHATSAPP', waitingReason: 'WhatsApp is not set up.' }), message({ id: 'm3' })]));
+    server[RESEND.replace('/m1/', '/m3/')] = ok(message({ ...held, id: 'm4', waitingFor: 'TEMPLATE' }));
+    open(MessagesPage);
+    const [first, second] = within(await screen.findByRole('list', { name: 'Messages' })).getAllByRole('listitem');
+    expect(within(first).getByText('No template.')).toHaveClass('text-amber-900');
+    expect(within(first).getByRole('link', { name: /message templates/ })).toHaveAttribute('href', '/wheel/setup/c1#messages');
+    expect(within(second).getByText(/^WhatsApp is not set up/)).toBeInTheDocument();
+    expect(within(second).queryByRole('link')).toBeNull();
+    expect(first).not.toHaveTextContent(/Cannot be sent again/);
+    fireEvent.click(screen.getByRole('button', { name: /^Send again/ }));
+    press(await dialog(), 'Yes, send again');
+    expect(await screen.findByText(/was not sent yet: it waits/)).toBeInTheDocument();
   });
   it('reasons', () => {
     expect(unsentReason(message({ status: 'SENT', error: null, deliveryStatus: 'READ' }))).toBeNull();
@@ -521,26 +553,26 @@ describe('message templates', () => {
 });
 
 describe('units of a gift that is no longer offered', () => {
-  it('adds to the newest stock, sends nothing else, and leaves the rest closed', async () => {
-    const old = gift({ retiredAt: at(-1) });
+  it('changes the total, never below what winners took, sends nothing else, and leaves the rest closed', async () => {
+    const old = gift({ retiredAt: at(-1), stock: 14 });
     server[`GET ${C}`] = ok(detail({}, old));
-    server[`PATCH ${C}/prizes/p1`] = ok(detail({}, gift({ retiredAt: at(-1), stock: 12, version: 6 })));
+    server[`PATCH ${C}/prizes/p1`] = ok(detail({}, gift({ retiredAt: at(-1), stock: 11, version: 6 })));
     open(TiersPage);
-    const f = await form('Add units of TV');
-    expect(f.getByText(/whose parcel was lost/)).toBeInTheDocument();
+    const f = await form('Change units of TV');
+    expect(f.getByText(/lowest number allowed is 10:/)).toBeInTheDocument();
     expect(screen.queryByText(/Change or stop offering/)).toBeNull();
-    type(f, 'Units of TV to add', '0');
-    press(f, 'Add units');
-    expect(await f.findByText(/whole number, 1 or more/)).toBeInTheDocument();
-    type(f, 'Units of TV to add', '2');
-    press(f, 'Add units');
-    expect(await screen.findByText(/The units of TV are added/)).toBeInTheDocument();
-    expect(sent(`PATCH ${C}/prizes/p1`)).toEqual([{ version: 5, stock: 12 }]);
-    expect(screen.getByText(/Left for sending again 2/)).toBeInTheDocument();
+    type(f, 'Units of TV in all', '9');
+    press(f, 'Change units');
+    expect(await f.findByText(/whole number, 10 or more/)).toBeInTheDocument();
+    type(f, 'Units of TV in all', '11');
+    press(f, 'Change units');
+    expect(await screen.findByText(/The units of TV are changed/)).toBeInTheDocument();
+    expect(sent(`PATCH ${C}/prizes/p1`)).toEqual([{ version: 5, stock: 11 }]);
+    expect(screen.getByText(/Left for sending again 1/)).toBeInTheDocument();
   });
   it('is not there for a gift that is still offered', async () => {
     open(TiersPage);
     await screen.findByRole('form', { name: 'Change TV' });
-    expect(screen.queryByRole('form', { name: 'Add units of TV' })).toBeNull();
+    expect(screen.queryByRole('form', { name: 'Change units of TV' })).toBeNull();
   });
 });

@@ -291,30 +291,32 @@ function AddGift({ tier: t, store }: { tier: Tier; store: Store }) {
 }
 
 /** All that can still change on a gift that is no longer offered. */
-function AddUnits({ gift: g, store }: { gift: Gift; store: Store }) {
+function ChangeUnits({ gift: g, store }: { gift: Gift; store: Store }) {
+  // Those are with winners already.
+  const parse = (units: string) => parseCount(units, 'The units', g.reserved);
   return (
     <EditForm
       store={store}
-      label={`Add units of ${g.name}`}
-      saved={{ units: '' }}
-      names={{ units: 'Units to add' }}
-      submitText="Add units"
-      done={`The units of ${g.name} are added. It is still not offered to new winners.`}
-      validate={(v) => ({ units: errorOf(parseCount(v.units, 'The units to add', 1)) })}
+      label={`Change units of ${g.name}`}
+      saved={{ units: String(g.stock) }}
+      names={{ units: 'Units in all' }}
+      submitText="Change units"
+      done={`The units of ${g.name} are changed. It is still not offered to new winners.`}
+      validate={(v) => ({ units: errorOf(parse(v.units)) })}
       send={({ latest, values }) => {
         const now = latest.tiers.flatMap((t) => t.prizes).find((p) => p.id === g.id) ?? g;
-        return setupApi.updateGift(latest.campaign.id, g.id, { version: now.version, stock: now.stock + numberOf(parseCount(values.units, 'The units to add', 1)) });
+        return setupApi.updateGift(latest.campaign.id, g.id, { version: now.version, stock: numberOf(parse(values.units)) });
       }}
       fields={(d, errors) => (
         <TextField
           className="max-w-sm"
-          label="Units to add"
-          fullLabel={`Units of ${g.name} to add`}
+          label="Units in all"
+          fullLabel={`Units of ${g.name} in all`}
           inputMode="numeric"
           value={d.values.units}
           onChange={(v) => d.set('units', v)}
           error={errors.units}
-          help="Only for a winner who already chose this gift and whose parcel was lost: another unit may be needed to send it again."
+          help={`All units ever supplied, not units left. The lowest number allowed is ${count(g.reserved)}: that many are already taken by winners. More may be needed to send a lost gift again.`}
         />
       )}
     />
@@ -352,7 +354,7 @@ function GiftCard({ gift: g, store }: { gift: Gift; store: Store }) {
       />
       {picture.outcome}
       {retire.outcome}
-      {g.retiredAt && <AddUnits gift={g} store={store} />}
+      {g.retiredAt && <ChangeUnits gift={g} store={store} />}
       {!g.retiredAt && (
         <details>
           <summary className="min-h-9 cursor-pointer text-sm font-medium text-gray-700">Change or stop offering {g.name}</summary>

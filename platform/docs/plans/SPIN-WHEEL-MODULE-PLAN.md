@@ -515,7 +515,7 @@ allowed: Record<'edit'|'check'|'sendBack'|'cancel'|'dispatch'|'resend'|'markDeli
 - Added while building: `ClaimDetail.kycPan` (`{ available: true }` or null) with the PATCH field `useKycPan = 'true'`: Gifsy completes a claim of a
   registered outlet with its approved KYC PAN (S14), copied as in `submitClaim`; `panRemovedAt`; `endAt` and `closedAt` (also on the queue's
   campaign); `allowed.editParcel`. After a clean-up deleted the PAN, edit and check are refused; dispatch stays possible.
-- A RETIRED gift may still replace its own lost parcel, and Gifsy may add units to it (nothing else), also after the stop.
+- A RETIRED gift may still replace its own lost parcel, and Gifsy may change its number of units (nothing else), also after the stop.
 - Delivery uploads: `GET uploads` lists them; one confirm call works for about 40 seconds and answers `SAVING` until all rows are done; the
   same call continues it. `savedWithoutMessage` counts saved gifts whose outlet could not be messaged. Up to 5,000 rows. A row whose claim
   changed after the preview is not saved. Exact shapes: the comment on top of `delivery/spin-delivery.controller.ts`.
@@ -530,7 +530,10 @@ allowed: Record<'edit'|'check'|'sendBack'|'cancel'|'dispatch'|'resend'|'markDeli
     the staff pages also trigger the sweep. There is no scheduler.
   - Discarding an upload is in the history (`UPLOAD_DISCARD`).
   - Measured with 5,000 gifts: preview 1.5 s, confirm about 5 minutes in calls of 40 s, others are answered meanwhile.
-  - Phase 3 clean-up must also cover names, mobiles and addresses kept in `spin_list_uploads.rows` for rows that were not saved.
+  - Phase 3 clean-up must also cover names, mobiles and addresses kept in `spin_list_uploads.rows`: rows not saved, previews nobody confirmed
+    or discarded (both kinds), and discarded outlet lists (a discarded delivery file is emptied at once).
+  - A message that cannot go out yet (template or WhatsApp not set up) waits, on every path; it is never marked as failed for that.
+  - A retired gift's units may be raised or lowered, never below those taken by winners.
 
 **Delivery** `spin/delivery/campaigns/:campaignId` (`api/src/spin/delivery/`)
 

@@ -57,6 +57,8 @@ export interface ClaimState {
   giftName: string | null;
   giftImageKey: string | null;
   submittedAt: string | null;
+  /** Who completed the details, once they are. Missing from an older API. */
+  detailsBy?: 'OUTLET' | 'GIFSY' | null;
   sentBackReason: string | null;
   panNumberNeeded: boolean;
   panPhotoNeeded: boolean;

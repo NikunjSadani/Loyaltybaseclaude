@@ -14,7 +14,7 @@ export class SpinClaimListQueryDto {
   /** A win id: go on behind this claim's place, also when it has left the view. Not with `page`. */
   @IsOptional() @IsString() @MaxLength(64) after?: string;
   /** Its `waitingSince` as the queue gave it. Without it the place is worked out from the claim as it is now. */
-  @IsOptional() @Matches(/T.*Z$/, { message: 'afterSince must be the waitingSince of the claim' }) @IsISO8601({ strict: true }) afterSince?: string;
+  @IsOptional() @Matches(/^20\d\d-\d\d-\d\dT([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{1,3})?Z$/, { message: 'afterSince must be the waitingSince of the claim' }) @IsISO8601({ strict: true }) afterSince?: string;
 }
 
 /** One line of text. Not sent = leave alone; sent blank = clear it (null). */

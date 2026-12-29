@@ -1459,13 +1459,13 @@ describe('claim', () => {
       'casesPurchased', 'claim', 'entryId', 'gifts', 'hasWon', 'outletCode', 'outletName', 'spins', 'spinsRemaining', 'spinsTotal', 'spinsUsed', 'step', 'tierColours', 'tierName', 'zoneName',
     ]);
     expect(Object.keys(before.claim).sort()).toEqual([
-      'details', 'giftImageKey', 'giftName', 'panNumberNeeded', 'panPhotoNeeded', 'prizeId', 'sentBackReason', 'status', 'submittedAt', 'version',
+      'details', 'detailsBy', 'giftImageKey', 'giftName', 'panNumberNeeded', 'panPhotoNeeded', 'prizeId', 'sentBackReason', 'status', 'submittedAt', 'version',
     ]);
-    expect(before.claim).toMatchObject({ panNumberNeeded: true, panPhotoNeeded: true, version });
+    expect(before.claim).toMatchObject({ panNumberNeeded: true, panPhotoNeeded: true, version, detailsBy: null });
 
     const r = await claim(w, e.id, h, version, { panNumber: ' abcde1234f ', name: 'Asha\n Rao' });
     expect(r.status).toBe(200);
-    expect(r.body.data).toMatchObject({ step: 'THANK_YOU', gifts: null, claim: { giftName: 'Mixer', status: 'SUBMITTED', details: null } });
+    expect(r.body.data).toMatchObject({ step: 'THANK_YOU', gifts: null, claim: { giftName: 'Mixer', status: 'SUBMITTED', details: null, detailsBy: 'OUTLET', version: version + 1 } });
     expect(JSON.stringify(r.body)).not.toContain(PAN);
     const saved = await win(e.id);
     expect(saved).toMatchObject({ claimStatus: 'SUBMITTED', claimantName: 'Asha Rao', panNumber: PAN, panSource: 'OUTLET', detailsSource: 'OUTLET', consentText: 'I agree.' });
@@ -1699,6 +1699,22 @@ describe('claim', () => {
     expect(await win(e.id)).toMatchObject({ claimStatus: 'SUBMITTED', panNumber: PAN, piiPurgedAt: null });
   });
 
+  it('tells whether the details that ended the claim were sent by the outlet or completed by Gifsy, and not by whom', async () => {
+    const w = await world();
+    const { e, h, version } = await chosen(w);
+    await claim(w, e.id, h, version);
+    const by = async (data: Prisma.SpinWinUpdateInput) => {
+      await pg.prisma.spinWin.update({ where: { entryId: e.id }, data });
+      return (await state(w, e.id, h)).body.data.claim.detailsBy;
+    };
+    expect(await by({ claimStatus: 'CHECKED' })).toBe('OUTLET');
+    expect(await by({ claimStatus: 'SENT_BACK', sentBackReason: 'x' })).toBeNull();
+    // Gifsy confirmed the earlier details as they were: the source stays, and the outlet's correction is not in them.
+    const later = new Date((await win(e.id)).submittedAt!.getTime() + 1000);
+    expect(await by({ claimStatus: 'SUBMITTED', submittedAt: later })).toBe('GIFSY');
+    expect(await by({ detailsSource: 'GIFSY', detailsUpdatedAt: later })).toBe('GIFSY');
+  });
+
   it('a cancelled win is closed', async () => {
     const w = await world();
     const { e, h, version } = await chosen(w);
@@ -1709,8 +1725,8 @@ describe('claim', () => {
 
   describe('message', () => {
     const MESSAGE_CASES: Array<[string, (w: World) => unknown, string]> = [
-      ['no template', (w) => pg.prisma.spinCampaign.update({ where: { id: w.c.id }, data: { templates: { otp: 'x' } } }), 'NOT_CONFIGURED'],
-      ['no MSG91', () => msg91.isWhatsappConfigured.mockReturnValue(false), 'NOT_CONFIGURED'],
+      ['no template', (w) => pg.prisma.spinCampaign.update({ where: { id: w.c.id }, data: { templates: { otp: 'x' } } }), 'QUEUED'],
+      ['no MSG91', () => msg91.isWhatsappConfigured.mockReturnValue(false), 'QUEUED'],
       ['a provider refusal', () => notifications.sendTrackedWhatsappTemplate.mockResolvedValueOnce({ receiptId: null, requestId: null as never, error: 'bad 919876543210' }), 'FAILED'],
       ['a crash in the sender', () => notifications.sendTrackedWhatsappTemplate.mockRejectedValueOnce(new Error('boom')), 'FAILED'],
     ];
@@ -1721,8 +1737,9 @@ describe('claim', () => {
       expect((await claim(w, e.id, h, version)).body.data.step).toBe('THANK_YOU');
       const m = await pg.prisma.spinMessage.findFirstOrThrow({ where: { entryId: e.id } });
       expect(m.status).toBe(status);
-      expect(m.error).toBeTruthy();
-      expect(m.error).not.toContain('9876543210');
+      if (status === 'QUEUED') expect(m).toMatchObject({ attemptedAt: null, attempts: 0, error: null }); // it waits until that is repaired
+      else expect(m.error).toBeTruthy();
+      expect(String(m.error)).not.toContain('9876543210');
     });
 
     it('a message left waiting is sent later, once', async () => {

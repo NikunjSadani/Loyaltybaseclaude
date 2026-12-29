@@ -13,32 +13,41 @@ import type { Failure, Result } from '../_lib/setup-api';
 
 /* ── Leaving with unsaved changes ── */
 
-const UnsavedContext = createContext<(id: string, dirty: boolean) => void>(() => {});
+type Leaving = 'unsaved' | 'saving';
+const UnsavedContext = createContext<(id: string, why: Leaving | null) => void>(() => {});
+const LEAVE_TEXT: Record<Leaving, string> = {
+  unsaved: 'You have changes that are not saved. Leave this page and lose them?',
+  saving: 'This is still being saved. If you leave now, the saving goes on, but you do not see here if it worked. Leave this page?',
+};
 
 /** One warning for the whole screen, however many forms on it have unsaved changes. */
 export function UnsavedGuard({ children }: { children: React.ReactNode }) {
-  const [ids, setIds] = useState<ReadonlySet<string>>(new Set());
-  const report = useCallback((id: string, dirty: boolean) => {
+  const [ids, setIds] = useState<ReadonlyMap<string, Leaving>>(new Map());
+  const report = useCallback((id: string, why: Leaving | null) => {
     setIds((old) => {
-      if (old.has(id) === dirty) return old;
-      const next = new Set(old);
-      if (dirty) next.add(id);
+      if ((old.get(id) ?? null) === why) return old;
+      const next = new Map(old);
+      if (why) next.set(id, why);
       else next.delete(id);
       return next;
     });
   }, []);
-  useUnsavedChangesGuard(ids.size > 0, 'You have changes that are not saved. Leave this page and lose them?');
+  // While it saves, what was typed is on its way: it would not simply be lost.
+  useUnsavedChangesGuard(ids.size > 0, LEAVE_TEXT[[...ids.values()].includes('saving') ? 'saving' : 'unsaved']);
   return <UnsavedContext.Provider value={report}>{children}</UnsavedContext.Provider>;
 }
 
-export function useUnsaved(dirty: boolean): void {
+function useLeaving(why: Leaving | null): void {
   const report = useContext(UnsavedContext);
   const id = useId();
   useEffect(() => {
-    report(id, dirty);
-    return () => report(id, false);
-  }, [report, id, dirty]);
+    report(id, why);
+    return () => report(id, null);
+  }, [report, id, why]);
 }
+export const useUnsaved = (dirty: boolean): void => useLeaving(dirty ? 'unsaved' : null);
+/** Asks before leaving while something is being saved, because its outcome would not be seen. */
+export const useSaving = (saving: boolean): void => useLeaving(saving ? 'saving' : null);
 
 /* ── Messages ── */
 

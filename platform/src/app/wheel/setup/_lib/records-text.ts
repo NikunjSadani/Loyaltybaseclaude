@@ -60,9 +60,13 @@ export const WAITING_STATE = 'Waiting to be sent';
 export const messageState = (m: { status: string; tried: boolean; deliveryStatus: string | null }) =>
   isWaiting(m) ? WAITING_STATE : m.status === 'SENT' && m.deliveryStatus === 'FAILED' ? NOT_DELIVERED_TEXT : statusText(m.status);
 
-/** Why a message is not known to have reached the outlet; null when nothing is wrong, also while it is only waiting. */
-export function unsentReason(m: Pick<Message, 'status' | 'tried' | 'error' | 'deliveryStatus'>): string | null {
-  if (isWaiting(m)) return null;
+/** Why a waiting message cannot go out now; null when nothing stops it. */
+export const heldReason = (m: { status: string; tried: boolean } & Pick<Message, 'waitingFor' | 'waitingReason'>): string | null =>
+  isWaiting(m) && m.waitingFor ? (m.waitingReason ?? 'It cannot go out now.') : null;
+
+/** Why a message is not known to have reached the outlet; null when nothing is wrong, also while it only waits for its turn. */
+export function unsentReason(m: Pick<Message, 'status' | 'tried' | 'waitingFor' | 'waitingReason' | 'error' | 'deliveryStatus'>): string | null {
+  if (isWaiting(m)) return heldReason(m);
   if (m.status === 'SENT') return m.deliveryStatus === 'FAILED' ? m.error || 'It was sent, but it did not reach the phone.' : null;
   if (m.error) return m.error;
   return m.status === 'QUEUED' ? 'It is not known yet if this was sent. The outlet may already have it.' : 'No reason was recorded.';

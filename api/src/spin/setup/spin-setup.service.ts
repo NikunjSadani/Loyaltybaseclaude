@@ -651,9 +651,9 @@ export class SpinSetupService {
   async updatePrize(user: JwtPayload, campaignId: string, prizeId: string, dto: UpdateSpinPrizeDto, trustedVisitorIp: boolean) {
     return this.edit(user, campaignId, trustedVisitorIp, async (tx, l) => {
       const p = this.prizeOf(l, prizeId, dto.version);
-      // More units of a retired gift are allowed: a lost parcel may have to be sent again.
-      const onlyMoreStock = dto.stock !== undefined && dto.stock > p.stock && [dto.name, dto.description, dto.valuePaise, dto.sortOrder].every((v) => v === undefined);
-      if (p.retiredAt && !onlyMoreStock) refuseAll(['This gift is retired. Only units can be added to it, to send a lost gift again.']);
+      // The stock of a retired gift may change: up to send a lost gift again, down after a typing mistake.
+      const onlyStock = dto.stock !== undefined && [dto.name, dto.description, dto.valuePaise, dto.sortOrder].every((v) => v === undefined);
+      if (p.retiredAt && !onlyStock) refuseAll(['This gift is retired. Only its number of units can still be changed.']);
       const name = dto.name === undefined ? undefined : nameOf(dto.name, 'gift');
       if (name !== undefined) this.assertPrizeNameFree(l, p.tierId, name, prizeId);
       const d = diffOf(p, {

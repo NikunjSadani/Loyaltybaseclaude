@@ -8,6 +8,7 @@
  */
 import type { Prisma, SpinClaimStatus } from '@prisma/client';
 import { effectiveClaimStatus, entryMobile, recheckNeeded, SPIN_OUTLET_LINKS, type SpinCampaignTimes } from '../core';
+import { hidePan } from '../play/play-rules';
 import { activeAssignment, type SpinResultsScope } from './results-scope';
 
 const PERSON = { select: { id: true, employeeCode: true, user: { select: { name: true } } } } as const;
@@ -92,9 +93,6 @@ function salesPersonOf(e: EntryIn, scope: SpinResultsScope) {
   return { id: person.id, name: person.user.name, employeeCode: person.employeeCode, mappedBy: assigned.length ? ('OUTLET' as const) : ('UPLOAD' as const) };
 }
 
-/** Free text typed by Gifsy could quote a PAN; only Gifsy may read one. */
-const hidePan = (text: string | null): string | null => text && text.replace(/[A-Z]{5}\s*[0-9]{4}\s*[A-Z]/gi, '[PAN hidden]');
-
 const cases = (e: EntryIn) => (e.casesPurchased == null ? null : Number(e.casesPurchased));
 export const statusOf = (w: Pick<WinIn, 'claimStatus'>, c: RowContext): SpinClaimStatus => effectiveClaimStatus(w.claimStatus, c.campaign, c.now);
 
@@ -135,7 +133,8 @@ export function outletRow(e: EntryIn, c: RowContext) {
 export function claimOf(w: WinIn, c: RowContext) {
   const { kind } = c.scope;
   const claimStatus = statusOf(w, c);
-  const reason = (text: string | null) => (kind === 'GIFSY' ? text : hidePan(text));
+  // Free text typed by Gifsy could quote a PAN; only Gifsy may read one.
+  const reason = (text: string | null) => (kind === 'GIFSY' ? text : text && hidePan(text));
   return {
     winId: w.id,
     claimStatus,

@@ -78,9 +78,27 @@ function UploadView({ campaignId, initial }: { campaignId: string; initial: Deli
   );
 }
 
+/** Messages that cannot go out now, why, and the way to the templates. */
+function Held({ campaignId, title, reason, then }: { campaignId: string; title: string; reason: string | null; then: string }) {
+  return (
+    <Notice>
+      <p className="font-semibold">{title}</p>
+      {reason && <p className="break-words">{reason}</p>}
+      <p>
+        {then}{' '}
+        <Link href={`${paths.campaign(campaignId)}#messages`} className="font-medium underline">
+          Open the message templates of this campaign
+        </Link>
+      </p>
+    </Notice>
+  );
+}
+
 /** `savedHere` = the saving was finished while this page was open, so the messages follow by themselves. */
 function StatusNote({ campaignId, upload: u, savedHere }: { campaignId: string; upload: DeliveryUpload; savedHere: boolean }) {
   const bad = badRows(u);
+  /** At least one message of this file can go out now. */
+  const canGo = u.type === 'DISPATCH' && u.counts.SAVED > u.savedWithoutMessage + u.messagesHeld;
   if (u.status === 'DISCARDED') {
     return (
       <Notice tone="plain">
@@ -121,8 +139,13 @@ function StatusNote({ campaignId, upload: u, savedHere }: { campaignId: string; 
           </Notice>
         </div>
       )}
+      {u.messagesHeld > 0 && (
+        <div role="alert">
+          <Held campaignId={campaignId} title={`${plural(u.messagesHeld, 'gift')} saved, but the message to the outlet has NOT gone out: it waits.`} reason={u.messagesHeldReason} then='When this is fixed, press "Send waiting messages now".' />
+        </div>
+      )}
       {/* They are sent after the rows are saved, so how they went is not known here. */}
-      {u.type === 'DISPATCH' && u.counts.SAVED > u.savedWithoutMessage && (
+      {canGo && (
         <Notice tone="plain">
           The messages to the outlets go out after saving.{' '}
           <Link href={paths.messages(campaignId)} className="font-medium underline">
@@ -131,7 +154,7 @@ function StatusNote({ campaignId, upload: u, savedHere }: { campaignId: string; 
         </Notice>
       )}
       {/* Only when the whole file is saved: until then the saving sends them too. */}
-      {u.type === 'DISPATCH' && u.status === 'CONFIRMED' && u.counts.SAVED > u.savedWithoutMessage && <SendWaiting campaignId={campaignId} auto={savedHere} />}
+      {u.type === 'DISPATCH' && u.status === 'CONFIRMED' && u.counts.SAVED > u.savedWithoutMessage && <SendWaiting campaignId={campaignId} auto={savedHere && canGo} />}
       {bad > 0 && (
         <div role="alert">
           <Notice>
@@ -170,7 +193,7 @@ function Decide({ campaignId, store }: { campaignId: string; store: RecordStore<
   }, []);
   const busy = saving || store.busy;
   const started = u.status === 'SAVING';
-  const told = u.type === 'DISPATCH' ? u.remaining - u.readyWithoutMessage : 0;
+  const told = u.type === 'DISPATCH' ? u.remaining - u.readyWithoutMessage - u.readyMessagesHeld : 0;
   const warnings = [...late, ...u.warnings.filter((w) => !late.some((l) => l.code === w.code))];
   const open = warnings.filter((w) => !accepted.has(keyOf(w)));
   const why = unsure ? 'Load the latest version first, to see what was saved.' : !started && u.remaining === 0 ? 'There is nothing to save in this file.' : open.length > 0 ? 'Tick every warning to accept it first.' : null;
@@ -211,6 +234,9 @@ function Decide({ campaignId, store }: { campaignId: string; store: RecordStore<
             </Link>
           </p>
         </Notice>
+      )}
+      {u.readyMessagesHeld > 0 && (
+        <Held campaignId={campaignId} title={`The message to ${plural(u.readyMessagesHeld, 'outlet')} cannot go out now: it will wait.`} reason={u.messagesHeldReason} then="You can still save, but it is better to fix this first." />
       )}
       {warnings.length > 0 && (
         <fieldset className="min-w-0 space-y-1 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900" disabled={busy}>

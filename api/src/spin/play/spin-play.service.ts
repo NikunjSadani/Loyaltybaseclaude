@@ -429,6 +429,14 @@ export class SpinPlayService {
       giftName: win.prizeName,
       giftImageKey: win.prizeImageKey,
       submittedAt: win.submittedAt,
+      // Who completed the details, for a page whose own submission got no clear answer. Confirming them as they are moves
+      // only `submittedAt`: that was Gifsy, too.
+      detailsBy:
+        status !== 'SUBMITTED'
+          ? null
+          : win.detailsSource === 'OUTLET' && win.detailsUpdatedAt?.getTime() === win.submittedAt?.getTime()
+            ? ('OUTLET' as const)
+            : ('GIFSY' as const),
       sentBackReason: win.claimStatus === 'SENT_BACK' ? win.sentBackReason : null,
       // The PAN itself is never sent back, only whether it is still needed.
       panNumberNeeded: showForm && !kyc && !win.panNumber,

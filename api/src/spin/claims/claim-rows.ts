@@ -16,6 +16,8 @@ import {
   type SpinFulfilmentAction,
 } from '../core';
 import { checkEditParcel, checkUndoOutcome } from '../delivery/delivery-rules';
+import { waitingOf } from '../messages/message-row';
+import type { SpinHolds } from '../play/spin-messenger.service';
 import { claimFileView, filesOfWin, WIN_FILES_SELECT } from './claim-files';
 
 export const CLAIM_VIEWS = ['TO_CHECK', 'WAITING_OUTLET', 'TO_SEND', 'ON_THE_WAY', 'FAILED', 'DELIVERED', 'NO_GIFT_CHOSEN', 'FORFEITED', 'CANCELLED', 'ALL'] as const;
@@ -150,7 +152,7 @@ type LatestParcel = { courier: string | null; trackingNumber: string | null; dis
 type Receipts = ReadonlyMap<string, { status: MessageDeliveryStatus }>;
 
 /** `view` = the one that was asked for; null = the claim's own. */
-export function claimRow(w: RowIn, latest: LatestParcel, campaign: SpinCampaignTimes, now: Date, receipts: Receipts, view: ClaimView | null) {
+export function claimRow(w: RowIn, latest: LatestParcel, campaign: SpinCampaignTimes, now: Date, { receipts, holds }: { receipts: Receipts; holds: SpinHolds }, view: ClaimView | null) {
   const current = entryMobile(w.entry);
   const claimStatus = effectiveClaimStatus(w.claimStatus, campaign, now);
   const own = viewOf(claimStatus, w.fulfilmentStatus, latest?.failedParcel == null);
@@ -182,7 +184,7 @@ export function claimRow(w: RowIn, latest: LatestParcel, campaign: SpinCampaignT
     trackingNumber: latest?.trackingNumber ?? null,
     dispatchedAt: latest?.dispatchedAt ?? null,
     failedParcel: latest?.failedParcel ?? null,
-    lastMessage: message ? { kind: message.kind, status: message.status, tried: message.attemptedAt != null, deliveryStatus: (message.receiptId && receipts.get(message.receiptId)?.status) || null } : null,
+    lastMessage: message ? { kind: message.kind, status: message.status, tried: message.attemptedAt != null, ...waitingOf(message, holds), deliveryStatus: (message.receiptId && receipts.get(message.receiptId)?.status) || null } : null,
   };
 }
 
@@ -209,7 +211,7 @@ export const CLAIM_DETAIL_SELECT = {
   consentText: true,
   piiPurgedAt: true,
   dispatches: { orderBy: { attemptNo: 'asc' }, select: { ...DISPATCH_ROW_SELECT, proofKeys: true } },
-  campaign: { select: { status: true, startAt: true, endAt: true, closedAt: true, taxRecordedAt: true } },
+  campaign: { select: { id: true, clientId: true, templates: true, status: true, startAt: true, endAt: true, closedAt: true, taxRecordedAt: true } },
 } satisfies Prisma.SpinWinSelect;
 export type ClaimDetailIn = Prisma.SpinWinGetPayload<{ select: typeof CLAIM_DETAIL_SELECT }>;
 
@@ -218,15 +220,17 @@ export interface ClaimDetailExtras {
   nameOf: (userId: string | null) => string | null;
   messages: Record<string, unknown>[];
   receipts: Receipts;
+  /** The messenger's `holdsOf`: why untried messages wait. */
+  holds: SpinHolds;
   /** The outlet's approved KYC PAN can be used for this claim. */
   kycPan: boolean;
   /** For a lost parcel that would be sent again: is there another unit? Null = no other unit is needed. */
   anotherUnit: RuleCheck<object> | null;
 }
 
-export function claimDetail(w: ClaimDetailIn, now: Date, { nameOf, messages, receipts, kycPan, anotherUnit }: ClaimDetailExtras) {
+export function claimDetail(w: ClaimDetailIn, now: Date, { nameOf, messages, receipts, holds, kycPan, anotherUnit }: ClaimDetailExtras) {
   const latest = w.dispatches.at(-1);
-  const row = claimRow(w, latest, w.campaign, now, receipts, null);
+  const row = claimRow(w, latest, w.campaign, now, { receipts, holds }, null);
   return {
     ...row,
     campaignId: w.campaignId,

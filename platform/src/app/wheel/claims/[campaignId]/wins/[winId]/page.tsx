@@ -15,7 +15,7 @@ import { outletPath } from '../../../../results/_lib/results-api';
 import { claimText, plural } from '../../../../results/_lib/results-text';
 import { HistoryList } from '../../../../setup/_components/history-list';
 import { MessageRow, useResend } from '../../../../setup/_components/message-row';
-import { DoneMessage, failureText, Notice, Section, useBringTo, useMessage, useUnsaved } from '../../../../setup/_components/setup-ui';
+import { DoneMessage, failureText, Notice, Section, useBringTo, useMessage, useSaving } from '../../../../setup/_components/setup-ui';
 import { useFetch, useRecord } from '../../../../setup/_lib/hooks';
 import { CheckSection, OtherFiles } from '../../../_components/claim-check';
 import { DeliverySection } from '../../../_components/claim-delivery';
@@ -64,7 +64,7 @@ function Claim({ campaignId, initial, queue, since }: { campaignId: string; init
 
   const { desk, dialog } = useDesk();
   // Leaving now would hide whether it was saved.
-  useUnsaved(store.busy);
+  useSaving(store.busy);
   // Also after "Next claim": a screen reader starts at the new claim, not at the top of the page.
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => heading.current?.focus({ preventScroll: true }), []);
