@@ -17,6 +17,7 @@ import {
 import { ReportsService } from '../reports.service';
 import { USAGE_QUERY_TIMEOUT_MS } from '../usage/usage-report';
 import {
+  distanceKmCell,
   LOCATION_ABOUT_SHEET,
   LOCATION_BLOCKED_HEADERS,
   LOCATION_BLOCKED_NONE_ROW,
@@ -477,8 +478,8 @@ describe('ReportsService.locationCompliance + export kind', () => {
     expect(s.headers).toEqual([...LOCATION_BLOCKED_HEADERS]);
     expect(s.headers.join(' ')).not.toMatch(/mobile|phone/i);
     expect(s.rows).toEqual([
-      ['2026-11-19 18:35', 'BJ-001', 'Shree Stores', 'Asha ISR', 'SALES ISR', 'Visibility', 412, 18],
-      ['2026-11-10 09:30', 'o9', '', 'Asha ISR', 'SALES ISR', 'KYC', 250, ''], // outlet not in tenant → raw id
+      ['2026-11-19 18:35', 'BJ-001', 'Shree Stores', 'Asha ISR', 'SALES ISR', 'Visibility', 0.41, 18], // km
+      ['2026-11-10 09:30', 'o9', '', 'Asha ISR', 'SALES ISR', 'KYC', 0.25, ''], // outlet not in tenant → raw id
       ['2026-11-03 00:15', 'BJ-001', 'Shree Stores', 'Asha ISR', 'SALES ISR', 'KYC', '', 30], // IST date rolls over
     ]);
     // parity with the Location sheet: rows per rep === its "Blocked outside fence" cell
@@ -510,6 +511,15 @@ describe('ReportsService.locationCompliance + export kind', () => {
     expect(rows).toHaveLength(3);
     expect(String(rows[2][0])).toMatch(/^Showing the newest 2 of 60,000 blocked attempts/);
     expect(locationBlockedSheetRows({ rows: [row], total: 1, capped: false })).toHaveLength(1);
+  });
+
+  it('Excel "Blocked attempts": distance is km to 2 decimals (a far-off fix reads sensibly), still a number', () => {
+    expect(distanceKmCell(712_616)).toBe(712.62);
+    expect(distanceKmCell(1_654_598)).toBe(1654.6);
+    expect(distanceKmCell(201)).toBe(0.2);
+    expect(distanceKmCell(206)).toBe(0.21);
+    expect(distanceKmCell(null)).toBe('');
+    expect(distanceKmCell(Number.NaN)).toBe('');
   });
 
   it('Excel: 0 reps → 404, no audit row', async () => {
