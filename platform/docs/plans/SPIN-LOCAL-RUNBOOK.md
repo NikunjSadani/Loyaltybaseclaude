@@ -174,3 +174,12 @@ After new migrations: `bash -c 'cd <W>/api && npx prisma migrate deploy'`.
 - **The Gifsy site stays on "Loading…":** the dev server refuses its live-reload connection for that two-part host name.
   Production is not affected.
 - **Many database tests fail at once with `EADDRINUSE`:** the laptop ran out of network ports. Wait and run them again.
+
+## Race tests (real local Postgres `gifsy_spin_dev` only)
+
+Run from `api/`, one at a time; the tests refuse any other database.
+
+- Spins, choices, claims, pause and close: `npx jest --config ./test/jest-e2e.json spin-play-concurrency --maxWorkers=1 --forceExit` (about 2 minutes)
+- Checking, delivery, uploads: `npx jest --config ./test/jest-e2e.json spin-delivery --maxWorkers=1 --forceExit` (about 4 to 6 minutes)
+
+The normal test run does not type-check or run these two files. Run both after changing a constructor of a wheel service.

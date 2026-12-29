@@ -15,7 +15,9 @@
 | Approach (module inside Loyaltybase, own backend, same screens) | Approved by owner 2026-12-25 |
 | Design | v4, 2026-12-25: owner's answers applied; v1 and v3 independently reviewed (§13). **§14 build rules win over any looser wording above them** |
 | Shared-code changes (§9) | Approved for building 2026-12-25; owner approved the push to staging 2026-12-29. Production needs a separate OK |
-| Code | Phase 1 built and **on staging since 2026-12-29** (`85a2a9b4`, 3 add-only migrations applied to `gifsy_staging`). **Not on prod.** Switch ON for the Bajaj staging client only. Checked there: set-up, list upload, link sign-in, spins, gift, claim with PAN photo in real storage, results, Excel, sales view; the visitor address is stamped by the edge; Deoleo, Client B and Pladis have no wheel. Test campaign `STGTEST1` (https://uat-bajaj.gifsy.in/spin/stgtest1), ends 2027-01-12. **Not checked:** real phones, real OTP / SMS / WhatsApp, partner-portal door on staging (checked locally). Phase 2 not started |
+| Code | Phase 1 built and **on staging since 2026-12-29** (`85a2a9b4`, 3 add-only migrations applied to `gifsy_staging`). **Not on prod.** Switch ON for the Bajaj staging client only. Checked there: set-up, list upload, link sign-in, spins, gift, claim with PAN photo in real storage, results, Excel, sales view; the visitor address is stamped by the edge; Deoleo, Client B and Pladis have no wheel. Test campaign `STGTEST1` (https://uat-bajaj.gifsy.in/spin/stgtest1), ends 2027-01-12. **Not checked:** real phones, real OTP / SMS / WhatsApp, partner-portal door on staging (checked locally). |
+| Phase 2 (claim checking, editing, delivery, messages) | Built 2026-12-29 on `feat/spin-wheel`, **committed locally only: not pushed, not on staging**. No new migration and no shared file changed since phase 1. Checked on the laptop: independent audits with re-checks (server, UI/UX), every flow in a real browser, two race tests on a real Postgres (19/19, 9/9), files saved by real Microsoft Excel. **Not checked:** messages really going out (no provider locally), real phones, staging. Known limits: end of §15 |
+| Phase 3 (tax recording, reports, clean-up) | Not started, not approved to start |
 | Waiting on others | O1: CA / legal answer. Does not block phase 1 |
 
 ## 2. Decisions
@@ -371,7 +373,9 @@ Blockers were: voucher sent twice across runs; winner stuck on pause or added sp
 one outlet getting two entries; voucher runs editable outside the wheel. The voucher and cash findings no longer apply (S3).
 **v3:** owner's answers applied; S12 replaces v2's "claims stay open after the end".
 **2026-12-25, independent review of v3 (code reading only): 3 blockers, 10 high, 2 medium; all resolved as the build rules in §14 (v4).**
-Not checked by anyone yet: runtime behaviour, KYC "PAN approved" detail, tax.
+Not checked at that time: runtime behaviour, KYC "PAN approved" detail, tax.
+**2026-12-29, phase 2 as built:** server audit 9 findings, UI/UX audit 19, re-audits 9 and 7, final audit 4, browser walk 9; none high. All fixed except
+the known limits at the end of §15.
 
 ## 14. Build rules (binding for every builder)
 
@@ -543,6 +547,14 @@ allowed: Record<'edit'|'check'|'sendBack'|'cancel'|'dispatch'|'resend'|'markDeli
   - The outlet's claim state has `detailsBy`. The outlet page says SUCCESS only when its last details are known to be the saved ones.
   - `chosenNotSubmitted` counts winners who still have to send OR correct their details.
   - A retired gift's units may be raised or lowered, never below those taken by winners.
+- Known limits, accepted for now (all low):
+  - The tax decision is only a note (treatment + text) and must be recorded after the CA's answer; nothing can be dispatched without it.
+  - No scheduler: waiting messages go out when someone uses the wheel's staff pages or an outlet acts. A held message ends after 3 days.
+  - After Back from an unsaved upload preview, one more Back is needed to leave the page (shared guard helper).
+  - An outlet that lost the reply to a save and then reloads the page sees the wheel with 0 spins until it opens the campaign again.
+  - The outlet page does not show the delivery status, nor that its WhatsApp message is waiting.
+  - Which provider errors are about one phone number is a guess from the texts; not checked against real MSG91 errors.
+  - PANs typed in unusual groups ("AB CDE1234F") inside free text are not hidden.
 
 **Delivery** `spin/delivery/campaigns/:campaignId` (`api/src/spin/delivery/`)
 
