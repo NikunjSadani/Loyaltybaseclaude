@@ -115,6 +115,8 @@ export interface LocationBlockedList {
  * limit and small in memory; when a range has more, the sheet says so loudly in its last row.
  */
 export const LOCATION_BLOCKED_ROW_CAP = 50_000;
+/** Statement budget for the Excel export (counts + the "Blocked attempts" list in one REPEATABLE READ snapshot). */
+export const LOCATION_EXPORT_QUERY_TIMEOUT_MS = 60_000;
 
 export interface LocationReport {
   generatedAt: string;
@@ -381,10 +383,15 @@ export async function buildLocationReport(
 
   // The roster reads AND the aggregate run in ONE short transaction under the statement timeout (review LOW: a huge
   // assignment table can never hang the request either). Sequential inside — one pooled connection.
+  // Excel "Blocked attempts" list (audit 2026-12-29): REPEATABLE READ so the count and the list see ONE snapshot (a
+  // block recorded between the two statements can never make them disagree), and a longer budget for the list query
+  // than the on-screen report's. The on-screen (JSON) path is unchanged: default isolation + the usage timeout.
+  const listMode = opts.blockedList === true;
+  const stmtMs = listMode ? LOCATION_EXPORT_QUERY_TIMEOUT_MS : USAGE_QUERY_TIMEOUT_MS;
   try {
     await prisma.$transaction(
       async (tx) => {
-        await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = ${USAGE_QUERY_TIMEOUT_MS}`);
+        await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = ${stmtMs}`);
         // Reps of THIS tenant (incl. deactivated/deleted — their past captures still count; listed only with activity).
         reps = (await tx.user.findMany({
           where: { clientId, role: { in: [...SALES_ROLES] } },
@@ -425,7 +432,11 @@ export async function buildLocationReport(
           }
         }
       },
-      { maxWait: 5_000, timeout: USAGE_QUERY_TIMEOUT_MS + 5_000 },
+      {
+        maxWait: 5_000,
+        timeout: stmtMs + 5_000,
+        ...(listMode ? { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead } : {}),
+      },
     );
   } catch (e) {
     const mapped = usageQueryError(e);

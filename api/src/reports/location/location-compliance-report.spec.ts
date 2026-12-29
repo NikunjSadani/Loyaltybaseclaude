@@ -7,6 +7,7 @@ import {
   locationAggregateSql,
   locationBlockedListSql,
   LOCATION_BLOCKED_ROW_CAP,
+  LOCATION_EXPORT_QUERY_TIMEOUT_MS,
   locationSwitchedOffBanner,
   pageOfLocationReport,
   resolveLocationParams,
@@ -14,6 +15,7 @@ import {
   type LocationParams,
 } from './location-compliance-report';
 import { ReportsService } from '../reports.service';
+import { USAGE_QUERY_TIMEOUT_MS } from '../usage/usage-report';
 import {
   LOCATION_ABOUT_SHEET,
   LOCATION_BLOCKED_HEADERS,
@@ -243,6 +245,24 @@ describe('buildLocationReport', () => {
       expect(listSql.values.filter((v: unknown) => v === 'bajaj').length).toBeGreaterThanOrEqual(2); // tenant on join + where
       expect(listSql.values).toContain(LOCATION_BLOCKED_ROW_CAP);
     }
+  });
+
+  it('BLOCKED LIST (audit 2026-12-29): Excel path = ONE REPEATABLE READ snapshot + the longer export budget; JSON path unchanged', async () => {
+    const prisma = fakePrisma();
+    await buildLocationReport(prisma as any, 'bajaj', params(), NOW);
+    const jsonOpts = (prisma.$transaction.mock.calls[0] as unknown[])[1];
+    expect(jsonOpts).toEqual({ maxWait: 5_000, timeout: USAGE_QUERY_TIMEOUT_MS + 5_000 });
+    expect(prisma.$executeRawUnsafe).toHaveBeenCalledWith(`SET LOCAL statement_timeout = ${USAGE_QUERY_TIMEOUT_MS}`);
+
+    prisma.$transaction.mockClear();
+    prisma.$executeRawUnsafe.mockClear();
+    await buildLocationReport(prisma as any, 'bajaj', params(), NOW, { blockedList: true });
+    expect((prisma.$transaction.mock.calls[0] as unknown[])[1]).toEqual({
+      maxWait: 5_000,
+      timeout: LOCATION_EXPORT_QUERY_TIMEOUT_MS + 5_000,
+      isolationLevel: 'RepeatableRead',
+    });
+    expect(prisma.$executeRawUnsafe).toHaveBeenCalledWith(`SET LOCAL statement_timeout = ${LOCATION_EXPORT_QUERY_TIMEOUT_MS}`);
   });
 
   it('BLOCKED LIST: rows mapped to rep name/role (no phone), numbers rounded; total = the blockedOutside total', async () => {
