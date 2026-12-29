@@ -59,9 +59,16 @@ export const LOCATION_BLOCKED_HEADERS = [
   'Sales rep name',
   'Rep role',
   'Type',
-  'Distance from outlet (m)',
+  // km, not m (owner 2026-12-29): a refusal is always > 200 m and can be hundreds of km (a phone with a stale or
+  // far-off fix) — "712.62" km reads sensibly where "712,616" m did not. Stays a NUMBER so the column still sorts.
+  'Distance from outlet (km)',
   'GPS accuracy (m)',
 ] as const;
+
+/** Metres → km to 2 decimals (10 m steps), e.g. 412 → 0.41, 712616 → 712.62. Null stays blank. */
+export function distanceKmCell(m: number | null | undefined): XlsxCell {
+  return m == null || !Number.isFinite(m) ? '' : Math.round(m / 10) / 100;
+}
 export const LOCATION_BLOCKED_NONE_ROW = 'No blocked attempts in this period.';
 
 const FLOW_LABEL: Record<string, string> = { KYC: 'KYC', VISIBILITY: 'Visibility' };
@@ -74,7 +81,7 @@ export function locationBlockedCells(b: LocationBlockedRow): XlsxCell[] {
     b.repName,
     b.repRole.replace(/_/g, ' '),
     b.flow ? (FLOW_LABEL[b.flow] ?? b.flow) : '',
-    b.distanceM ?? '',
+    distanceKmCell(b.distanceM),
     b.accuracyM ?? '',
   ];
 }

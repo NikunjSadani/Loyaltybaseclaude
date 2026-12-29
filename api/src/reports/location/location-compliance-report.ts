@@ -50,7 +50,7 @@ export const LOCATION_NOTES = {
   unverifiable:
     'Unverifiable means the location could not be checked against the outlet (no outlet coordinates on file, or a fix too imprecise to judge). It is only recorded when the 200 m fence is switched on for the programme.',
   blocked:
-    'Blocked attempts are refusals for being more than 200 m from the outlet. They are recorded only while "Require location" is switched on for the programme, from the day this report shipped — earlier refusals were never stored.',
+    'Blocked attempts are refusals for being more than 200 m from the outlet. They are recorded from 19 Nov 2026 onwards, and only while "Require location" is switched on for the programme.',
   lock: 'Median lock time is how long the phone took to get the KYC board-photo location. It is recorded only on programmes with the outlet-coordinates fence.',
   region:
     'Region is the rep’s region on their employee record, else the states of the outlets directly assigned to them. Reps without either are left out when a region is chosen.',
