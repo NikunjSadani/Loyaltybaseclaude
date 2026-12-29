@@ -300,11 +300,11 @@ describe('what the person must know before and after', () => {
     open(CampaignPage);
     fireEvent.click(await screen.findByRole('button', { name: 'Close for good' }));
     const d = await dialog();
-    expect(await d.findByText(/2 winners have chosen a gift but not sent their details\. They cannot send them after closing\. Gifsy must then collect/)).toBeInTheDocument();
+    expect(await d.findByText(/2 winners have chosen a gift but still have to send or correct their details\. They cannot do that after closing\. Gifsy must then enter/)).toBeInTheDocument();
     expect(d.queryByText(/Please confirm/)).not.toBeInTheDocument();
     type(d, /Reason/, 'Over');
     press(d, 'Close for good');
-    expect(await screen.findByText(/1 winner has chosen a gift but not sent the details\. They can no longer send them/)).toBeInTheDocument();
+    expect(await screen.findByText(/1 winner has chosen a gift but still has to send or correct the details\. They can no longer do that/)).toBeInTheDocument();
   });
   it('an earlier end says it too', async () => {
     server[`PATCH ${C}`] = ask('confirmShorten', { unchosenWinners: 0, chosenNotSubmitted: 4 });
@@ -313,7 +313,7 @@ describe('what the person must know before and after', () => {
     type(f, 'End (India time)', new Date(Date.now() + DAY + 330 * 60_000).toISOString().slice(0, 16));
     press(f, 'Save');
     const d = await dialog();
-    expect(d.getByText(/4 winners have chosen a gift but not sent their details\. Whoever has not sent them by the new end/)).toBeInTheDocument();
+    expect(d.getByText(/4 winners have chosen a gift but still have to send or correct their details\. Whoever has not done so by the new end/)).toBeInTheDocument();
     expect(d.queryByText(/Please confirm/)).not.toBeInTheDocument();
   });
   it('the full link can be copied, a failed copy is said, and without a link today’s text stays', async () => {

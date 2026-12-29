@@ -32,14 +32,14 @@ const SWITCH: Record<SwitchAction, { title: string; button: string; yes: string;
   resume: { title: 'Resume this campaign?', button: 'Resume', yes: 'Yes, resume', text: 'Outlets can spin and claim again straight away.', done: 'The campaign is running again.' },
 };
 
-/** What stopping means for winners who chose a gift and have sent no details. Outlets cannot send them after the stop. */
+/** What stopping means for winners who still have to send or correct their details. Outlets cannot do that after the stop. */
 export function DetailsNotSent({ n, when }: { n: number; when: 'close' | 'end' | 'stopped' }) {
   if (!n) return null;
   const one = n === 1;
   return (
     <p data-testid="details-not-sent" className="font-semibold">
-      {plural(n, 'winner')} {one ? 'has' : 'have'} chosen a gift but not sent {one ? 'the' : 'their'} details.{' '}
-      {when === 'end' ? 'Whoever has not sent them by the new end cannot send them afterwards' : when === 'close' ? 'They cannot send them after closing' : 'They can no longer send them'}. Gifsy must then collect the details.
+      {plural(n, 'winner')} {one ? 'has' : 'have'} chosen a gift but still {one ? 'has' : 'have'} to send or correct {one ? 'the' : 'their'} details.{' '}
+      {when === 'end' ? 'Whoever has not done so by the new end cannot do it afterwards' : when === 'close' ? 'They cannot do that after closing' : 'They can no longer do that'}. Gifsy must then enter the details.
     </p>
   );
 }

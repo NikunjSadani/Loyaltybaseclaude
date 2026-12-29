@@ -136,6 +136,25 @@ const LOSS_PAGES: Record<Loss, { title: string; text: string; closed: string }> 
 const sameDraft = (a: ClaimDraft, b: ClaimDraft): boolean =>
   a.photo === b.photo && (Object.keys(a.values) as (keyof ClaimDraft['values'])[]).every((k) => a.values[k].trim() === b.values[k].trim());
 
+/**
+ * Details sent for one claim version without a clear answer, to see later what became of them. `drafts` hold PAN details,
+ * so they go when the unfinished form goes; `dropped` then keeps, without any of it, what they would have told.
+ */
+interface UnclearSending {
+  version: number;
+  drafts: ClaimDraft[];
+  dropped?: Loss | null;
+}
+
+/** One of these sendings was received. What does it not have of what was entered last (`draft`; null = form gone)? */
+function lossOf({ drafts, dropped }: UnclearSending, draft: ClaimDraft | null): Loss | null {
+  if (!draft) return dropped ?? null;
+  if (drafts.length === 0) return isDraftChanged(draft) ? 'later' : (dropped ?? null);
+  const same = drafts.filter((d) => sameDraft(d, draft)).length;
+  if (same === 0) return 'later';
+  return same === drafts.length && dropped === undefined ? null : 'unknown';
+}
+
 /** Same screen with the same content: nothing on it needs to change. */
 function sameState(a: EntryState, b: EntryState): boolean {
   const facts = (s: EntryState) =>
@@ -249,11 +268,8 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
   const otpRef = useRef('');
   /** The number of this visit's sign-in; an unfinished form is never carried over to another one. */
   const signedInWith = useRef<string | null>(null);
-  /**
-   * The claim version for which details were sent without a clear answer, and those details, to see later what became of
-   * them. They hold PAN details, so they go when the unfinished form goes.
-   */
-  const maybeSent = useRef<{ entryId: string; version: number; drafts: ClaimDraft[] } | null>(null);
+  /** By outlet. */
+  const maybeSent = useRef(new Map<string, UnclearSending>());
   /** The page behind "Event Not Active". */
   const notActivePage = useRef<View | null>(null);
   const shown = useRef<View>(view);
@@ -267,11 +283,14 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
   const show = useCallback(
     (next: View) => {
       if (stepOf(next) !== stepOf(shown.current)) dismiss();
+      const last = new Map(Array.from(maybeSent.current.keys(), (id) => [id, drafts.of(id)]));
       drafts.onPage(next);
-      const sent = maybeSent.current;
       // Once the end is on the screen, the page itself remembers what it has to say.
-      if (sent && next.kind === 'entry' && next.entry.entryId === sent.entryId && isOver(next.state.step)) maybeSent.current = null;
-      else if (sent && !drafts.of(sent.entryId)) maybeSent.current = { ...sent, drafts: [] };
+      if (next.kind === 'entry' && isOver(next.state.step)) maybeSent.current.delete(next.entry.entryId);
+      for (const [id, sent] of maybeSent.current) {
+        const draft = last.get(id);
+        if (draft && !drafts.of(id)) maybeSent.current.set(id, { version: sent.version, drafts: [], dropped: lossOf(sent, draft) });
+      }
       shown.current = next;
       setView(next);
     },
@@ -293,18 +312,15 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
   const lossIn = useCallback(
     ({ entryId, step, claim }: EntryState, refused: 'details' | 'gift' | null): Loss | null => {
       // Sent back or edited since: a later end is not from that sending.
-      if (maybeSent.current?.entryId === entryId && step === 'CLAIM' && claim?.version !== maybeSent.current.version) maybeSent.current = null;
+      if (step === 'CLAIM' && claim?.version !== maybeSent.current.get(entryId)?.version) maybeSent.current.delete(entryId);
       if (!isOver(step)) return null;
-      const sent = maybeSent.current?.entryId === entryId ? maybeSent.current : null;
+      const sent = maybeSent.current.get(entryId);
       const draft = drafts.of(entryId);
       if (!sent) return refused || (draft && isDraftChanged(draft)) ? 'changes' : null;
       // The first change after that version was somebody else's, so nothing sent from here was saved.
       if (claim && claim.version <= sent.version + 1 && (step === 'CLOSED' || claim.detailsBy === 'GIFSY')) return 'changes';
       if (step === 'CLOSED' || claim?.detailsBy !== 'OUTLET') return 'unknown';
-      if (refused === 'gift') return 'later';
-      const same = draft ? sent.drafts.filter((d) => sameDraft(d, draft)).length : 0;
-      if (!draft || same === sent.drafts.length) return null;
-      return same === 0 ? 'later' : 'unknown';
+      return refused === 'gift' ? 'later' : lossOf(sent, draft);
     },
     [drafts],
   );
@@ -347,7 +363,7 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
         if (known.state !== 'LIVE') return { kind: 'campaign', campaign: known, state: known.state };
         const state = await d.api.state(entry.entryId);
         settlePendingSpin(entry.entryId, state.spinsUsed);
-        const wasSent = maybeSent.current?.entryId === entry.entryId;
+        const wasSent = maybeSent.current.has(entry.entryId);
         const loss = lossIn(state, null);
         return { ...arrive(entry, state, ++serial.current), loss, ended: loss !== null || (wasSent && isOver(state.step)) };
       } catch (err) {
@@ -515,9 +531,10 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
     if (!link) return;
     await act('verify', campaign, () => link.verifyOtp(mobile, otpRef.current, otp));
     otpRef.current = '';
-    if (signedInWith.current !== null && signedInWith.current !== mobile) {
+    // Also when the earlier number is not known, as after a reload: this may be another person.
+    if (signedInWith.current !== mobile) {
       drafts.clear();
-      maybeSent.current = null;
+      maybeSent.current.clear();
     }
     signedInWith.current = mobile;
     // The box on the sign-in page was ticked for the terms shown there, which may differ from those that load now.
@@ -541,7 +558,7 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
       throw screenError(err, 'load');
     }
     drafts.clear();
-    maybeSent.current = null;
+    maybeSent.current.clear();
     signedInWith.current = null;
     if (id !== run.current) return;
     setEntries([]);
@@ -815,9 +832,11 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
         });
       const draft = drafts.of(entryId);
       const mayBeSaved = () => {
-        const before = maybeSent.current;
-        const earlier = before?.entryId === entryId && before.version === version ? before.drafts : [];
-        maybeSent.current = { entryId, version, drafts: draft ? [...earlier, draft] : earlier };
+        const before = maybeSent.current.get(entryId);
+        const sent = before?.version === version ? before : { version, drafts: [] };
+        const now = draft ? { ...sent, drafts: [...sent.drafts, draft] } : sent;
+        // The outlet may have left the form while this was on its way.
+        maybeSent.current.set(entryId, drafts.of(entryId) ? now : { version, drafts: [], dropped: lossOf(now, draft) });
       };
       /** Of the sending, and the last one: that of the look afterwards, if that was refused. */
       let refusal: unknown;
@@ -839,7 +858,7 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
             if (isOver(now.step)) return apply(now);
             // The same version still waits for its details, so nothing was saved. Another one: it went on since.
             const waits = now.claim?.version === version;
-            if (waits) maybeSent.current = null;
+            if (waits) maybeSent.current.delete(entryId);
             throw new SpinApiError(waits ? 'NOT_SAVED' : 'DETAILS_CHANGED');
           }
         });
@@ -848,7 +867,7 @@ function Flow({ door, onBrand }: { door: SpinDoor; onBrand: (brand: SpinBrand) =
         if (now.kind !== 'entry' || now.entry.entryId !== entryId) throw err;
         if (isOver(now.state.step)) return orPageShown(err);
         // The present state could not be read, so the form is still there.
-        const unsure = maybeSent.current?.entryId === entryId;
+        const unsure = maybeSent.current.has(entryId);
         if (codeOf(refusal) === 'ALREADY_SUBMITTED') throw new SpinScreenError('other', unsure ? ALREADY_THERE : ALREADY_COMPLETED);
         const words = unsure ? stillUnsure(failure) : null;
         if (words) throw new SpinScreenError('other', words);

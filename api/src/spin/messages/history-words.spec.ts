@@ -97,7 +97,7 @@ describe('what the writers save', () => {
     ).toEqual([['Gift', null, 'Mixer'], ['Claim', 'Checked', 'Submitted'], ['PAN card photo', 'Photo', 'Photo (changed)'], ['Other image', null, 'Replaced']]);
     // 18:30 UTC is the next day in India.
     expect(lines(null, { dispatchedAt: '2026-12-28T18:30:00.000Z', outcome: 'FAILED', failedParcel: 'LOST', proofKeys: ['a', 'b'] })).toEqual([
-      ['Sent on', null, '29 Dec 2026'], ['Proof files', null, 2], ['Result', null, 'Not delivered'], ['Failed parcel', null, 'Lost'],
+      ['Sent on', null, '29 Dec 2026'], ['Proof files', null, 2], ['Outcome', null, 'Not delivered'], ['Failed parcel', null, 'Lost'],
     ]);
     // As spin-claims.service.ts and spin-delivery.service.ts write them.
     expect(lines({ otherImages: ['Shop'] }, { otherImages: ['Shop', 'Bill'] }, 'CLAIM_EDIT')).toEqual([['Other images', 'Shop', 'Shop, Bill']]);
@@ -111,7 +111,7 @@ describe('what the writers save', () => {
       lines({ fulfilmentStatus: 'NOT_SENT' }, { fulfilmentStatus: 'DISPATCHED', attemptNo: 1, giftName: 'Mixer', isReplacement: false, courier: 'BlueDart', trackingNumber: null, dispatchedOn: '2026-12-29', uploadId: 'u1' }, 'DISPATCH_CREATE'),
     ).toEqual([['Gift', null, 'Mixer'], ['Delivery', 'Not sent', 'On the way'], ['Parcel number', null, 1], ['Another unit, because the last one was lost', null, false], ['Courier', null, 'BlueDart'], ['Sent on', null, '29 Dec 2026']]);
     expect(lines({ fulfilmentStatus: 'DISPATCHED' }, { fulfilmentStatus: 'FAILED', outcomeOn: '2026-12-29', outcomeNote: 'Shop shut', proofFiles: 0, uploadId: null }, 'DISPATCH_OUTCOME')).toEqual([
-      ['Delivery', 'On the way', 'Not delivered'], ['Proof files', null, 0], ['Result on', null, '29 Dec 2026'], ['Note on the result', null, 'Shop shut'],
+      ['Delivery', 'On the way', 'Not delivered'], ['Proof files', null, 0], ['Outcome date', null, '29 Dec 2026'], ['Note on the outcome', null, 'Shop shut'],
     ]);
     expect(lines(null, { kind: 'OLD', label: 'Earlier PAN card photo' }, 'PAN_PHOTO_VIEW')).toEqual([['File', null, 'Earlier PAN card photo'], ['Kind of file', null, 'Earlier file']]);
     expect(actionWords('PAN_PHOTO_VIEW', 'WIN', null).text).toBe('PAN card photo opened');

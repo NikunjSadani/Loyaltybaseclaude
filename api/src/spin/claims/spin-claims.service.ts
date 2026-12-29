@@ -268,7 +268,7 @@ export class SpinClaimsService {
       if (dto.confirm !== true) needsConfirmation(`Cancel this claim? "${win.prizeName}" goes back to stock and the outlet does not get it. This cannot be undone.`, 'confirm');
       if (releasesUnit && win.prizeId) await tx.spinPrize.update({ where: { id: win.prizeId }, data: { reserved: { decrement: 1 } } });
       await tx.spinWin.update({ where: { id: win.id }, data: { claimStatus: next, cancelledAt: now, cancelledById: user.sub, cancelReason: reason, version: { increment: 1 } } });
-      await this.record(tx, user, win, now, { action: 'CLAIM_CANCEL', reason, before: { claimStatus: win.claimStatus, prizeName: win.prizeName }, after: { claimStatus: next } });
+      await this.record(tx, user, win, now, { action: 'CLAIM_CANCEL', reason, before: { claimStatus: win.claimStatus }, after: { claimStatus: next } });
       return { warnings };
     });
   }

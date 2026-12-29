@@ -790,6 +790,78 @@ describe('many at once', () => {
     expect(screen.getByText('Not finished: 3 rows still to save.')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Discard' })).not.toBeInTheDocument();
   });
+  describe('while a call saves', () => {
+    const PREVIEW = /No claim has changed yet/;
+    const at_ = (left: number) => ok(upload({ status: 'SAVING', remaining: left, canDiscard: false }, { READY: left, SAVED: 4000 - left }));
+    const reads = () => calls.filter((c) => c.key === `GET ${U}` && c.url.endsWith('?pageSize=1')).length;
+    const tick = (ms = 3000) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+    let answer!: (r: Reply) => void;
+    const begin = async () => {
+      server[`GET ${U}`] = ok(upload({ remaining: 4000 }, { READY: 4000 }));
+      server[`POST ${U}/confirm`] = [new Promise<Reply>((r) => (answer = r)), at_(1)];
+      const page = open(UploadPage);
+      const save = await button('Save 4,000 rows');
+      await screen.findByText('No rows here');
+      expect(screen.getByText(PREVIEW)).toBeInTheDocument();
+      vi.useFakeTimers();
+      fireEvent.click(save);
+      return page;
+    };
+    afterEach(() => void vi.useRealTimers());
+
+    it('never says that nothing changed; the number moves, never back, one read at a time', async () => {
+      await begin();
+      expect(screen.queryByText(PREVIEW)).toBeNull();
+      expect(screen.getByText(/being saved now/)).toBeInTheDocument();
+      expect(screen.getByText(/^At most 4,000 rows left/)).toBeInTheDocument();
+      const before = reads();
+      let slow!: (r: Reply) => void;
+      server[`GET ${U}`] = [at_(3500), new Promise<Reply>((r) => (slow = r)), 'offline', at_(3000)];
+      await tick();
+      expect(screen.getByText(/^At most 3,500 rows left/)).toBeInTheDocument();
+      expect(screen.getByText(/^Saved so far, at least: 500 gifts/)).toBeInTheDocument();
+      await tick(9000);
+      expect(reads()).toBe(before + 2);
+      await act(async () => slow(at_(3900)));
+      expect(screen.getByText(/^At most 3,500 rows left/)).toBeInTheDocument();
+      await tick();
+      await tick();
+      expect(screen.getByText(/^At most 3,000 rows left/)).toBeInTheDocument();
+      expect(screen.queryByText(PREVIEW)).toBeNull();
+    });
+    it('a read that answers after the call changes nothing, and the reading stops', async () => {
+      await begin();
+      let slow!: (r: Reply) => void;
+      server[`GET ${U}`] = [new Promise<Reply>((r) => (slow = r)), at_(9)];
+      await tick();
+      await act(async () => answer(ok(upload({ status: 'CONFIRMED', confirmedAt: at(0), remaining: 0, canConfirm: false, canDiscard: false }, { READY: 0, REJECTED: 0, SAVED: 4000 }))));
+      expect(screen.getByText(/^Saved on .*4,000 gifts/)).toBeInTheDocument();
+      await act(async () => slow(at_(3900)));
+      const before = reads();
+      await tick(9000);
+      expect(reads()).toBe(before);
+      expect(screen.getByText(/^Saved on .*4,000 gifts/)).toBeInTheDocument();
+      expect(screen.queryByText(/being saved now|rows left/)).toBeNull();
+    });
+    it('leaving the page stops the reading', async () => {
+      const { unmount } = await begin();
+      unmount();
+      const before = reads();
+      await tick(9000);
+      expect(reads()).toBe(before);
+    });
+    it('without an answer it does not go back to "nothing has changed"; a refusal does', async () => {
+      await begin();
+      await act(async () => answer('offline'));
+      expect(screen.getByText('It is not known yet how much of this file was saved.')).toBeInTheDocument();
+      expect(screen.queryByText(PREVIEW)).toBeNull();
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Load the latest version' })));
+      server[`POST ${U}/confirm`] = refused('No row of this upload can be saved.');
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Save 4,000 rows' })));
+      expect(screen.getByText('No row of this upload can be saved.')).toBeInTheDocument();
+      expect(screen.getByText(PREVIEW)).toBeInTheDocument();
+    });
+  });
   it('an interrupted save is not called failed or saved, and can be continued after a reload', async () => {
     server[`POST ${U}/confirm`] = 'offline';
     server[`GET ${U}`] = [ok(upload()), ok(upload())];

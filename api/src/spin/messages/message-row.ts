@@ -99,7 +99,10 @@ export function cannotResend(m: SpinMessageIn, now: Date, holds: SpinHolds): str
   if (m.status === 'QUEUED' && now.getTime() - m.attemptedAt!.getTime() < SENDING_MS) return 'This message is being sent right now. Reload in a minute.';
 
   const { claimStatus } = m.win;
-  if (m.kind === 'CLAIM_SUBMITTED' && claimStatus !== 'SUBMITTED' && claimStatus !== 'CHECKED') return 'The claim is no longer submitted.';
+  if (m.kind === 'CLAIM_SUBMITTED') {
+    if (claimStatus !== 'SUBMITTED' && claimStatus !== 'CHECKED') return 'The claim is no longer submitted.';
+    if (m.win.dispatches.length) return 'A parcel was already sent for this claim.';
+  }
   if (m.kind === 'SENT_BACK') {
     if (claimStatus !== 'SENT_BACK') return 'The claim is no longer waiting for a correction.';
     if (isCampaignStopped(m.campaign, now)) return 'The campaign has stopped, so the outlet can no longer correct the details.';

@@ -206,7 +206,7 @@ export class SpinSetupService {
         prizes,
         pairs,
         unchosenByTier,
-        chosenNotSubmitted: claims.find((x) => x.status === 'CHOSEN')?.n ?? 0,
+        chosenNotSubmitted: sum(claims.filter((x) => x.status === 'CHOSEN' || x.status === 'SENT_BACK').map((x) => x.n)),
       }),
       totals: {
         outlets: sum(pairs.map((p) => p.outlets)),
@@ -389,9 +389,9 @@ export class SpinSetupService {
         ? 'No winner is waiting to choose a gift right now.'
         : `${n} winner(s) have not chosen a gift yet and would lose it${confirm === 'confirm' ? '' : ' unless they choose before the new end'}.`;
     const { clientId, id: campaignId } = l.campaign;
-    const chosenNotSubmitted = await tx.spinWin.count({ where: { clientId, campaignId, claimStatus: 'CHOSEN' } });
+    const chosenNotSubmitted = await tx.spinWin.count({ where: { clientId, campaignId, claimStatus: { in: ['CHOSEN', 'SENT_BACK'] } } });
     const silent = chosenNotSubmitted
-      ? ` ${chosenNotSubmitted} winner(s) chose a gift but have not sent their details, and could not send them after ${confirm === 'confirm' ? 'closing' : 'the new end'}.`
+      ? ` ${chosenNotSubmitted} winner(s) chose a gift but still have to send or correct their details, and could not do that after ${confirm === 'confirm' ? 'closing' : 'the new end'}.`
       : '';
     needsConfirmation(`${what} ${losers}${silent}`, confirm, { unchosenWinners: n, chosenNotSubmitted });
   }

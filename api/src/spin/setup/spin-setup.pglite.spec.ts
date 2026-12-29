@@ -200,7 +200,7 @@ describe('facts about a run', () => {
     expect((await svc.getCampaign(user, id, true)).runFacts).toMatchObject({ outlets: 4, maxWinners: 0, unwinnable: [] });
   });
 
-  it('winners who chose but sent no details are counted before ending earlier, before closing and after it', async () => {
+  it('winners who chose but still have to send or correct their details are counted before ending earlier, before closing and after it', async () => {
     const d = await live(['9876543225', '9876543226', '9876543227']);
     await pg.prisma.spinRule.updateMany({ where: { campaignId: d.campaign.id }, data: { cap: 3 } });
     await winAll(d);
@@ -208,7 +208,8 @@ describe('facts about a run', () => {
     const wins = await pg.prisma.spinWin.findMany({ where: { campaignId: id } });
     const chosen = { prizeId: d.tiers[0].prizes[0].id, prizeName: 'Fan', prizeValuePaise: 1n, chosenAt: new Date(), claimStatus: 'CHOSEN' as const };
     await pg.prisma.spinWin.update({ where: { id: wins[0].id }, data: chosen });
-    await pg.prisma.spinWin.update({ where: { id: wins[1].id }, data: chosen });
+    const details = { claimantName: 'Asha', address: '1 Main Rd', panNumber: 'ABCDE1234F', panImageKey: 'k', panSource: 'OUTLET' as const, detailsSource: 'OUTLET' as const, consentAt: new Date(), consentText: 'x', submittedAt: new Date() };
+    await pg.prisma.spinWin.update({ where: { id: wins[1].id }, data: { ...chosen, ...details, claimStatus: 'SENT_BACK', sentBackAt: new Date(), sentBackReason: 'Photo unclear' } });
     expect((await svc.getCampaign(user, id, true)).runFacts.chosenNotSubmitted).toBe(2);
     const shorten = await refusal(svc.updateCampaign(user, id, { version, endAt: fromNow(2 * HOUR).toISOString() }, true));
     expect(shorten).toMatchObject({ message: expect.stringMatching(/2 winner\(s\) chose a gift/), details: { confirm: 'confirmShorten', unchosenWinners: 1, chosenNotSubmitted: 2 } });

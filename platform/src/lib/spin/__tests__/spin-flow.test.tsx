@@ -838,6 +838,21 @@ describe('gift and claim', () => {
       expectEmpty();
     });
 
+    it('a page that does not know the earlier mobile number (reloaded while signed in) never hands it to the next sign-in', async () => {
+      server.entries = [claiming()];
+      openLink();
+      await toForm();
+      await fill();
+      server.signedIn = false;
+      await submit();
+      fireEvent.change(await screen.findByLabelText('Phone Number'), { target: { value: '9876543211' } });
+      await userEvent.click(screen.getByRole('checkbox'));
+      await userEvent.click(screen.getByRole('button', { name: 'Send OTP' }));
+      await enterOtp();
+      await toForm();
+      expectEmpty();
+    });
+
     it('having to choose the gift again keeps it; details changed by someone else win over the typed ones', async () => {
       server.entries = [claiming()];
       openLink();
@@ -1254,6 +1269,78 @@ describe('gift and claim', () => {
         await settled();
         await submit();
         await expectOnly(unknown);
+      });
+
+      describe('and the outlet was left and opened again', () => {
+        const start = async () => {
+          server.entries = [claiming(ready), { ...claiming(ready), entryId: 'e2', outletName: 'Verma Mart' }];
+          server.next('/claim', 'LOST');
+          openLink();
+          fireEvent.click(await button(/Kumar Stores/));
+          await type();
+          await submit();
+          await screen.findByText(/cannot be sent twice/);
+        };
+        const leave = async () => fireEvent.click(await button('Change outlet'));
+        const reopen = async () => fireEvent.click(await button(/Kumar Stores/));
+
+        it('nothing changed since: a success', async () => {
+          await start();
+          await leave();
+          await reopen();
+          await expectSuccess();
+        });
+
+        it('a change typed and never sent is not saved', async () => {
+          await start();
+          typeCity();
+          await leave();
+          await reopen();
+          await expectOnly(later);
+        });
+
+        it.each([false, true])('a change sent, again without an answer: not known (other outlet unclear too: %s)', async (other) => {
+          await start();
+          typeCity();
+          server.next('/claim', 'LOST');
+          await submit();
+          await waitFor(() => expect(server.calls('/claim')).toHaveLength(2));
+          await settled();
+          await leave();
+          if (other) {
+            fireEvent.click(await button(/Verma Mart/));
+            await type();
+            server.next('/claim', 'LOST');
+            await submit();
+            await screen.findByText(/cannot be sent twice/);
+            await leave();
+          }
+          await reopen();
+          await expectOnly(unknown);
+          if (!other) return;
+          await leave();
+          fireEvent.click(await button(/Verma Mart/));
+          await expectSuccess();
+        });
+
+        it('not saved the first time, then sent again without an answer: the first one still counts', async () => {
+          server.entries = [claiming(ready), { ...claiming(ready), entryId: 'e2', outletName: 'Verma Mart' }];
+          server.next('/claim', { status: 500 }, 'LOST');
+          openLink();
+          await reopen();
+          await type();
+          await submit();
+          await screen.findByText(/cannot be sent twice/);
+          await leave();
+          await reopen();
+          await toForm();
+          expect(screen.getByLabelText('Full Name *')).toHaveValue('Asha Kumar');
+          await submit();
+          await waitFor(() => expect(server.calls('/claim')).toHaveLength(2));
+          await settled();
+          await comeBack();
+          await expectOnly(unknown);
+        });
       });
 
       it('another gift chosen afterwards is not saved', async () => {

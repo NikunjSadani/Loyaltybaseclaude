@@ -37,12 +37,47 @@ export default function DeliveryUploadPage() {
   );
 }
 
+const READ_EVERY_MS = 3000;
+
+/**
+ * How far a running confirm call is, read from the upload itself, one read at a time. Kept apart from the record: only the
+ * answer of the call is the result. The numbers never go back, and an answer that comes after the call is dropped.
+ */
+function useProgress(campaignId: string, u: DeliveryUpload, running: boolean): { left: number; saved: number } {
+  const [seen, setSeen] = useState({ left: Infinity, saved: 0 });
+  useEffect(() => {
+    if (!running) return;
+    let current = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const later = () => (timer = setTimeout(() => void read(), READ_EVERY_MS));
+    const read = async () => {
+      const r = await claimsApi.upload(campaignId, u.id, 'pageSize=1');
+      if (!current) return;
+      if (r.ok) setSeen((s) => ({ left: Math.min(s.left, r.data.remaining), saved: Math.max(s.saved, r.data.counts.SAVED) }));
+      later();
+    };
+    later();
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, [running, campaignId, u.id]);
+  return { left: Math.min(seen.left, u.remaining), saved: Math.max(seen.saved, u.counts.SAVED) };
+}
+
 function UploadView({ campaignId, initial }: { campaignId: string; initial: DeliveryUpload }) {
   const store = useRecord(initial, (known) => claimsApi.upload(campaignId, known.id, 'pageSize=1'));
   const u = store.data;
   // The rows are read again whenever a newer copy of the upload arrives, also by a reload.
   const [rowsOf, setRowsOf] = useState({ upload: u, revision: 0 });
-  if (rowsOf.upload !== u) setRowsOf({ upload: u, revision: rowsOf.revision + 1 });
+  const [saving, setSaving] = useState(false);
+  /** The last call gave no answer, and the upload was not loaded again since. */
+  const [lost, setLost] = useState(false);
+  if (rowsOf.upload !== u) {
+    setRowsOf({ upload: u, revision: rowsOf.revision + 1 });
+    setLost(false);
+  }
+  const progress = useProgress(campaignId, u, saving && store.busy);
   // The form it was saved from is gone then; the result is at the top.
   const { ref, bring } = useBringTo<HTMLDivElement>();
   const shown = useRef(u.status);
@@ -67,12 +102,12 @@ function UploadView({ campaignId, initial }: { campaignId: string; initial: Deli
         </Notice>
       )}
       <div ref={ref} tabIndex={-1} className="scroll-mt-28 space-y-3">
-        <StatusNote campaignId={campaignId} upload={u} savedHere={initial.status !== 'CONFIRMED'} />
+        <StatusNote campaignId={campaignId} upload={u} savedHere={initial.status !== 'CONFIRMED'} phase={saving ? 'saving' : lost ? 'lost' : null} saved={progress.saved} />
       </div>
       {badRows(u) > 0 && u.status !== 'DISCARDED' && (
         <DownloadButton url={xlsxUrls.rejected(campaignId, u.id)} fallbackName="wheel-rejected-rows.xlsx" label="Download rejected rows" then="Each row has its reason. Correct them and upload the file again." />
       )}
-      {(u.status === 'PREVIEWED' || u.status === 'SAVING') && <Decide campaignId={campaignId} store={store} />}
+      {(u.status === 'PREVIEWED' || u.status === 'SAVING') && <Decide campaignId={campaignId} store={store} saving={saving} setSaving={setSaving} onLost={setLost} progress={progress} />}
       <Rows campaignId={campaignId} upload={u} revision={rowsOf.revision} />
     </>
   );
@@ -94,8 +129,8 @@ function Held({ campaignId, title, reason, then }: { campaignId: string; title: 
   );
 }
 
-/** `savedHere` = the saving was finished while this page was open, so the messages follow by themselves. */
-function StatusNote({ campaignId, upload: u, savedHere }: { campaignId: string; upload: DeliveryUpload; savedHere: boolean }) {
+/** `savedHere` = the saving was finished while this page was open, so the messages follow by themselves. `saved` = at least so many rows. */
+function StatusNote({ campaignId, upload: u, savedHere, phase, saved }: { campaignId: string; upload: DeliveryUpload; savedHere: boolean; phase: 'saving' | 'lost' | null; saved: number }) {
   const bad = badRows(u);
   /** At least one message of this file can go out now. */
   const canGo = u.type === 'DISPATCH' && u.counts.SAVED > u.savedWithoutMessage + u.messagesHeld;
@@ -104,6 +139,16 @@ function StatusNote({ campaignId, upload: u, savedHere }: { campaignId: string; 
       <Notice tone="plain">
         <p>This upload was discarded, so its rows can no longer be downloaded.</p>
         <p>Nothing from it was saved.</p>
+      </Notice>
+    );
+  }
+  // Claims change from the moment Save is pressed, long before the upload says so.
+  if (phase) {
+    return (
+      <Notice>
+        <p className="font-semibold">{phase === 'saving' ? 'This file is being saved now. Claims are changing.' : 'It is not known yet how much of this file was saved.'}</p>
+        {saved > 0 && <p>Saved so far, at least: {whatText(u.type, saved)}.</p>}
+        {phase === 'saving' && <p>The list below is brought up to date later.</p>}
       </Notice>
     );
   }
@@ -177,14 +222,22 @@ function StatusNote({ campaignId, upload: u, savedHere }: { campaignId: string; 
 
 const keyOf = (w: UploadWarning) => `${w.code} ${w.count}`;
 
-function Decide({ campaignId, store }: { campaignId: string; store: RecordStore<DeliveryUpload> }) {
+interface DecideProps {
+  campaignId: string;
+  store: RecordStore<DeliveryUpload>;
+  saving: boolean;
+  setSaving: (saving: boolean) => void;
+  onLost: (lost: boolean) => void;
+  progress: { left: number };
+}
+
+function Decide({ campaignId, store, saving, setSaving, onLost, progress }: DecideProps) {
   const u = store.data;
   const { save, outcome, unsure } = useSave(store, { bringTo: true });
   /** Raised only when saving: something changed after the preview. */
   const [late, setLate] = useState<UploadWarning[]>([]);
   /** Accepted together with its count: if the count changes, it has to be accepted again. */
   const [accepted, setAccepted] = useState<ReadonlySet<string>>(new Set());
-  const [saving, setSaving] = useState(false);
   const [discarding, setDiscarding] = useState(false);
   const here = useRef(true);
   useEffect(() => {
@@ -201,11 +254,13 @@ function Decide({ campaignId, store }: { campaignId: string; store: RecordStore<
   const confirm = async () => {
     if (busy) return;
     setSaving(true);
+    onLost(false);
     let left = Infinity;
     // Leaving the page stops it after the current call; it can be continued later.
     while (here.current) {
       const r = await save((d) => claimsApi.confirmUpload(campaignId, d.id, warnings.map((w) => w.code)), () => ({ text: null }));
       if (r && !r.ok && r.failure.kind === 'confirm') setLate(r.failure.warnings.filter((w): w is UploadWarning => typeof w !== 'string'));
+      if (r && !r.ok && r.failure.kind === 'unknown') onLost(true);
       // A call that got nothing done is not repeated by itself.
       if (!r?.ok || r.data.status !== 'SAVING' || r.data.remaining >= left) break;
       left = r.data.remaining;
@@ -263,7 +318,13 @@ function Decide({ campaignId, store }: { campaignId: string; store: RecordStore<
           ))}
         </fieldset>
       )}
-      <div role="status">{saving && <p className="text-sm font-medium text-gray-900">Saving… {plural(u.remaining, 'row')} left. If you leave this page, the saving stops. Nothing is lost: open this upload again to continue.</p>}</div>
+      {saving && (
+        <p className="text-sm font-medium text-gray-900">
+          At most {plural(progress.left, 'row')} left. This number can stand still for up to a minute while rows are being saved.
+        </p>
+      )}
+      {/* Without the number: it would be read out every few seconds. */}
+      <div role="status">{saving && <p className="text-sm text-gray-900">Saving… If you leave this page, the saving stops. Nothing is lost: open this upload again to continue.</p>}</div>
       {outcome}
       {why && !saving && <p className="text-sm text-gray-600">{why}</p>}
       <div className="flex flex-wrap gap-2">

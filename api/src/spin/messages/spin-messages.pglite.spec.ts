@@ -486,7 +486,7 @@ describe('sending the waiting messages', () => {
       expect((await row(open)).status).toBe('SENT');
       expect(await untouched(w.c.id)).toBe(4);
 
-      const reason = 'The "sent back" template is not set in the campaign. The message waits until it is.';
+      const reason = 'The "sent back" template is not set in the campaign. The message waits until it is. It is kept for 3 days.';
       const [shown] = (await get(`messages/campaigns/${w.c.id}`)).body.items;
       expect(shown).toMatchObject({ status: 'QUEUED', tried: false, waitingFor: 'TEMPLATE', waitingReason: reason, canResend: false, cannotResendReason: reason });
       expect((await resend(w.c.id, held[0])).body.details.reasons).toEqual([reason]);
@@ -506,6 +506,55 @@ describe('sending the waiting messages', () => {
       await pg.prisma.spinMessage.update({ where: { id }, data: { status: 'NOT_CONFIGURED', attemptedAt: fromNow(-HOUR), error: 'x' } });
       const r = await resend(w.c.id, id);
       expect([r.status, r.body.status, r.body.tried, r.body.waitingFor]).toEqual([200, 'QUEUED', false, 'TEMPLATE']);
+    });
+  });
+
+  describe('a message is kept for 3 days', () => {
+    const DAY = 24 * HOUR;
+    const LATE = { status: 'FAILED', attemptedAt: null, attempts: 0, sentAt: null, error: 'Not sent: it waited too long (more than 3 days).' };
+    const made = (id: string, ago: number) => pg.prisma.spinMessage.update({ where: { id }, data: { createdAt: fromNow(-ago) } });
+
+    it.each<[string, (w: World, id: string) => Promise<unknown>]>([
+      ['its own sender', (_w, id) => messenger.deliver(id)],
+      ['the sweep', () => messenger.drain(3)],
+      ['the button', (w) => sendWaiting(w.c.id)],
+    ])('%s ends it after that, and it can be sent again by hand while it is true', async (_name, go) => {
+      const w = await world();
+      const [old, young] = [await (await sentBack(w)).queue('SENT_BACK'), await (await sentBack(w)).queue('SENT_BACK')];
+      await made(old, 3 * DAY + 60_000);
+      await made(young, 3 * DAY - 60_000);
+      await go(w, old);
+      await messenger.deliver(young);
+      expect(await row(old)).toMatchObject(LATE);
+      expect((await row(young)).status).toBe('SENT');
+      expect(send).toHaveBeenCalledTimes(1);
+      const again = await resend(w.c.id, old);
+      expect([again.status, again.body.status]).toEqual([200, 'SENT']);
+    });
+
+    it('also while it cannot go out: nothing piles up without WhatsApp or a template', async () => {
+      const w = await world({ campaign: { templates: {} } });
+      const ids = [await (await sentBack(w)).queue('SENT_BACK'), await (await claim(w)).queue('CLAIM_SUBMITTED'), await (await claim(w)).queue('CLAIM_SUBMITTED')];
+      for (const id of ids) await made(id, 4 * DAY);
+      await messenger.deliver(ids[0]);
+      msg91.isWhatsappConfigured.mockReturnValue(false);
+      expect((await sendWaiting(w.c.id)).body).toMatchObject({ tried: 0, waiting: 0, leftReason: null });
+      await pg.prisma.spinMessage.update({ where: { id: ids[2] }, data: { status: 'QUEUED', error: null } });
+      await messenger.drain(3);
+      for (const id of ids) expect(await row(id)).toMatchObject(LATE);
+      expect((await get(`messages/campaigns/${w.c.id}`)).body.counts).toMatchObject({ waiting: 0, FAILED: 3 });
+    });
+
+    it('"claim submitted" is not sent, and not sent again, once a parcel was sent', async () => {
+      const w = await world();
+      const x = await claim(w);
+      const id = await x.queue('CLAIM_SUBMITTED');
+      await parcel(w, x);
+      await messenger.deliver(id);
+      expect(await row(id)).toMatchObject({ status: 'FAILED', error: 'Not sent: a parcel was already sent for this claim.' });
+      const again = await resend(w.c.id, id);
+      expect([again.status, again.body.details.reasons]).toEqual([422, ['A parcel was already sent for this claim.']]);
+      expect(send).not.toHaveBeenCalled();
     });
   });
 
@@ -570,6 +619,30 @@ describe('sending the waiting messages', () => {
       const bad = new Set(rows.slice(4, 8).map((r) => r.mobile));
       send.mockImplementation(async (p) => (bad.has(p.phone) ? { ...ok, error: 'Error: Failed to send WhatsApp template tpl-claim: Invalid mobile number' } : ok));
       expect(going((await sendWaiting(w.c.id)).body)).toEqual({ tried: 9, sent: 1, failed: 8, waiting: 0, leftReason: null });
+    });
+
+    it.each(['Phone number not registered', 'Recipient phone number not in allowed list'])('10 failures in a row pause it whatever they say: %s', async (text) => {
+      const w = await world();
+      await waiting(w, 13);
+      await age(w.c.id);
+      refusal(text);
+      await messenger.drain(50);
+      expect(await by(w.c.id)).toEqual({ FAILED: 10, QUEUED: 3 });
+      expect((await get(`messages/campaigns/${w.c.id}?tried=false`)).body.items[0]).toMatchObject({ waitingFor: 'PROVIDER', waitingReason: expect.stringMatching(new RegExp(`last 10 .*${text}.*kept for 3 days`)) });
+      expect((await sendWaiting(w.c.id)).body).toMatchObject({ tried: 1, failed: 1, waiting: 2, stopped: true });
+    });
+
+    it('an error about a phone number does not lift a pause', async () => {
+      const w = await world();
+      await waiting(w, 8);
+      await age(w.c.id);
+      refusal('HTTP 401');
+      await messenger.drain(50);
+      await later(w.c.id, 11 * 60_000);
+      refusal('Invalid mobile number');
+      await messenger.drain(50);
+      expect(await by(w.c.id)).toEqual({ FAILED: 4, QUEUED: 4 });
+      expect((await sendWaiting(w.c.id)).body).toMatchObject({ tried: 1, stopped: true, leftReason: expect.stringContaining('HTTP 401') });
     });
 
     it('a silent provider counts too; a corrected template name ends the pause at once', async () => {

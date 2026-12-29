@@ -115,6 +115,8 @@ export class SpinDeliveryUploadService {
   private readonly logger = new Logger(SpinDeliveryUploadService.name);
   /** Well below the 100 seconds after which the site's edge gives up on a request. */
   batchMs = 40_000;
+  /** How often a running confirm notes its results, so the screen can show how far it is. */
+  keepMs = 4_000;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -463,6 +465,7 @@ export class SpinDeliveryUploadService {
 
     const done = new Map<number, RowResult>();
     const until = Date.now() + this.batchMs;
+    let kept = Date.now();
     const messages = this.sender(until);
     try {
       for (const row of rowsOf(u)) {
@@ -472,6 +475,10 @@ export class SpinDeliveryUploadService {
         // Too busy, or nobody knows: the next confirm tries this row again.
         if (!result) break;
         done.set(row.rowNumber, result);
+        if (Date.now() - kept < this.keepMs) continue;
+        // Only for the screen: the note after the loop holds everything, and its failure is not hidden.
+        await this.keepResults(user, campaignId, id, done).catch((e) => this.logger.warn(`Wheel upload ${id}: progress not noted: ${scrub(e)}`));
+        kept = Date.now();
       }
       await this.keepResults(user, campaignId, id, done);
     } finally {

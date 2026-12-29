@@ -23,9 +23,16 @@ export const WAITING = { status: 'QUEUED', attemptedAt: null, kind: { in: Object
 const SENDERS = 3;
 /** More than one `sendWaiting` can send in its time. */
 const WAITING_BATCH = 5_000;
-/** So many failures in a row that are not about one phone number pause a campaign's messages of that kind, for so long. */
+/**
+ * A campaign's messages of one kind pause for PAUSE_MS when, since the last one that went out, FAILURES failed for a reason that
+ * is not about one phone number, or ANY_FAILURES failed whatever the reason says (a fault of ours can sound like one of a phone).
+ */
 const FAILURES = 3;
+const ANY_FAILURES = 10;
 const PAUSE_MS = 10 * 60_000;
+/** A message never tried is kept this long; later it would only puzzle the outlet. */
+const KEEP_MS = 3 * 24 * 60 * 60_000;
+const KEPT = 'It is kept for 3 days.';
 
 /** Why a message that was never tried cannot go out now. */
 export type SpinHold = { waitingFor: 'WHATSAPP' | 'TEMPLATE' | 'PROVIDER'; reason: string };
@@ -56,8 +63,9 @@ export interface SpinOutletMessage {
  * sends it; with `attemptedAt` set the server stopped while sending, so the outlet MAY have it, and it is never sent again by
  * itself.
  *
- * A row is not even tried while it cannot go out (`holdOf`): WhatsApp is not set up, its template is missing, or the last
- * FAILURES sends of its kind in this campaign all failed. After PAUSE_MS one is tried again, and a success ends the pause.
+ * A row is not even tried while it cannot go out (`holdOf`): WhatsApp is not set up, its template is missing, or the last sends
+ * of its kind in this campaign failed (`pauseOf`). After PAUSE_MS one is tried again, and a success ends the pause. A row not
+ * tried within KEEP_MS ends as FAILED (`expire`), held or not.
  *
  * Cloud Run may pause a server between requests, so the timer cannot be relied on. Every claim, and at most once a minute any
  * opened outlet page or Gifsy's claims, delivery uploads or messages page, therefore starts `sweep`: it sends waiting rows
@@ -101,6 +109,7 @@ export class SpinMessengerService {
   /** Sends one QUEUED row, unless another sender has it or it cannot go out now: then it stays untried. Never throws. */
   async deliver(id: string): Promise<void> {
     try {
+      await this.expire({ id });
       const m = await this.prisma.spinMessage.findUnique({ where: { id }, select: { kind: true, campaign: { select: { id: true, clientId: true, templates: true } } } });
       if (!m || (await this.holdOf(m.campaign, m.kind as SpinOutletMessageKind))) return;
     } catch (e) {
@@ -108,6 +117,14 @@ export class SpinMessengerService {
       return;
     }
     if (await this.take(id)) await this.sendTaken(id);
+  }
+
+  /** Ends what was never tried within KEEP_MS. `take` refuses such a row too, so none can slip through. */
+  private async expire(where: Prisma.SpinMessageWhereInput): Promise<void> {
+    await this.prisma.spinMessage.updateMany({
+      where: { AND: [where, WAITING, { createdAt: { lt: new Date(Date.now() - KEEP_MS) } }] },
+      data: { status: 'FAILED', error: 'Not sent: it waited too long (more than 3 days).' },
+    });
   }
 
   /** What keeps this campaign's untried messages waiting now, by kind. The ONE rule: for sending, and for what Gifsy is told. */
@@ -123,32 +140,39 @@ export class SpinMessengerService {
   private async holdOf(campaign: CampaignIn, kind: SpinOutletMessageKind): Promise<SpinHold | null> {
     const template = TEMPLATES[kind];
     if (!template) return null; // `attempt` refuses it
-    if (!this.msg91.isWhatsappConfigured()) return { waitingFor: 'WHATSAPP', reason: 'WhatsApp is not set up on this server. The message waits until it is.' };
-    if (!templateOf(campaign, template.key)) return { waitingFor: 'TEMPLATE', reason: `The "${template.label}" template is not set in the campaign. The message waits until it is.` };
+    if (!this.msg91.isWhatsappConfigured()) return { waitingFor: 'WHATSAPP', reason: `WhatsApp is not set up on this server. The message waits until it is. ${KEPT}` };
+    if (!templateOf(campaign, template.key)) return { waitingFor: 'TEMPLATE', reason: `The "${template.label}" template is not set in the campaign. The message waits until it is. ${KEPT}` };
     const pause = await this.pauseOf(campaign, kind);
     if (!pause || Date.now() - pause.at >= PAUSE_MS) return null;
-    return { waitingFor: 'PROVIDER', reason: `Sending is paused, because the last ${FAILURES} "${template.label}" messages failed: ${pause.error} One is tried again after 10 minutes.` };
+    return { waitingFor: 'PROVIDER', reason: `Sending is paused, because the last ${pause.n} "${template.label}" messages failed: ${pause.error} One is tried again after 10 minutes. ${KEPT}` };
   }
 
-  /** Set while the newest FAILURES sends all failed, with the time and error of the newest. A corrected template starts afresh. */
-  private async pauseOf(campaign: CampaignIn, kind: SpinOutletMessageKind): Promise<{ at: number; error: string } | null> {
+  /**
+   * Set while the newest `n` sends failed and that is reason to pause (FAILURES, ANY_FAILURES). `at` = the newest one, so another
+   * failure of any sort prolongs the pause. A corrected template name starts afresh.
+   */
+  private async pauseOf(campaign: CampaignIn, kind: SpinOutletMessageKind): Promise<{ at: number; n: number; error: string } | null> {
     const last = await this.prisma.spinMessage.findMany({
       // What was refused here ("Not sent: …") never reached MSG91 and says nothing about it.
       where: { clientId: campaign.clientId, campaignId: campaign.id, kind, attemptedAt: { not: null }, OR: [{ status: 'SENT' }, { status: 'FAILED', NOT: { error: { startsWith: 'Not sent:' } } }] },
       orderBy: [{ attemptedAt: 'desc' }, { id: 'desc' }],
-      take: FAILURES,
+      take: ANY_FAILURES,
       select: { status: true, error: true, templateRef: true, attemptedAt: true },
     });
     const template = templateOf(campaign, TEMPLATES[kind].key);
-    if (last.length < FAILURES || last.some((m) => m.status === 'SENT' || isAboutPhone(m.error) || (m.templateRef && m.templateRef !== template))) return null;
-    return { at: last[0].attemptedAt!.getTime(), error: `${reasonOf(last[0].error).replace(/[.\s]+$/, '')}.` };
+    const end = last.findIndex((m) => m.status === 'SENT' || (m.templateRef && m.templateRef !== template));
+    const failed = end < 0 ? last : last.slice(0, end);
+    const general = failed.filter((m) => !isAboutPhone(m.error));
+    if (general.length < FAILURES && failed.length < ANY_FAILURES) return null;
+    const { error } = general.length >= FAILURES ? general[0] : failed[0];
+    return { at: failed[0].attemptedAt!.getTime(), n: failed.length, error: `${reasonOf(error).replace(/[.\s]+$/, '')}.` };
   }
 
   /** Whoever stamps `attemptedAt` first sends the row, so it is never sent twice. Never throws. */
   private async take(id: string): Promise<boolean> {
     try {
       const taken = await this.prisma.spinMessage.updateMany({
-        where: { id, status: 'QUEUED', attemptedAt: null },
+        where: { id, status: 'QUEUED', attemptedAt: null, createdAt: { gte: new Date(Date.now() - KEEP_MS) } },
         data: { attemptedAt: new Date(), attempts: { increment: 1 } },
       });
       return taken.count === 1;
@@ -201,7 +225,7 @@ export class SpinMessengerService {
     const failing: string[] = [];
     for (const { kind, n } of waiting.filter((w) => ready.includes(w.kind))) {
       const pause = await this.pauseOf(campaign, kind);
-      if (pause) failing.push(`Sending stopped, because the last ${FAILURES} "${TEMPLATES[kind].label}" messages failed: ${pause.error} ${n} waiting message${n === 1 ? ' was' : 's were'} not tried.`);
+      if (pause) failing.push(`Sending stopped, because the last ${pause.n} "${TEMPLATES[kind].label}" messages failed: ${pause.error} ${n} waiting message${n === 1 ? ' was' : 's were'} not tried.`);
     }
     return { leftReason: [...(leftReason ? [leftReason] : []), ...failing].join(' ') || null, stopped: failing.length > 0 && failing.length === ready.length };
   }
@@ -218,6 +242,7 @@ export class SpinMessengerService {
     const done = { tried: 0, sent: 0, failed: 0 };
     const campaign = await this.prisma.spinCampaign.findFirst({ where: { id: campaignId, clientId }, select: { id: true, clientId: true, templates: true } });
     if (!campaign) return done;
+    await this.expire({ clientId, campaignId });
     const { ready } = this.canSendNow(campaign, kinds.map((kind) => ({ kind, n: 0 })));
     const rows = await this.prisma.spinMessage.findMany({
       where: { clientId, campaignId, ...WAITING, kind: { in: ready } },
@@ -283,6 +308,7 @@ export class SpinMessengerService {
   /** Sends rows that were saved but never tried, oldest first. Those that cannot go out do not use up `limit`. Never throws. */
   async drain(limit: number): Promise<void> {
     try {
+      await this.expire({});
       const old = { ...WAITING, createdAt: { lt: new Date(Date.now() - DRAIN_MS) } };
       const groups = await this.prisma.spinMessage.groupBy({ by: ['campaignId', 'kind'], where: old });
       if (!groups.length) return;
@@ -308,7 +334,7 @@ export class SpinMessengerService {
   private async attempt(id: string): Promise<Outcome> {
     const m = await this.prisma.spinMessage.findUniqueOrThrow({
       where: { id },
-      include: { campaign: true, win: { select: { prizeName: true, claimStatus: true, sentBackReason: true, messages: { select: { kind: true, dedupeKey: true } } } }, entry: { include: SPIN_ENTRY_LINKS } },
+      include: { campaign: true, win: { select: { prizeName: true, claimStatus: true, sentBackReason: true, dispatches: { select: { id: true }, take: 1 }, messages: { select: { kind: true, dedupeKey: true } } } }, entry: { include: SPIN_ENTRY_LINKS } },
     });
     if (!m.entry || !m.win) return { status: 'FAILED', error: 'Not sent: the message has no claim.' };
     const switches = await wheelSwitches(this.prisma, m.clientId);
@@ -321,8 +347,9 @@ export class SpinMessengerService {
 
     // A late send must still be true: about the claim as it is now, and about its newest submission or send-back.
     const extra: string[] = [];
-    if (kind === 'CLAIM_SUBMITTED' && m.win.claimStatus !== 'SUBMITTED' && m.win.claimStatus !== 'CHECKED') {
-      return { status: 'FAILED', templateRef, error: 'Not sent: the claim is no longer submitted.' };
+    if (kind === 'CLAIM_SUBMITTED') {
+      if (m.win.claimStatus !== 'SUBMITTED' && m.win.claimStatus !== 'CHECKED') return { status: 'FAILED', templateRef, error: 'Not sent: the claim is no longer submitted.' };
+      if (m.win.dispatches.length) return { status: 'FAILED', templateRef, error: 'Not sent: a parcel was already sent for this claim.' };
     }
     if (kind === 'SENT_BACK') {
       if (m.win.claimStatus !== 'SENT_BACK') return { status: 'FAILED', templateRef, error: 'Not sent: the claim is no longer waiting for a correction.' };

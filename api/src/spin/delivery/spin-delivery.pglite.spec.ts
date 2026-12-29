@@ -870,6 +870,32 @@ describe('Excel', () => {
     expect(after).toMatchObject({ savedWithoutMessage: 1, messagesHeld: 0, messagesHeldReason: null, rows: [{ warnings: [] }, { warnings: [] }, never] });
   });
 
+  it('while a confirm runs, a read shows how far it is; a failed progress note stops nothing', async () => {
+    const w = await world();
+    const cs = [await claim(w), await claim(w), await claim(w)];
+    const p = okd(await upload(w, 'DISPATCH', cs.map((c) => sent(c)))).body;
+    const service = app.get(SpinDeliveryUploadService) as unknown as { keepMs: number; keepResults: () => Promise<void> };
+    const delivery = app.get(SpinDeliveryService);
+    const real = delivery.saveDispatch.bind(delivery);
+    const seen: unknown[] = [];
+    const save = jest.spyOn(delivery, 'saveDispatch').mockImplementation(async (...a) => {
+      const { status, remaining, counts } = okd(await http().get(`${base(w)}/uploads/${p.id}?pageSize=1`)).body;
+      seen.push([status, remaining, counts.SAVED]);
+      return real(...a);
+    });
+    const keepMs = service.keepMs;
+    service.keepMs = 0;
+    const note = jest.spyOn(service, 'keepResults').mockRejectedValueOnce(new Error('away'));
+    try {
+      expect(okd(await confirm(w, p.id)).body).toMatchObject({ status: 'CONFIRMED', counts: { SAVED: 3 } });
+    } finally {
+      service.keepMs = keepMs;
+      note.mockRestore();
+      save.mockRestore();
+    }
+    expect(seen).toEqual([['SAVING', 3, 0], ['SAVING', 3, 0], ['SAVING', 1, 2]]);
+  });
+
   it("a linked outlet's mobile that changed after the preview: not saved, with a plain reason", async () => {
     const w = await world();
     const id = `o${++n}`;
