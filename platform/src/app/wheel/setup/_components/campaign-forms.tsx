@@ -268,18 +268,35 @@ export function TermsForm({ store, stopped }: PartProps) {
   );
 }
 
+/** The order is fixed by the server: api/src/spin/play/spin-messenger.service.ts. */
 const TEMPLATES: [TemplateKey, string, string][] = [
   ['otp', 'One-time password (OTP)', 'MSG91 template ID of the SMS. Needed to switch on.'],
-  ['claimSubmitted', 'Claim submitted (WhatsApp)', 'MSG91 template name. Needed to switch on. It is filled with, in this order: outlet name, gift name, campaign name.'],
-  ['sentBack', 'Details sent back (WhatsApp)', 'MSG91 template name. Not sent yet: it is for the claim checking step, which comes later.'],
-  ['dispatched', 'Gift sent (WhatsApp)', 'MSG91 template name. Not sent yet: it is for the delivery step, which comes later.'],
+  ['claimSubmitted', 'Claim submitted (WhatsApp)', 'MSG91 template name. Needed to switch on. It must hold 3 values, in this order: {{1}} outlet name, {{2}} gift name, {{3}} campaign name.'],
+  ['sentBack', 'Details sent back (WhatsApp)', 'MSG91 template name. It must hold 4 values, in this order: {{1}} outlet name, {{2}} gift name, {{3}} campaign name, {{4}} the reason.'],
+  ['dispatched', 'Gift sent (WhatsApp)', 'MSG91 template name. It must hold 5 values, in this order: {{1}} outlet name, {{2}} gift name, {{3}} campaign name, {{4}} courier, {{5}} tracking number (a dash when there is none).'],
+];
+/** Not needed to switch on, but without them outlets are not told. */
+const UNTOLD: [TemplateKey, string][] = [
+  ['sentBack', 'Outlets get no message when their details are sent back, so they may not know they must correct them before the campaign stops.'],
+  ['dispatched', 'Outlets get no message when their gift is sent.'],
 ];
 
 export function MessagesForm({ store }: { store: Store }) {
   const c = store.data.campaign;
   const saved = Object.fromEntries(TEMPLATES.map(([k]) => [k, c.templates[k] ?? ''])) as Record<TemplateKey, string>;
+  const untold = UNTOLD.filter(([k]) => !saved[k].trim());
   return (
     <Section id="messages" title="Message templates" intro="The templates must already be approved in MSG91. This screen cannot check that they exist there.">
+      {untold.length > 0 && (
+        <Notice>
+          {untold.map(([k, text]) => (
+            <p key={k}>
+              <strong>{TEMPLATES.find(([t]) => t === k)![1]}</strong> has no template. {text}
+            </p>
+          ))}
+          <p>You can still save and run the campaign.</p>
+        </Notice>
+      )}
       <EditForm
         store={store}
         label="Message templates"

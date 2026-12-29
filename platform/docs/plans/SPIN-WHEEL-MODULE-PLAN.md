@@ -512,6 +512,13 @@ allowed: Record<'edit'|'check'|'sendBack'|'cancel'|'dispatch'|'resend'|'markDeli
   else empty and the screen says "an earlier version of the terms". Gifsy never ticks for an outlet.
 - Editing marks `detailsSource = GIFSY`, `detailsEnteredById`; replaced files stay in the history until `filesDeleteAfter`. Up to 5 other images.
 - A pincode, when given, is 6 digits.
+- Added while building: `ClaimDetail.kycPan` (`{ available: true }` or null) with the PATCH field `useKycPan = 'true'`: Gifsy completes a claim of a
+  registered outlet with its approved KYC PAN (S14), copied as in `submitClaim`; `panRemovedAt`; `endAt` and `closedAt` (also on the queue's
+  campaign); `allowed.editParcel`. After a clean-up deleted the PAN, edit and check are refused; dispatch stays possible.
+- A RETIRED gift may still replace its own lost parcel, and Gifsy may add units to it (nothing else), also after the stop.
+- Delivery uploads: `GET uploads` lists them; one confirm call works for about 40 seconds and answers `SAVING` until all rows are done; the
+  same call continues it. `savedWithoutMessage` counts saved gifts whose outlet could not be messaged. Up to 5,000 rows. A row whose claim
+  changed after the preview is not saved. Exact shapes: the comment on top of `delivery/spin-delivery.controller.ts`.
 
 **Delivery** `spin/delivery/campaigns/:campaignId` (`api/src/spin/delivery/`)
 

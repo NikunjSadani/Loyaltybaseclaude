@@ -667,6 +667,32 @@ describe('database slots', () => {
     expect((await long(() => up.confirm(user, c, p.id, {}))).status).toBe('CONFIRMED');
   });
 
+  it('rejected.xlsx has every rejected and left-out row; the uploads list counts the left-out ones', async () => {
+    const c = await campaign();
+    const p = await up.previewFile(user, c, file([r('9000000002', 'Two', 1), r('9811118801', 'Fine'), r('12', 'Bad', 2, '0077'), r('9811118802', 'No zone', 1, 'Z9')].map((x, i) => (i === 3 ? [...x.slice(0, 3), 'Nowhere', ...x.slice(4)] : x))), 'ADD');
+    expect((await up.uploads(user, c)).items).toMatchObject([{ rejectedCount: 2, skippedCount: 0 }]);
+    await up.choose(user, c, p.id, { choices: [{ rowNumber: 2, action: 'SKIP' }] });
+    await up.confirm(user, c, p.id, {});
+    const { items } = await up.uploads(user, c);
+    expect(items).toMatchObject([{ rejectedCount: 2, skippedCount: 1 }]);
+    expect(items[0]).not.toHaveProperty('rows');
+    const read = async (id: string) => XLSX.utils.sheet_to_json<Record<string, string>>(XLSX.read((await up.rejectedFile(user, c, id)).buffer).Sheets.Outlets, { defval: '' });
+    expect(await read(p.id)).toMatchObject([
+      { Mobile: '9000000002', 'Outlet name': 'Two', Reason: 'Left out by the uploader.' },
+      { Mobile: '12', 'Outlet ID': '0077', Tier: 'Gold', Spins: '2', Reason: expect.stringMatching(/10-digit/) },
+      { Mobile: '9811118802', Zone: 'Nowhere', 'Outlet ID': 'Z9' },
+    ]);
+    expect(JSON.stringify(await up.uploadRows(user, c, p.id, {}))).not.toContain('"cells"');
+    const clean = await up.previewFile(user, c, file([r('9811118803', 'Fine')]), 'ADD');
+    expect((await refusal(up.rejectedFile(user, c, clean.id))).status).toBe(422);
+    expect((await refusal(up.rejectedFile(gifsy('b'), c, p.id))).status).toBe(404);
+    // An upload made before the typed cells were kept.
+    const old = await pg.prisma.spinListUpload.findUniqueOrThrow({ where: { id: p.id } });
+    const bare = (old.rejectedRows as { cells?: unknown }[]).map(({ cells: _cells, ...x }) => x);
+    await pg.prisma.spinListUpload.update({ where: { id: p.id }, data: { rejectedRows: bare as object[] } });
+    expect((await read(p.id))[1]).toMatchObject({ 'Outlet ID': '0077', 'Outlet name': 'Bad' });
+  });
+
   it('the check reads one snapshot; everything that writes is READ COMMITTED', async () => {
     const c = await campaign();
     const spy = jest.spyOn(pg.prisma, '$transaction');

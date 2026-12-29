@@ -31,7 +31,7 @@ import {
   type SpinListContext,
   type SpinSpinsMode,
 } from './spin-list.evaluate';
-import { buildSpinListTemplate, cleanText, outletIdKey, parseSpinListFile, SPIN_LIST_MAX_ROWS, type SpinListRow, type UnusableListRow } from './spin-list.parse';
+import { buildRejectedList, buildSpinListTemplate, cellsOfRow, cleanText, outletIdKey, parseSpinListFile, SPIN_LIST_MAX_ROWS, type SpinListCells, type SpinListRow, type UnusableListRow } from './spin-list.parse';
 
 /** SpinListUpload.pickerFilter: how the upload was made. `filter` only for PICKER. */
 interface UploadOptions {
@@ -79,7 +79,10 @@ const read = <T>(v: Prisma.JsonValue): T => v as unknown as T;
 const choicesOf = (u: Pick<SpinListUpload, 'heldRows'>) => new Map(read<StoredChoice[]>(u.heldRows).map((c) => [c.rowNumber, c.choice]));
 const shown = ({ values: _values, ...view }: EvaluatedRowFull): EvaluatedRow => view;
 
-const unusableResult = (u: UnusableListRow): EvaluatedRow => ({
+/** SpinListUpload.rejectedRows: rows that could not be read, with what was typed. */
+type UnusableRow = EvaluatedRow & { cells?: SpinListCells };
+
+const unusableResult = (u: UnusableListRow): UnusableRow => ({
   rowNumber: u.rowNumber,
   outletCode: u.outletCode,
   mobile: u.mobile ?? '',
@@ -95,6 +98,7 @@ const unusableResult = (u: UnusableListRow): EvaluatedRow => ({
   entryId: null,
   before: null,
   after: null,
+  cells: u.cells,
 });
 
 const REPEAT_FILE_TEXT = 'This exact file was already saved in this campaign in "add" mode. Saving it again adds the spins a second time.';
@@ -358,7 +362,7 @@ export class SpinListUploadService {
   }
 
   private resultsOf(u: Pick<SpinListUpload, 'rows' | 'rejectedRows'>): EvaluatedRow[] {
-    return [...read<StoredRow[]>(u.rows).map((r) => r.result), ...read<EvaluatedRow[]>(u.rejectedRows)].sort((a, b) => a.rowNumber - b.rowNumber);
+    return [...read<StoredRow[]>(u.rows).map((r) => r.result), ...read<UnusableRow[]>(u.rejectedRows).map(({ cells: _cells, ...r }) => r)].sort((a, b) => a.rowNumber - b.rowNumber);
   }
 
   private async upload(db: Db, clientId: string, campaignId: string, id: string): Promise<SpinListUpload> {
@@ -379,7 +383,14 @@ export class SpinListUploadService {
         uploadedById: true, createdAt: true, confirmedAt: true,
       },
     });
-    return { items };
+    // Counted by the database, so no rows travel here. Only a SKIP choice leaves a row out, so other uploads are not opened.
+    const skipped = await this.prisma.$queryRaw<{ id: string; n: number }[]>`
+      SELECT u.id, (SELECT count(*)::int FROM jsonb_array_elements(u.rows) r WHERE r->'result'->>'outcome' = 'SKIPPED') AS n
+        FROM spin_list_uploads u
+       WHERE u."clientId" = ${clientId} AND u."campaignId" = ${campaignId} AND u.id = ANY(${items.map((i) => i.id)})
+         AND u."heldRows" @> '[{"choice":{"action":"SKIP"}}]'::jsonb`;
+    const skippedOf = new Map(skipped.map((s) => [s.id, s.n]));
+    return { items: items.map((i) => ({ ...i, skippedCount: skippedOf.get(i.id) ?? 0 })) };
   }
 
   async getUpload(user: JwtPayload, campaignId: string, id: string) {
@@ -402,6 +413,26 @@ export class SpinListUploadService {
       page,
       pageSize,
     };
+  }
+
+  /** Rejected and left-out rows, as typed, with the reason. */
+  async rejectedFile(user: JwtPayload, campaignId: string, id: string): Promise<{ buffer: Buffer; filename: string }> {
+    const clientId = gifsyClientOf(user);
+    const c = await this.campaign(clientId, campaignId);
+    const u = await this.upload(this.prisma, clientId, campaignId, id);
+    const rows = [
+      ...read<UnusableRow[]>(u.rejectedRows).map((r) => ({
+        n: r.rowNumber,
+        cells: r.cells ?? { outletCode: r.outletCode ?? '', mobile: r.mobile, name: r.name ?? '' },
+        reasons: r.reasons,
+      })),
+      ...read<StoredRow[]>(u.rows)
+        .filter(({ result }) => result.outcome === 'REJECTED' || result.outcome === 'SKIPPED')
+        // A pick has no name of its own.
+        .map(({ row, result }) => ({ n: row.rowNumber, cells: cellsOfRow({ ...row, name: row.name ?? result.name }), reasons: result.reasons })),
+    ].sort((a, b) => a.n - b.n);
+    if (!rows.length) refuseAll(['This upload has no rejected or left-out rows.']);
+    return { buffer: buildRejectedList(rows), filename: `wheel-outlets-${c.code}-rejected.xlsx` };
   }
 
   // ── Choices for held rows ───────────────────────────────────────────────────────────────────

@@ -80,16 +80,20 @@ export function checkChooseUnit(input: {
   return { ok: true, warnings: [], changes };
 }
 
-/** A lost parcel's re-send takes ANOTHER unit of the same gift, never one that an unchosen winner is counting on. */
+/**
+ * A lost parcel's re-send takes ANOTHER unit of the same gift, never one that an unchosen winner is counting on. A RETIRED gift
+ * may be used: retiring only stops new choices, and this winner chose it before. Its units are nobody else's.
+ */
 export function checkReplacementUnit(input: {
   prizes: readonly PrizeStock[];
   prizeId: string;
   unchosen: number;
 }): RuleCheck<{ changes: ReservedChange[] }> {
   const { prizes, prizeId, unchosen } = input;
-  if (!takeable(prizes, prizeId)) return refuse('No free unit of this gift is left for a re-send. Add stock first.');
+  const gift = prizes.find((p) => p.id === prizeId);
+  if (!gift || freeUnits(gift) < 1) return refuse('No free unit of this gift is left for a re-send. Add stock first.');
   const changes: ReservedChange[] = [{ prizeId, delta: 1 }];
-  if (!guaranteeHolds(tierStock(applyChanges(prizes, changes)).free, unchosen)) {
+  if (gift.retiredAt == null && !guaranteeHolds(tierStock(applyChanges(prizes, changes)).free, unchosen)) {
     return refuse('The remaining gifts in this tier are held for winners who have not chosen yet. Add stock first.');
   }
   return { ok: true, warnings: [], changes };

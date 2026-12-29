@@ -40,6 +40,8 @@ export interface UnusableListRow {
   mobile: string | null;
   name: string | null;
   reasons: string[];
+  /** What was typed, for the file of rejected rows. Absent for picks and for uploads made before this was kept. */
+  cells?: SpinListCells;
 }
 
 export interface ParsedSpinList {
@@ -53,6 +55,7 @@ export interface ParsedSpinList {
   sha256: string;
 }
 
+export type SpinListCells = Partial<Record<Field, string>>;
 type Field = 'mobile' | 'name' | 'tier' | 'zone' | 'spins' | 'outletCode' | 'state' | 'cases' | 'email' | 'employeeCode' | 'winChance';
 
 const COLUMNS: ReadonlyArray<{ field: Field; header: string; aliases: string[]; required: string; help: string }> = [
@@ -99,11 +102,31 @@ export function buildSpinListTemplate(pairs: ReadonlyArray<{ tier: string; zone:
   return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
 }
 
+/** A usable row as the template's cells. */
+export const cellsOfRow = (r: SpinListRow): SpinListCells => {
+  const { outletCode, mobile, name, tier, zone, spins, state, cases, email, employeeCode, winChance } = r;
+  const chance = typeof winChance === 'number' ? winChance / 100 : winChance;
+  const all = { outletCode, mobile, name, tier, zone, spins, state, cases, email, employeeCode, winChance: chance };
+  return Object.fromEntries(Object.entries(all).flatMap(([f, v]) => (v == null ? [] : [[f, String(v)]])));
+};
+
+/** The template's columns plus "Reason", so the rows can be corrected and uploaded again. Text cells: IDs keep their zeros. */
+export function buildRejectedList(rows: ReadonlyArray<{ cells: SpinListCells; reasons: string[] }>): Buffer {
+  const ws = aoaToSheetSafe([[...COLUMNS.map((c) => c.header), 'Reason'], ...rows.map((r) => [...COLUMNS.map((c) => r.cells[c.field] ?? ''), r.reasons.join(' ')])]);
+  rows.forEach((_, r) => COLUMNS.forEach((_c, c) => ((ws[XLSX.utils.encode_cell({ r: r + 1, c })] as XLSX.CellObject).z = '@')));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Outlets');
+  return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+}
+
 /** Text without control characters, single-spaced. */
 export const cleanText = (v: unknown): string =>
   (v == null ? '' : String(v))
     .replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ')
     .trim();
+
+/** Our own files put ' before = + - @ (common/xlsx.ts cellSafe). Taken off again when such a file comes back. */
+export const unguarded = (s: string): string => s.replace(/^'(?=[=+\-@])/, '');
 
 /**
  * The match key of an outlet ID, for BOTH sides: files, picks, choices and registered outlets. Case, hidden characters, and
@@ -200,7 +223,11 @@ export function parseSpinListFile(buf: Buffer): ParsedSpinList {
       continue;
     }
     const reasons: string[] = [];
-    const raw = (f: Field): unknown => at(r, col[f])?.v;
+    const raw = (f: Field): unknown => {
+      const v = at(r, col[f])?.v;
+      return typeof v === 'string' ? unguarded(cleanText(v)) : v;
+    };
+    const idText = (f: Field): string => unguarded(idCellText(at(r, col[f])));
     const text = (f: Field, max: number, s = cleanText(raw(f))): string | null => {
       if (s.length > max) reasons.push(`${COLUMNS.find((c) => c.field === f)!.header} is longer than ${max} characters.`);
       return s ? s.slice(0, max) : null;
@@ -213,11 +240,20 @@ export function parseSpinListFile(buf: Buffer): ParsedSpinList {
       return v;
     };
 
+    const typedCells = (): SpinListCells => {
+      const cells: SpinListCells = {};
+      for (const { field: f } of COLUMNS) {
+        const shown = cleanText(at(r, col[f])?.w);
+        const typed = f === 'outletCode' || f === 'employeeCode' ? idText(f) : f === 'winChance' && shown.endsWith('%') ? shown : cleanText(raw(f));
+        if (typed) cells[f] = typed.slice(0, 300);
+      }
+      return cells;
+    };
     const mobile = normaliseSpinMobile(raw('mobile'));
     if ('error' in mobile) reasons.push(`${mobile.error}.`);
     const row = {
       rowNumber: r + 1,
-      outletCode: text('outletCode', OUTLET_CODE_MAX, idCellText(at(r, col.outletCode))),
+      outletCode: text('outletCode', OUTLET_CODE_MAX, idText('outletCode')),
       name: text('name', 200),
       tier: text('tier', 60),
       zone: text('zone', 100),
@@ -225,7 +261,7 @@ export function parseSpinListFile(buf: Buffer): ParsedSpinList {
       state: text('state', 100),
       cases: value('cases', parseCases, 'must be a number with at most 2 decimals'),
       email: value('email', (v) => (EMAIL.test(cleanText(v)) && cleanText(v).length <= 200 ? cleanText(v) : null), 'is not a valid email address'),
-      employeeCode: text('employeeCode', 64, idCellText(at(r, col.employeeCode))),
+      employeeCode: text('employeeCode', 64, idText('employeeCode')),
       winChance: value(
         'winChance',
         (v) => (cleanText(v).toUpperCase() === CHANCE_DEFAULT_WORD ? CHANCE_DEFAULT_WORD : parseChance(v, at(r, col.winChance)?.w)),
@@ -234,7 +270,7 @@ export function parseSpinListFile(buf: Buffer): ParsedSpinList {
       pickedOutletId: null,
     } satisfies Omit<SpinListRow, 'mobile'>;
     if ('mobile' in mobile && reasons.length === 0) rows.push({ ...row, mobile: mobile.mobile });
-    else unusable.push({ rowNumber: row.rowNumber, outletCode: row.outletCode, name: row.name, mobile: 'mobile' in mobile ? mobile.mobile : null, reasons });
+    else unusable.push({ rowNumber: row.rowNumber, outletCode: row.outletCode, name: row.name, mobile: 'mobile' in mobile ? mobile.mobile : null, reasons, cells: typedCells() });
   }
   if (rows.length + unusable.length === 0) return bad('The file has no outlets.');
   return { fileError: null, rowsInFile, blankRows, ignoredColumns, rows, unusable, sha256 };

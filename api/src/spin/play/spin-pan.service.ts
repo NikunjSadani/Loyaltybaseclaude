@@ -25,6 +25,14 @@ export interface ApprovedPan {
 export type UsablePan = ApprovedPan & { ext: string; size: number };
 export type SpinPanPhoto = { bytes: Buffer; mime: string; ext: string };
 
+/** Every kind of private file of a claim: its folder, its form field, its name in messages, and whether it may be a PDF. */
+const FILE_KINDS = {
+  pan: { field: 'panPhoto', name: 'PAN card photo', pdf: false },
+  other: { field: 'otherImage', name: 'other image', pdf: false },
+  proof: { field: 'proof', name: 'proof', pdf: true },
+} as const;
+export type SpinPrivateFileKind = keyof typeof FILE_KINDS;
+
 /** Where a claim's PAN number and PAN card file come from. Every stored file is the wheel's own copy. */
 @Injectable()
 export class SpinPanService {
@@ -69,17 +77,19 @@ export class SpinPanService {
   }
 
   /** The photo's real type, read from its bytes, or a refusal. */
-  checkPhoto(file: Express.Multer.File): SpinPanPhoto {
-    if (file.buffer.length > MEDIA_UPLOAD_MAX_BYTES) throw photoRefused(fileTooLargeMessage(MEDIA_UPLOAD_MAX_BYTES));
+  checkPhoto(file: Express.Multer.File, kind: SpinPrivateFileKind = 'pan'): SpinPanPhoto {
+    const { field, name, pdf } = FILE_KINDS[kind];
+    const refused = (message: string) => new SpinRefusal(HttpStatus.BAD_REQUEST, kind === 'pan' ? 'PAN_PHOTO_INVALID' : 'FILE_INVALID', message, { field });
+    if (file.buffer.length > MEDIA_UPLOAD_MAX_BYTES) throw refused(fileTooLargeMessage(MEDIA_UPLOAD_MAX_BYTES));
     const type = sniffFileType(file.buffer);
-    const ext = type && PHOTO_EXT[type.mime];
-    if (!type || !ext) throw photoRefused('The PAN card photo must be a JPG, PNG, WEBP or HEIC image.');
+    const ext = type && (pdf && type.mime === 'application/pdf' ? 'pdf' : PHOTO_EXT[type.mime]);
+    if (!type || !ext) throw refused(`The ${name} must be a JPG, PNG, WEBP or HEIC image${pdf ? ', or a PDF' : ''}.`);
     return { bytes: file.buffer, mime: type.mime, ext };
   }
 
   /** Stores a new private file and proves it is there before its key may go on a claim. */
-  async store(where: { clientId: string; campaignId: string; winId: string }, source: SpinPanPhoto | UsablePan): Promise<string> {
-    const key = `${SPIN_PRIVATE_PREFIX}${where.clientId}/${where.campaignId}/pan/${where.winId}/${randomUUID()}.${source.ext}`;
+  async store(where: { clientId: string; campaignId: string; winId: string }, source: SpinPanPhoto | UsablePan, kind: SpinPrivateFileKind = 'pan'): Promise<string> {
+    const key = `${SPIN_PRIVATE_PREFIX}${where.clientId}/${where.campaignId}/${kind}/${where.winId}/${randomUUID()}.${source.ext}`;
     const size = 'bytes' in source ? source.bytes.length : source.size;
     try {
       if ('bytes' in source) await this.storage.uploadFile(source.bytes, key, source.mime);
@@ -88,8 +98,8 @@ export class SpinPanService {
       if (saved?.size !== size) throw new Error('the stored file is missing or incomplete');
       return key;
     } catch (e) {
-      this.logger.error(`PAN card file for win ${where.winId} was not stored: ${scrub(e)}`);
-      throw new SpinRefusal(HttpStatus.BAD_GATEWAY, 'UPLOAD_FAILED', 'The PAN card photo could not be saved, so nothing was submitted. Please try again.');
+      this.logger.error(`${kind === 'pan' ? 'PAN card' : kind} file for win ${where.winId} was not stored: ${scrub(e)}`);
+      throw new SpinRefusal(HttpStatus.BAD_GATEWAY, 'UPLOAD_FAILED', `The ${FILE_KINDS[kind].name} could not be saved, so nothing was ${kind === 'pan' ? 'submitted' : 'changed'}. Please try again.`);
     }
   }
 
@@ -99,5 +109,3 @@ export class SpinPanService {
     await this.storage.deleteFile(key).catch((e: unknown) => this.logger.warn(`Unused wheel file ${key} was not removed: ${scrub(e)}`));
   }
 }
-
-const photoRefused = (message: string): SpinRefusal => new SpinRefusal(HttpStatus.BAD_REQUEST, 'PAN_PHOTO_INVALID', message, { field: 'panPhoto' });

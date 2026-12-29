@@ -15,6 +15,7 @@ import { ErrorBox, Loading } from '../../../../../scratch/_components/scratch-sh
 import { Empty, LINK, TableBox } from '../../../../results/_components/results-ui';
 import { count, plural, readPage } from '../../../../results/_lib/results-text';
 import { CampaignScreen } from '../../../_components/campaign-screen';
+import { RejectedRows } from '../../../_components/rejected-rows';
 import { ConfirmDialog, DoneNote, failureText, Notice, PageButtons, Section, STACK, STACK_CELL, TextField, useBringTo, useSave, useUnsaved } from '../../../_components/setup-ui';
 import { useFetch, useRecord, type RecordStore } from '../../../_lib/hooks';
 import { paths, setupApi, type Choice, type Detail, type Outcome, type RowChoice, type Upload, type UploadRow, type UploadWarning } from '../../../_lib/setup-api';
@@ -107,6 +108,13 @@ function UploadView({ detail, initial, stopped }: { detail: Detail; initial: Upl
         <Section title={`${plural(u.outcomes.HELD, 'row')} need${u.outcomes.HELD === 1 ? 's' : ''} your choice`} intro="Nothing can be saved until every one has an answer. Answer them in the list below.">
           {u.sameOutletForAllCount > 0 && <SameForAll rows={u.sameOutletForAllCount} picks={picked.size} busy={store.busy} disabled={choosing.unsure} onYes={() => choose('SAME_FOR_ALL')} />}
         </Section>
+      )}
+
+      {u.outcomes.REJECTED + u.outcomes.SKIPPED > 0 && (
+        <div className="space-y-1">
+          <RejectedRows campaignId={campaignId} uploadId={u.id} />
+          <p className="text-xs text-gray-600">The rejected rows and the rows left out by choice, each with its reason. Correct them in the file and upload it again.</p>
+        </div>
       )}
 
       <Rows detail={detail} upload={u} open={open} busy={store.busy || choosing.unsure} revision={rowsOf.revision} picked={picked} onPick={(n, c) => setPicked((old) => new Map(old).set(n, c))} onUndo={(n) => void choose([{ rowNumber: n, action: 'UNDO' }])} />

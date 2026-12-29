@@ -9,5 +9,7 @@ export const WHEEL_PORTAL_PATH = '/wheel';
 export const WHEEL_HOME_PATH = '/wheel/home';
 /** Results. The bare path opens the running campaign; each campaign is at /wheel/results/<id>. */
 export const WHEEL_RESULTS_PATH = '/wheel/results';
+/** Checking claims and sending gifts: Gifsy only. */
+export const WHEEL_CLAIMS_PATH = '/wheel/claims';
 /** The partner app's wheel page (the portal door, §4.3). */
 export const PARTNER_SPIN_PATH = '/partner/spin';

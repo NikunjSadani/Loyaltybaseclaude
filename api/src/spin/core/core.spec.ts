@@ -239,6 +239,10 @@ describe('stock', () => {
     expect(checkReplacementUnit({ prizes, prizeId: 'a', unchosen: 1 })).toMatchObject({ ok: true, changes: [{ prizeId: 'a', delta: 1 }] });
     expect(checkReplacementUnit({ prizes, prizeId: 'a', unchosen: 2 }).ok).toBe(false);
     expect(checkReplacementUnit({ prizes: [gift('a', 1, 1), gift('b', 5)], prizeId: 'a', unchosen: 0 }).ok).toBe(false);
+    // A retired gift can still replace its own lost parcel, and takes nothing from the others.
+    const retired = { ...gift('r', 2, 1), retiredAt: new Date() };
+    expect(checkReplacementUnit({ prizes: [retired, gift('b', 1)], prizeId: 'r', unchosen: 1 })).toMatchObject({ ok: true, changes: [{ prizeId: 'r', delta: 1 }] });
+    expect(checkReplacementUnit({ prizes: [{ ...retired, reserved: 2 }], prizeId: 'r', unchosen: 0 }).ok).toBe(false);
   });
 });
 

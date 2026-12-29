@@ -3,13 +3,14 @@
  * `roles` limits it (for example ['GIFSY_ADMIN'] for setup). The backend re-checks every call. The phone bar has room for
  * five entries.
  */
-import { BarChart3, Home, Settings } from 'lucide-react';
+import { BarChart3, ClipboardCheck, Home, Settings } from 'lucide-react';
 import type { NavItem } from '@/components/layout/nav-bottom';
-import { WHEEL_HOME_PATH, WHEEL_RESULTS_PATH } from './wheel-paths';
+import { WHEEL_CLAIMS_PATH, WHEEL_HOME_PATH, WHEEL_RESULTS_PATH } from './wheel-paths';
 
 const WHEEL_NAV: (NavItem & { roles: 'all' | readonly string[] })[] = [
   { href: WHEEL_HOME_PATH, label: 'Home', icon: Home, roles: 'all' },
   { href: WHEEL_RESULTS_PATH, label: 'Results', icon: BarChart3, roles: 'all' },
+  { href: WHEEL_CLAIMS_PATH, label: 'Claims', icon: ClipboardCheck, roles: ['GIFSY_ADMIN'] },
   { href: '/wheel/setup', label: 'Setup', icon: Settings, roles: ['GIFSY_ADMIN'] },
 ];
 

@@ -290,6 +290,37 @@ function AddGift({ tier: t, store }: { tier: Tier; store: Store }) {
   );
 }
 
+/** All that can still change on a gift that is no longer offered. */
+function AddUnits({ gift: g, store }: { gift: Gift; store: Store }) {
+  return (
+    <EditForm
+      store={store}
+      label={`Add units of ${g.name}`}
+      saved={{ units: '' }}
+      names={{ units: 'Units to add' }}
+      submitText="Add units"
+      done={`The units of ${g.name} are added. It is still not offered to new winners.`}
+      validate={(v) => ({ units: errorOf(parseCount(v.units, 'The units to add', 1)) })}
+      send={({ latest, values }) => {
+        const now = latest.tiers.flatMap((t) => t.prizes).find((p) => p.id === g.id) ?? g;
+        return setupApi.updateGift(latest.campaign.id, g.id, { version: now.version, stock: now.stock + numberOf(parseCount(values.units, 'The units to add', 1)) });
+      }}
+      fields={(d, errors) => (
+        <TextField
+          className="max-w-sm"
+          label="Units to add"
+          fullLabel={`Units of ${g.name} to add`}
+          inputMode="numeric"
+          value={d.values.units}
+          onChange={(v) => d.set('units', v)}
+          error={errors.units}
+          help="Only for a winner who already chose this gift and whose parcel was lost: another unit may be needed to send it again."
+        />
+      )}
+    />
+  );
+}
+
 function GiftCard({ gift: g, store }: { gift: Gift; store: Store }) {
   const picture = useSave(store);
   const retire = useSave(store);
@@ -309,7 +340,7 @@ function GiftCard({ gift: g, store }: { gift: Gift; store: Store }) {
         {g.retiredAt && <span className="rounded-full border border-gray-300 bg-gray-50 px-2.5 py-0.5 text-xs font-semibold text-gray-700">No longer offered</span>}
       </div>
       <p className="text-sm tabular-nums text-gray-700">
-        Stock {count(g.stock)} · Reserved by winners {count(g.reserved)} · {g.retiredAt ? 'Not offered' : `Free ${count(g.free)}`}
+        Stock {count(g.stock)} · Reserved by winners {count(g.reserved)} · {g.retiredAt ? `Left for sending again ${count(g.stock - g.reserved)}` : `Free ${count(g.free)}`}
         {g.lostUnits > 0 && ` · Lost in delivery ${count(g.lostUnits)}`}
       </p>
       <Picture
@@ -321,6 +352,7 @@ function GiftCard({ gift: g, store }: { gift: Gift; store: Store }) {
       />
       {picture.outcome}
       {retire.outcome}
+      {g.retiredAt && <AddUnits gift={g} store={store} />}
       {!g.retiredAt && (
         <details>
           <summary className="min-h-9 cursor-pointer text-sm font-medium text-gray-700">Change or stop offering {g.name}</summary>

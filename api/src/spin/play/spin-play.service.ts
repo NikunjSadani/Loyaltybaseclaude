@@ -225,6 +225,7 @@ export class SpinPlayService {
             consentAt: terms.termsAcceptedAt,
             consentText: termsOf(l.campaign).terms, // the full terms, exactly as ticked
             submittedAt: l.now,
+            piiPurgedAt: null, // a PAN given after a clean-up must be cleaned up again later
             version: { increment: 1 },
           },
         });

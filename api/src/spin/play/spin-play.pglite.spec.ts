@@ -1682,6 +1682,19 @@ describe('claim', () => {
     expect(await pg.prisma.spinMessage.count({ where: { winId: old.id, status: 'SENT' } })).toBe(2);
   });
 
+  it('a new PAN given after the clean-up will be cleaned up again later', async () => {
+    const w = await world();
+    const { e, h, version } = await chosen(w);
+    await claim(w, e.id, h, version);
+    await pg.prisma.spinWin.update({ where: { entryId: e.id }, data: { claimStatus: 'SENT_BACK', sentBackReason: 'x', piiPurgedAt: new Date(), panNumber: null, panImageKey: null } });
+    const s = (await state(w, e.id, h)).body.data;
+    expect(s.claim).toMatchObject({ panNumberNeeded: true, panPhotoNeeded: true });
+    expect(refused(await claim(w, e.id, h, s.claim.version, { panNumber: undefined }, null)).code).toBe('DETAILS_MISSING');
+    expect((await win(e.id)).piiPurgedAt).not.toBeNull();
+    expect((await claim(w, e.id, h, s.claim.version)).status).toBe(200);
+    expect(await win(e.id)).toMatchObject({ claimStatus: 'SUBMITTED', panNumber: PAN, piiPurgedAt: null });
+  });
+
   it('a cancelled win is closed', async () => {
     const w = await world();
     const { e, h, version } = await chosen(w);

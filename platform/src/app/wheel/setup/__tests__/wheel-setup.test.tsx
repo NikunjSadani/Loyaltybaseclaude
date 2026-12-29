@@ -37,7 +37,7 @@ const at = (days: number) => new Date(Date.now() + days * DAY).toISOString();
 const detail = (campaign: Partial<Campaign> = {}, rest: Partial<Detail> = {}): Detail => ({
   campaign: {
     id: 'c1', code: 'diwali', name: 'Diwali wheel', status: 'LIVE', state: 'LIVE', startAt: at(-2), endAt: at(5), closedAt: null, images: { logo: null, background: null }, version: 7, createdAt: at(-9),
-    closeReason: null, closedForfeited: null, colours: { extra: '#123456' }, templates: {}, terms: 'T', consentText: null, ...campaign,
+    closeReason: null, closedForfeited: null, colours: { extra: '#123456' }, templates: {}, terms: 'T', consentText: null, tax: null, ...campaign,
   },
   totals: { outlets: 5000, spinsTotal: 9000, spinsUsed: 40, winners: 6, unchosenWinners: 3, claims: { WON: 3 } },
   tiers: [
@@ -715,11 +715,18 @@ describe('adding outlets', () => {
     await waitFor(() => expect(sent(`POST ${C}/outlets/uploads/pick`)).toEqual([{ spinsMode: 'ADD', filter: { outletTypeIds: ['ot1'], outletCodes: ['A1', 'A2'] }, tierId: 't1', zoneName: 'North', spins: 3, winChanceBp: 0 }]));
   });
   it('previous uploads: the 100 limit is said', async () => {
-    const item = { source: 'EXCEL', fileName: 'a.xlsx', status: 'DISCARDED', rowsInFile: 1, createdCount: 1, updatedCount: 0, rejectedCount: 0, heldCount: 0, createdAt: at(0), confirmedAt: null };
+    const item = { source: 'EXCEL', fileName: 'a.xlsx', status: 'DISCARDED', rowsInFile: 1, createdCount: 1, updatedCount: 0, rejectedCount: 0, skippedCount: 0, heldCount: 0, createdAt: at(0), confirmedAt: null };
     server[`GET ${C}/outlets/uploads`] = ok({ items: Array.from({ length: 100 }, (_, i) => ({ ...item, id: `u${i}` })) });
     open(UploadsPage);
     expect(await screen.findByText('Only the latest 100 uploads are shown.')).toBeInTheDocument();
     expect(screen.getAllByText('Discarded: nothing saved')).toHaveLength(100);
+    expect(screen.queryByText(/left out by choice/)).not.toBeInTheDocument();
+  });
+  it('previous uploads: rows left out by choice are said and can be downloaded, also when none was rejected', async () => {
+    server[`GET ${C}/outlets/uploads`] = ok({ items: [{ id: 'u1', source: 'EXCEL', fileName: 'a.xlsx', status: 'CONFIRMED', rowsInFile: 3, createdCount: 1, updatedCount: 0, rejectedCount: 0, skippedCount: 2, heldCount: 0, createdAt: at(0), confirmedAt: at(0) }] });
+    open(UploadsPage);
+    expect(await screen.findByText('2 left out by choice')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Download rejected rows of a.xlsx/ })).toBeInTheDocument();
   });
 });
 

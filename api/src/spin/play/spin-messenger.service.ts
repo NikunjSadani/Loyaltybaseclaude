@@ -4,7 +4,7 @@ import type { Prisma, SpinMessageStatus } from '@prisma/client';
 import { Msg91Service } from '../../notifications/msg91.service';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { PrismaService } from '../../prisma/prisma.service';
-import { currentMobileOf, SPIN_ENTRY_LINKS } from '../core';
+import { currentMobileOf, isCampaignStopped, readDbClock, SPIN_ENTRY_LINKS } from '../core';
 import { maskMobile, scrub, sha256, templateOf } from './play-rules';
 import { wheelSwitches } from './spin-actor';
 
@@ -149,6 +149,7 @@ export class SpinMessengerService {
     if (kind === 'SENT_BACK') {
       // A late send must not ask for a correction that was already made.
       if (m.win.claimStatus !== 'SENT_BACK') return { status: 'FAILED', templateRef, error: 'Not sent: the claim is no longer waiting for a correction.' };
+      if (isCampaignStopped(m.campaign, await readDbClock(this.prisma))) return { status: 'FAILED', templateRef, error: 'Not sent: the campaign has stopped, so the outlet can no longer correct the details.' };
       extra.push(hidePan(m.win.sentBackReason ?? ''));
     }
     if (kind === 'DISPATCHED') {

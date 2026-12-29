@@ -11,6 +11,7 @@ import { Card } from '@/components/ui/card';
 import { formatISTDateTime } from '@/lib/ist-date';
 import { cn } from '@/lib/utils';
 import { ErrorBox, Loading } from '../../../../../scratch/_components/scratch-shared';
+import { claimPaths } from '../../../../claims/_lib/claims-api';
 import { PanPhoto } from '../../../_components/pan-photo';
 import { CampaignHeader, LINK, Mobile, TableBox } from '../../../_components/results-ui';
 import { listPath, outletUrl, useLoad, type Claim, type Delivery, type OutletReply, type OutletRow, type Play } from '../../../_lib/results-api';
@@ -136,6 +137,12 @@ function GiftSection({ campaignId, outlet, claim }: { campaignId: string; outlet
             {claim.recheckNeeded && <p className="text-sm font-semibold text-amber-800">Re-check needed: the details changed after the gift was sent.</p>}
             {claim.sentBackReason && <p className="text-sm text-gray-700">Reason sent back: {claim.sentBackReason}</p>}
             {claim.cancelReason && <p className="text-sm text-gray-700">Reason cancelled: {claim.cancelReason}</p>}
+            {/* Only Gifsy is sent this field, and only Gifsy can open a claim. */}
+            {'panNumber' in claim && (
+              <Link href={claimPaths.claim(campaignId, claim.winId, 'view=ALL')} className={cn(LINK, 'inline-flex min-h-11 items-center text-sm')}>
+                Open the claim
+              </Link>
+            )}
           </div>
           <Lines>
             <Line label="Gift">{claim.prizeName ?? 'Not chosen'}</Line>

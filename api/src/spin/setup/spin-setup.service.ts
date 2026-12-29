@@ -123,6 +123,11 @@ export class SpinSetupService {
       terms: c.terms,
       consentText: c.consentText,
       taxRecorded: c.taxRecordedAt != null,
+      /** The CA's answer (plan §15, POST spin/delivery/…/tax). Null until recorded; then gifts may be sent. */
+      tax:
+        c.taxRecordedAt == null
+          ? null
+          : { treatment: c.taxTreatment, note: (asRecord(c.taxDetails).note as string | undefined) ?? null, recordedAt: c.taxRecordedAt, recordedByName: null as string | null },
       version: c.version,
       createdAt: c.createdAt,
       updatedAt: c.updatedAt,
@@ -175,7 +180,7 @@ export class SpinSetupService {
     const c = await this.prisma.spinCampaign.findFirst({ where: { id, clientId } });
     if (!c) throw new NotFoundException('Campaign not found.');
     const now = await readDbClock(this.prisma);
-    const [tiers, rules, prizes, pairs, unchosenByTier, claims, domains] = await Promise.all([
+    const [tiers, rules, prizes, pairs, unchosenByTier, claims, domains, taxBy] = await Promise.all([
       this.prisma.spinTier.findMany({ where, orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }] }),
       this.prisma.spinRule.findMany({ where, orderBy: { zoneKey: 'asc' } }),
       this.prisma.spinPrize.findMany({ where, orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }] }),
@@ -186,10 +191,12 @@ export class SpinSetupService {
           FROM spin_wins w JOIN spin_campaigns c ON c.id = w."campaignId"
          WHERE w."clientId" = ${clientId} AND w."campaignId" = ${id} GROUP BY 1`,
       this.prisma.clientDomain.findMany({ where: { clientId }, select: { domain: true, isPrimary: true } }),
+      c.taxRecordedById ? this.prisma.user.findUnique({ where: { id: c.taxRecordedById }, select: { name: true } }) : null,
     ]);
+    const view = this.campaignView(c, now);
     const pairOf = new Map(pairs.map((p) => [`${p.tierId}|${p.zoneKey}`, p]));
     return {
-      campaign: this.campaignView(c, now),
+      campaign: { ...view, tax: view.tax && { ...view.tax, recordedByName: taxBy?.name ?? null } },
       /** The full link for outlets, or null when the client has no primary address. */
       publicUrl: spinPublicUrl(domains, clientId, c.code),
       runFacts: runFacts({
@@ -644,7 +651,9 @@ export class SpinSetupService {
   async updatePrize(user: JwtPayload, campaignId: string, prizeId: string, dto: UpdateSpinPrizeDto, trustedVisitorIp: boolean) {
     return this.edit(user, campaignId, trustedVisitorIp, async (tx, l) => {
       const p = this.prizeOf(l, prizeId, dto.version);
-      if (p.retiredAt) refuseAll(['This gift is retired and can no longer be changed.']);
+      // More units of a retired gift are allowed: a lost parcel may have to be sent again.
+      const onlyMoreStock = dto.stock !== undefined && dto.stock > p.stock && [dto.name, dto.description, dto.valuePaise, dto.sortOrder].every((v) => v === undefined);
+      if (p.retiredAt && !onlyMoreStock) refuseAll(['This gift is retired. Only units can be added to it, to send a lost gift again.']);
       const name = dto.name === undefined ? undefined : nameOf(dto.name, 'gift');
       if (name !== undefined) this.assertPrizeNameFree(l, p.tierId, name, prizeId);
       const d = diffOf(p, {

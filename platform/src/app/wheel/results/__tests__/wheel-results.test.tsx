@@ -247,6 +247,12 @@ describe('lists', () => {
     return nav.router.push.mock.calls.at(-1)?.[0];
   };
 
+  it.each(KINDS)('%s: only Gifsy gets the link from a winner to its claim', async (k) => {
+    await openList(k, 'winners');
+    await screen.findByRole('table', { name: 'Winners' });
+    expect(screen.queryAllByRole('link', { name: 'Open the claim of Asha Stores' }).map((l) => l.getAttribute('href'))).toEqual(k === 'GIFSY' ? [`/wheel/claims/c1/wins/${claimOf(k).winId}?view=ALL`] : []);
+  });
+
   it.each(KINDS)('%s: outlets list', async (k) => {
     await openList(k, 'outlets');
     const table = await screen.findByRole('table', { name: 'Outlets' });
@@ -419,6 +425,11 @@ describe('outlet detail', () => {
     else expect(text()).not.toMatch(GIFSY_ONLY);
     if (!head(k)) expect(text()).not.toMatch(HEAD_ONLY);
     expect(text()).not.toMatch(/hidden|not allowed|undefined|null/i);
+  });
+
+  it.each(KINDS)('%s: only Gifsy gets the link to the claim', async (k) => {
+    await openDetail(k);
+    expect(screen.queryAllByRole('link', { name: 'Open the claim' }).map((l) => l.getAttribute('href'))).toEqual(k === 'GIFSY' ? [`/wheel/claims/c1/wins/${claimOf(k).winId}?view=ALL`] : []);
   });
 
   it('an outlet that never spun or won', async () => {

@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Param, Patch, Post, Query, StreamableFile, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
+import { Body, Controller, Get, Header, HttpCode, HttpStatus, Param, Patch, Post, Query, StreamableFile, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { CurrentUser, JwtPayload } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
@@ -78,6 +78,14 @@ export class SpinListController {
   @Get('uploads/:uploadId/rows')
   uploadRows(@CurrentUser() user: JwtPayload, @Param('campaignId') campaignId: string, @Param('uploadId') uploadId: string, @Query() q: SpinUploadRowsQueryDto) {
     return this.uploads.uploadRows(user, campaignId, uploadId, q);
+  }
+
+  // The site's edge cache keeps *.xlsx answers unless told not to.
+  @Get('uploads/:uploadId/rejected.xlsx')
+  @Header('Cache-Control', 'private, no-store')
+  async rejected(@CurrentUser() user: JwtPayload, @Param('campaignId') campaignId: string, @Param('uploadId') uploadId: string): Promise<StreamableFile> {
+    const { buffer, filename } = await this.uploads.rejectedFile(user, campaignId, uploadId);
+    return new StreamableFile(buffer, { type: XLSX_TYPE, disposition: `attachment; filename="${filename}"` });
   }
 
   @Post('uploads/:uploadId/choices')

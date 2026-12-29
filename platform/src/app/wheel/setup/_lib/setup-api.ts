@@ -36,6 +36,8 @@ export interface Campaign extends Omit<CampaignListItem, 'outlets' | 'spinsTotal
   templates: Partial<Record<TemplateKey, string | null>>;
   terms: string | null;
   consentText: string | null;
+  /** What the CA answered. Null until it is recorded; no gift can be sent before that. */
+  tax: { treatment: string; note: string | null; recordedAt: string; recordedByName: string | null } | null;
 }
 
 export interface ZoneRule {
@@ -174,6 +176,8 @@ export interface UploadListItem {
   createdCount: number;
   updatedCount: number;
   rejectedCount: number;
+  /** Rows the uploader left out by choice. */
+  skippedCount: number;
   heldCount: number;
   createdAt: string;
   confirmedAt: string | null;
@@ -258,11 +262,11 @@ export function failureOf(r: Extract<FundResult<unknown>, { ok: false }>): Failu
   return { kind: 'other', message };
 }
 
-async function send<T>(url: string, init?: RequestInit): Promise<Result<T>> {
+export async function send<T>(url: string, init?: RequestInit): Promise<Result<T>> {
   const r = await call<T>(url, init);
   return r.ok ? { ok: true, data: r.data } : { ok: false, failure: failureOf(r) };
 }
-const json = <T>(method: 'POST' | 'PATCH', url: string, body: unknown): Promise<Result<T>> =>
+export const json = <T>(method: 'POST' | 'PATCH', url: string, body: unknown): Promise<Result<T>> =>
   send(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 /** The browser sets the multipart header itself. */
 const form = <T>(url: string, fields: Record<string, string>, file: File): Promise<Result<T>> => {
@@ -326,6 +330,12 @@ export const setupApi = {
   campaignImage: (id: string, slot: 'logo' | 'background', version: number, file: File) => form<Detail>(`${C(id)}/image`, { slot, version: String(version) }, file),
   switchCampaign: (id: string, action: SwitchAction, body: { version: number; reason?: string }) => json<Detail>('POST', `${C(id)}/${action}`, body),
   close: (id: string, body: { version: number; confirm?: boolean; reason?: string }) => json<Detail & { forfeited: number }>('POST', `${C(id)}/close`, body),
+  /** The answer holds only what this save changed, so it is put into the campaign we hold. */
+  recordTax: async (held: Detail, body: { treatment: string; note: string; confirm: true }): Promise<Result<Detail>> => {
+    const { id, version } = held.campaign;
+    const r = await json<Pick<Campaign, 'version' | 'tax'>>('POST', `/api/spin/delivery/campaigns/${enc(id)}/tax`, { version, ...body });
+    return r.ok ? { ok: true, data: { ...held, campaign: { ...held.campaign, version: r.data.version, tax: r.data.tax } } } : r;
+  },
 
   createTier: (id: string, body: { name: string; sortOrder?: number; colours?: Words }) => json<Detail>('POST', `${C(id)}/tiers`, body),
   updateTier: (id: string, tierId: string, body: { version: number; name?: string; sortOrder?: number; colours?: Words }) => json<Detail>('PATCH', `${C(id)}/tiers/${enc(tierId)}`, body),
@@ -359,6 +369,7 @@ export const setupApi = {
   discard: (id: string, uploadId: string) => json<Upload>('POST', `${U(id, uploadId)}/discard`, {}),
 };
 export const templateUrl = (id: string) => `${OUTLETS(id)}/template`;
+export const rejectedRowsUrl = (id: string, uploadId: string) => `${U(id, uploadId)}/rejected.xlsx`;
 
 /**
  * The newest copy of one outlet. The API has no "one outlet" call, so the list is searched by what is known about it; an
@@ -389,4 +400,6 @@ export const paths = {
   add: (id: string) => `${S(id)}/add`,
   uploads: (id: string) => `${S(id)}/uploads`,
   upload: (id: string, uploadId: string, query = '') => `${S(id)}/uploads/${enc(uploadId)}${query ? `?${query}` : ''}`,
+  messages: (id: string, query = '') => `${S(id)}/messages${query ? `?${query}` : ''}`,
+  history: (id: string, query = '') => `${S(id)}/history${query ? `?${query}` : ''}`,
 };

@@ -292,7 +292,12 @@ describe('tiers, win chances and gifts', () => {
     await svc.createPrize(user, id, d.tiers[0].id, { name: 'Lamp', valuePaise: 100, stock: 2 }, true);
     const c = await svc.retirePrize(user, id, fan.id, { version: 0, reason: 'broken' }, true);
     expect(c.tiers[0].units).toEqual({ stock: 2, reserved: 0, free: 2 });
-    expect((await refusal(svc.updatePrize(user, id, fan.id, { version: 1, stock: 9 }, true))).message).toMatch(/retired/);
+    // Retired: only more units, for a lost parcel. Nothing else, and never fewer.
+    for (const no of [{ name: 'Other' }, { stock: 0 }, { stock: 9, name: 'Other' }]) {
+      expect((await refusal(svc.updatePrize(user, id, fan.id, { version: 1, ...no }, true))).message).toMatch(/retired/);
+    }
+    await svc.updatePrize(user, id, fan.id, { version: 1, stock: 9 }, true);
+    expect(await pg.prisma.spinPrize.findUnique({ where: { id: fan.id } })).toMatchObject({ stock: 9, retiredAt: expect.any(Date) });
     expect(await history(id, 'PRIZE_RETIRE')).toMatchObject([{ reason: 'broken' }]);
   });
 

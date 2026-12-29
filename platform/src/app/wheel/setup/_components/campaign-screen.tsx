@@ -19,6 +19,8 @@ const TABS = [
   ['Outlets', (id: string) => paths.outlets(id)],
   ['Add outlets', paths.add],
   ['Previous uploads', paths.uploads],
+  ['Messages', (id: string) => paths.messages(id)],
+  ['History', (id: string) => paths.history(id)],
 ] as const;
 export type SetupTab = (typeof TABS)[number][0];
 

@@ -1,5 +1,5 @@
 import * as XLSX from 'xlsx';
-import { buildSpinListTemplate, parseCases, parseChance, parseSpinListFile, parseSpins, SPIN_LIST_MAX_ROWS } from './spin-list.parse';
+import { buildRejectedList, buildSpinListTemplate, cellsOfRow, parseCases, parseChance, parseSpinListFile, parseSpins, SPIN_LIST_MAX_ROWS } from './spin-list.parse';
 
 const HEAD = ['Mobile', 'Outlet name', 'Tier', 'Zone', 'Spins', 'Outlet ID', 'Win chance (%)', 'Email', 'Cases purchased'];
 function book(rows: unknown[][]): Buffer {
@@ -26,6 +26,19 @@ describe('reading a file', () => {
     ]);
     expect(p.unusable).toEqual([expect.objectContaining({ rowNumber: 4, mobile: null, name: 'C' })]);
     expect(p.unusable[0].reasons).toHaveLength(5);
+  });
+
+  it('rejected rows go back into a file as typed, formulas defused, and read the same when uploaded again', () => {
+    const typed = [['12', '=1+1', 'Gold', 'North', 'x', '0045', 12.5, '-a@b.in', '1,200.5']];
+    const first = parseSpinListFile(book([HEAD, ...typed])).unusable[0];
+    expect(first.cells).toMatchObject({ mobile: '12', name: '=1+1', spins: 'x', outletCode: '0045', winChance: '12.5', cases: '1,200.5' });
+    const buf = buildRejectedList([{ cells: first.cells!, reasons: first.reasons }]);
+    const ws = XLSX.read(buf, { cellFormula: true }).Sheets.Outlets;
+    expect([ws.B2.v, ws.B2.f, ws.F2.v]).toEqual(["'=1+1", undefined, '0045']);
+    const again = parseSpinListFile(buf);
+    expect(again).toMatchObject({ ignoredColumns: ['Reason'], unusable: [{ cells: first.cells, reasons: first.reasons }] });
+    const [row] = parseSpinListFile(book([HEAD, ['9876543210', 'A', 'Gold', 'North', 3, '007', 0.25, 'a@b.in', 2]])).rows;
+    expect(parseSpinListFile(buildRejectedList([{ cells: cellsOfRow(row), reasons: [] }])).rows).toEqual([row]);
   });
 
   it('refuses a whole file with a clear reason', () => {

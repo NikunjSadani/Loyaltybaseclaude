@@ -8,6 +8,7 @@ import { ErrorBox, Loading } from '../../../../scratch/_components/scratch-share
 import { Empty, LINK, TableBox } from '../../../results/_components/results-ui';
 import { count } from '../../../results/_lib/results-text';
 import { CampaignScreen } from '../../_components/campaign-screen';
+import { RejectedRows } from '../../_components/rejected-rows';
 import { failureText, STACK, STACK_CELL } from '../../_components/setup-ui';
 import { useFetch } from '../../_lib/hooks';
 import { paths, setupApi, type UploadListItem } from '../../_lib/setup-api';
@@ -66,7 +67,16 @@ function Uploads({ campaignId }: { campaignId: string }) {
                 <td role="cell" data-label="New" className={`${STACK_CELL} tabular-nums md:text-right`}>{count(u.createdCount)}</td>
                 <td role="cell" data-label="Updated" className={`${STACK_CELL} tabular-nums md:text-right`}>{count(u.updatedCount)}</td>
                 <td role="cell" data-label="Needs a choice" className={`${STACK_CELL} tabular-nums md:text-right`}>{count(u.heldCount)}</td>
-                <td role="cell" data-label="Rejected" className={`${STACK_CELL} tabular-nums md:text-right`}>{count(u.rejectedCount)}</td>
+                <td role="cell" data-label="Rejected" className={`${STACK_CELL} tabular-nums md:text-right`}>
+                  {count(u.rejectedCount)}
+                  {u.skippedCount > 0 && <span className="block text-xs text-gray-600">{count(u.skippedCount)} left out by choice</span>}
+                  {/* The file holds the rows left out too. */}
+                  {u.rejectedCount + u.skippedCount > 0 && (
+                    <div className="mt-1 md:flex md:justify-end">
+                      <RejectedRows campaignId={campaignId} uploadId={u.id} of={`${u.fileName ?? 'the pick'}, ${formatISTDateTime(u.createdAt)}`} />
+                    </div>
+                  )}
+                </td>
               </tr>
             ))}
           </tbody>
