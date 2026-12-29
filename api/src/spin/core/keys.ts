@@ -104,6 +104,9 @@ export const SPIN_CHANGE_ACTIONS = [
   'DISPATCH_CREATE',
   'DISPATCH_OUTCOME',
   'DISPATCH_PARCEL',
+  /** Courier or tracking number corrected, or a wrong outcome taken back. */
+  'DISPATCH_EDIT',
+  'MESSAGE_RESEND',
 ] as const;
 export type SpinChangeAction = (typeof SPIN_CHANGE_ACTIONS)[number];
 

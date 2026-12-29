@@ -119,7 +119,7 @@ export function acceptTerms(e: Acceptance, c: TermsSource, mobile: string, sentH
 }
 
 /** Name of a message template in SpinCampaign.templates. */
-export const templateOf = (c: Pick<SpinCampaign, 'templates'>, key: 'otp' | 'claimSubmitted'): string | null => text(record(c.templates)[key]);
+export const templateOf = (c: Pick<SpinCampaign, 'templates'>, key: 'otp' | 'claimSubmitted' | 'sentBack' | 'dispatched'): string | null => text(record(c.templates)[key]);
 
 export const sha256 = (v: string): string => createHash('sha256').update(v).digest('hex');
 export const maskMobile = (mobile: string): string => `••••••${mobile.slice(-4)}`;

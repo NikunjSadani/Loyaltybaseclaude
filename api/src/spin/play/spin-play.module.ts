@@ -17,5 +17,7 @@ import { SpinRateLimitService } from './spin-rate-limit.service';
 @Module({
   controllers: [SpinLinkController, SpinPublicImageController, SpinPortalController],
   providers: [SpinLinkService, SpinPortalService, SpinPlayService, SpinPanService, SpinMessengerService, SpinRateLimitService, SpinSessionGuard, SpinFeatureGuard],
+  /** Used by the staff modules claims/, delivery/ and messages/. */
+  exports: [SpinMessengerService, SpinPanService],
 })
 export class SpinPlayModule {}

@@ -1,6 +1,9 @@
 import { Module } from '@nestjs/common';
 import { SpinFeatureGuard } from './access/spin-feature.guard';
+import { SpinClaimsModule } from './claims/spin-claims.module';
+import { SpinDeliveryModule } from './delivery/spin-delivery.module';
 import { SpinListModule } from './list/spin-list.module';
+import { SpinMessagesModule } from './messages/spin-messages.module';
 import { SpinPlayModule } from './play/spin-play.module';
 import { SpinResultsModule } from './results/spin-results.module';
 import { SpinSetupModule } from './setup/spin-setup.module';
@@ -16,7 +19,7 @@ import { SpinSetupModule } from './setup/spin-setup.module';
  * access/spin-roles.pin.spec.ts checks all of this.
  */
 @Module({
-  imports: [SpinSetupModule, SpinListModule, SpinPlayModule, SpinResultsModule],
+  imports: [SpinSetupModule, SpinListModule, SpinPlayModule, SpinResultsModule, SpinClaimsModule, SpinDeliveryModule, SpinMessagesModule],
   providers: [SpinFeatureGuard],
   exports: [SpinFeatureGuard],
 })

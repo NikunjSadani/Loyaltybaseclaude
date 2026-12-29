@@ -466,3 +466,79 @@ Not checked by anyone yet: runtime behaviour, KYC "PAN approved" detail, tax.
 - Rules across tables (caps vs stock, unchosen vs free) are enforced in code under §14.2's locks. Row checks and partial unique
   indexes are hand-written in the migration, noted in `schema.prisma`, and pinned by a spin schema-guard test.
 - Open dispatch = unique `(winId) WHERE outcome IS NULL`. The new `OtpPurpose` value has its own migration.
+
+## 15. Phase 2 contract (started 2026-12-29; owner: "Build phase 2: claim checking, editing, delivery, messages")
+
+Everything here is tenant-scoped: wheel folders only, no shared file, no new migration. Gifsy admin working inside the client
+(`SPIN_GIFSY_ROLES` + `gifsyClientOf`), behind `SpinFeatureGuard`, like the setup screens. Other roles keep their read-only results.
+
+**Common rules**
+- Writes: `spinWrite` + `lockSpinRows({ mode: 'SHARE', entryId, winId })`, plus `prizes: 'TIER'` when stock moves. Decide only through
+  `checkClaimStep`, `checkFulfilmentStep`, `checkReplacementUnit`. Every write takes the win's `version` (409 STALE), raises it by
+  one, and writes a `SpinChange` row in the same transaction. Errors are those of `setup/spin-write.ts`.
+- A message is queued inside the transaction (`SpinMessengerService.queue`) and delivered after the commit. It never fails the step.
+  Its outcome is shown on the claim. A blocked mobile: the step is saved, no message row can be made, and the answer's `warnings` say so.
+- Every write answers `{ claim: ClaimDetail, warnings: string[] }`, read again after the commit.
+- PAN values never reach a log, a message or a non-Gifsy role. Private files are opened only through a recorded, two-minute link.
+
+**Claims** `spin/claims/campaigns/:campaignId` (`api/src/spin/claims/`)
+
+| Call | Body / query | Answer |
+|---|---|---|
+| GET `wins` | `view, q, tierId, zone, page, pageSize` | `{ campaign: { id, name, code, state, stopped, taxRecorded }, counts: Record<View, number>, items: ClaimRow[], page, pageSize, total }`. `counts` use the same `q`, tier and zone |
+| GET `wins/:winId` | | `ClaimDetail` |
+| PATCH `wins/:winId` | multipart: `version, reason`, any of `claimantName, address, city, state, pincode, panNumber`; files `panPhoto`, `otherImage` (one) with `otherImageLabel`; `removeOtherImage` (a file id) | write answer |
+| POST `wins/:winId/check` | `{ version }` | write answer |
+| POST `wins/:winId/send-back` | `{ version, reason }` | write answer; queues SENT_BACK |
+| POST `wins/:winId/cancel` | `{ version, reason, confirm?: true }` | first 409 NEEDS_CONFIRMATION `confirm: 'confirm'`; releases the unit |
+| POST `wins/:winId/file-link` | `{ fileId }` | `{ url, expiresAt }`; recorded as PAN_PHOTO_VIEW with the kind of file |
+| GET `spin/claims/file?token=` | | the file, `private, no-store` |
+
+View: `TO_CHECK` (SUBMITTED), `WAITING_OUTLET` (CHOSEN, SENT_BACK), `TO_SEND` (CHECKED and NOT_SENT, or FAILED with a known parcel),
+`ON_THE_WAY` (DISPATCHED), `FAILED` (FAILED, parcel not decided), `DELIVERED`, `NO_GIFT_CHOSEN` (effective WON), `FORFEITED`, `CANCELLED`,
+`ALL`. A claim is in one view, except `ALL`; a sent parcel whose claim fell back to SUBMITTED is in `TO_CHECK`. Oldest waiting first.
+
+`ClaimRow` = `{ winId, version, entryId, outletCode, outletName, mobile, mobileProblem, tierName, zoneName, giftName, claimStatus,
+fulfilmentStatus, claimantName, wonAt, submittedAt, checkedAt, detailsSource, recheckNeeded, courier, trackingNumber, dispatchedAt, lastMessage:
+{ kind, status } | null }`.
+`ClaimDetail` = `ClaimRow` plus `{ campaignId, giftValuePaise (text), address, city, state, pincode, panNumber, panSource, chosenAt, sentBackAt,
+sentBackReason, cancelledAt, cancelReason, checkedByName, detailsEnteredByName, termsAgreedAt, termsText, missing: string[], files: ClaimFile[],
+allowed: Record<'edit'|'check'|'sendBack'|'cancel'|'dispatch'|'resend'|'markDelivered'|'markFailed'|'markReturned'|'markLost'|'undoOutcome',
+{ ok: boolean, reasons: string[] }>, dispatches: Dispatch[], messages: Message[] }`. `allowed` runs the real rule, so a screen never guesses.
+`ClaimFile` = `{ fileId, kind: 'PAN'|'OTHER'|'PROOF'|'OLD', label, addedAt, isImage }`. A `fileId` is an opaque id; storage keys never leave the server.
+
+- **Agreement of a claim Gifsy enters:** a winner has always spun, so its tick is on the entry. The first time Gifsy's save makes the
+  claim SUBMITTED, `consentAt` = `SpinEntry.termsAcceptedAt`; `consentText` = the terms only when the entry's `termsHash` is the current one,
+  else empty and the screen says "an earlier version of the terms". Gifsy never ticks for an outlet.
+- Editing marks `detailsSource = GIFSY`, `detailsEnteredById`; replaced files stay in the history until `filesDeleteAfter`. Up to 5 other images.
+- A pincode, when given, is 6 digits.
+
+**Delivery** `spin/delivery/campaigns/:campaignId` (`api/src/spin/delivery/`)
+
+| Call | Body | Notes |
+|---|---|---|
+| POST `wins/:winId/dispatch` | `{ version, requestKey, courier, trackingNumber?, dispatchedOn }` | `DISPATCH` or `RESEND` by the present status. Copies the recipient. Lost parcel: another unit. Queues DISPATCHED. Same key = the saved result |
+| PATCH `wins/:winId/dispatches/:dispatchId` | `{ version, courier?, trackingNumber?, reason }` | corrects the latest parcel; DISPATCH_EDIT. No new message |
+| POST `wins/:winId/outcome` | multipart `{ version, outcome: DELIVERED or FAILED, outcomeOn, note? }`, files `proof` (up to 3; image or PDF) | FAILED needs a note |
+| POST `wins/:winId/parcel` | `{ version, failedParcel: RETURNED or LOST }` | LOST raises `lostUnits` |
+| POST `wins/:winId/undo-outcome` | `{ version, reason }` | only the latest parcel, DELIVERED, or FAILED with the parcel not decided: back to DISPATCHED. DISPATCH_EDIT |
+| GET `to-send.xlsx` | | every claim of TO_SEND with recipient, gift, and empty courier / tracking / date columns; also the dispatch upload template |
+| GET `on-the-way.xlsx` | | parcels on their way, with empty outcome / date / note columns |
+| POST `uploads` | file, `type: DISPATCH or OUTCOME` | preview (`SpinListUpload.kind = DISPATCH`); GET `uploads/:id`, POST `uploads/:id/confirm`, `/discard`. Rows are matched by the hidden-from-nobody "Claim ID" column (win id) and the outlet name must agree. Confirm applies the good rows one claim at a time, each re-checked under its own locks; a row that can no longer be saved is listed with the reason |
+| GET `uploads/:id/rejected.xlsx` | | rejected rows + reason |
+| POST `tax` | `{ version, treatment, note, confirm?: true }` | records the CA's answer as text (`taxTreatment`, `taxDetails.note`), who and when; CAMPAIGN_TAX. Writes to NO tax register (phase 3). May be changed later, with history |
+
+Dates are IST calendar days, never in the future, never before the win (dispatch) or the dispatch (outcome).
+
+**Messages, history, rejected rows** (`api/src/spin/messages/`)
+
+| Call | Notes |
+|---|---|
+| GET `spin/messages/campaigns/:campaignId?status=&kind=&winId=&page=&pageSize=` | `{ items: Message[], counts by status, page, pageSize, total }`; `Message` = `{ id, kind, status, error, phoneMasked, outletName, entryId, winId, createdAt, sentAt, deliveryStatus, sentAgain, canResend, cannotResendReason }`. OTP rows are counted and listed without a resend |
+| POST `spin/messages/campaigns/:campaignId/:messageId/resend` | a NEW row for the same event to the CURRENT mobile; refused while the first is QUEUED and never tried, or when the event is over. A row that was tried without an answer warns that the outlet may have it (NEEDS_CONFIRMATION). MESSAGE_RESEND in the history |
+| GET `spin/history/campaigns/:campaignId?entryId=&winId=&group=&page=&pageSize=` | every `SpinChange`: `{ id, at, action, actionText, group: CLAIM, DELIVERY, LIST, SETUP, VIEW or MESSAGE, subject, entryId, winId, byName, byRole, reason, changes: [{ field, before, after }], fileIds }`; plain field names, no raw JSON, no storage keys, no hash or `termsMobile` |
+| GET `spin/setup/campaigns/:campaignId/outlets/uploads/:uploadId/rejected.xlsx` | (`api/src/spin/list/`) rejected and left-out rows of an outlet upload, same columns as the template + "Reason", so it can be corrected and uploaded again |
+
+**Screens** (`platform/src/app/wheel/claims/`, menu "Claims", Gifsy only): claim queue with the views as tabs; claim page (details, files, check /
+send back / edit / cancel, delivery, messages, history); delivery uploads. Setup gets: tax decision panel, "History", "Messages", rejected-rows
+download. Sales, client and zonal views stay as they are.

@@ -1713,7 +1713,7 @@ describe('claim', () => {
       const { e } = await chosen(w);
       const messenger = app.get(SpinMessengerService);
       const { id: winId } = await win(e.id);
-      const id = await messenger.queueClaimSubmitted(pg.prisma, { ...w.scope, entryId: e.id, winId, version: 9, mobile: e.mobile });
+      const id = await messenger.queue(pg.prisma, { kind: 'CLAIM_SUBMITTED', ...w.scope, entryId: e.id, winId, eventId: 9, mobile: e.mobile });
       await messenger.drain(50);
       expect(notifications.sendTrackedWhatsappTemplate).not.toHaveBeenCalled(); // still fresh: its own sender has it
       await pg.prisma.spinMessage.update({ where: { id }, data: { createdAt: new Date(Date.now() - 5 * 60_000) } });
@@ -1729,7 +1729,7 @@ describe('claim', () => {
     async function leftBehind(w: World) {
       const a = await chosen(w);
       const { id: winId } = await win(a.e.id);
-      const id = await app.get(SpinMessengerService).queueClaimSubmitted(pg.prisma, { ...w.scope, entryId: a.e.id, winId, version: 9, mobile: a.e.mobile });
+      const id = await app.get(SpinMessengerService).queue(pg.prisma, { kind: 'CLAIM_SUBMITTED', ...w.scope, entryId: a.e.id, winId, eventId: 9, mobile: a.e.mobile });
       await pg.prisma.spinMessage.update({ where: { id }, data: { createdAt: new Date(Date.now() - 5 * 60_000) } });
       return { ...a, id };
     }
@@ -1774,7 +1774,7 @@ describe('claim', () => {
       const { e } = await chosen(w);
       const messenger = app.get(SpinMessengerService);
       const { id: winId } = await win(e.id);
-      const id = await messenger.queueClaimSubmitted(pg.prisma, { ...w.scope, entryId: e.id, winId, version: 9, mobile: e.mobile });
+      const id = await messenger.queue(pg.prisma, { kind: 'CLAIM_SUBMITTED', ...w.scope, entryId: e.id, winId, eventId: 9, mobile: e.mobile });
       const old = new Date(Date.now() - 5 * 60_000);
       await pg.prisma.spinMessage.update({ where: { id }, data: { createdAt: old, attemptedAt: old } });
       await messenger.drain(50);

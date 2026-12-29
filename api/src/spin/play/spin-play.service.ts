@@ -230,12 +230,13 @@ export class SpinPlayService {
         });
         // Sent back, or Gifsy had already entered something.
         if (win.claimantName || win.address || win.panNumber || win.panImageKey) await this.recordReplaced(tx, actor, win, data, l.now);
-        return this.messenger.queueClaimSubmitted(tx, {
+        return this.messenger.queue(tx, {
+          kind: 'CLAIM_SUBMITTED',
           clientId: actor.clientId,
           campaignId: l.campaign.id,
           entryId,
           winId: win.id,
-          version: win.version + 1,
+          eventId: win.version + 1,
           mobile: actor.mobile,
         });
       });
