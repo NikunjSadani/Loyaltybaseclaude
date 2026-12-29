@@ -1,16 +1,27 @@
-/** Role limits, guard and body validation of every setup and list endpoint, with the app's own ValidationPipe settings. */
+/** Role limits and guard of every Gifsy endpoint of the wheel; body validation of setup and list, with the app's own ValidationPipe settings. */
 import 'reflect-metadata';
 import { ValidationPipe, type Type } from '@nestjs/common';
 import { GUARDS_METADATA, METHOD_METADATA } from '@nestjs/common/constants';
 import { Reflector } from '@nestjs/core';
 import { ROLES_KEY } from '../../common/decorators/roles.decorator';
 import { SpinFeatureGuard } from '../access/spin-feature.guard';
+import { SpinClaimsController } from '../claims/spin-claims.controller';
+import { SpinDeliveryController } from '../delivery/spin-delivery.controller';
 import { SpinConfirmUploadDto, SpinEntryListQueryDto, SpinPickDto, UpdateSpinEntryDto } from '../list/dto/spin-list.dto';
 import { SpinListController } from '../list/spin-list.controller';
+import { SpinHistoryController, SpinMessagesController } from '../messages/spin-messages.controller';
 import { CloseSpinCampaignDto, CreateSpinRuleDto, SpinCampaignImageDto, UpdateSpinCampaignDto, UpdateSpinPrizeDto } from './dto/spin-setup.dto';
 import { SpinSetupController } from './spin-setup.controller';
 
-it.each([[SpinSetupController, 19], [SpinListController, 15]])('%p: every endpoint is Gifsy admin only, behind the wheel guard', (cls, count) => {
+// A new endpoint fails this count on purpose: look at who may use it, then raise the number.
+it.each([
+  [SpinSetupController, 19],
+  [SpinListController, 16],
+  [SpinClaimsController, 8],
+  [SpinDeliveryController, 14],
+  [SpinMessagesController, 3],
+  [SpinHistoryController, 1],
+])('%p: every endpoint is Gifsy admin only, behind the wheel guard', (cls, count) => {
   const proto = cls.prototype as unknown as Record<string, object>;
   const handlers = Object.getOwnPropertyNames(proto).filter((m) => Reflect.getMetadata(METHOD_METADATA, proto[m]) !== undefined);
   expect(handlers).toHaveLength(count);
