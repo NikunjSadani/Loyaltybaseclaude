@@ -532,7 +532,16 @@ allowed: Record<'edit'|'check'|'sendBack'|'cancel'|'dispatch'|'resend'|'markDeli
   - Measured with 5,000 gifts: preview 1.5 s, confirm about 5 minutes in calls of 40 s, others are answered meanwhile.
   - Phase 3 clean-up must also cover names, mobiles and addresses kept in `spin_list_uploads.rows`: rows not saved, previews nobody confirmed
     or discarded (both kinds), and discarded outlet lists (a discarded delivery file is emptied at once).
-  - A message that cannot go out yet (template or WhatsApp not set up) waits, on every path; it is never marked as failed for that.
+  - A message that cannot go out yet (template or WhatsApp not set up) waits, on every path, for at most 3 days after it was made; then it ends as
+    "Not sent: it waited too long". It can be resent by hand if it is still true. "Claim received" is never sent once a parcel was sent.
+  - Sending pauses for 10 minutes per campaign and kind after 3 general provider errors in a row, or 10 errors of any kind; then one message is
+    tried. Only a sent message or a changed template name ends the pause.
+  - `POST …/send-waiting` always answers 200: `{ tried, sent, failed, waiting, leftReason, stopped }`. Claims carry `lastMessage.waitingReason`;
+    delivery uploads carry `messagesHeld`, `readyMessagesHeld`, `messagesHeldReason`.
+  - Delivery upload confirm: a mobile that changed since the preview is not saved (compared again under the lock). `remaining` and `counts` move about
+    every 4 seconds while a confirm call runs.
+  - The outlet's claim state has `detailsBy`. The outlet page says SUCCESS only when its last details are known to be the saved ones.
+  - `chosenNotSubmitted` counts winners who still have to send OR correct their details.
   - A retired gift's units may be raised or lowered, never below those taken by winners.
 
 **Delivery** `spin/delivery/campaigns/:campaignId` (`api/src/spin/delivery/`)

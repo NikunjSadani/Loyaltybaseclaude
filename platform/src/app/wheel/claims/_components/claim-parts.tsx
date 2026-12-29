@@ -84,7 +84,7 @@ export function doneOf(text: string, before: ClaimDetail, after: ClaimDetail): C
     const why = old.has(m.id) ? null : unsentReason(m);
     if (!why) continue;
     // The API may already say in a warning that it waits; the same thing is not said twice.
-    const said = isWaiting(m) && after.warnings?.find((w) => w.includes('the message to the outlet waits'));
+    const said = isWaiting(m) && after.warnings?.find((w) => w.includes('the message to the outlet waits') || (!!m.waitingReason && w.includes(m.waitingReason)));
     if (said) unsent[m.kind] = said;
     else if (isWaiting(m)) unsent[m.kind] = `The message "${kindText(m.kind)}" has not gone to the outlet: ${why}`;
     else unsent[m.kind] = `The message "${kindText(m.kind)}" is not known to have reached the outlet: ${why}`;

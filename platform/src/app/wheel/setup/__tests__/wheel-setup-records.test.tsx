@@ -443,6 +443,14 @@ describe('messages', () => {
       expect(screen.getByRole('link', { name: 'Open the message templates of this campaign' })).toBeInTheDocument();
       expect(sent(SEND)).toHaveLength(3);
     });
+    it('a reason that no template can put right has no way to the templates', async () => {
+      const why = 'WhatsApp is not set up on this server, so the 12 waiting messages cannot be sent.';
+      server[SEND] = did({ waiting: 12, leftReason: why });
+      open(MessagesPage);
+      await start();
+      expect(await screen.findByText(`0 messages sent. ${why}`)).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: 'Open the message templates of this campaign' })).toBeNull();
+    });
     it('a call that sends nothing and gives such a reason ends it with that reason', async () => {
       server[SEND] = did({ waiting: 12, leftReason: 'No template.' });
       open(MessagesPage);

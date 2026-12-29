@@ -357,7 +357,8 @@ describe('checking', () => {
     nav.query = `view=TO_CHECK&page=2${since(kept)}`;
     server[NEXT] = ok({ ...queue([]), total: 3 });
     open(ClaimPage);
-    expect(await ready()).toHaveFocus();
+    const heading = await ready();
+    await waitFor(() => expect(heading).toHaveFocus());
     expect(await screen.findByText(/^End of the list: no claim comes after this one in "To check"\. It has 3 claims now/)).toBeInTheDocument();
     expect(calls.find((c) => c.key === NEXT)!.url).toBe(`${Q}?view=TO_CHECK&after=w1&afterSince=${encodeURIComponent(kept)}&pageSize=1`);
   });
@@ -654,6 +655,15 @@ describe('messages', () => {
     await press('Details are correct');
     const done = within(await screen.findByTestId('claim-done'));
     expect(done.getAllByText(/The template is missing/)).toHaveLength(1);
+  });
+  it('is told once also when the send-back answer words its warning differently', async () => {
+    const why = 'WhatsApp is not set up on this server. It is kept for 3 days.';
+    const m = message({ id: 'm9', status: 'QUEUED', tried: false, error: null, waitingFor: 'TEMPLATE', waitingReason: why });
+    server[`POST ${W}/check`] = wrote(claim({ version: 4, claimStatus: 'CHECKED', messages: [m], warnings: [`The outlet has not got the message yet. ${why}`] }));
+    open(ClaimPage);
+    await seePhoto();
+    await press('Details are correct');
+    expect(within(await screen.findByTestId('claim-done')).getAllByText(/WhatsApp is not set up/)).toHaveLength(1);
   });
   it('the warning about an unsent message goes once that message is sent again', async () => {
     const back = claim({ version: 4, claimStatus: 'SENT_BACK', messages: [message()], allowed: allow('edit') });

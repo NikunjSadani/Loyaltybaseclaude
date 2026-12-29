@@ -98,7 +98,7 @@ d('Spin wheel, claims and delivery × real Postgres', () => {
     const pan = new SpinPanService(storage);
     const messenger = new SpinMessengerService(p, { sendTrackedWhatsappTemplate: send } as never, { isWhatsappConfigured: () => true } as never);
     messenger.sweep = () => undefined; // it would also send waiting messages of other clients in this database
-    const detail = new SpinClaimDetailService(p, pan);
+    const detail = new SpinClaimDetailService(p, pan, messenger);
     const delivery = new SpinDeliveryService(p, detail, messenger, pan);
     return {
       pool: own,

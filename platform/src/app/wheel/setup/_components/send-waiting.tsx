@@ -57,9 +57,10 @@ interface End {
   ok: boolean;
   title: string;
   text?: string;
-  /** Something is not set up, most often a message template of the campaign. */
+  /** The reason is about a message template, which can be put right in the campaign. */
   setUp?: boolean;
 }
+const aboutTemplate = (reason: string) => /template/i.test(reason);
 const LATER = 'The rest go out later, more slowly.';
 
 /** `onLost` = no answer came, so the number that waits has to be read again. */
@@ -103,8 +104,8 @@ function Sender({ campaignId, auto, waiting, onAnswer, onLost }: { campaignId: s
       const left = r.ok ? r.data.leftReason : null;
       setBlocked(left);
       // Not set up: they would not go out later either, so that is not promised.
-      if (!r.ok && r.failure.kind === 'refused') result = { ok: false, title: all.tried > 0 ? 'The other messages cannot be sent now' : 'The messages cannot be sent', text: `${all.tried > 0 ? `${soFar} ` : ''}${failureText(r.failure)}`, setUp: true };
-      else if (r.ok && left && r.data.waiting > 0 && (r.data.sent === 0 || r.data.stopped || stop.current)) result = { ok: false, title: `The sending has stopped. ${plural(r.data.waiting, 'message')} still waiting.`, text: `${soFar} ${left}`, setUp: true };
+      if (!r.ok && r.failure.kind === 'refused') result = { ok: false, title: all.tried > 0 ? 'The other messages cannot be sent now' : 'The messages cannot be sent', text: `${all.tried > 0 ? `${soFar} ` : ''}${failureText(r.failure)}`, setUp: aboutTemplate(failureText(r.failure)) };
+      else if (r.ok && left && r.data.waiting > 0 && (r.data.sent === 0 || r.data.stopped || stop.current)) result = { ok: false, title: `The sending has stopped. ${plural(r.data.waiting, 'message')} still waiting.`, text: `${soFar} ${left}`, setUp: aboutTemplate(left) };
       else if (!r.ok) result = { ok: false, title: 'The sending has stopped', text: `${failureText(r.failure)} ${soFar} ${LATER}` };
       else if (r.data.waiting === 0) result = { ok: all.failed === 0 && unclear <= 0, title: 'No message is waiting any more.', text: soFar };
       else if (r.data.sent === 0) result = { ok: false, title: `The sending has stopped, because the last try sent nothing. ${plural(r.data.waiting, 'message')} still waiting.`, text: `${soFar} ${LATER}` };
