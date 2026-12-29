@@ -7,7 +7,7 @@
  * 50 m, flagged unverifiable, blocked outside the 200 m fence; median accuracy and median KYC lock time.
  *
  *   • GET /api/reports/location-compliance?from&to&role&region&sort&page&pageSize → JSON (one page + totals).
- *   • Export Excel → the same URL with format=xlsx (every filtered row + TOTAL row + About sheet; 404 "0 reps
+ *   • Export Excel → the same URL with format=xlsx (every filtered row + TOTAL row + "Blocked attempts" sheet + About sheet; 404 "0 reps
  *     matched" shown as a neutral note).
  * Same access as the Usage report (route-permissions '/admin/reports' → reports:read; API roles + reports:read).
  */
@@ -178,6 +178,7 @@ export default function LocationReportPage() {
               <p>{data.notes.sources} {data.notes.accuracy}</p>
               <p>{data.notes.unverifiable} {data.notes.blocked}</p>
               <p>{data.notes.lock} {data.notes.region}</p>
+              <p data-testid="location-blocked-sheet-note">The Excel export also has a &ldquo;Blocked attempts&rdquo; sheet listing every blocked attempt (date &amp; time, outlet, rep, type, distance, accuracy).</p>
             </>
           )}
         </div>

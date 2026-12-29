@@ -5,6 +5,8 @@ import {
   LOCATION_REPORT_OFF_MESSAGE,
   LOCATION_TIMEOUT_MESSAGE,
   locationAggregateSql,
+  locationBlockedListSql,
+  LOCATION_BLOCKED_ROW_CAP,
   locationSwitchedOffBanner,
   pageOfLocationReport,
   resolveLocationParams,
@@ -14,6 +16,10 @@ import {
 import { ReportsService } from '../reports.service';
 import {
   LOCATION_ABOUT_SHEET,
+  LOCATION_BLOCKED_HEADERS,
+  LOCATION_BLOCKED_NONE_ROW,
+  LOCATION_BLOCKED_SHEET,
+  locationBlockedSheetRows,
   LOCATION_COMPLIANCE_KIND,
   LOCATION_REPORT_HEADERS,
   LOCATION_REPORT_NONE_MESSAGE,
@@ -67,8 +73,16 @@ function fixtures() {
       agg('so1', { kycs: 1, visibilityCaptures: 0, medianAccuracyM: 8, medianLockMs: 900 }),
       agg(null, { kycs: 5, visibilityCaptures: 6, noGps: 1, poorAccuracy: 2, unverifiable: 1, blockedOutside: 3, medianAccuracyM: '12', medianLockMs: '1500' }),
     ],
+    // What Postgres would return for the blocked list (newest first) — 3 rows for isr1 = its blockedOutside.
+    blocked: [
+      { at: new Date('2026-11-19T13:05:00.000Z'), outletId: 'o1', outletCode: 'BJ-001', outletName: 'Shree Stores', actorId: 'isr1', flow: 'VISIBILITY', distanceM: 412.4, accuracyM: '18' },
+      { at: new Date('2026-11-10T04:00:00.000Z'), outletId: 'o9', outletCode: null, outletName: null, actorId: 'isr1', flow: 'KYC', distanceM: 250, accuracyM: null },
+      { at: '2026-11-02T18:45:00.000Z', outletId: 'o1', outletCode: 'BJ-001', outletName: 'Shree Stores', actorId: 'isr1', flow: 'KYC', distanceM: null, accuracyM: 30 },
+    ] as any[],
   };
 }
+
+const isListSql = (sql: any) => String(sql.text).includes('LIMIT');
 
 function fakePrisma(fx = fixtures()) {
   // eslint-disable-next-line prefer-const
@@ -82,7 +96,7 @@ function fakePrisma(fx = fixtures()) {
     },
     $executeRawUnsafe: jest.fn(async () => 0),
     $transaction: jest.fn(async (fn: any) => fn(ref)),
-    $queryRaw: jest.fn(async (sql: any) => (sql.values[0] === 'bajaj' ? fx.agg : [])),
+    $queryRaw: jest.fn(async (sql: any) => (sql.values[0] !== 'bajaj' ? [] : isListSql(sql) ? fx.blocked : fx.agg)),
     auditLog: { create: jest.fn().mockResolvedValue({}), findFirst: jest.fn().mockResolvedValue(null) },
   };
   ref = prisma;
@@ -210,6 +224,51 @@ describe('buildLocationReport', () => {
     );
   });
 
+  it('BLOCKED LIST: JSON path never runs the list query; the Excel path runs it with the SAME tenant, rep ids and bounds as the count', async () => {
+    const prisma = fakePrisma();
+    const json = await buildLocationReport(prisma as any, 'bajaj', params(), NOW);
+    expect(json.blockedList).toBeUndefined();
+    expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+
+    for (const over of [{}, { role: 'SALES_ISR' }, { region: 'west' }] as Partial<LocationParams>[]) {
+      prisma.$queryRaw.mockClear();
+      await buildLocationReport(prisma as any, 'bajaj', params(over), NOW, { blockedList: true });
+      expect(prisma.$queryRaw).toHaveBeenCalledTimes(2);
+      const [aggSql, listSql] = prisma.$queryRaw.mock.calls.map((c: any[]) => c[0]);
+      expect(isListSql(listSql)).toBe(true);
+      const ids = (s: any) => s.values.find((v: unknown) => Array.isArray(v));
+      const dates = (s: any) => s.values.filter((v: unknown) => v instanceof Date).map((d: Date) => d.toISOString());
+      expect(ids(listSql)).toEqual(ids(aggSql)); // same rep population (role/region filters applied identically)
+      expect(dates(listSql)).toEqual(dates(aggSql).slice(-2)); // same IST bounds as the block branch of the count
+      expect(listSql.values.filter((v: unknown) => v === 'bajaj').length).toBeGreaterThanOrEqual(2); // tenant on join + where
+      expect(listSql.values).toContain(LOCATION_BLOCKED_ROW_CAP);
+    }
+  });
+
+  it('BLOCKED LIST: rows mapped to rep name/role (no phone), numbers rounded; total = the blockedOutside total', async () => {
+    const r = await buildLocationReport(fakePrisma() as any, 'bajaj', params(), NOW, { blockedList: true });
+    const list = r.blockedList!;
+    expect(list).toMatchObject({ total: 3, capped: false });
+    expect(list.rows).toHaveLength(3);
+    expect(list.rows[0]).toMatchObject({
+      outletCode: 'BJ-001', outletName: 'Shree Stores', repUserId: 'isr1', repName: 'Asha ISR', repRole: 'SALES_ISR',
+      flow: 'VISIBILITY', distanceM: 412, accuracyM: 18,
+    });
+    expect(list.rows[2].at).toBeInstanceOf(Date);
+    expect(JSON.stringify(list)).not.toMatch(/9198765/); // no phone numbers anywhere in the list
+    // parity: per-rep rows === that rep's blockedOutside on the Location rows
+    for (const row of r.rows) expect(list.rows.filter((b) => b.repUserId === row.userId)).toHaveLength(row.blockedOutside);
+  });
+
+  it('BLOCKED LIST: another tenant → no rows (the list query is pinned to the caller tenant)', async () => {
+    const prisma = fakePrisma();
+    const r = await buildLocationReport(prisma as any, 'deoleo', params(), NOW, { blockedList: true });
+    expect(r.blockedList).toEqual({ rows: [], total: 0, capped: false });
+    const listSql = prisma.$queryRaw.mock.calls.map((c: any[]) => c[0]).find(isListSql);
+    expect(listSql.values).not.toContain('bajaj');
+    expect(listSql.values.find((v: unknown) => Array.isArray(v))).toEqual(['dso']);
+  });
+
   it('sorts by issues (default) / captures / name; pagination keeps totals', async () => {
     const prisma = fakePrisma();
     expect((await buildLocationReport(prisma as any, 'bajaj', params({ sort: 'name' }), NOW)).rows.map((r) => r.userId)).toEqual(['isr1', 'so1']);
@@ -238,7 +297,9 @@ describe('locationAggregateSql — real Postgres', () => {
         "submittedBySalesUserId" TEXT, "createdAt" TIMESTAMP(3) NOT NULL, "captureLat" DECIMAL(10,8),
         "captureLng" DECIMAL(11,8), "captureAccuracy" DECIMAL(8,2), "geoFenceOk" BOOLEAN);
       CREATE TABLE "audit_logs" ("id" TEXT PRIMARY KEY, "actorId" TEXT, "entityType" TEXT NOT NULL, "metadata" JSONB,
-        "createdAt" TIMESTAMP(3) NOT NULL);
+        "createdAt" TIMESTAMP(3) NOT NULL, "entityId" TEXT);
+      CREATE TABLE "outlets" ("id" TEXT PRIMARY KEY, "clientId" TEXT NOT NULL, "outletCode" TEXT NOT NULL, "name" TEXT NOT NULL);
+      INSERT INTO "outlets" VALUES ('o1','bajaj','BJ-001','Shree Stores'), ('o2','deoleo','DE-1','Deoleo Mart');
 
       INSERT INTO "users" VALUES ('r1','bajaj'), ('r2','bajaj'), ('x1','deoleo');
       INSERT INTO "sales_users" VALUES ('su1','r1','bajaj'), ('su2','r2','bajaj'), ('sx1','x1','deoleo');
@@ -258,11 +319,15 @@ describe('locationAggregateSql — real Postgres', () => {
         ('v3','bajaj','su2','2026-11-12 06:00', 12.9, 77.5, 60,   NULL),
         ('v4','deoleo','sx1','2026-11-12 06:00', NULL, NULL, NULL, NULL);
 
-      INSERT INTO "audit_logs" VALUES
-        ('a1','r1','LOCATION_FENCE_BLOCK','{"flow":"KYC","clientId":"bajaj"}','2026-11-08 06:00'),
-        ('a2','r2','LOCATION_FENCE_BLOCK','{"flow":"VISIBILITY","clientId":"bajaj"}','2026-11-08 07:00'),
-        ('a3','r2','USAGE_REPORT','{"clientId":"bajaj"}','2026-11-08 07:00'),
-        ('a4','x1','LOCATION_FENCE_BLOCK','{"flow":"KYC","clientId":"deoleo"}','2026-11-08 07:00');
+      INSERT INTO "audit_logs" ("id","actorId","entityType","metadata","createdAt","entityId") VALUES
+        ('a1','r1','LOCATION_FENCE_BLOCK','{"flow":"KYC","clientId":"bajaj","distanceM":250,"accuracyM":null}','2026-11-08 06:00','o1'),
+        -- entity = ANOTHER tenant's outlet → the row still counts/lists, but its name never leaks (join pinned to tenant)
+        ('a2','r2','LOCATION_FENCE_BLOCK','{"flow":"VISIBILITY","clientId":"bajaj","distanceM":"bad"}','2026-11-08 07:00','o2'),
+        ('a3','r2','USAGE_REPORT','{"clientId":"bajaj"}','2026-11-08 07:00','bajaj'),
+        ('a4','x1','LOCATION_FENCE_BLOCK','{"flow":"KYC","clientId":"deoleo"}','2026-11-08 07:00','o2'),
+        ('a5','r1','LOCATION_FENCE_BLOCK','{"flow":"VISIBILITY","clientId":"bajaj","distanceM":412,"accuracyM":18}','2026-11-30 18:29','o1'), -- 23:59 IST 30 Nov → in
+        ('a6','r1','LOCATION_FENCE_BLOCK','{"flow":"KYC","clientId":"bajaj","distanceM":300}','2026-10-31 18:00','o1'),  -- 23:30 IST 31 Oct → before
+        ('a7','r2','LOCATION_FENCE_BLOCK','{"flow":"KYC","clientId":"deoleo","distanceM":999}','2026-11-09 06:00','o2'); -- logged under another tenant
     `);
   }, 180_000); // embedded DB start can exceed 60 s under the full pre-push suite on the dev laptop (2026-12-01)
 
@@ -275,16 +340,16 @@ describe('locationAggregateSql — real Postgres', () => {
     const rows = await db.query<any>(sql.text, sql.values as unknown[]);
     const by = new Map(rows.map((r) => [r.isTotal === 1 ? 'TOTAL' : r.userId, r]));
     expect([...by.keys()].sort()).toEqual(['TOTAL', 'r1', 'r2']);
-    // r1: KYC k1,k2,k3,k5 (4) + visibility v1,v2 (2) + 1 block
+    // r1: KYC k1,k2,k3,k5 (4) + visibility v1,v2 (2) + 2 blocks (a1, a5; a6 is before the range)
     expect(by.get('r1')).toMatchObject({
-      kycs: 4, visibilityCaptures: 2, noGps: 2, poorAccuracy: 1, unverifiable: 3, blockedOutside: 1,
+      kycs: 4, visibilityCaptures: 2, noGps: 2, poorAccuracy: 1, unverifiable: 3, blockedOutside: 2,
     });
     // accuracies with a fix: 10, 80, 30, 20 → median 25 ; lock ms (KYC, non-null): 1000, 3000, 2000 → 2000
     expect(Number(by.get('r1').medianAccuracyM)).toBe(25);
     expect(Number(by.get('r1').medianLockMs)).toBe(2000);
     expect(by.get('r2')).toMatchObject({ kycs: 0, visibilityCaptures: 1, noGps: 0, poorAccuracy: 1, unverifiable: 1, blockedOutside: 1 });
     expect(by.get('r2').medianLockMs).toBeNull();
-    expect(by.get('TOTAL')).toMatchObject({ kycs: 4, visibilityCaptures: 3, noGps: 2, poorAccuracy: 2, unverifiable: 4, blockedOutside: 2 });
+    expect(by.get('TOTAL')).toMatchObject({ kycs: 4, visibilityCaptures: 3, noGps: 2, poorAccuracy: 2, unverifiable: 4, blockedOutside: 3 });
     // all fixes: 10, 80, 30, 20, 60 → 30
     expect(Number(by.get('TOTAL').medianAccuracyM)).toBe(30);
   });
@@ -293,6 +358,39 @@ describe('locationAggregateSql — real Postgres', () => {
     const sql = locationAggregateSql('bajaj', ['r2'], start, end, false);
     const rows = await db.query<any>(sql.text, sql.values as unknown[]);
     expect(rows.find((r) => r.isTotal === 0)).toMatchObject({ unverifiable: 0 });
+  });
+
+  it('BLOCKED LIST: one row per attempt, newest first; IST range edges; other tenants + other entity types excluded', async () => {
+    const sql = locationBlockedListSql('bajaj', ['r1', 'r2', 'x1'], start, end, 1000);
+    const rows = await db.query<any>(sql.text, sql.values as unknown[]);
+    expect(rows.map((r) => r.actorId + ':' + r.outletId)).toEqual(['r1:o1', 'r2:o2', 'r1:o1']); // a5, a2, a1
+    expect(rows[0]).toMatchObject({ outletCode: 'BJ-001', outletName: 'Shree Stores', flow: 'VISIBILITY' });
+    expect(Number(rows[0].distanceM)).toBe(412);
+    expect(Number(rows[0].accuracyM)).toBe(18);
+    // a2's outlet belongs to deoleo → name/code never leak; a non-numeric distance reads as NULL (no SQL error)
+    expect(rows[1]).toMatchObject({ outletCode: null, outletName: null, flow: 'VISIBILITY', distanceM: null, accuracyM: null });
+    expect(rows[2]).toMatchObject({ flow: 'KYC', accuracyM: null });
+    expect(Number(rows[2].distanceM)).toBe(250);
+  });
+
+  it('PARITY: per-rep row count of the blocked list === that rep’s blockedOutside count (any rep-id filter)', async () => {
+    for (const ids of [['r1', 'r2', 'x1'], ['r2'], ['r1']]) {
+      const a = locationAggregateSql('bajaj', ids, start, end, true);
+      const l = locationBlockedListSql('bajaj', ids, start, end, 1000);
+      const aggRows = await db.query<any>(a.text, a.values as unknown[]);
+      const listRows = await db.query<any>(l.text, l.values as unknown[]);
+      for (const r of aggRows.filter((x) => x.isTotal === 0)) {
+        expect(listRows.filter((x) => x.actorId === r.userId)).toHaveLength(r.blockedOutside);
+      }
+      expect(listRows).toHaveLength(aggRows.find((x) => x.isTotal === 1).blockedOutside);
+    }
+  });
+
+  it('BLOCKED LIST: the limit keeps the NEWEST rows', async () => {
+    const sql = locationBlockedListSql('bajaj', ['r1', 'r2'], start, end, 1);
+    const rows = await db.query<any>(sql.text, sql.values as unknown[]);
+    expect(rows).toHaveLength(1);
+    expect(Number(rows[0].distanceM)).toBe(412); // a5 — 23:59 IST 30 Nov
   });
 });
 
@@ -347,8 +445,51 @@ describe('ReportsService.locationCompliance + export kind', () => {
     expect(out.sheets[0].rows).toHaveLength(3); // 2 reps + TOTAL
     expect(String(out.sheets[0].rows[2][0])).toMatch(/^TOTAL/);
     expect(out.sheets[0].rows[0][11]).toBe(2.1); // 2100 ms → 2.1 s
-    expect(out.sheets[1].name).toBe(LOCATION_ABOUT_SHEET);
-    expect(out.sheets[1].rows.map((r) => r[0])).toContain('Blocked outside fence');
+    expect(out.sheets.map((s) => s.name)).toEqual(['Location', LOCATION_BLOCKED_SHEET, LOCATION_ABOUT_SHEET]);
+    expect(out.sheets[2].rows.map((r) => r[0])).toContain('Blocked outside fence');
+  });
+
+  it('Excel "Blocked attempts": one row per attempt, newest first, IST time, KYC/Visibility label, NO phone column', async () => {
+    const prisma = fakePrisma();
+    const out = writer();
+    await LOCATION_COMPLIANCE_KIND.run({ prisma, user, now: NOW } as any, params(), out as any);
+    const s = out.sheets.find((x) => x.name === LOCATION_BLOCKED_SHEET)!;
+    expect(s.headers).toEqual([...LOCATION_BLOCKED_HEADERS]);
+    expect(s.headers.join(' ')).not.toMatch(/mobile|phone/i);
+    expect(s.rows).toEqual([
+      ['2026-11-19 18:35', 'BJ-001', 'Shree Stores', 'Asha ISR', 'SALES ISR', 'Visibility', 412, 18],
+      ['2026-11-10 09:30', 'o9', '', 'Asha ISR', 'SALES ISR', 'KYC', 250, ''], // outlet not in tenant → raw id
+      ['2026-11-03 00:15', 'BJ-001', 'Shree Stores', 'Asha ISR', 'SALES ISR', 'KYC', '', 30], // IST date rolls over
+    ]);
+    // parity with the Location sheet: rows per rep === its "Blocked outside fence" cell
+    const blockedCol = LOCATION_REPORT_HEADERS.indexOf('Blocked outside fence');
+    const asha = out.sheets[0].rows.find((r) => r[0] === 'Asha ISR')!;
+    expect(s.rows.filter((r) => r[3] === 'Asha ISR')).toHaveLength(asha[blockedCol] as number);
+    // About explains the sheet with the existing `blocked` note wording
+    const about = out.sheets.find((x) => x.name === LOCATION_ABOUT_SHEET)!;
+    const line = about.rows.find((r) => r[0] === LOCATION_BLOCKED_SHEET)!;
+    expect(String(line[1])).toContain('"Require location" is switched on');
+  });
+
+  it('Excel "Blocked attempts": an empty period still gets the sheet with ONE "none" row', async () => {
+    const fx = fixtures();
+    fx.blocked = [];
+    fx.agg = [agg('so1', { kycs: 1 }), agg(null, { kycs: 1 })];
+    const out = writer();
+    await LOCATION_COMPLIANCE_KIND.run({ prisma: fakePrisma(fx), user, now: NOW } as any, params(), out as any);
+    const s = out.sheets.find((x) => x.name === LOCATION_BLOCKED_SHEET)!;
+    expect(s.rows).toEqual([[LOCATION_BLOCKED_NONE_ROW]]);
+  });
+
+  it('Excel "Blocked attempts": a capped list ends with a loud "showing the newest N of M" row', () => {
+    const row = {
+      at: new Date('2026-11-19T13:05:00.000Z'), outletId: 'o1', outletCode: 'BJ-001', outletName: 'S', repUserId: 'isr1',
+      repName: 'Asha', repRole: 'SALES_ISR', flow: 'KYC', distanceM: 300, accuracyM: 10,
+    };
+    const rows = locationBlockedSheetRows({ rows: [row, row], total: 60_000, capped: true });
+    expect(rows).toHaveLength(3);
+    expect(String(rows[2][0])).toMatch(/^Showing the newest 2 of 60,000 blocked attempts/);
+    expect(locationBlockedSheetRows({ rows: [row], total: 1, capped: false })).toHaveLength(1);
   });
 
   it('Excel: 0 reps → 404, no audit row', async () => {

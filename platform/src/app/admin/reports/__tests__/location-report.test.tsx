@@ -67,6 +67,7 @@ describe('Location Report page', () => {
     render(<LocationPage />);
     expect(await screen.findByText('Asha ISR')).toBeTruthy();
     expect(screen.getByTestId('location-setting').textContent).toMatch(/Require location is ON/);
+    expect(screen.getByTestId('location-blocked-sheet-note').textContent).toMatch(/“Blocked attempts” sheet/);
     const totals = screen.getByTestId('location-totals');
     expect(within(totals).getByText('11')).toBeTruthy(); // 5 KYCs + 6 visibility
     expect(within(totals).getByText('±12 m')).toBeTruthy();
