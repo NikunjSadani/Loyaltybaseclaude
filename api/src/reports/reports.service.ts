@@ -80,9 +80,10 @@ export function appInstalledCell(platforms: readonly string[], installed: boolea
 export const SESSION_REPORT_APP_NOTE =
   '"Yes — <platforms>" = the user has opened the app as an installed (home-screen) app on those platforms. "Yes" (no ' +
   'platform) = the user was seen using the installed app, but the phone type was not recorded. Both count anyone ' +
-  'recorded by the app when it starts installed OR seen by the server opening the installed app — the same users ' +
-  'counted as "Installed to home screen" on the App Adoption page. "No" = never opened as an installed app (they may ' +
-  'still use it in the browser).';
+  'recorded by the app when it starts installed OR seen by the server opening the installed app — the same rule as ' +
+  '"Installed to home screen" on the App Adoption page (deactivated logins are not listed in this report, so its ' +
+  '"Yes" count can be lower than that page). "No" = never opened as an installed app (they may still use it in the ' +
+  'browser).';
 export const SESSION_REPORT_ACTIVE_NOTE =
   'Month columns: the number of days the user actually used the app in that month (not logins). Active-day tracking ' +
   'began when the feature shipped, so months before that read 0 (no historical backfill).';
@@ -370,8 +371,9 @@ export class ReportsService {
     }
 
     // 5. App installed (owner 2026-11-24, all tenants; definition widened 2026-12-30): the SHARED installed-user
-    //    population (push/installed-users.ts — install beacon ∪ installed-app activity), the SAME as the App Adoption
-    //    page's "Installed to home screen" — two tenant-wide reads, never per row.
+    //    rule (push/installed-users.ts — install beacon ∪ installed-app activity), the same rule as the App Adoption
+    //    page's "Installed to home screen" (this report lists no deactivated logins; that page counts them) — two
+    //    tenant-wide reads, never per row.
     // 6. Level-ID columns (ISR ID · SO ID · … — the tenant's levels ranked 1..5): the installed-users Excel's resolver
     //    (reports/area/user-area.ts), 4 tenant-wide reads, cached per tenant (shared with the Usage report).
     const clientId = (user.clientId ?? '').trim();

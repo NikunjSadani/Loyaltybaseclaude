@@ -432,7 +432,7 @@ describe('ReportsService', () => {
           async ({ where }: { where: { clientId: string; appUsed: boolean } }) =>
             days
               .filter((d) => d.clientId === where.clientId && d.appUsed === where.appUsed && tenantUsers.has(d.userId))
-              .map((d) => ({ userId: d.userId, _min: { firstSeenAt: at }, _max: { lastSeenAt: at } })),
+              .map((d) => ({ userId: d.userId, _min: { activityDate: at }, _max: { activityDate: at } })),
         );
         const { byId, rows } = await jsonOf();
         expect(byId.get('uSo')).toMatchObject({ appInstalled: true, appPlatforms: [] });
@@ -452,6 +452,9 @@ describe('ReportsService', () => {
         const note = about.find((r) => r[0] === 'App Installed')![1];
         expect(note).toMatch(/"Yes" \(no platform\)/);
         expect(note).toMatch(/seen by the server opening the installed app/);
+        // Same RULE as the App Adoption page — not the same count (this report lists no deactivated logins).
+        expect(note).toMatch(/the same rule as "Installed to home screen"/);
+        expect(note).toMatch(/deactivated logins are not listed in this report/);
       });
 
       it('appInstalledCell wording', () => {

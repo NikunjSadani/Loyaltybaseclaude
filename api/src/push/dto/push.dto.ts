@@ -75,7 +75,11 @@ export class InstalledUsersQueryDto {
   @IsIn(INSTALLED_USERS_ROLE_GROUPS, { message: 'roleGroup must be one of: sales, partner, admin' })
   roleGroup?: InstalledUsersRoleGroup;
 
-  /** Only users whose FIRST install is on/after this IST calendar date (YYYY-MM-DD). */
+  /**
+   * Only users whose FIRST install is on/after this IST calendar date (YYYY-MM-DD) — the first install-beacon time, or
+   * for a user whose install was not recorded by the app, the first IST day seen using the installed app
+   * (push/installed-users.ts).
+   */
   @IsOptional()
   @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'since must be a date like 2026-11-01' })
   since?: string;
