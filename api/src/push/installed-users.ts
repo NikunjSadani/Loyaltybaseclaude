@@ -28,7 +28,12 @@ export function tenantInstallWhere(clientId: string): Prisma.PwaInstallWhereInpu
   return { clientId, user: { clientId, deletedAt: null } };
 }
 
-/** Source (b): installed-app activity days of this tenant's own, non-deleted users. */
+/**
+ * Source (b): installed-app activity days of this tenant's own, non-deleted users.
+ * Known limit (L2, accepted): activity rows carry the JWT's ACTIVE clientId, so a Gifsy operator's own app use while
+ * NOT assumed lands on their home tenant (e.g. gifsy) and counts them as installed THERE — never in a client tenant
+ * (user.clientId must equal the tenant).
+ */
 export function tenantAppActivityWhere(clientId: string): Prisma.UserActivityDayWhereInput {
   return { clientId, appUsed: true, user: { clientId, deletedAt: null } };
 }
@@ -39,11 +44,17 @@ export interface InstalledUser {
   platforms: Set<string>;
   /** Number of pwa_install rows (one per user × platform); 0 for an activity-only user. */
   installRows: number;
-  /** Earliest of: first install (pwa_install.installedAt) and first installed-app activity (firstSeenAt). */
+  /**
+   * Beacon user: the exact first pwa_install.installedAt. Activity-only user: 00:00 IST of the FIRST IST calendar day
+   * seen using the installed app (a DAY, not a time — render it with istDateKey, see `activityOnly`).
+   */
   firstAt: Date;
-  /** Latest of: install lastSeenAt and installed-app activity lastSeenAt (null when neither is known). */
+  /** Beacon user: latest pwa_install.lastSeenAt (null when unknown). Activity-only: 00:00 IST of the LAST such day. */
   lastAt: Date | null;
-  /** true = no pwa_install row; counted only because the server saw the installed app in use. */
+  /**
+   * true = no pwa_install row; counted only because the server saw the installed app in use. firstAt / lastAt are
+   * then IST calendar DAYS (00:00 IST instants) — show them date-only.
+   */
   activityOnly: boolean;
   /** The user's role when known from the install read (null for an activity-only user — read it separately). */
   role: string | null;
@@ -52,9 +63,20 @@ export interface InstalledUser {
 export type InstalledUsersPrisma = Pick<PrismaService, 'pwaInstall' | 'userActivityDay'>;
 
 /**
+ * A Prisma DATE value (an IST calendar day, returned as UTC midnight of that Y-M-D) → the instant of 00:00 IST of that
+ * day. So `since` filters (00:00 IST) and sorting compare like with like, and istDateKey(result) gives back the same
+ * Y-M-D (no timezone shift of the DATE).
+ */
+export function istDayStartOfDate(d: Date | null | undefined): Date | null {
+  if (!d) return null;
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - (5 * 60 + 30) * 60_000);
+}
+
+/**
  * Load every installed user of ONE tenant: exactly TWO tenant-wide reads whatever the tenant size — the install
  * rows (one small row per user × platform) and ONE grouped aggregate over the installed-app activity days (one row per
- * user: min firstSeenAt / max lastSeenAt). Never a per-user query.
+ * user: min / max activityDate). Never a per-user query. Activity only ADDS users with no beacon row; a beacon user's
+ * dates and platforms come from pwa_install alone (unchanged behaviour).
  */
 export async function loadTenantInstalledUsers(
   prisma: InstalledUsersPrisma,
@@ -68,8 +90,9 @@ export async function loadTenantInstalledUsers(
     prisma.userActivityDay.groupBy({
       by: ['userId'],
       where: tenantAppActivityWhere(clientId),
-      _min: { firstSeenAt: true },
-      _max: { lastSeenAt: true },
+      // activityDate = the IST calendar DAY (a DATE column) — the only app-specific time an activity row carries.
+      _min: { activityDate: true },
+      _max: { activityDate: true },
     }),
   ]);
 
@@ -96,14 +119,11 @@ export async function loadTenantInstalledUsers(
     cur.role = cur.role ?? i.user?.role ?? null;
   }
   for (const g of activity) {
-    const first = g._min?.firstSeenAt ?? null;
-    const last = g._max?.lastSeenAt ?? null;
-    const cur = out.get(g.userId);
-    if (cur) {
-      if (first && first < cur.firstAt) cur.firstAt = first;
-      cur.lastAt = later(cur.lastAt, last);
-      continue;
-    }
+    // A user WITH a beacon row keeps its exact beacon installedAt / lastSeenAt untouched: the activity row's
+    // firstSeenAt / lastSeenAt cover the WHOLE day in ANY medium (browser too), so they say nothing app-specific.
+    if (out.has(g.userId)) continue;
+    const first = istDayStartOfDate(g._min?.activityDate ?? null);
+    const last = istDayStartOfDate(g._max?.activityDate ?? null);
     const firstAt = first ?? last;
     if (!firstAt) continue; // an aggregate row always has both; defensive
     out.set(g.userId, {

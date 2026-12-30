@@ -3,7 +3,8 @@
  *
  * One row per INSTALLED user (push/installed-users.ts: a `pwa_install` row OR ≥ 1 installed-app activity day — i.e.
  * opened the app as an installed/home-screen app), newest first install first. A user seen only via activity has
- * Platforms Installed = "Not recorded" and First Installed / Last Seen from their installed-app activity. Columns: Name · Phone · Role · Role Group · Zone · State · City · Employee ID · <level> ID × (≤ 5, the
+ * Platforms Installed = "Not recorded" and First Installed / Last Seen = the first / last IST DAY they were seen using
+ * the installed app (date only, "YYYY-MM-DD"); everyone else keeps their exact install-beacon times. Columns: Name · Phone · Role · Role Group · Zone · State · City · Employee ID · <level> ID × (≤ 5, the
  * tenant's levels ranked 1..5 by `level`, lowest first — Bajaj: ISR · SO · ASM · SM · ZH) · Outlet Code · Outlet Name ·
  * Platforms Installed · First Installed · Last Seen · Notifications Enabled · User Status, plus an "About" sheet explaining
  * the area and level-ID columns (reports/area/user-area.ts — owner 2026-11-20). Owner 2026-11-23 (platform-wide): the
@@ -36,7 +37,7 @@
  */
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import type { UserRole } from '@prisma/client';
-import { istDateTimeCell } from '../../../common/ist-date';
+import { istDateKey, istDateTimeCell } from '../../../common/ist-date';
 import { rungDisplayLabel } from '../../../common/hierarchy-labels';
 import { normalizePhoneLast10 } from '../../../common/partner-group.helper';
 import { isSyntheticPlaceholderPhone } from '../../../admin-core/hierarchy-persistence';
@@ -265,7 +266,8 @@ export const INSTALLED_USERS_WHO_NOTE: [string, string] = [
   'Everyone who has opened the app as an installed (home-screen) app — recorded by the app when it starts installed, OR ' +
     'seen by the server using the installed app. The same users counted as "Installed to home screen" on the App ' +
     `Adoption page. "${PLATFORM_NOT_RECORDED_LABEL}" in Platforms Installed = seen using the installed app, but the ` +
-    'phone type was not recorded. First Installed / Last Seen = the first / last time the installed app was seen.',
+    'phone type was not recorded. For users whose install was not recorded by the app, First Installed / Last Seen are ' +
+    'the first / last DAY they were seen using the installed app (date only, no time).',
 ];
 
 function platformsLabel(platforms: Set<string>): string {
@@ -284,7 +286,7 @@ async function buildRows(
   const installed = await loadTenantInstalledUsers(prisma, clientId);
   const since = p.since ? istDayStart(p.since) : null;
   const ordered = [...installed.values()]
-    .map((g) => ({ userId: g.userId, first: g.firstAt, last: g.lastAt, platforms: g.platforms }))
+    .map((g) => ({ userId: g.userId, first: g.firstAt, last: g.lastAt, platforms: g.platforms, daysOnly: g.activityOnly }))
     .filter((g) => !since || g.first.getTime() >= since.getTime())
     .sort((a, b) => b.first.getTime() - a.first.getTime() || a.userId.localeCompare(b.userId));
   if (!ordered.length) return { rows: [], fullAreas: [], area: null };
@@ -369,8 +371,9 @@ async function buildRows(
         outlet?.name ?? '',
         // Seen only via installed-app activity → the platform was never recorded (never guessed).
         c.platforms.size ? platformsLabel(c.platforms) : PLATFORM_NOT_RECORDED_LABEL,
-        istDateTimeCell(c.first),
-        c.last ? istDateTimeCell(c.last) : '',
+        // Activity-only: first / last IST DAY seen using the installed app (00:00 IST instants) → date only, no time.
+        c.daysOnly ? istDateKey(c.first) : istDateTimeCell(c.first),
+        c.last ? (c.daysOnly ? istDateKey(c.last) : istDateTimeCell(c.last)) : '',
         notified.has(u.id) ? 'Yes' : 'No',
         STATUS_LABEL[u.status] ?? u.status,
       ]);

@@ -63,7 +63,8 @@ export class PushController {
   }
 
   /**
-   * GET /v1/push/adoption — PWA adoption stats for the admin "App Adoption" page.
+   * GET /v1/push/adoption — PWA adoption stats for the admin "App Adoption" page ("Installed to home screen" =
+   * the shared installed-user definition, push/installed-users.ts).
    * Tenant-scoped to the caller's clientId (CLIENT_ADMIN → own tenant; GIFSY_ADMIN →
    * the tenant they've assumed). MIS_USER may read too.
    */
@@ -77,8 +78,10 @@ export class PushController {
 
   /**
    * GET /v1/push/adoption/installed-users — "Download installed users (Excel)" on the App Adoption page.
-   * One row per user with ≥1 pwa_install (name, phone, role, outlet, platforms, first install, last seen,
-   * notifications enabled, status), newest first install first. Optional ?roleGroup=sales|partner|admin and
+   * One row per INSTALLED user — the shared definition in push/installed-users.ts: a pwa_install row OR ≥1
+   * installed-app activity day (user_activity_day.appUsed), each user once — (name, phone, role, outlet, platforms
+   * ["Not recorded" when only seen via activity], first install, last seen [date only for those], notifications
+   * enabled, status), newest first install first. Optional ?roleGroup=sales|partner|admin and
    * ?since=YYYY-MM-DD (first install on/after, IST). Same roles + SAME tenant scope as GET adoption (the JWT
    * clientId — never cross-tenant). Built by the 'app-installed-users' export kind (always light → streamed
    * instantly); every download writes an EXPORT AuditLog row (phone numbers = personal data).

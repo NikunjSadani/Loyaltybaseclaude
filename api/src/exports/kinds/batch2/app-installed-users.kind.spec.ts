@@ -46,7 +46,7 @@ interface FakeUser {
 }
 interface FakeInstall { userId: string; clientId: string; platform: string; installedAt: Date; lastSeenAt: Date | null }
 /** A user_activity_day row (only the fields the installed-users definition reads). */
-interface FakeDay { userId: string; clientId: string; appUsed: boolean; firstSeenAt: Date; lastSeenAt: Date }
+interface FakeDay { userId: string; clientId: string; appUsed: boolean; activityDate: Date }
 interface InstallWhere {
   clientId: string;
   appUsed?: boolean;
@@ -164,11 +164,11 @@ function makePrisma(tweak?: (d: Tweak) => void) {
     },
     userActivityDay: {
       groupBy: jest.fn(async ({ where }: { where: InstallWhere }) => {
-        const g = new Map<string, { userId: string; _min: { firstSeenAt: Date }; _max: { lastSeenAt: Date } }>();
+        const g = new Map<string, { userId: string; _min: { activityDate: Date }; _max: { activityDate: Date } }>();
         for (const d of days.filter((x) => matchRow(x, where))) {
-          const cur = g.get(d.userId) ?? { userId: d.userId, _min: { firstSeenAt: d.firstSeenAt }, _max: { lastSeenAt: d.lastSeenAt } };
-          if (d.firstSeenAt < cur._min.firstSeenAt) cur._min.firstSeenAt = d.firstSeenAt;
-          if (d.lastSeenAt > cur._max.lastSeenAt) cur._max.lastSeenAt = d.lastSeenAt;
+          const cur = g.get(d.userId) ?? { userId: d.userId, _min: { activityDate: d.activityDate }, _max: { activityDate: d.activityDate } };
+          if (d.activityDate < cur._min.activityDate) cur._min.activityDate = d.activityDate;
+          if (d.activityDate > cur._max.activityDate) cur._max.activityDate = d.activityDate;
           g.set(d.userId, cur);
         }
         return [...g.values()];
@@ -215,16 +215,18 @@ function withActivity(d: Tweak) {
     { id: 'u-seen', clientId: 'bajaj', name: 'Seen', phone: '9000000011', role: 'SALES_SO', status: 'ACTIVE', deletedAt: null, salesUser: null, channelPartner: null },
     { id: 'u-brw', clientId: 'bajaj', name: 'Browser Only', phone: '9000000012', role: 'SALES_SO', status: 'ACTIVE', deletedAt: null, salesUser: null, channelPartner: null },
   );
-  const day = (userId: string, clientId: string, appUsed: boolean, first: string, last: string) =>
-    d.days.push({ userId, clientId, appUsed, firstSeenAt: D(first), lastSeenAt: D(last) });
-  day('u-seen', 'bajaj', true, '2026-11-14T03:30:00Z', '2026-11-14T05:00:00Z');
-  day('u-seen', 'bajaj', true, '2026-11-20T04:00:00Z', '2026-11-20T10:00:00Z');
-  day('u-isr', 'bajaj', true, '2026-11-25T04:00:00Z', '2026-11-25T10:00:00Z');
-  day('u-adm', 'bajaj', false, '2026-11-26T04:00:00Z', '2026-11-26T10:00:00Z');
-  day('u-brw', 'bajaj', false, '2026-11-26T04:00:00Z', '2026-11-26T10:00:00Z');
-  day('u-del', 'bajaj', true, '2026-11-26T04:00:00Z', '2026-11-26T10:00:00Z');
-  day('u-g', 'bajaj', true, '2026-11-26T04:00:00Z', '2026-11-26T10:00:00Z');
-  day('u-deo', 'bajaj', true, '2026-11-26T04:00:00Z', '2026-11-26T10:00:00Z'); // Deoleo user stamped bajaj → not bajaj's
+  // activityDate = a Prisma DATE (UTC midnight of the IST calendar day).
+  const day = (userId: string, clientId: string, appUsed: boolean, ymd: string) =>
+    d.days.push({ userId, clientId, appUsed, activityDate: D(`${ymd}T00:00:00Z`) });
+  day('u-seen', 'bajaj', true, '2026-11-14');
+  day('u-seen', 'bajaj', true, '2026-11-20');
+  day('u-isr', 'bajaj', true, '2026-11-25'); // beacon user → ignored (exact beacon times kept)
+  day('u-isr', 'bajaj', true, '2026-11-01'); // …even when EARLIER than the beacon
+  day('u-adm', 'bajaj', false, '2026-11-26');
+  day('u-brw', 'bajaj', false, '2026-11-26');
+  day('u-del', 'bajaj', true, '2026-11-26');
+  day('u-g', 'bajaj', true, '2026-11-26');
+  day('u-deo', 'bajaj', true, '2026-11-26'); // Deoleo user stamped bajaj → not bajaj's
 }
 
 async function build(user: JwtPayload, raw: Record<string, unknown> = {}, prisma = makePrisma()) {
@@ -373,6 +375,9 @@ describe('app-installed-users export kind', () => {
     // Who is listed: the shared definition, incl. users only seen using the installed app ("Not recorded").
     expect(String(about[1][1])).toMatch(/OR seen by the server using the installed app/);
     expect(String(about[1][1])).toMatch(/"Not recorded" in Platforms Installed/);
+    expect(String(about[1][1])).toMatch(
+      /For users whose install was not recorded by the app, First Installed \/ Last Seen are the first \/ last DAY they were seen using the installed app/,
+    );
     about.splice(1, 1); // the remaining rows keep their pre-existing positions below
     expect(String(about[3][1])).toMatch(/City shows "<N> cities"/);
     expect(String(about[2][1])).toMatch(/Not in sales hierarchy/);
@@ -437,17 +442,18 @@ describe('app-installed-users export kind', () => {
 
   it('installed-app activity: an activity-only user is listed with Platforms "Not recorded"; others never count', async () => {
     const { aoa, rowCount } = await build(CLIENT, {}, makePrisma(withActivity));
-    // u-seen (activity only, first seen 11-14) is the newest; u-isr appears ONCE although it has both sources.
+    // u-seen (activity only, first DAY 11-14 = 00:00 IST) sorts newest; u-isr appears ONCE although it has both sources.
     expect(rowCount).toBe(5);
     expect(aoa.slice(1).map((r) => r[0])).toEqual(['Seen', `'=HYPERLINK("http://evil","x")`, 'Ravi', 'Asha', 'Sunil']);
     const seen = aoa[1];
     expect(seen[15]).toBe(PLATFORM_NOT_RECORDED_LABEL); // never guessed as Android
-    expect(seen[16]).toBe('2026-11-14 09:00'); // first installed-app activity (IST)
-    expect(seen[17]).toBe('2026-11-20 15:30'); // last installed-app activity (IST)
-    // u-isr: install platforms kept; last seen widened by its later app activity.
+    expect(seen[16]).toBe('2026-11-14'); // first IST DAY seen using the installed app — date only, no shift
+    expect(seen[17]).toBe('2026-11-20'); // last such day
+    // u-isr: a beacon user — platforms AND exact beacon times untouched by its activity days (11-01, 11-25).
     const ravi = aoa.find((r) => r[0] === 'Ravi')!;
     expect(ravi[15]).toBe('Android, iOS');
-    expect(ravi[17]).toBe('2026-11-25 15:30');
+    expect(ravi[16]).toBe('2026-11-10 10:00');
+    expect(ravi[17]).toBe('2026-11-15 15:30');
     // browser-only activity (u-adm is listed only via its install row — its appUsed=false day changes nothing),
     // the operator, the deleted user and the other tenant's user never appear.
     expect(aoa.find((r) => r[0] === 'Asha')![17]).toBe('2026-10-02 05:30');
@@ -455,6 +461,14 @@ describe('app-installed-users export kind', () => {
     expect(aoa.flat()).not.toContain('Operator');
     expect(aoa.flat()).not.toContain('Browser Only');
     expect(aoa.flat()).not.toContain('Maria');
+  }, XLSX_TIMEOUT);
+
+  it('since filter on an activity-only user compares IST DAYS (its first day counts as on/after that day)', async () => {
+    const on = await build(CLIENT, { since: '2026-11-14' }, makePrisma(withActivity));
+    expect(on.aoa.slice(1).map((r) => r[0])).toEqual(['Seen']);
+    const after = await build(CLIENT, { roleGroup: 'sales', since: '2026-11-10' }, makePrisma(withActivity));
+    expect(after.aoa.slice(1).map((r) => r[0])).toEqual(['Seen', 'Ravi']);
+    await expect(build(CLIENT, { since: '2026-11-15' }, makePrisma(withActivity))).rejects.toThrow(INSTALLED_USERS_NONE_MESSAGE);
   }, XLSX_TIMEOUT);
 
   it('filters: roleGroup narrows by role; since keeps first installs on/after that IST day', async () => {

@@ -14,13 +14,16 @@
 //     mount, on every route change, and whenever the page becomes visible again, OR
 //   • the browser fires `appinstalled` (just installed this session).
 //
-// Why retries (fixed 2026-12-30): auth is cookie-based, and the root layout mounts once.
-// A user who opens the app on the login screen (or with an expired session) gets a 401;
-// the old code marked the session "sent" BEFORE the POST, so after the client-side login
-// it never tried again and the install was never recorded. Now:
+// Why (fixed 2026-12-30): auth is cookie-based. A user who opened the installed app on the
+// login screen (or with an expired session) fired the beacon there and got a 401 — but the old
+// code wrote the once-per-session sessionStorage flag BEFORE the POST. Login then does a FULL
+// page reload (auth/login/page.tsx `window.location.href = …`), which re-mounts this component,
+// but the flag survived in sessionStorage, so it never retried and the install was lost. Now:
 //   • the session is marked "sent" ONLY after a successful (res.ok) response;
-//   • no attempt is made on the login route (/auth/…) — it would only 401;
-//   • one attempt in flight at a time (no duplicate POSTs).
+//   • no attempt is made where nobody is signed in (/auth/…, the public /sc/… microsite);
+//   • one attempt in flight at a time (no duplicate POSTs);
+//   • as a safety net it also retries on client-side route changes and when the page becomes
+//     visible again (e.g. a session refreshed in the background).
 // (The server also counts anyone it sees using the installed app — api/src/push/installed-users.ts.)
 //
 // Standalone detection covers both the standard display-mode media query and the
@@ -36,10 +39,15 @@ import { BACKGROUND_HEADER, isStandaloneDisplay } from '@/lib/client-medium';
 
 const BEACON_SENT_KEY = 'pwa-install-beacon-sent';
 
-/** Sign-in routes (platform/src/app/auth/login) — the user is not authenticated there, so a POST would only 401. */
-export function isAuthRoute(pathname: string | null | undefined): boolean {
+/**
+ * Routes with no signed-in user, where a POST could only 401:
+ *   • sign-in (/auth, /auth/* — platform/src/app/auth/login), and
+ *   • the PUBLIC scratch-card microsite (/sc, /sc/* — proxy.ts SCRATCH_PUBLIC_PAGE_PREFIX: outlets are not users and
+ *     never have a session).
+ */
+export function isSignedOutRoute(pathname: string | null | undefined): boolean {
   const p = pathname ?? '';
-  return p === '/auth' || p.startsWith('/auth/');
+  return p === '/auth' || p.startsWith('/auth/') || p === '/sc' || p.startsWith('/sc/');
 }
 
 type InstallPlatform = 'ANDROID' | 'IOS' | 'DESKTOP' | 'OTHER';
@@ -90,7 +98,7 @@ export default function InstallBeacon({ tenantSlug }: { tenantSlug?: string }) {
         if (typeof window === 'undefined' || !enabled()) return;
         if (sentHere.current || alreadySent()) return;
         if (inFlight.current) return;
-        if (isAuthRoute(pathRef.current)) return;
+        if (isSignedOutRoute(pathRef.current)) return;
         if (!force && !isStandalone()) return;
         inFlight.current = true;
         const ua = navigator.userAgent ?? '';
@@ -124,7 +132,7 @@ export default function InstallBeacon({ tenantSlug }: { tenantSlug?: string }) {
     [enabled],
   );
 
-  // Mount + every route change (e.g. the client-side redirect after login).
+  // Mount (incl. the full reload after login) + every client-side route change (safety net).
   useEffect(() => {
     pathRef.current = pathname;
     attempt();

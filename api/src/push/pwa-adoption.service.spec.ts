@@ -1,5 +1,15 @@
 import { PwaAdoptionService, PLATFORM_NOT_RECORDED } from './pwa-adoption.service';
-import { loadTenantInstalledUsers } from './installed-users';
+import { istDayStartOfDate, loadTenantInstalledUsers } from './installed-users';
+import { istDateKey } from '../common/ist-date';
+
+describe('istDayStartOfDate', () => {
+  it('maps a DATE (UTC midnight) to 00:00 IST of the same Y-M-D; istDateKey gives the same day back', () => {
+    const d = istDayStartOfDate(new Date('2026-12-03T00:00:00Z'))!;
+    expect(d.toISOString()).toBe('2026-12-02T18:30:00.000Z');
+    expect(istDateKey(d)).toBe('2026-12-03');
+    expect(istDayStartOfDate(null)).toBeNull();
+  });
+});
 
 const ANDROID = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537';
 const IOS = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)';
@@ -38,14 +48,16 @@ function fakeTenant() {
     { userId: 'beacon', clientId: 'bajaj', platform: 'DESKTOP', installedAt: D('2026-12-07T00:00:00Z'), lastSeenAt: D('2026-12-08T00:00:00Z') },
     { userId: 'deo', clientId: 'deoleo', platform: 'ANDROID', installedAt: D('2026-12-01T00:00:00Z'), lastSeenAt: D('2026-12-01T00:00:00Z') },
   ];
+  // activityDate = a Prisma DATE (UTC midnight of the IST calendar day).
   const days = [
-    { userId: 'both', clientId: 'bajaj', appUsed: true, firstSeenAt: D('2026-12-01T03:00:00Z'), lastSeenAt: D('2026-12-20T09:00:00Z') },
-    { userId: 'seen', clientId: 'bajaj', appUsed: true, firstSeenAt: D('2026-12-03T03:00:00Z'), lastSeenAt: D('2026-12-03T05:00:00Z') },
-    { userId: 'seen', clientId: 'bajaj', appUsed: true, firstSeenAt: D('2026-12-15T03:00:00Z'), lastSeenAt: D('2026-12-15T07:00:00Z') },
-    { userId: 'browser', clientId: 'bajaj', appUsed: false, firstSeenAt: D('2026-12-03T03:00:00Z'), lastSeenAt: D('2026-12-03T05:00:00Z') },
-    { userId: 'op', clientId: 'bajaj', appUsed: true, firstSeenAt: D('2026-12-03T03:00:00Z'), lastSeenAt: D('2026-12-03T05:00:00Z') },
-    { userId: 'gone', clientId: 'bajaj', appUsed: true, firstSeenAt: D('2026-12-03T03:00:00Z'), lastSeenAt: D('2026-12-03T05:00:00Z') },
-    { userId: 'deo', clientId: 'deoleo', appUsed: true, firstSeenAt: D('2026-12-03T03:00:00Z'), lastSeenAt: D('2026-12-03T05:00:00Z') },
+    { userId: 'both', clientId: 'bajaj', appUsed: true, activityDate: D('2026-12-01T00:00:00Z') },
+    { userId: 'both', clientId: 'bajaj', appUsed: true, activityDate: D('2026-12-20T00:00:00Z') },
+    { userId: 'seen', clientId: 'bajaj', appUsed: true, activityDate: D('2026-12-03T00:00:00Z') },
+    { userId: 'seen', clientId: 'bajaj', appUsed: true, activityDate: D('2026-12-15T00:00:00Z') },
+    { userId: 'browser', clientId: 'bajaj', appUsed: false, activityDate: D('2026-12-03T00:00:00Z') },
+    { userId: 'op', clientId: 'bajaj', appUsed: true, activityDate: D('2026-12-03T00:00:00Z') },
+    { userId: 'gone', clientId: 'bajaj', appUsed: true, activityDate: D('2026-12-03T00:00:00Z') },
+    { userId: 'deo', clientId: 'deoleo', appUsed: true, activityDate: D('2026-12-03T00:00:00Z') },
   ];
   type UserWhere = { clientId: string; deletedAt: null };
   const member = (id: string, w: UserWhere) => users[id]?.clientId === w.clientId && users[id]?.deletedAt === w.deletedAt;
@@ -58,11 +70,11 @@ function fakeTenant() {
   );
   prisma.userActivityDay.groupBy.mockImplementation(
     async ({ where }: { where: { clientId: string; appUsed: boolean; user: UserWhere } }) => {
-      const g = new Map<string, { userId: string; _min: { firstSeenAt: Date }; _max: { lastSeenAt: Date } }>();
+      const g = new Map<string, { userId: string; _min: { activityDate: Date }; _max: { activityDate: Date } }>();
       for (const d of days.filter((x) => x.clientId === where.clientId && x.appUsed === where.appUsed && member(x.userId, where.user))) {
-        const cur = g.get(d.userId) ?? { userId: d.userId, _min: { firstSeenAt: d.firstSeenAt }, _max: { lastSeenAt: d.lastSeenAt } };
-        if (d.firstSeenAt < cur._min.firstSeenAt) cur._min.firstSeenAt = d.firstSeenAt;
-        if (d.lastSeenAt > cur._max.lastSeenAt) cur._max.lastSeenAt = d.lastSeenAt;
+        const cur = g.get(d.userId) ?? { userId: d.userId, _min: { activityDate: d.activityDate }, _max: { activityDate: d.activityDate } };
+        if (d.activityDate < cur._min.activityDate) cur._min.activityDate = d.activityDate;
+        if (d.activityDate > cur._max.activityDate) cur._max.activityDate = d.activityDate;
         g.set(d.userId, cur);
       }
       return [...g.values()];
@@ -137,21 +149,27 @@ describe('PwaAdoptionService', () => {
       expect(prisma.user.findMany.mock.calls[0][0].where).toEqual({ id: { in: ['seen'] }, clientId: 'bajaj', deletedAt: null });
     });
 
-    it('the shared loader: first/last span both sources; activity-only has no platforms', async () => {
+    it('the shared loader: a beacon user keeps its exact beacon times; activity-only = first/last IST DAY, no platforms', async () => {
       const { prisma } = fakeTenant();
       const m = await loadTenantInstalledUsers(prisma as never, 'bajaj');
       expect([...m.keys()].sort()).toEqual(['beacon', 'both', 'seen']);
       const both = m.get('both')!;
       expect([...both.platforms]).toEqual(['ANDROID']);
       expect(both.activityOnly).toBe(false);
-      expect(both.firstAt).toEqual(D('2026-12-01T03:00:00Z')); // activity before the (late) beacon
-      expect(both.lastAt).toEqual(D('2026-12-20T09:00:00Z'));
+      // activity days (12-01, 12-20) are IGNORED for a beacon user — exact pwa_install times untouched
+      expect(both.firstAt).toEqual(D('2026-12-10T00:00:00Z'));
+      expect(both.lastAt).toEqual(D('2026-12-11T00:00:00Z'));
       const seen = m.get('seen')!;
       expect(seen.platforms.size).toBe(0);
       expect(seen.activityOnly).toBe(true);
       expect(seen.installRows).toBe(0);
-      expect(seen.firstAt).toEqual(D('2026-12-03T03:00:00Z'));
-      expect(seen.lastAt).toEqual(D('2026-12-15T07:00:00Z'));
+      // 00:00 IST of 2026-12-03 / 2026-12-15 (min / max activityDate)
+      expect(seen.firstAt).toEqual(D('2026-12-02T18:30:00Z'));
+      expect(seen.lastAt).toEqual(D('2026-12-14T18:30:00Z'));
+      expect(prisma.userActivityDay.groupBy.mock.calls[0][0]).toMatchObject({
+        _min: { activityDate: true },
+        _max: { activityDate: true },
+      });
       expect(m.get('beacon')!.installRows).toBe(2);
       expect(prisma.pwaInstall.findMany).toHaveBeenCalledTimes(1);
       expect(prisma.userActivityDay.groupBy).toHaveBeenCalledTimes(1);

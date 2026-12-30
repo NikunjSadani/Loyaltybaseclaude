@@ -2,11 +2,11 @@
 import { render, act } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// Route under test â€” InstallBeacon re-attempts on route change (usePathname).
+// Route under test — InstallBeacon skips signed-out routes and re-attempts on route change (usePathname).
 let mockPath = '/sales';
 vi.mock('next/navigation', () => ({ usePathname: () => mockPath }));
 
-import InstallBeacon, { isAuthRoute } from '../InstallBeacon';
+import InstallBeacon, { isSignedOutRoute } from '../InstallBeacon';
 
 // Drive matchMedia(display-mode: standalone) deterministically.
 function stubStandalone(standalone: boolean) {
@@ -19,7 +19,7 @@ function stubStandalone(standalone: boolean) {
       removeEventListener: vi.fn(),
     })),
   );
-  // jsdom puts matchMedia on window â€” keep them in sync.
+  // jsdom puts matchMedia on window — keep them in sync.
   (window as unknown as { matchMedia: typeof window.matchMedia }).matchMedia =
     window.matchMedia;
 }
@@ -68,7 +68,7 @@ describe('InstallBeacon', () => {
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe('/api/push/installed');
     expect(init.method).toBe('POST');
-    // automatic telemetry â†’ marked background, so the Usage Report never counts it as activity
+    // automatic telemetry → marked background, so the Usage Report never counts it as activity
     expect(init.headers['X-Background']).toBe('1');
     const body = JSON.parse(init.body as string);
     expect(body.platform).toBe('ANDROID');
@@ -160,7 +160,7 @@ describe('InstallBeacon', () => {
     await act(async () => {
       ({ rerender } = render(<InstallBeacon />));
     });
-    // â€¦nor on a later route change / focus
+    // …nor on a later route change / focus
     mockPath = '/sales/wallet';
     await act(async () => {
       rerender(<InstallBeacon />);
@@ -191,7 +191,7 @@ describe('InstallBeacon', () => {
     expect(JSON.parse(fetchMock.mock.calls[0][1].body as string).platform).toBe('ANDROID');
   });
 
-  it('(f) login route â†’ no POST at all (it would only 401)', async () => {
+  it('(f) login route → no POST at all (it would only 401)', async () => {
     vi.stubEnv('NEXT_PUBLIC_PWA_INSTALL_ENABLED', 'true');
     stubStandalone(true);
     mockPath = '/auth/login';
@@ -206,12 +206,56 @@ describe('InstallBeacon', () => {
 
     expect(fetchMock).not.toHaveBeenCalled();
     expect(sessionStorage.getItem('pwa-install-beacon-sent')).toBeNull();
-    expect(isAuthRoute('/auth/login')).toBe(true);
-    expect(isAuthRoute('/authority')).toBe(false);
-    expect(isAuthRoute('/sales')).toBe(false);
+    expect(isSignedOutRoute('/auth/login')).toBe(true);
+    expect(isSignedOutRoute('/authority')).toBe(false);
+    expect(isSignedOutRoute('/sales')).toBe(false);
   });
 
-  it('(g) 401 (session expired) leaves it unsent; after the client-side navigation it succeeds â€” exactly ONE successful POST', async () => {
+  it('(f2) public scratch-card microsite (/sc, /sc/<token>) → no POST; /scratch (staff portal) is NOT skipped', async () => {
+    vi.stubEnv('NEXT_PUBLIC_PWA_INSTALL_ENABLED', 'true');
+    stubStandalone(true);
+    const fetchMock = mockFetch();
+
+    for (const path of ['/sc', '/sc/abc123token']) {
+      mockPath = path;
+      await act(async () => {
+        render(<InstallBeacon tenantSlug="bajaj" />);
+      });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem('pwa-install-beacon-sent')).toBeNull();
+    expect(isSignedOutRoute('/sc')).toBe(true);
+    expect(isSignedOutRoute('/sc/abc')).toBe(true);
+    expect(isSignedOutRoute('/scratch')).toBe(false);
+    expect(isSignedOutRoute('/scratch/cards')).toBe(false);
+  });
+
+  it('(g) REAL login path: first mount on /auth/login → no POST, flag unset; full reload (new mount) on a signed-in route → POST ok → flag set', async () => {
+    vi.stubEnv('NEXT_PUBLIC_PWA_INSTALL_ENABLED', 'true');
+    stubStandalone(true);
+    const fetchMock = mockFetch();
+
+    // App opened from the home screen, not signed in → login screen.
+    mockPath = '/auth/login';
+    let unmount!: () => void;
+    await act(async () => {
+      ({ unmount } = render(<InstallBeacon tenantSlug="bajaj" />));
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem('pwa-install-beacon-sent')).toBeNull();
+
+    // Login sets window.location.href → a FULL page load: the root layout (and this component) mounts afresh;
+    // sessionStorage survives the reload.
+    unmount();
+    mockPath = '/sales';
+    await act(async () => {
+      render(<InstallBeacon tenantSlug="bajaj" />);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sessionStorage.getItem('pwa-install-beacon-sent')).toBe('1');
+  });
+
+  it('(g2) 401 (session expired) leaves it unsent; the next attempt (route change safety net) succeeds — exactly ONE successful POST', async () => {
     vi.stubEnv('NEXT_PUBLIC_PWA_INSTALL_ENABLED', 'true');
     stubStandalone(true);
     const fetchMock = vi
@@ -227,7 +271,6 @@ describe('InstallBeacon', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(sessionStorage.getItem('pwa-install-beacon-sent')).toBeNull(); // NOT marked after a 401
 
-    // The user signs in â†’ the login page client-navigates to the app.
     mockPath = '/sales/home';
     await act(async () => {
       rerender(<InstallBeacon />);
@@ -235,7 +278,7 @@ describe('InstallBeacon', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(sessionStorage.getItem('pwa-install-beacon-sent')).toBe('1');
 
-    // Further navigation / focus â†’ nothing more.
+    // Further navigation / focus → nothing more.
     mockPath = '/sales/wallet';
     await act(async () => {
       rerender(<InstallBeacon />);
@@ -248,7 +291,7 @@ describe('InstallBeacon', () => {
     expect(results.filter((r) => r.ok)).toHaveLength(1);
   });
 
-  it('(h) login screen first, then signed-in route â†’ the one POST happens after login', async () => {
+  it('(h) login screen first, then a client-side route change → the one POST happens after login', async () => {
     vi.stubEnv('NEXT_PUBLIC_PWA_INSTALL_ENABLED', 'true');
     stubStandalone(true);
     mockPath = '/auth/login';
@@ -282,7 +325,7 @@ describe('InstallBeacon', () => {
     });
     expect(sessionStorage.getItem('pwa-install-beacon-sent')).toBeNull();
 
-    // hidden â†’ no attempt
+    // hidden → no attempt
     setVisibility('hidden');
     await act(async () => {
       document.dispatchEvent(new Event('visibilitychange'));
