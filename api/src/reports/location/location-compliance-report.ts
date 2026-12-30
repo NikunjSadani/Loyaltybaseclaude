@@ -18,7 +18,9 @@
  *     sales_users: captureLat/Lng/Accuracy, geoFenceOk NULL = unverifiable (counted only when the tenant's fence is
  *     on — with the fence off every capture is NULL and that means "not checked", not "unverifiable");
  *   • Blocked — audit_logs rows `LOCATION_FENCE_BLOCK` (recorded from the day the location gate shipped, and only for
- *     tenants with the gate switched on; refusals before that were never stored).
+ *     tenants with the gate switched on; refusals before that were never stored). The Excel export also lists them one
+ *     row per attempt ("Blocked attempts" sheet, owner-approved 2026-12-29) via the SAME where-clause
+ *     (blockedWhereSql) and rep ids as the count, so per-rep rows = that rep's blockedOutside.
  */
 import { ForbiddenException, ServiceUnavailableException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -48,7 +50,7 @@ export const LOCATION_NOTES = {
   unverifiable:
     'Unverifiable means the location could not be checked against the outlet (no outlet coordinates on file, or a fix too imprecise to judge). It is only recorded when the 200 m fence is switched on for the programme.',
   blocked:
-    'Blocked attempts are refusals for being more than 200 m from the outlet. They are recorded only while "Require location" is switched on for the programme, from the day this report shipped — earlier refusals were never stored.',
+    'Blocked attempts are refusals for being more than 200 m from the outlet. They are recorded from 19 Nov 2026 onwards, and only while "Require location" is switched on for the programme.',
   lock: 'Median lock time is how long the phone took to get the KYC board-photo location. It is recorded only on programmes with the outlet-coordinates fence.',
   region:
     'Region is the rep’s region on their employee record, else the states of the outlets directly assigned to them. Reps without either are left out when a region is chosen.',
@@ -84,6 +86,38 @@ export interface LocationTotals extends Omit<LocationRow, 'userId' | 'name' | 'p
   reps: number;
 }
 
+/** One blocked attempt (Excel "Blocked attempts" sheet). No phone numbers by design. */
+export interface LocationBlockedRow {
+  at: Date;
+  outletId: string;
+  outletCode: string | null;
+  outletName: string | null;
+  repUserId: string;
+  repName: string;
+  repRole: string;
+  flow: string | null;
+  distanceM: number | null;
+  accuracyM: number | null;
+}
+
+/**
+ * The blocked-attempt list. `total` = the SQL totals row's blockedOutside (the SAME count the Location sheet shows);
+ * `rows` = the newest min(total, LOCATION_BLOCKED_ROW_CAP) of them — `capped` says when rows < total.
+ */
+export interface LocationBlockedList {
+  rows: LocationBlockedRow[];
+  total: number;
+  capped: boolean;
+}
+
+/**
+ * Scale guard for the "Blocked attempts" sheet (Bajaj ≈ 7,000 outlets × months of data). Well under Excel's row
+ * limit and small in memory; when a range has more, the sheet says so loudly in its last row.
+ */
+export const LOCATION_BLOCKED_ROW_CAP = 50_000;
+/** Statement budget for the Excel export (counts + the "Blocked attempts" list in one REPEATABLE READ snapshot). */
+export const LOCATION_EXPORT_QUERY_TIMEOUT_MS = 60_000;
+
 export interface LocationReport {
   generatedAt: string;
   timezone: 'Asia/Kolkata';
@@ -95,6 +129,8 @@ export interface LocationReport {
   applied: { role: string | null; region: string | null; sort: LocationSort };
   totals: LocationTotals;
   rows: LocationRow[];
+  /** Only when built with { blockedList: true } (the Excel export) — never on the JSON page. */
+  blockedList?: LocationBlockedList;
 }
 
 // ─── Params ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -143,6 +179,50 @@ export interface LocationAggRow {
 }
 
 /**
+ * THE filter for "blocked outside the fence" audit rows (alias `a`) — shared by the count (locationAggregateSql) and
+ * the row list (locationBlockedListSql) so the "Blocked attempts" sheet can never disagree with the counts.
+ */
+export function blockedWhereSql(clientId: string, repIds: string[], start: Date, end: Date): Prisma.Sql {
+  return Prisma.sql`a."entityType" = ${FENCE_BLOCK_ENTITY}
+         AND a."metadata"->>'clientId' = ${clientId}
+         AND a."actorId" = ANY(${repIds})
+         AND a."createdAt" >= ${start} AND a."createdAt" < ${end}`;
+}
+
+export interface LocationBlockedSqlRow {
+  at: Date | string;
+  outletId: string | null;
+  outletCode: string | null;
+  outletName: string | null;
+  actorId: string;
+  flow: string | null;
+  distanceM: number | string | null;
+  accuracyM: number | string | null;
+}
+
+/**
+ * Every blocked attempt (newest first, capped at `limit`) — ONE query: the outlet name/code come from a LEFT JOIN
+ * pinned to the same tenant (a missing/other-tenant outlet still lists the row, with the raw outlet id, so the row
+ * count always equals the blockedOutside count). Numbers are read only when the metadata value is a JSON number.
+ */
+export function locationBlockedListSql(clientId: string, repIds: string[], start: Date, end: Date, limit: number): Prisma.Sql {
+  return Prisma.sql`
+    SELECT a."createdAt" AS "at",
+           a."entityId" AS "outletId",
+           o."outletCode" AS "outletCode",
+           o."name" AS "outletName",
+           a."actorId" AS "actorId",
+           a."metadata"->>'flow' AS "flow",
+           CASE WHEN jsonb_typeof(a."metadata"->'distanceM') = 'number' THEN (a."metadata"->>'distanceM')::float8 END AS "distanceM",
+           CASE WHEN jsonb_typeof(a."metadata"->'accuracyM') = 'number' THEN (a."metadata"->>'accuracyM')::float8 END AS "accuracyM"
+      FROM "audit_logs" a
+      LEFT JOIN "outlets" o ON o."id" = a."entityId" AND o."clientId" = ${clientId}
+     WHERE ${blockedWhereSql(clientId, repIds, start, end)}
+     ORDER BY a."createdAt" DESC, a."id" DESC
+     LIMIT ${limit}`;
+}
+
+/**
  * Per-rep figures + ONE totals row (GROUPING SETS) for the given rep ids — medians of the filtered population are
  * computed by Postgres, never averaged from per-rep medians. `visFenceOn` decides whether a visibility capture with
  * geoFenceOk NULL counts as unverifiable.
@@ -180,10 +260,7 @@ export function locationAggregateSql(
       UNION ALL
       SELECT a."actorId", 'B', false, NULL::float8, false, NULL::float8
         FROM "audit_logs" a
-       WHERE a."entityType" = ${FENCE_BLOCK_ENTITY}
-         AND a."metadata"->>'clientId' = ${clientId}
-         AND a."actorId" = ANY(${repIds})
-         AND a."createdAt" >= ${start} AND a."createdAt" < ${end}
+       WHERE ${blockedWhereSql(clientId, repIds, start, end)}
     )
     SELECT uid AS "userId",
            GROUPING(uid)::int                                                        AS "isTotal",
@@ -278,6 +355,7 @@ export async function buildLocationReport(
   clientIdRaw: string,
   p: LocationParams,
   now: Date = new Date(),
+  opts: { blockedList?: boolean } = {},
 ): Promise<LocationReport> {
   const clientId = requireLocationTenant(clientIdRaw);
 
@@ -300,14 +378,20 @@ export async function buildLocationReport(
   const regionsBy = new Map<string, Set<string>>();
   const allRegions = new Set<string>();
   let agg: LocationAggRow[] = [];
+  let blockedSql: LocationBlockedSqlRow[] = [];
   const { start, end } = istBounds(p.from, p.to);
 
   // The roster reads AND the aggregate run in ONE short transaction under the statement timeout (review LOW: a huge
   // assignment table can never hang the request either). Sequential inside — one pooled connection.
+  // Excel "Blocked attempts" list (audit 2026-12-29): REPEATABLE READ so the count and the list see ONE snapshot (a
+  // block recorded between the two statements can never make them disagree), and a longer budget for the list query
+  // than the on-screen report's. The on-screen (JSON) path is unchanged: default isolation + the usage timeout.
+  const listMode = opts.blockedList === true;
+  const stmtMs = listMode ? LOCATION_EXPORT_QUERY_TIMEOUT_MS : USAGE_QUERY_TIMEOUT_MS;
   try {
     await prisma.$transaction(
       async (tx) => {
-        await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = ${USAGE_QUERY_TIMEOUT_MS}`);
+        await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = ${stmtMs}`);
         // Reps of THIS tenant (incl. deactivated/deleted — their past captures still count; listed only with activity).
         reps = (await tx.user.findMany({
           where: { clientId, role: { in: [...SALES_ROLES] } },
@@ -340,9 +424,19 @@ export async function buildLocationReport(
         const ids = population.map((u) => u.id);
         if (ids.length > 0) {
           agg = await tx.$queryRaw<LocationAggRow[]>(locationAggregateSql(clientId, ids, start, end, fenceOn));
+          // The Excel "Blocked attempts" list: SAME rep ids, SAME bounds, SAME where-clause as the count above.
+          if (opts.blockedList) {
+            blockedSql = await tx.$queryRaw<LocationBlockedSqlRow[]>(
+              locationBlockedListSql(clientId, ids, start, end, LOCATION_BLOCKED_ROW_CAP),
+            );
+          }
         }
       },
-      { maxWait: 5_000, timeout: USAGE_QUERY_TIMEOUT_MS + 5_000 },
+      {
+        maxWait: 5_000,
+        timeout: stmtMs + 5_000,
+        ...(listMode ? { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead } : {}),
+      },
     );
   } catch (e) {
     const mapped = usageQueryError(e);
@@ -414,7 +508,38 @@ export async function buildLocationReport(
     applied: { role: p.role, region: p.region, sort: p.sort },
     totals,
     rows,
+    ...(opts.blockedList ? { blockedList: toBlockedList(blockedSql, population, totals.blockedOutside) } : {}),
   };
+}
+
+const numOrNull = (v: unknown): number | null => {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.round(n) : null;
+};
+
+function toBlockedList(
+  sqlRows: LocationBlockedSqlRow[],
+  population: Array<{ id: string; name: string | null; role: string }>,
+  total: number,
+): LocationBlockedList {
+  const repBy = new Map(population.map((u) => [u.id, u]));
+  const rows: LocationBlockedRow[] = sqlRows.map((r) => {
+    const rep = repBy.get(r.actorId);
+    return {
+      at: r.at instanceof Date ? r.at : new Date(r.at),
+      outletId: r.outletId ?? '',
+      outletCode: normText(r.outletCode),
+      outletName: normText(r.outletName),
+      repUserId: r.actorId,
+      repName: rep?.name ?? '',
+      repRole: (rep?.role as string) ?? '',
+      flow: normText(r.flow),
+      distanceM: numOrNull(r.distanceM),
+      accuracyM: numOrNull(r.accuracyM),
+    };
+  });
+  return { rows, total: Math.max(total, rows.length), capped: rows.length < total };
 }
 
 /** The JSON endpoint's payload: the report with ONE page of rows. */

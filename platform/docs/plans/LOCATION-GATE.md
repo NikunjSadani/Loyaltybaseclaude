@@ -351,9 +351,24 @@ No in-app Help guide: switching it on is one toggle.
   (`geoLockMs`, outlet-coordinate-fence tenants only). Rows = reps with any of these in the range.
 - **Filters:** role, region (employee-record region, else directly-assigned outlets' states — same rule as Usage),
   sort (most issues / most captures / name). Totals follow the filters.
-- **Excel** export kind `location-compliance` (light → streams): "Location" sheet (rows + TOTAL row) + "About" sheet
-  (setting state, every column rule, filters). 0 rows → 404 "0 reps matched these filters." One `AuditLog`
-  (EXPORT / LOCATION_COMPLIANCE_REPORT) before any byte (names + mobiles leave the system).
+- **Excel** export kind `location-compliance` (light → streams): "Location" sheet (rows + TOTAL row) + "Blocked
+  attempts" sheet + "About" sheet (setting state, every column rule, filters). 0 rows → 404 "0 reps matched these
+  filters." One `AuditLog` (EXPORT / LOCATION_COMPLIANCE_REPORT) before any byte (names + mobiles leave the system).
+- **"Blocked attempts" sheet** (owner-approved 2026-12-29, PLATFORM-WIDE, additive — every tenant incl. Deoleo): ONE
+  ROW PER `LOCATION_FENCE_BLOCK` audit row, newest first — Date & time (IST, `YYYY-MM-DD HH:mm`) · Outlet ID
+  (`outletCode`; the raw outlet id when the outlet isn't in the tenant) · Outlet name · Sales rep name · Rep role ·
+  Type (KYC / Visibility) · Distance from outlet (km, 2 decimals, numeric — owner 2026-12-29: a far-off fix read as
+  "1,654,598 m") · GPS accuracy (m). About/notes say blocked attempts are "recorded from 19 Nov 2026 onwards" (the
+  prod ship date of the fence-block audit row). **No phone numbers.** No employee-ID column
+  (the report has no employee-ID resolver). **Parity:** the list SQL (`locationBlockedListSql`) uses the SAME
+  where-clause (`blockedWhereSql` — tenant via `metadata.clientId`, the filtered rep ids, the IST bounds) as the
+  count, runs in the SAME transaction on the SAME rep population (role/region filters), so rows per rep = that rep's
+  "Blocked outside fence" (spec asserts it against real Postgres). Outlet name/code come from a LEFT JOIN pinned to
+  the tenant (another tenant's outlet never leaks a name; the row still lists). **Scale:** one query, capped at
+  `LOCATION_BLOCKED_ROW_CAP` (50,000) newest rows; when the range has more, a loud last row says "Showing the newest
+  N of M blocked attempts — choose a shorter date range…". Empty range → the sheet holds one row "No blocked attempts
+  in this period." Only the Excel path runs the list query (`buildLocationReport(…, { blockedList: true })`); the
+  JSON page is unchanged apart from one help line naming the sheet.
 
 ## Daily Ops Digest line
 
