@@ -189,9 +189,20 @@ an active day — Session Report active days now count real use only.
 `feat/session-report-ids`).** Screen and Excel columns are now: (Excel `S.No ·`) User/Name · Role · Mobile ·
 **App Installed** · **`<level> ID` × ≤ 5** · Last Login · 13 month columns (the Excel keeps its existing
 Name · Mobile · Role order, so the new columns sit after Role, right before Last Login).
-- **App Installed** = "Yes — Android, iOS" / "No": the user has a `pwa_install` row in the App Adoption population
-  (`tenantInstallWhere`, push/pwa-adoption.service.ts) — one tenant-wide read; platforms worded/ordered by
-  `platformLabels` (shared with the installed-users Excel).
+- **App Installed** = "Yes — Android, iOS" / "Yes" / "No": the user is in the shared installed-user population
+  (`loadTenantInstalledUsers`, `api/src/push/installed-users.ts` — the SAME population as App Adoption's "Installed to
+  home screen" and the installed-users Excel); platforms worded/ordered by `platformLabels` (shared with the
+  installed-users Excel). **Definition widened 2026-12-30 (⚠️ PLATFORM-WIDE, owner-approved; branch
+  `fix/app-installed-signal`):** installed = a `pwa_install` row (`tenantInstallWhere`) **OR** ≥ 1 `user_activity_day`
+  row with `appUsed = true` (`tenantAppActivityWhere`: activity clientId = tenant AND user.clientId = tenant AND user
+  not deleted), each user once. Two tenant-wide reads (install rows + ONE `groupBy userId` min firstSeenAt / max
+  lastSeenAt), never per user. A user seen ONLY via activity has no recorded platform (activity rows store no UA) →
+  plain **"Yes"** here, **"Not recorded"** on the App Adoption page's By-OS list and in the installed-users Excel's
+  Platforms Installed column (one "device" each in the page's device count) — never guessed as Android. Why: the
+  `InstallBeacon` fired once per browser session at root-layout mount and marked itself sent BEFORE the POST, so a
+  user who opened the app on the login screen / with an expired cookie got a 401 and was never recorded (prod: 63 of
+  1,360 Bajaj app users had no `pwa_install` row). The beacon now marks sent only on `res.ok`, skips `/auth/*`, and
+  retries on route change + `visibilitychange` (one in flight at a time).
 - **Level-ID columns** = exactly the App Adoption installed-users Excel's columns: `UserAreaResolver.resolveIds` /
   `idLevels` (reports/area/user-area.ts) — the tenant's levels ranked 1–5, headers = tenant level name + " ID" (Bajaj
   ISR · SO · ASM · SM · ZH; Deoleo XSR · SO · ASM · RSM · ZNM), headers de-duplicated by `installedUsersIdHeaders`
@@ -203,7 +214,10 @@ Name · Mobile · Role order, so the new columns sit after Role, right before La
 - JSON adds `idHeaders` (top level) and per row `appInstalled`, `appPlatforms`, `levelIds`. The page has no paging /
   sorting (it renders every row, as before); a caller with no tenant gets empty new columns and no extra reads.
 - Tests: `api/src/reports/reports.service.spec.ts` (sessionReport → App Installed + level-ID columns),
-  `platform/src/app/admin/reports/session/__tests__/session-page.test.tsx`.
+  `platform/src/app/admin/reports/session/__tests__/session-page.test.tsx`; the installed-user definition also in
+  `api/src/push/pwa-adoption.service.spec.ts`, `api/src/exports/kinds/batch2/app-installed-users.kind.spec.ts`
+  (page count == file row count incl. activity-only users) and
+  `platform/src/components/pwa/__tests__/install-beacon.test.tsx` (401 → retry after navigation).
 
 **Outlet ID + Outlet Name columns (⚠️ PLATFORM-WIDE, owner-approved 2026-12-23 for all clients incl. Deoleo; branch
 `feat/session-outlets`).** Both sit right after Mobile — Excel: S.No · Name · Mobile · **Outlet ID** · **Outlet Name** ·

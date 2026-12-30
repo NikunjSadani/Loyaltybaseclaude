@@ -16,6 +16,7 @@ import {
   INSTALLED_USERS_ABOUT_SHEET,
   INSTALLED_USERS_HEADERS,
   INSTALLED_USERS_NONE_MESSAGE,
+  PLATFORM_NOT_RECORDED_LABEL,
   installedUsersHeaders,
   istDayStart,
 } from './app-installed-users.kind';
@@ -44,8 +45,11 @@ interface FakeUser {
   channelPartner: unknown;
 }
 interface FakeInstall { userId: string; clientId: string; platform: string; installedAt: Date; lastSeenAt: Date | null }
+/** A user_activity_day row (only the fields the installed-users definition reads). */
+interface FakeDay { userId: string; clientId: string; appUsed: boolean; firstSeenAt: Date; lastSeenAt: Date }
 interface InstallWhere {
   clientId: string;
+  appUsed?: boolean;
   userId?: { in: string[] };
   user?: { clientId: string; deletedAt: null };
 }
@@ -58,6 +62,8 @@ interface InstallWhere {
 interface Tweak {
   users: FakeUser[];
   installs: FakeInstall[];
+  /** Installed-app activity days (none by default — added per test). */
+  days: FakeDay[];
   levels: Array<{ clientId: string; code: string; name: string; level: number }>;
   salesUsers: Array<ReturnType<typeof suRow>>;
   outlets: Array<Record<string, unknown>>;
@@ -135,10 +141,12 @@ function makePrisma(tweak?: (d: Tweak) => void) {
     },
   ];
   const assignments: Tweak['assignments'] = [{ clientId: 'bajaj', salesUserId: 'su-isr', outletId: 'o-ret', partnerId: null }];
-  tweak?.({ users, installs, levels, salesUsers, outlets, assignments });
+  const days: FakeDay[] = [];
+  tweak?.({ users, installs, days, levels, salesUsers, outlets, assignments });
   const byId = new Map(users.map((u) => [u.id, u]));
-  const matchInstall = (i: FakeInstall, w: InstallWhere) => {
+  const matchRow = (i: { userId: string; clientId: string; appUsed?: boolean }, w: InstallWhere) => {
     if (i.clientId !== w.clientId) return false;
+    if (w.appUsed !== undefined && i.appUsed !== w.appUsed) return false;
     if (w.userId && !w.userId.in.includes(i.userId)) return false;
     if (w.user) {
       const u = byId.get(i.userId);
@@ -148,19 +156,23 @@ function makePrisma(tweak?: (d: Tweak) => void) {
   };
   return {
     pwaInstall: {
+      findMany: jest.fn(async ({ where }: { where: InstallWhere }) =>
+        installs
+          .filter((i) => matchRow(i, where))
+          .map((i) => ({ ...i, user: { role: byId.get(i.userId)?.role ?? null } })),
+      ),
+    },
+    userActivityDay: {
       groupBy: jest.fn(async ({ where }: { where: InstallWhere }) => {
-        const g = new Map<string, { userId: string; _min: { installedAt: Date | null }; _max: { lastSeenAt: Date | null } }>();
-        for (const i of installs.filter((x) => matchInstall(x, where))) {
-          const cur = g.get(i.userId) ?? { userId: i.userId, _min: { installedAt: null }, _max: { lastSeenAt: null } };
-          if (!cur._min.installedAt || i.installedAt < cur._min.installedAt) cur._min.installedAt = i.installedAt;
-          if (i.lastSeenAt && (!cur._max.lastSeenAt || i.lastSeenAt > cur._max.lastSeenAt)) cur._max.lastSeenAt = i.lastSeenAt;
-          g.set(i.userId, cur);
+        const g = new Map<string, { userId: string; _min: { firstSeenAt: Date }; _max: { lastSeenAt: Date } }>();
+        for (const d of days.filter((x) => matchRow(x, where))) {
+          const cur = g.get(d.userId) ?? { userId: d.userId, _min: { firstSeenAt: d.firstSeenAt }, _max: { lastSeenAt: d.lastSeenAt } };
+          if (d.firstSeenAt < cur._min.firstSeenAt) cur._min.firstSeenAt = d.firstSeenAt;
+          if (d.lastSeenAt > cur._max.lastSeenAt) cur._max.lastSeenAt = d.lastSeenAt;
+          g.set(d.userId, cur);
         }
         return [...g.values()];
       }),
-      findMany: jest.fn(async ({ where }: { where: InstallWhere }) =>
-        installs.filter((i) => matchInstall(i, where)).map(({ userId, platform }) => ({ userId, platform })),
-      ),
     },
     user: {
       findMany: jest.fn(
@@ -193,6 +205,28 @@ function makePrisma(tweak?: (d: Tweak) => void) {
   };
 }
 
+/**
+ * Installed-app activity fixtures: u-seen (bajaj, no install row — the beacon missed) with two app days; u-isr also has
+ * a later app day (both sources); u-adm has a BROWSER-only day (appUsed=false); a browser-only user with no install;
+ * the deleted user, the Gifsy operator (assumed into bajaj) and Deoleo's user have app days too.
+ */
+function withActivity(d: Tweak) {
+  d.users.push(
+    { id: 'u-seen', clientId: 'bajaj', name: 'Seen', phone: '9000000011', role: 'SALES_SO', status: 'ACTIVE', deletedAt: null, salesUser: null, channelPartner: null },
+    { id: 'u-brw', clientId: 'bajaj', name: 'Browser Only', phone: '9000000012', role: 'SALES_SO', status: 'ACTIVE', deletedAt: null, salesUser: null, channelPartner: null },
+  );
+  const day = (userId: string, clientId: string, appUsed: boolean, first: string, last: string) =>
+    d.days.push({ userId, clientId, appUsed, firstSeenAt: D(first), lastSeenAt: D(last) });
+  day('u-seen', 'bajaj', true, '2026-11-14T03:30:00Z', '2026-11-14T05:00:00Z');
+  day('u-seen', 'bajaj', true, '2026-11-20T04:00:00Z', '2026-11-20T10:00:00Z');
+  day('u-isr', 'bajaj', true, '2026-11-25T04:00:00Z', '2026-11-25T10:00:00Z');
+  day('u-adm', 'bajaj', false, '2026-11-26T04:00:00Z', '2026-11-26T10:00:00Z');
+  day('u-brw', 'bajaj', false, '2026-11-26T04:00:00Z', '2026-11-26T10:00:00Z');
+  day('u-del', 'bajaj', true, '2026-11-26T04:00:00Z', '2026-11-26T10:00:00Z');
+  day('u-g', 'bajaj', true, '2026-11-26T04:00:00Z', '2026-11-26T10:00:00Z');
+  day('u-deo', 'bajaj', true, '2026-11-26T04:00:00Z', '2026-11-26T10:00:00Z'); // Deoleo user stamped bajaj → not bajaj's
+}
+
 async function build(user: JwtPayload, raw: Record<string, unknown> = {}, prisma = makePrisma()) {
   const params = APP_INSTALLED_USERS_KIND.parseParams(raw, user);
   const { buffer, rowCount } = await renderKind(APP_INSTALLED_USERS_KIND, ctxFor(user, prisma), params);
@@ -202,8 +236,8 @@ async function build(user: JwtPayload, raw: Record<string, unknown> = {}, prisma
 
 function allWheres(prisma: ReturnType<typeof makePrisma>): Array<Record<string, unknown>> {
   const calls = [
-    ...prisma.pwaInstall.groupBy.mock.calls,
     ...prisma.pwaInstall.findMany.mock.calls,
+    ...prisma.userActivityDay.groupBy.mock.calls,
     ...prisma.user.findMany.mock.calls,
     ...prisma.pushSubscription.groupBy.mock.calls,
     ...prisma.outletTypeClientConfig.findMany.mock.calls,
@@ -254,7 +288,8 @@ describe('app-installed-users export kind', () => {
       await expect(
         renderKind(APP_INSTALLED_USERS_KIND, ctxFor(NO_TENANT, prisma), { roleGroup: null, since: null }),
       ).rejects.toBeInstanceOf(ForbiddenException);
-      expect(prisma.pwaInstall.groupBy).not.toHaveBeenCalled();
+      expect(prisma.pwaInstall.findMany).not.toHaveBeenCalled();
+      expect(prisma.userActivityDay.groupBy).not.toHaveBeenCalled();
       expect(prisma.auditLog.create).not.toHaveBeenCalled();
     });
   });
@@ -330,10 +365,15 @@ describe('app-installed-users export kind', () => {
     const about = readBook(buffer).sheets[INSTALLED_USERS_ABOUT_SHEET].aoa;
     expect(about[0][0]).toBe('About this report');
     expect(about.slice(1).map((r) => r[0])).toEqual([
+      'Who is listed',
       'Zone / State / City', 'Not set / Not in hierarchy', '"N cities" / "N states"',
       'ISR ID · SO ID · ASM ID · SM ID · ZH ID',
       'Level IDs — sales users', 'Level IDs — retailers / wholesalers', 'Level IDs — admin / Gifsy / vendor',
     ]);
+    // Who is listed: the shared definition, incl. users only seen using the installed app ("Not recorded").
+    expect(String(about[1][1])).toMatch(/OR seen by the server using the installed app/);
+    expect(String(about[1][1])).toMatch(/"Not recorded" in Platforms Installed/);
+    about.splice(1, 1); // the remaining rows keep their pre-existing positions below
     expect(String(about[3][1])).toMatch(/City shows "<N> cities"/);
     expect(String(about[2][1])).toMatch(/Not in sales hierarchy/);
     expect(String(about[4][1])).toMatch(/employee codes only \(no names or phones\) for this client's five lowest sales levels, ISR up to ZH/);
@@ -353,8 +393,8 @@ describe('app-installed-users export kind', () => {
 
   it('2,000 installed users → area data read ONCE (4 reads), not per row', async () => {
     const prisma = makePrisma();
-    const many = Array.from({ length: 2_000 }, (_, i) => ({ userId: `bulk-${i}`, _min: { installedAt: D('2026-11-01T00:00:00Z') }, _max: { lastSeenAt: null } }));
-    prisma.pwaInstall.groupBy.mockResolvedValueOnce(many as never);
+    const many = Array.from({ length: 2_000 }, (_, i) => ({ userId: `bulk-${i}`, platform: 'ANDROID', installedAt: D('2026-11-01T00:00:00Z'), lastSeenAt: null, user: { role: 'SALES_ISR' } }));
+    prisma.pwaInstall.findMany.mockResolvedValueOnce(many as never);
     prisma.user.findMany.mockImplementation((async ({ where }: { where: { id: { in: string[] } } }) =>
       where.id.in.map((id) => ({ id, name: id, phone: '9000000000', role: 'SALES_ISR', status: 'ACTIVE', salesUser: null, channelPartner: null }))) as never);
     const { rowCount } = await build(CLIENT, {}, prisma);
@@ -367,22 +407,54 @@ describe('app-installed-users export kind', () => {
     expect(prisma.user.findMany.mock.calls[0][0]).toMatchObject({ select: { salesUser: { select: { employeeCode: true } } } });
   }, XLSX_TIMEOUT);
 
-  it('soft-deleted users are excluded at BOTH reads (install population + user read)', async () => {
+  it('soft-deleted users are excluded at EVERY read (install rows + installed-app activity + user read)', async () => {
     const { prisma } = await build(CLIENT);
-    expect(prisma.pwaInstall.groupBy.mock.calls[0][0].where).toEqual({
+    expect(prisma.pwaInstall.findMany.mock.calls[0][0].where).toEqual({
       clientId: 'bajaj',
+      user: { clientId: 'bajaj', deletedAt: null },
+    });
+    expect(prisma.userActivityDay.groupBy.mock.calls[0][0].where).toEqual({
+      clientId: 'bajaj',
+      appUsed: true,
       user: { clientId: 'bajaj', deletedAt: null },
     });
     expect(prisma.user.findMany.mock.calls[0][0].where).toMatchObject({ clientId: 'bajaj', deletedAt: null });
   }, XLSX_TIMEOUT);
 
   it('the App Adoption page count and the unfiltered file row count are the SAME population', async () => {
-    for (const user of [CLIENT, OWNER_HOME, DEOLEO]) {
-      const prisma = makePrisma();
-      const page = await new PwaAdoptionService(prisma as never).adoption(user.clientId);
-      const { rowCount } = await build(user, {}, prisma);
-      expect(rowCount).toBe(page.installed.users);
+    for (const tweak of [undefined, withActivity]) {
+      for (const user of [CLIENT, OWNER_HOME, DEOLEO]) {
+        const prisma = makePrisma(tweak);
+        const page = await new PwaAdoptionService(prisma as never).adoption(user.clientId);
+        const { rowCount } = await build(user, {}, prisma);
+        expect(rowCount).toBe(page.installed.users);
+      }
     }
+    // …and the activity-only user really is in both (bajaj: 4 beacon users + 1 seen-only).
+    const prisma = makePrisma(withActivity);
+    expect((await new PwaAdoptionService(prisma as never).adoption('bajaj')).installed.users).toBe(5);
+  }, XLSX_TIMEOUT);
+
+  it('installed-app activity: an activity-only user is listed with Platforms "Not recorded"; others never count', async () => {
+    const { aoa, rowCount } = await build(CLIENT, {}, makePrisma(withActivity));
+    // u-seen (activity only, first seen 11-14) is the newest; u-isr appears ONCE although it has both sources.
+    expect(rowCount).toBe(5);
+    expect(aoa.slice(1).map((r) => r[0])).toEqual(['Seen', `'=HYPERLINK("http://evil","x")`, 'Ravi', 'Asha', 'Sunil']);
+    const seen = aoa[1];
+    expect(seen[15]).toBe(PLATFORM_NOT_RECORDED_LABEL); // never guessed as Android
+    expect(seen[16]).toBe('2026-11-14 09:00'); // first installed-app activity (IST)
+    expect(seen[17]).toBe('2026-11-20 15:30'); // last installed-app activity (IST)
+    // u-isr: install platforms kept; last seen widened by its later app activity.
+    const ravi = aoa.find((r) => r[0] === 'Ravi')!;
+    expect(ravi[15]).toBe('Android, iOS');
+    expect(ravi[17]).toBe('2026-11-25 15:30');
+    // browser-only activity (u-adm is listed only via its install row — its appUsed=false day changes nothing),
+    // the operator, the deleted user and the other tenant's user never appear.
+    expect(aoa.find((r) => r[0] === 'Asha')![17]).toBe('2026-10-02 05:30');
+    expect(aoa.flat()).not.toContain('Old');
+    expect(aoa.flat()).not.toContain('Operator');
+    expect(aoa.flat()).not.toContain('Browser Only');
+    expect(aoa.flat()).not.toContain('Maria');
   }, XLSX_TIMEOUT);
 
   it('filters: roleGroup narrows by role; since keeps first installs on/after that IST day', async () => {
@@ -419,7 +491,7 @@ describe('app-installed-users export kind', () => {
       spyWriter(events),
     );
     expect(res.rowCount).toBe(1);
-    expect(events).toEqual(['audit', 'addSheet', 'row', 'addSheet', 'row', 'row', 'row', 'row', 'row', 'row', 'row']); // data sheet, then "About"
+    expect(events).toEqual(['audit', 'addSheet', 'row', 'addSheet', 'row', 'row', 'row', 'row', 'row', 'row', 'row', 'row']); // data sheet, then "About" (8 rows)
     expect(prisma.auditLog.create).toHaveBeenCalledTimes(1);
     expect(prisma.auditLog.create).toHaveBeenCalledWith({
       data: {
@@ -554,8 +626,8 @@ describe('app-installed-users export kind', () => {
 
     it('2,000 rows with level IDs: still ONE read each of levels / sales users / assignments / outlets', async () => {
       const prisma = makePrisma();
-      const many = Array.from({ length: 2_000 }, (_, i) => ({ userId: `bulk-${i}`, _min: { installedAt: D('2026-11-01T00:00:00Z') }, _max: { lastSeenAt: null } }));
-      prisma.pwaInstall.groupBy.mockResolvedValueOnce(many as never);
+      const many = Array.from({ length: 2_000 }, (_, i) => ({ userId: `bulk-${i}`, platform: 'ANDROID', installedAt: D('2026-11-01T00:00:00Z'), lastSeenAt: null, user: { role: 'WHOLESALER' } }));
+      prisma.pwaInstall.findMany.mockResolvedValueOnce(many as never);
       prisma.user.findMany.mockImplementation((async ({ where }: { where: { id: { in: string[] } } }) =>
         where.id.in.map((id) => ({ id, name: id, phone: '9000000000', role: 'WHOLESALER', status: 'ACTIVE', salesUser: null, channelPartner: null }))) as never);
       const { rowCount } = await build(CLIENT, {}, prisma);

@@ -33,7 +33,7 @@ interface AdoptionData {
   };
   installed: {
     users: number;
-    /** pwa_install rows (one per user × platform). Optional so an older API build still renders. */
+    /** pwa_install rows (one per user × platform) + 1 per activity-only user. Optional so an older API build still renders. */
     devices?: number;
     byRole?: { role: string; users: number }[];
     byPlatform: { platform: string; users: number }[];
@@ -43,7 +43,14 @@ interface AdoptionData {
 const fmtInt = (n: number) => (n ?? 0).toLocaleString('en-IN');
 
 /** Install platforms are stored upper-case; show them like the notifications card's OS names. */
-const PLATFORM_LABEL: Record<string, string> = { ANDROID: 'Android', IOS: 'iOS', DESKTOP: 'Desktop', OTHER: 'Other' };
+// NOT_RECORDED = users the server saw using the installed app, whose phone type was never recorded (no install beacon).
+const PLATFORM_LABEL: Record<string, string> = {
+  ANDROID: 'Android',
+  IOS: 'iOS',
+  DESKTOP: 'Desktop',
+  OTHER: 'Other',
+  NOT_RECORDED: 'Not recorded',
+};
 
 /* ─── Small presentational pieces ────────────────────────────────────────────── */
 
@@ -361,6 +368,11 @@ export default function AdminAppAdoptionPage() {
                   rows={installed.byPlatform.map((p) => ({ label: PLATFORM_LABEL[p.platform] ?? p.platform, users: p.users }))}
                 />
               </div>
+              {installed.byPlatform.some((p) => p.platform === 'NOT_RECORDED') && (
+                <p className="text-xs text-gray-400">
+                  &ldquo;Not recorded&rdquo; = seen using the installed app, but the phone type was not recorded.
+                </p>
+              )}
             </CardContent>
           </Card>
         </div>

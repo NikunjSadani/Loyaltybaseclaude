@@ -1,4 +1,5 @@
-import { PwaAdoptionService } from './pwa-adoption.service';
+import { PwaAdoptionService, PLATFORM_NOT_RECORDED } from './pwa-adoption.service';
+import { loadTenantInstalledUsers } from './installed-users';
 
 const ANDROID = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537';
 const IOS = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)';
@@ -6,10 +7,70 @@ const DESKTOP = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)';
 
 function makeService() {
   const prisma = {
-    pwaInstall: { upsert: jest.fn().mockResolvedValue({}), findMany: jest.fn() },
+    pwaInstall: { upsert: jest.fn().mockResolvedValue({}), findMany: jest.fn().mockResolvedValue([]) },
     pushSubscription: { findMany: jest.fn() },
+    userActivityDay: { groupBy: jest.fn().mockResolvedValue([]) },
+    user: { findMany: jest.fn().mockResolvedValue([]) },
   };
   const service = new PwaAdoptionService(prisma as never);
+  return { service, prisma };
+}
+
+const D = (iso: string) => new Date(iso);
+
+/**
+ * A fake tenant that HONOURS every where (install rows, installed-app activity days, users), so the tests prove the
+ * filters' effect — not just their shape.
+ */
+function fakeTenant() {
+  const users: Record<string, { clientId: string; deletedAt: Date | null; role: string }> = {
+    both: { clientId: 'bajaj', deletedAt: null, role: 'SALES_ISR' }, // install row AND app activity → counted once
+    beacon: { clientId: 'bajaj', deletedAt: null, role: 'SALES_SO' }, // install row only
+    seen: { clientId: 'bajaj', deletedAt: null, role: 'WHOLESALER' }, // app activity only (beacon missed) → counted
+    browser: { clientId: 'bajaj', deletedAt: null, role: 'WHOLESALER' }, // activity but appUsed=false → NOT counted
+    op: { clientId: 'gifsy', deletedAt: null, role: 'GIFSY_ADMIN' }, // operator assumed into bajaj → NOT counted
+    gone: { clientId: 'bajaj', deletedAt: D('2026-10-01T00:00:00Z'), role: 'SALES_SO' }, // soft-deleted → NOT counted
+    deo: { clientId: 'deoleo', deletedAt: null, role: 'SALES_ASM' }, // other tenant → NOT counted
+  };
+  const installs = [
+    { userId: 'both', clientId: 'bajaj', platform: 'ANDROID', installedAt: D('2026-12-10T00:00:00Z'), lastSeenAt: D('2026-12-11T00:00:00Z') },
+    { userId: 'beacon', clientId: 'bajaj', platform: 'IOS', installedAt: D('2026-12-05T00:00:00Z'), lastSeenAt: D('2026-12-06T00:00:00Z') },
+    { userId: 'beacon', clientId: 'bajaj', platform: 'DESKTOP', installedAt: D('2026-12-07T00:00:00Z'), lastSeenAt: D('2026-12-08T00:00:00Z') },
+    { userId: 'deo', clientId: 'deoleo', platform: 'ANDROID', installedAt: D('2026-12-01T00:00:00Z'), lastSeenAt: D('2026-12-01T00:00:00Z') },
+  ];
+  const days = [
+    { userId: 'both', clientId: 'bajaj', appUsed: true, firstSeenAt: D('2026-12-01T03:00:00Z'), lastSeenAt: D('2026-12-20T09:00:00Z') },
+    { userId: 'seen', clientId: 'bajaj', appUsed: true, firstSeenAt: D('2026-12-03T03:00:00Z'), lastSeenAt: D('2026-12-03T05:00:00Z') },
+    { userId: 'seen', clientId: 'bajaj', appUsed: true, firstSeenAt: D('2026-12-15T03:00:00Z'), lastSeenAt: D('2026-12-15T07:00:00Z') },
+    { userId: 'browser', clientId: 'bajaj', appUsed: false, firstSeenAt: D('2026-12-03T03:00:00Z'), lastSeenAt: D('2026-12-03T05:00:00Z') },
+    { userId: 'op', clientId: 'bajaj', appUsed: true, firstSeenAt: D('2026-12-03T03:00:00Z'), lastSeenAt: D('2026-12-03T05:00:00Z') },
+    { userId: 'gone', clientId: 'bajaj', appUsed: true, firstSeenAt: D('2026-12-03T03:00:00Z'), lastSeenAt: D('2026-12-03T05:00:00Z') },
+    { userId: 'deo', clientId: 'deoleo', appUsed: true, firstSeenAt: D('2026-12-03T03:00:00Z'), lastSeenAt: D('2026-12-03T05:00:00Z') },
+  ];
+  type UserWhere = { clientId: string; deletedAt: null };
+  const member = (id: string, w: UserWhere) => users[id]?.clientId === w.clientId && users[id]?.deletedAt === w.deletedAt;
+  const { service, prisma } = makeService();
+  prisma.pushSubscription.findMany.mockResolvedValue([]);
+  prisma.pwaInstall.findMany.mockImplementation(async ({ where }: { where: { clientId: string; user: UserWhere } }) =>
+    installs
+      .filter((i) => i.clientId === where.clientId && member(i.userId, where.user))
+      .map((i) => ({ ...i, user: { role: users[i.userId].role } })),
+  );
+  prisma.userActivityDay.groupBy.mockImplementation(
+    async ({ where }: { where: { clientId: string; appUsed: boolean; user: UserWhere } }) => {
+      const g = new Map<string, { userId: string; _min: { firstSeenAt: Date }; _max: { lastSeenAt: Date } }>();
+      for (const d of days.filter((x) => x.clientId === where.clientId && x.appUsed === where.appUsed && member(x.userId, where.user))) {
+        const cur = g.get(d.userId) ?? { userId: d.userId, _min: { firstSeenAt: d.firstSeenAt }, _max: { lastSeenAt: d.lastSeenAt } };
+        if (d.firstSeenAt < cur._min.firstSeenAt) cur._min.firstSeenAt = d.firstSeenAt;
+        if (d.lastSeenAt > cur._max.lastSeenAt) cur._max.lastSeenAt = d.lastSeenAt;
+        g.set(d.userId, cur);
+      }
+      return [...g.values()];
+    },
+  );
+  prisma.user.findMany.mockImplementation(async ({ where }: { where: { id: { in: string[] } } & UserWhere }) =>
+    where.id.in.filter((id) => member(id, where)).map((id) => ({ id, role: users[id].role })),
+  );
   return { service, prisma };
 }
 
@@ -39,6 +100,61 @@ describe('PwaAdoptionService', () => {
         clientId: 'deoleo',
         user: { clientId: 'deoleo', deletedAt: null },
       });
+      // Installed-app activity: same tenant-membership rule, appUsed only, ONE grouped aggregate.
+      expect(prisma.userActivityDay.groupBy).toHaveBeenCalledTimes(1);
+      expect(prisma.userActivityDay.groupBy.mock.calls[0][0]).toMatchObject({
+        by: ['userId'],
+        where: { clientId: 'deoleo', appUsed: true, user: { clientId: 'deoleo', deletedAt: null } },
+      });
+      expect(prisma.user.findMany).not.toHaveBeenCalled(); // nobody activity-only → no role read
+    });
+
+    it('installed = install beacon ∪ installed-app activity: activity-only user counts (platform "Not recorded"), each user once', async () => {
+      const { service, prisma } = fakeTenant();
+      const r = await service.adoption('bajaj');
+      // both + beacon + seen. NOT browser (appUsed=false), NOT op (other tenant's user), NOT gone (deleted), NOT deo.
+      expect(r.installed.users).toBe(3);
+      // 1 (both) + 2 (beacon: iOS + Desktop) + 1 (seen: device not recorded)
+      expect(r.installed.devices).toBe(4);
+      expect(r.installed.byPlatform).toEqual(
+        expect.arrayContaining([
+          { platform: 'ANDROID', users: 1 },
+          { platform: 'IOS', users: 1 },
+          { platform: 'DESKTOP', users: 1 },
+          { platform: PLATFORM_NOT_RECORDED, users: 1 },
+        ]),
+      );
+      expect(r.installed.byPlatform).toHaveLength(4);
+      // byRole over the union — the activity-only user's role comes from ONE users read.
+      expect(r.installed.byRole).toEqual(
+        expect.arrayContaining([
+          { role: 'SALES_ISR', users: 1 },
+          { role: 'SALES_SO', users: 1 },
+          { role: 'WHOLESALER', users: 1 },
+        ]),
+      );
+      expect(prisma.user.findMany).toHaveBeenCalledTimes(1);
+      expect(prisma.user.findMany.mock.calls[0][0].where).toEqual({ id: { in: ['seen'] }, clientId: 'bajaj', deletedAt: null });
+    });
+
+    it('the shared loader: first/last span both sources; activity-only has no platforms', async () => {
+      const { prisma } = fakeTenant();
+      const m = await loadTenantInstalledUsers(prisma as never, 'bajaj');
+      expect([...m.keys()].sort()).toEqual(['beacon', 'both', 'seen']);
+      const both = m.get('both')!;
+      expect([...both.platforms]).toEqual(['ANDROID']);
+      expect(both.activityOnly).toBe(false);
+      expect(both.firstAt).toEqual(D('2026-12-01T03:00:00Z')); // activity before the (late) beacon
+      expect(both.lastAt).toEqual(D('2026-12-20T09:00:00Z'));
+      const seen = m.get('seen')!;
+      expect(seen.platforms.size).toBe(0);
+      expect(seen.activityOnly).toBe(true);
+      expect(seen.installRows).toBe(0);
+      expect(seen.firstAt).toEqual(D('2026-12-03T03:00:00Z'));
+      expect(seen.lastAt).toEqual(D('2026-12-15T07:00:00Z'));
+      expect(m.get('beacon')!.installRows).toBe(2);
+      expect(prisma.pwaInstall.findMany).toHaveBeenCalledTimes(1);
+      expect(prisma.userActivityDay.groupBy).toHaveBeenCalledTimes(1);
     });
 
     it('installed count = the tenant\'s own, non-deleted users (same population as the installed-users Excel)', async () => {

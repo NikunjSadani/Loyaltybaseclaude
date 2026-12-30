@@ -21,7 +21,7 @@ import { buildLocationReport, pageOfLocationReport, resolveLocationParams } from
 import { RedemptionReportQueryDto } from './dto/redemption-report.dto';
 import { redemptionOrderCount, redemptionScreenSummary, type RedemptionScreenSummary } from './redemptions/redemption-report.summary';
 import { loadUserAreaResolver, type AreaPrisma, type UserAreaResolver } from './area/user-area';
-import { tenantInstallWhere } from '../push/pwa-adoption.service';
+import { loadTenantInstalledUsers, type InstalledUser } from '../push/installed-users';
 import {
   installedUsersIdHeaders,
   levelIdAboutRows,
@@ -67,16 +67,22 @@ export const SESSION_REPORT_OUTLET_NOTE =
   'order in both columns: the Nth ID is the Nth name. Blank for staff / sales / admin logins (no outlet) and for ' +
   'parent (group-owner) logins, which operate no outlet themselves.';
 
-/** "Yes — Android, iOS" / "No" — the Session Report's App Installed cell (screen + Excel). */
-export function appInstalledCell(platforms: readonly string[]): string {
-  return platforms.length ? `Yes — ${platforms.join(', ')}` : 'No';
+/**
+ * "Yes — Android, iOS" / "Yes" / "No" — the Session Report's App Installed cell (screen + Excel). `installed` defaults
+ * to "has platforms"; pass it explicitly for a user seen using the installed app with no recorded platform → "Yes".
+ */
+export function appInstalledCell(platforms: readonly string[], installed: boolean = platforms.length > 0): string {
+  if (platforms.length) return `Yes — ${platforms.join(', ')}`;
+  return installed ? 'Yes' : 'No';
 }
 
 /** About-sheet note for the App Installed column. */
 export const SESSION_REPORT_APP_NOTE =
-  '"Yes — <platforms>" = the user has opened the app as an installed (home-screen) app on those platforms — the same ' +
-  'users counted as "Installed to home screen" on the App Adoption page. "No" = never opened as an installed app ' +
-  '(they may still use it in the browser).';
+  '"Yes — <platforms>" = the user has opened the app as an installed (home-screen) app on those platforms. "Yes" (no ' +
+  'platform) = the user was seen using the installed app, but the phone type was not recorded. Both count anyone ' +
+  'recorded by the app when it starts installed OR seen by the server opening the installed app — the same users ' +
+  'counted as "Installed to home screen" on the App Adoption page. "No" = never opened as an installed app (they may ' +
+  'still use it in the browser).';
 export const SESSION_REPORT_ACTIVE_NOTE =
   'Month columns: the number of days the user actually used the app in that month (not logins). Active-day tracking ' +
   'began when the feature shipped, so months before that read 0 (no historical backfill).';
@@ -363,24 +369,17 @@ export class ReportsService {
       }
     }
 
-    // 5. App installed (owner 2026-11-24, all tenants): ONE tenant-wide read of the pwa_install rows — the SAME
-    //    population as the App Adoption page's "Installed to home screen" (tenantInstallWhere) — never per row.
+    // 5. App installed (owner 2026-11-24, all tenants; definition widened 2026-12-30): the SHARED installed-user
+    //    population (push/installed-users.ts — install beacon ∪ installed-app activity), the SAME as the App Adoption
+    //    page's "Installed to home screen" — two tenant-wide reads, never per row.
     // 6. Level-ID columns (ISR ID · SO ID · … — the tenant's levels ranked 1..5): the installed-users Excel's resolver
     //    (reports/area/user-area.ts), 4 tenant-wide reads, cached per tenant (shared with the Usage report).
     const clientId = (user.clientId ?? '').trim();
-    const platformsByUser = new Map<string, Set<string>>();
+    let installed = new Map<string, InstalledUser>();
     let area: UserAreaResolver | null = null;
     let outletsByUser = new Map<string, LoginOutletList>();
     if (clientId && users.length > 0) {
-      const installs = await this.prisma.pwaInstall.findMany({
-        where: tenantInstallWhere(clientId),
-        select: { userId: true, platform: true },
-      });
-      for (const i of installs) {
-        const set = platformsByUser.get(i.userId) ?? new Set<string>();
-        set.add(i.platform);
-        platformsByUser.set(i.userId, set);
-      }
+      installed = await loadTenantInstalledUsers(this.prisma, clientId);
       // Fresh read (not the 60 s usage-page cache): the level IDs must match the App Adoption installed-users
       // Excel, which also reads fresh — right after a hierarchy upload the two files must never disagree.
       area = await loadUserAreaResolver(this.prisma as unknown as AreaPrisma, clientId);
@@ -405,7 +404,9 @@ export class ReportsService {
       if (byMonth) {
         for (const [ym, n] of byMonth) activeDays[ym] = n;
       }
-      const appPlatforms = platformLabels(platformsByUser.get(u.id) ?? []);
+      const inst = installed.get(u.id);
+      // Empty for an activity-only user (seen using the installed app, platform never recorded) — still installed.
+      const appPlatforms = platformLabels(inst?.platforms ?? []);
       const outlets = outletsByUser.get(u.id)?.outlets ?? [];
       return {
         userId: u.id,
@@ -417,7 +418,7 @@ export class ReportsService {
         // A ";" inside a name is shown as "," so the Nth name always lines up with the Nth ID (audit B F7).
         outletNames: outlets.map((o) => sessionReportOutletNameEntry(o.name)).join(SESSION_REPORT_OUTLET_SEPARATOR),
         role: u.role,
-        appInstalled: appPlatforms.length > 0,
+        appInstalled: !!inst,
         appPlatforms,
         // One cell per idHeaders entry ('' = blank: admin, or a level below the user — see the About sheet).
         levelIds: area ? area.resolveIds({ id: u.id, role: u.role }) : [],
@@ -437,7 +438,7 @@ export class ReportsService {
           [SESSION_REPORT_OUTLET_ID_HEADER]: r.outletIds,
           [SESSION_REPORT_OUTLET_NAME_HEADER]: r.outletNames,
           Role: r.role,
-          [SESSION_REPORT_APP_HEADER]: appInstalledCell(r.appPlatforms),
+          [SESSION_REPORT_APP_HEADER]: appInstalledCell(r.appPlatforms, r.appInstalled),
         };
         idHeaders.forEach((h, c) => {
           out[h] = r.levelIds[c] ?? '';
