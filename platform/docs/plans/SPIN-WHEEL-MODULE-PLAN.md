@@ -48,7 +48,7 @@
 | # | Item | Default used |
 |---|---|---|
 | O1 | Tax rule for chance prizes (old 194B / new s.393, vs 194R), and whether the draw is legally fine. **CA / legal answer needed** | No real gift is sent until recorded (§8.2). Owner 2026-12-27: CA not asked yet; a note for them was drafted |
-| O2 | PAN photo retention | 365 days, as in the current wheel |
+| O2 | How long data is kept | **Everything 7 years, winners and non-winners** (owner 2026-12-31; replaces 365 days for PAN photos): mobiles, names, addresses, PAN numbers and photos, proof files, edit history. No clean-up runs yet (phase 3). Rows stamped `filesDeleteAfter` with 365 days before this change must be moved to 7 years before any clean-up runs |
 | O3 | Closing date and time shown on the wheel page, because S12 forfeits unchosen gifts | Shown |
 | O4 | Wording of the PAN sentence. It is the last paragraph of the terms and conditions, not a line on the claim form (owner, 2026-12-27); owner / CA to approve the wording before a real event | "If you win, your PAN number and PAN card photo will be used to check and deliver your prize and to meet tax rules." |
 | O5 | Side-by-side check of the ported screens against the running old app (§5 acceptance) | Stills compared 2026-12-27 on the link door: close match. Claim form, terms and timings are repeated on the final screens. **Font: keep Poppins** (owner, 2026-12-27); the old build asks for it but never loads it |
@@ -332,7 +332,7 @@ wheel-only = `spinOnly` + `spinWheel`.
   10 minutes are over; the server logs one error starting with `ALERT LOOKUP_CAMPAIGN`, without any mobile or IP.
 - Consent: part of the terms and conditions. A spin or claim is refused (`TERMS_CHANGED`) when the text ticked is no longer the
   current one (§4.3).
-- Mobiles on entries (`mobile`, `termsMobile`) have no clean-up rule: O2 covers only PAN photos and the edit history. After a change
+- Mobiles on entries (`mobile`, `termsMobile`) are kept 7 years like everything else (O2); the clean-up is phase 3. After a change
   of number `termsMobile` holds the earlier person's mobile until the new one ticks. It is never in an answer, the history or a log.
 - PAN photos: private storage, short-lived signed links, Gifsy admin only, every view logged. When the database does not say
   whether a claim was saved, the photo is kept. If the claim does not use it, a history row names it (`replacedFileKeys`,
