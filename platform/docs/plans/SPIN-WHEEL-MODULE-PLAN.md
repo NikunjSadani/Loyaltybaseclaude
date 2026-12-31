@@ -41,6 +41,7 @@
 | S15 | An unlisted number is told at once; no OTP is sent | Owner 2026-12-25 |
 | S16 | Zonal admins (ZTMSE) see wheel results for their zone in the first version ⚠️ | Owner 2026-12-25 |
 | S17 | A Gifsy admin can edit anything a winner submitted: address, PAN number, PAN card photo and any other uploaded image, before or after the campaign stops | Owner 2026-12-25 |
+| S18 | A winner who signs in again after finishing the claim keeps seeing the wheel with 0 spins ("No Spins Left" on tapping Spin), as in the original. Not their gift or its status (Claude recommended showing them) | Owner 2026-12-31 |
 
 ### Open / defaults
 
