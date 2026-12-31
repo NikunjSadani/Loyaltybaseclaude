@@ -27,6 +27,9 @@ const ACTION_RANK: Record<VisibilityReviewAction, number> = {
   RESUBMITTED: 0,
   PHOTO_APPROVED: 1,
   PHOTO_REJECTED: 1,
+  // Visibility campaigns: "put on hold" is a whole-capture step that does NOT decide — after the submission, before any
+  // approve/reject decision written in the same instant (a decide clears the hold).
+  CAPTURE_ON_HOLD: 1,
   CAPTURE_APPROVED_ALL: 2,
   CAPTURE_REJECTED_ALL: 2,
   CHANGES_REQUESTED_RESULT: 3,

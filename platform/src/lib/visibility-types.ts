@@ -255,6 +255,11 @@ export interface VisibilityConfig {
    * when ON; absent = OFF.
    */
   allowApproveOverride?: boolean;
+  /**
+   * Visibility campaigns (VISIBILITY-CAMPAIGNS-DESIGN.md): only outlets in a live campaign can be captured; the client
+   * Visibility Auditor reviews. Present (true) only when ON; absent = OFF. Gifsy Admin only; needs frequencyPerMonth 1.
+   */
+  campaigns?: boolean;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1064,7 +1069,9 @@ export type VisibilityReviewAction =
   | 'PHOTO_REJECTED'
   | 'CAPTURE_APPROVED_ALL'
   | 'CAPTURE_REJECTED_ALL'
-  | 'CHANGES_REQUESTED_RESULT';
+  | 'CHANGES_REQUESTED_RESULT'
+  // Visibility campaigns (campaign tenants only): a client Visibility Auditor put the capture on hold for head office.
+  | 'CAPTURE_ON_HOLD';
 
 /** One permanent review-history event (append-only visibility_review_events). */
 export interface VisibilityReviewEvent {
@@ -1134,6 +1141,7 @@ export function reviewActionLabel(
         : 'Approved all photos';
     case 'CAPTURE_REJECTED_ALL': return 'Rejected the whole capture';
     case 'CHANGES_REQUESTED_RESULT': return `Capture moved to "${VISIBILITY_STATUS_WORDS.CHANGES_REQUESTED}"`;
+    case 'CAPTURE_ON_HOLD': return 'Put on hold for head office';
     default: return String(e.action);
   }
 }

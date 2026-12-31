@@ -95,6 +95,8 @@ export interface SetVisibilityConfigInput {
   salesPhotoViewLevels?: string[];
   /** Approve-override (optional, tenant-scoped): reviewers may approve over a rejection; ABSENT = carried over. */
   allowApproveOverride?: boolean;
+  /** Visibility campaigns (optional, Gifsy Admin only, needs frequencyPerMonth 1); ABSENT = carried over. */
+  campaigns?: boolean;
 }
 
 /** PUT /form — replace the versioned capture form. */

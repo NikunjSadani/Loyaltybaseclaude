@@ -166,6 +166,11 @@ import {
 import { approvedPartnerIdsSql, loadApprovedOutletIds } from './dashboards/overview-kyc-scope';
 import { resolveVisibilityProgramLists } from '../visibility/visibility-scope.helper';
 import { resolveSalesPhotoViewLevels } from '../visibility/visibility-photo-levels';
+import {
+  CAMPAIGNS_FREQUENCY_LOCKED_MESSAGE,
+  CAMPAIGNS_REQUIRED_FREQUENCY,
+  CAMPAIGNS_SWITCH_SETTINGS_PANEL_MESSAGE,
+} from '../visibility/campaigns/campaigns.contract';
 import { loadMonthStatusCounts } from '../visibility/visibility-metrics';
 import { effectiveMonth, monthEcho, monthRange, toDashboardMonth } from './dashboards/dashboard-month';
 import { isFastTrackRow } from '../kyc/kyc-fast-track.helper';
@@ -2151,6 +2156,28 @@ export class AdminCoreService {
         storedOverride === true
       ) {
         dto.value = { ...curAfter, allowApproveOverride: true } as typeof dto.value;
+      }
+      // Visibility campaigns (VISIBILITY-CAMPAIGNS-DESIGN.md): the switch is OWNER-ONLY and changed ONLY on
+      // PUT /visibility/config. This generic writer refuses any CHANGE to it, carries a stored `true` when the key is
+      // absent (stale-writer safety), and keeps the frequency locked at 1 while it is on. Nothing stored (Bajaj, Deoleo
+      // today) and nothing sent → no branch runs: the value persists exactly as sent.
+      const storedCampaigns = isPlainObj(stored?.settingValue)
+        ? (stored!.settingValue as { campaigns?: unknown }).campaigns === true
+        : false;
+      const curCampaigns = dto.value as Record<string, unknown>;
+      const sentCampaigns = curCampaigns.campaigns;
+      if (sentCampaigns !== undefined && sentCampaigns !== null && (sentCampaigns === true) !== storedCampaigns) {
+        throw new ForbiddenException(CAMPAIGNS_SWITCH_SETTINGS_PANEL_MESSAGE);
+      }
+      if (storedCampaigns) {
+        // An absent frequency reads back as the default (1); only a present value other than 1 is a change.
+        const f = curCampaigns.frequencyPerMonth;
+        if (f !== undefined && f !== null && Number(f) !== CAMPAIGNS_REQUIRED_FREQUENCY) {
+          throw new BadRequestException(CAMPAIGNS_FREQUENCY_LOCKED_MESSAGE);
+        }
+        if (sentCampaigns === undefined || sentCampaigns === null) {
+          dto.value = { ...curCampaigns, campaigns: true } as typeof dto.value;
+        }
       }
     }
 

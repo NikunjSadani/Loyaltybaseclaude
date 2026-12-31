@@ -1,0 +1,174 @@
+# Visibility campaigns + client Visibility Auditor (Deoleo) — DESIGN (not built)
+
+Status: ✅ APPROVED by owner 2026-12-31 ("yes, approve as recommended") as a PLATFORM-WIDE change, with ONE change:
+open question 4 → **per-campaign photo form** (each campaign has its own form, created as a copy of the tenant form
+and edited in the existing form builder; captures use the campaign's form version). All other open questions = the
+recommendations below. ⚠️ PLATFORM-WIDE (shared visibility module; Bajaj live) — additive, per-tenant switch
+`visibilityConfig.campaigns`, dormant by default. Build on branch `feat/visibility-campaigns` (from origin/develop);
+nothing goes to staging without the owner's OK.
+
+## Owner decisions (2026-12-29 … 12-31)
+1. Outlets enter visibility via the outlet master (existing scope rules).
+2. Campaigns live inside the visibility module. Both Gifsy admins and the Deoleo CLIENT_ADMIN create/edit; every change audited.
+3. Capture: always once a month per campaign outlet.
+4. Capturing sales levels: one tenant-wide setting (existing `allowedSalesLevels`).
+5. No overlap: an outlet is in at most one live campaign at a time; an overlapping add is refused, naming the clash.
+6. Client-side Visibility Auditor sees all of the tenant (filters: region, campaign, month); Approve / Reject / On hold. On hold → CLIENT_ADMIN decides.
+7. Reject → rep can re-take (same month window).
+8. Payouts stay on Excel upload.
+
+## Current state (verified)
+- Review is Gifsy-only today: `api/src/visibility/visibility-review.controller.ts:25` `@Roles('GIFSY_ADMIN')`.
+- One scope helper decides who can be captured: `visibility-scope.helper.ts:49` `withVisibilityProgramWhere`, `:72` `visibilityUniverseWhere` (used by rep list, reports, Excel, dashboards, reminders, guide, points loader).
+- Capture statuses: SUBMITTED | APPROVED | REJECTED | CHANGES_REQUESTED; one capture per (client, outlet, window `YYYY-MM-Pn`).
+- Name clash to avoid: `VisibilityGuideCampaign` (schema :2239) already exists (Bajaj display-only guide).
+- Points engine counts only APPROVED; SUBMITTED = pending.
+- Deoleo prod: visibility OFF. Deoleo staging: visibility on at 2 captures/month (must become 1 for campaigns).
+
+## Design
+### Switch + Bajaj-unchanged guarantee
+- `visibilityConfig.campaigns: true` — stored only when true; GIFSY_ADMIN-only to change, with its own audit row; refused unless `frequencyPerMonth === 1` (frequency locked while on).
+- Switch off ⇒ scope helper returns the identical object; no campaignId written; hold columns untouched; new routes 403; payloads/Excel identical. Existing routes, DTOs and specs unchanged.
+- Proof: existing specs pass with no expectation edits (diff = additions only); new flag-off parity golden spec per consumer; Excel parity (Bajaj-shaped); route-table spec; migration-shape spec; Bajaj staging smoke.
+
+### Data (4 additive migrations)
+- `VisibilityCampaign` (name, startMonth, endMonth — whole months, instructions, up to 3 sample images, archivedAt, created/updated by + role).
+- `VisibilityCampaignOutlet` (campaign × outlet, fromMonth/toMonth, added/removed by/at; partial unique active membership). Removing an outlet that already has a capture ends its membership at the previous month (history stays valid).
+- `VisibilityCampaignEvent` append-only history (+ AuditLog row).
+- `VisibilityCapture` + `campaignId`, `holdAt`, `holdByUserId`, `holdReason`; submission + `campaignId`; review event + `actorRole`; enum value `CAPTURE_ON_HOLD` (own migration).
+- `VisibilityAuditorGrant` (copy of ScratchApproverGrant).
+- On hold is NOT a new capture status: a held capture stays SUBMITTED (+ hold columns), so every existing "pending" consumer stays correct.
+
+### Campaigns
+- Fields: name, start month, end month (inclusive), rep instructions, reference images; its own photo form (owner 2026-12-31, open Q4 — copied from the tenant form; storage decision pending, see "API contract").
+- Status derived: Scheduled / Live / Ended / Archived. Archive only before start; "End now"; a started campaign may move its end month (≥ current month), not its start.
+- Add outlets by Excel (outlet code) or by filter (state, zone, outlet type, programme, sub-programme) → preview (Will add / Already in / Unknown code / Not applicable / KYC pending-Parked warning / Duplicate / Clash with named campaign) → confirm; refused rows listed + downloadable.
+- Overlap check under an advisory lock on confirm, date edit, End now, un-archive. Message names the outlet, the other campaign and both month ranges. A date edit causing clashes is refused whole (first 20 listed + total).
+
+### Scope + capture
+- Switch on ⇒ scope requires an active campaign membership covering the window's month; out-of-scope reason "This outlet is not in a live visibility campaign for <month>".
+- Every caller that rebuilds the config by hand (points loader `scopeCfg`, export, notify, …) is audited and fixed.
+- A capture is stamped with its campaign; re-take keeps it and clears any hold.
+- Sales app: outlets grouped by campaign with the instructions/images card; "N outlets in your team are not in a campaign this month."
+
+### Review
+- Approve/reject cores shared with the Gifsy flow (Gifsy behaviour unchanged).
+- New `/v1/visibility/audit` controller (MIS_USER with an active auditor grant, CLIENT_ADMIN, GIFSY_ADMIN), only when campaigns are on: queue (month, campaign, state, zone, status incl. On hold), detail, media, approve, reject (existing reasons), hold (reason required).
+- Auditor: approve / reject / hold pending; held = read-only "On hold — waiting for head office". CLIENT_ADMIN: decides held (and pending — open Q3). Gifsy: existing queue; approving/rejecting clears a hold.
+- Reject after the month ended warns the rep can no longer re-take.
+- Notifications (campaign tenants only): CLIENT_ADMINs on hold; rep "Re-take needed" on reject.
+
+### Auditor role (recommended)
+- MIS_USER + per-tenant "Visibility Auditor" grant, managed by CLIENT_ADMIN / assumed Gifsy on an "Auditor access" screen; audited; auto-revoked if the user stops being an active MIS user; badge on Users list.
+
+### Screens
+- Gifsy: Campaigns tab in /admin/visibility + the switch in the config editor.
+- CLIENT_ADMIN: /admin/visibility-campaigns (list, create/edit, outlets, history) and /admin/visibility-audit (queue, On hold badge).
+- Auditor: /admin/visibility-audit queue + drawer.
+- Reports: campaign filter. Excel (campaign tenants only): Campaign, On hold status, Held by/on/reason, Reviewed by role, About text.
+
+### Points engine / payouts
+- No calculation change; APPROVED counts whoever approved; held = pending. Payouts stay on Excel.
+
+## Open questions (recommendations)
+1. Campaign dates in whole months — recommended.
+2. Auditor = MIS user + grant (keeps MIS read access to other data) — recommended; alternative a separate VISIBILITY_AUDITOR login role (+~8 h, shared role code).
+3. CLIENT_ADMIN may approve/reject pending captures too — recommended yes.
+4. ~~v1: one form~~ → OWNER: **per-campaign form.** `VisibilityForm` gains nullable `campaignId` (null = the tenant form, unchanged for Bajaj); a new campaign's form starts as a copy of the tenant's current form version; edited in the existing form builder scoped to that campaign (versioned the same way); a capture is validated against and stores the campaign form version; the rep's capture sheet renders the campaign's form. (+~6 agent-hours, +~3 wall-clock.)
+5. Deoleo prod enablement (visibility on, photo approval, form, scope, levels, geo-fence, frequency 1, campaigns on) = separate owner-approved prod config step after staging UAT.
+6. Notifications: hold → client admins; reject → rep. Campaign tenants only.
+
+## Hour plan (parallel sub-agents)
+| Hours | Work |
+|---|---|
+| H0–1 | Approval + open questions; API contract |
+| H1–3 | Schema + 4 migrations; the switch |
+| H3–10 | Parallel: scope + capture stamping + sales payload · campaign service (CRUD, upload/filter, overlap, history) · review cores + hold + audit controller + notifications · auditor grant + report/Excel · FE campaign screens · FE auditor/hold/access screens · FE sales app + config/nav/report · tests incl. flag-off parity, route table, concurrency, role matrix |
+| H10–11 | Merge, fast gates, full gate #1 |
+| H11–14 | Independent audits: backend/security/races · Bajaj-unchanged · UI/UX |
+| H14–17 | Audit fixes |
+| H17–18 | Full gate #2 |
+| H18–21 | Staging (owner OK to push): Deoleo staging end-to-end; Bajaj no-change smoke |
+| H21–22 | Docs + UAT guide; full gate #3 if needed |
+
+Totals: ~64 agent-hours, ~22 wall-clock hours, 3 full gate runs.
+
+## API contract (Phase 1)
+
+Status (2026-12-31): Phase 1 foundation built on `feat/visibility-campaigns` (not pushed): schema + 4 migrations, the
+switch, this contract. TypeScript twin (all copy, labels, helpers, request/response types):
+`api/src/visibility/campaigns/campaigns.contract.ts` — lanes import from it; never re-type a message.
+
+### Migrations (additive, dormant)
+| Migration | What |
+|---|---|
+| `20261231100000_visibility_review_action_on_hold` | `ALTER TYPE "VisibilityReviewAction" ADD VALUE IF NOT EXISTS 'CAPTURE_ON_HOLD'` (alone) |
+| `20261231100100_visibility_campaigns` | `visibility_campaigns`, `visibility_campaign_outlets` (FK campaign CASCADE, FK outlets CASCADE), `visibility_campaign_events`; partial unique `visibility_campaign_outlets_active_key` (campaignId, outletId) WHERE removedAt IS NULL |
+| `20261231100200_visibility_capture_campaign_columns` | nullable `campaignId/holdAt/holdByUserId/holdReason` on captures (+ index clientId,campaignId), `campaignId` on submissions, `actorRole` on review events |
+| `20261231100300_visibility_auditor_grants` | `visibility_auditor_grants` (unique clientId,userId) |
+Guarded by `api/src/visibility/campaigns/visibility-campaigns.migration.spec.ts` (PGlite: migration shape = Prisma shape + only the partial index).
+
+⚠️ **Per-campaign form storage — NOT built, owner/lead decision needed.** Adding `campaignId` to `VisibilityForm` means
+dropping its `clientId @unique`; every tenant-form read (`findUnique({ where: { clientId } })` in admin, capture, review,
+guide, metrics, export) would have to become `findFirst({ where: { clientId, campaignId: null } })`, and
+`VisibilityFormVersion` (unique clientId+version, `findMany({ where: { clientId } })`) would mix campaign versions into
+tenant reads. That changes Bajaj query shapes and breaks existing spec mocks (they mock `findUnique`), which Phase 1 may
+not do. Recommended instead: separate `VisibilityCampaignForm` (campaignId unique, draft + published schema, version) +
+`VisibilityCampaignFormVersion` (campaignId+version unique) — tenant form tables untouched. The endpoint shapes below are
+storage-agnostic.
+
+### The switch
+`visibilityConfig.campaigns` — `PUT /v1/visibility/config` (existing route, existing roles) accepts optional
+`campaigns: boolean`. Stored/returned only when true; absent = carried over. Errors: 403 non-GIFSY_ADMIN change
+("Only a Gifsy Admin can turn "Visibility campaigns" on or off. Nothing was changed."); 400 turn-on at frequency ≠ 1
+("Campaigns need one capture a month. Set Capture frequency to 1 first."); 400 frequency ≠ 1 while on ("Turn off
+campaigns before changing the capture frequency."). Own AuditLog row `metadata.key = 'visibilityConfig.campaigns'`
+(before/after/actorRole/actorName). The generic `PUT /v1/admin/settings` refuses any change to it (403), carries a stored
+true and keeps the frequency lock.
+
+### Common rules
+- Every route below: 403 "Visibility campaigns are not turned on for this client." when the switch is off (checked
+  fresh, after the existing visibility-enabled + PHOTO_APPROVAL gates). Tenant = caller's (assumed) clientId only.
+- Months are `YYYY-MM` IST (`currentIstMonth`), whole months, end inclusive. Status derived (`deriveCampaignStatus`).
+- Every campaign write appends a `VisibilityCampaignEvent` + an AuditLog row (entityType `VisibilityCampaign`).
+
+### Campaigns — `/v1/visibility/campaigns` (GIFSY_ADMIN, CLIENT_ADMIN)
+| Method + path | Request | Response | Errors |
+|---|---|---|---|
+| GET `/` | `CampaignListQuery` (status, q, page, limit) | `CampaignListResponse` | — |
+| POST `/` | `CreateCampaignRequest` | `CampaignResponse` (+ CREATED event) | 400 name required/too long, invalid month, end before start, month in past, >3 images |
+| GET `/:id` | — | `CampaignResponse` | 404 not found |
+| PATCH `/:id` | `UpdateCampaignRequest` (absent = unchanged) | `CampaignResponse` (+ UPDATED event) | 400 start locked after start, end < current month; 409 `CampaignClashError` (whole edit refused, first 20 + total); 400 ended/archived read-only |
+| POST `/:id/end` | — | `CampaignResponse` (+ ENDED) | 400 only a live campaign; ⚠️ exact end month for "End now" (current vs previous month) is for the campaign lane to propose |
+| POST `/:id/archive` | — | `CampaignResponse` (+ ARCHIVED) | 400 only before start |
+| POST `/:id/unarchive` | — | `CampaignResponse` (+ UPDATED) | 409 clash |
+| POST `/sample-images` | multipart `file` | `SampleImageUploadResponse` | 400 type/size |
+| POST `/:id/outlets/preview` | multipart `file` (.xlsx, column "Outlet code") OR JSON `OutletFilterPreviewRequest` | `OutletPreviewResponse` (rows: WILL_ADD, ALREADY_IN, UNKNOWN_CODE, NOT_APPLICABLE, NOT_CAPTURABLE_WARN, DUPLICATE_IN_FILE, CLASH) | 400 no "Outlet code" column |
+| POST `/:id/outlets/confirm` | `OutletConfirmRequest` | `OutletConfirmResponse` (+ OUTLETS_ADDED); re-checks clashes under an advisory lock | 400 preview expired / nothing to add |
+| GET `/:id/outlets/preview/:previewId/refused.xlsx` | — | xlsx of refused rows (`private, no-store`) | 404 |
+| GET `/:id/outlets` | `CampaignOutletListQuery` | `CampaignOutletListResponse` | — |
+| POST `/:id/outlets/remove` | `OutletRemoveRequest` | `OutletRemoveResponse` (+ OUTLETS_REMOVED; captured memberships end at previous month) | — |
+| GET `/:id/history` | — | `CampaignHistoryResponse` (newest first) | — |
+| GET `/:id/form` | — | `CampaignFormResponse` (first read copies the tenant form's current version into the draft) | — |
+| PUT `/:id/form/draft` | `SaveCampaignFormDraftRequest` | `CampaignFormResponse` | 400 `validateFormSchema` errors (same as tenant form) |
+| POST `/:id/form/publish` | — | `CampaignFormResponse` (+ FORM_PUBLISHED) | 400 no draft |
+
+### Audit — `/v1/visibility/audit` (MIS_USER with a live auditor grant, CLIENT_ADMIN, GIFSY_ADMIN)
+| Method + path | Request | Response | Errors |
+|---|---|---|---|
+| GET `/captures` | `AuditQueueQuery` (month, campaignId, state, zone, status incl. ON_HOLD, q, page) | `AuditQueueResponse` (campaign captures only) | 403 no grant |
+| GET `/captures/:id` | — | `AuditCaptureDetailResponse` (canApprove/canReject/canHold, readOnlyReason, monthEnded) | 404; 400 not a campaign capture |
+| GET `/captures/media?key=` | — | image (auth-gated, tenant-pinned) | 403/404 |
+| POST `/captures/:id/approve` | — | `AuditDecisionResponse` (clears hold) | 400 already decided; 403 held + auditor |
+| POST `/captures/:id/reject` | `AuditRejectRequest` (existing reason codes) | `AuditDecisionResponse` (warning after month end) | as approve |
+| POST `/captures/:id/hold` | `HoldCaptureRequest` (reason required) | `AuditDecisionResponse` (+ CAPTURE_ON_HOLD event, actorRole) | 400 reason required/too long, only pending, already on hold |
+Auditor: approve/reject/hold PENDING; HELD is read-only ("On hold — waiting for head office"). CLIENT_ADMIN: decide
+pending + held. Gifsy (existing queue): approving/rejecting clears a hold.
+
+### Auditor grants — `/v1/visibility/audit/grants` (CLIENT_ADMIN, GIFSY_ADMIN)
+| Method + path | Request | Response | Errors |
+|---|---|---|---|
+| GET `/` | — | `AuditorGrantListResponse` (grants + eligible active MIS users) | — |
+| POST `/` | `GrantAuditorRequest` | `AuditorGrantResponse` | 400 not an active MIS user; 409 already granted |
+| DELETE `/:userId` | — | `AuditorGrantResponse` (revoked) | 404 no grant |
+Auto-revoke text (`AUDITOR_AUTO_REVOKE_TEXT`) mirrors scratch approver grants.

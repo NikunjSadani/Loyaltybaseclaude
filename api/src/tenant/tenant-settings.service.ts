@@ -233,6 +233,14 @@ export interface VisibilityConfigSettings {
    * every other tenant's settings / config responses stay byte-identical.
    */
   allowApproveOverride?: boolean;
+  /**
+   * Visibility campaigns (owner-approved 2026-12-31, PLATFORM-WIDE build, per-tenant switch — VISIBILITY-CAMPAIGNS-DESIGN.md):
+   * when true, only outlets with an active campaign membership for the window's month are capturable and the client
+   * Visibility Auditor flow is available. GIFSY_ADMIN-only to change; refused unless frequencyPerMonth === 1 (and the
+   * frequency is locked while on). Read with a strict `=== true` (use isCampaignsOn). ABSENT = OFF — the key is only
+   * present on the effective config when the tenant stored `true`, so every other tenant (Bajaj) stays byte-identical.
+   */
+  campaigns?: boolean;
 }
 
 /**
@@ -892,6 +900,8 @@ export class TenantSettingsService {
               ...(photoLevels.length ? { salesPhotoViewLevels: photoLevels } : {}),
               // Approve-override: present ONLY when stored strictly `true` (absent = OFF, byte-identical).
               ...(v.allowApproveOverride === true ? { allowApproveOverride: true } : {}),
+              // Visibility campaigns: present ONLY when stored strictly `true` (absent = OFF, byte-identical).
+              ...(v.campaigns === true ? { campaigns: true } : {}),
             };
           }
           break;

@@ -1,0 +1,594 @@
+/**
+ * Visibility campaigns + client Visibility Auditor — SHARED CONTRACT (Phase 1).
+ * Design: platform/docs/plans/VISIBILITY-CAMPAIGNS-DESIGN.md ("## API contract (Phase 1)" is the prose twin of this file).
+ *
+ * Every parallel lane (scope + capture, campaign service, review/hold/audit, auditor grants, report/Excel, FE) imports
+ * its user-facing copy, status/label constants, month helpers and request/response shapes from HERE, so the words and
+ * shapes cannot drift between lanes. Pure: no Nest / Prisma runtime imports.
+ *
+ * DORMANT unless the tenant's `visibilityConfig.campaigns === true` (see isCampaignsOn). Every tenant without the switch
+ * (Bajaj) is byte-identical: no campaign code path may run, no campaign key may appear in any existing payload.
+ */
+import type { VisibilityConfigSettings } from '../../tenant/tenant-settings.service';
+import { istMonthKey, monthYearIST } from '../../common/ist-date';
+import { isGuideMonth } from '../visibility-guide.resolve';
+import { shiftGuideMonth } from '../visibility-guide.service';
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The switch
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** The settings key (inside `visibilityConfig`) of the per-tenant switch. */
+export const CAMPAIGNS_CONFIG_KEY = 'campaigns' as const;
+/** Audit-row key written when the switch changes (mirrors `visibilityConfig.allowApproveOverride`). */
+export const CAMPAIGNS_AUDIT_KEY = 'visibilityConfig.campaigns' as const;
+/** Campaigns require exactly one capture window per month. */
+export const CAMPAIGNS_REQUIRED_FREQUENCY = 1 as const;
+
+/** THE campaigns check — strict `=== true`; anything else (absent / false / malformed) is OFF. */
+export function isCampaignsOn(cfg: Pick<VisibilityConfigSettings, 'campaigns'> | null | undefined): boolean {
+  return cfg?.campaigns === true;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// User-facing copy (refusals / warnings). Every refusal is explicit — no silent pass-through.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 403 on every /v1/visibility/campaigns/* and /v1/visibility/audit/* route when the switch is off. */
+export const CAMPAIGNS_OFF_MESSAGE = 'Visibility campaigns are not turned on for this client.';
+/** 403 — a non-GIFSY_ADMIN tried to change the switch (sending it unchanged is fine). */
+export const CAMPAIGNS_SWITCH_OWNER_ONLY_MESSAGE =
+  'Only a Gifsy Admin can turn "Visibility campaigns" on or off. Nothing was changed.';
+/** 403 — the generic Gifsy Settings writer may never change the switch. */
+export const CAMPAIGNS_SWITCH_SETTINGS_PANEL_MESSAGE =
+  'Visibility campaigns can only be switched on or off by a Gifsy Admin on Admin → Visibility → Config. Nothing was changed.';
+/** 400 — turning on while frequencyPerMonth !== 1. */
+export const CAMPAIGNS_NEED_FREQUENCY_ONE_MESSAGE =
+  'Campaigns need one capture a month. Set Capture frequency to 1 first.';
+/** 400 — changing frequencyPerMonth away from 1 while campaigns are on. */
+export const CAMPAIGNS_FREQUENCY_LOCKED_MESSAGE = 'Turn off campaigns before changing the capture frequency.';
+
+/** 'YYYY-MM' → 'January 2027' (reuses the IST helper's month formatting; a malformed value is returned as-is). */
+export function formatCampaignMonth(month: string): string {
+  return monthYearIST(month);
+}
+
+/** 'Jan 2027 – Mar 2027' style range in long form; a single month reads as that month only. */
+export function formatCampaignMonthRange(fromMonth: string, toMonth: string): string {
+  return fromMonth === toMonth
+    ? formatCampaignMonth(fromMonth)
+    : `${formatCampaignMonth(fromMonth)} – ${formatCampaignMonth(toMonth)}`;
+}
+
+/** Out-of-scope reason for a rep / capture refusal when campaigns are on. `month` = 'YYYY-MM'. */
+export function outOfCampaignReason(month: string): string {
+  return `This outlet is not in a live visibility campaign for ${formatCampaignMonth(month)}.`;
+}
+
+/** One overlap clash (an outlet already in another live campaign for overlapping months). */
+export interface CampaignClash {
+  outletId: string;
+  outletCode: string;
+  outletName: string | null;
+  otherCampaignId: string;
+  otherCampaignName: string;
+  /** The OTHER campaign's active membership months. */
+  otherFromMonth: string;
+  otherToMonth: string;
+  /** The months THIS campaign/membership would cover. */
+  fromMonth: string;
+  toMonth: string;
+}
+
+/** The clash message: names the outlet, the other campaign and both month ranges. */
+export function campaignClashMessage(c: Pick<CampaignClash, 'outletCode' | 'otherCampaignName' | 'otherFromMonth' | 'otherToMonth' | 'fromMonth' | 'toMonth'>): string {
+  return (
+    `Outlet ${c.outletCode} is already in the campaign "${c.otherCampaignName}" for ` +
+    `${formatCampaignMonthRange(c.otherFromMonth, c.otherToMonth)}, which overlaps ` +
+    `${formatCampaignMonthRange(c.fromMonth, c.toMonth)}. An outlet can be in only one live campaign at a time.`
+  );
+}
+
+/** How many clashes a refused date edit lists (the total is always given). */
+export const CLASH_LIST_LIMIT = 20;
+
+/** A date edit / End now / un-archive that would cause clashes is refused WHOLE. */
+export function campaignDateEditClashMessage(total: number): string {
+  const n = total === 1 ? '1 outlet' : `${total} outlets`;
+  const shown = total > CLASH_LIST_LIMIT ? ` The first ${CLASH_LIST_LIMIT} are listed.` : '';
+  return `This change would put ${n} in two live campaigns at once. Nothing was changed.${shown}`;
+}
+
+export const CAMPAIGN_NOT_FOUND_MESSAGE = 'Visibility campaign not found.';
+export const CAMPAIGN_NAME_REQUIRED_MESSAGE = 'Give the campaign a name.';
+export const CAMPAIGN_NAME_MAX = 120;
+export const CAMPAIGN_NAME_TOO_LONG_MESSAGE = `The campaign name can be at most ${CAMPAIGN_NAME_MAX} characters.`;
+export const CAMPAIGN_INSTRUCTIONS_MAX = 2000;
+export const CAMPAIGN_INSTRUCTIONS_TOO_LONG_MESSAGE = `Instructions for reps can be at most ${CAMPAIGN_INSTRUCTIONS_MAX} characters.`;
+export const CAMPAIGN_INVALID_MONTH_MESSAGE = 'Use a month in the form YYYY-MM (for example 2027-01).';
+export const CAMPAIGN_END_BEFORE_START_MESSAGE = 'The end month must be the same as or after the start month.';
+/** A new campaign (or a moved end month) cannot be in the past. */
+export function campaignMonthInPastMessage(currentMonth: string): string {
+  return `The month cannot be before the current month (${formatCampaignMonth(currentMonth)}).`;
+}
+export const CAMPAIGN_START_LOCKED_MESSAGE = 'This campaign has started — its start month can no longer change.';
+export const CAMPAIGN_ENDED_READ_ONLY_MESSAGE = 'This campaign has ended — it can no longer be changed.';
+export const CAMPAIGN_ARCHIVED_READ_ONLY_MESSAGE = 'This campaign is archived — un-archive it first to change it.';
+export const CAMPAIGN_ARCHIVE_ONLY_BEFORE_START_MESSAGE =
+  'Only a campaign that has not started yet can be archived. Use "End now" for a live campaign.';
+export const CAMPAIGN_END_NOW_ONLY_LIVE_MESSAGE = 'Only a live campaign can be ended now.';
+export const CAMPAIGN_MAX_SAMPLE_IMAGES = 3;
+export const CAMPAIGN_TOO_MANY_SAMPLE_IMAGES_MESSAGE = `A campaign can have at most ${CAMPAIGN_MAX_SAMPLE_IMAGES} reference images.`;
+export const CAMPAIGN_PREVIEW_EXPIRED_MESSAGE = 'This preview has expired or was already used. Preview the outlets again.';
+export const CAMPAIGN_PREVIEW_NOTHING_TO_ADD_MESSAGE = 'None of these outlets can be added. See the reasons in the list.';
+export const CAMPAIGN_UPLOAD_NO_CODE_COLUMN_MESSAGE = 'The file needs a column named "Outlet code".';
+export const CAMPAIGN_FORM_NOT_PUBLISHED_MESSAGE =
+  'This campaign has no published photo form yet. Publish the campaign form before reps can capture.';
+export const CAMPAIGN_FORM_NO_DRAFT_MESSAGE = 'There is no draft to publish. Save the form first.';
+
+/** Sales-app banner: outlets of the rep's team that are in visibility scope but not in any live campaign this month. */
+export function notInCampaignBanner(count: number): string {
+  return count === 1
+    ? '1 outlet in your team is not in a campaign this month.'
+    : `${count} outlets in your team are not in a campaign this month.`;
+}
+
+// Review / hold / auditor copy.
+export const HOLD_REASON_REQUIRED_MESSAGE = 'Please give a reason for putting this capture on hold.';
+export const HOLD_REASON_MAX = 500;
+export const HOLD_REASON_TOO_LONG_MESSAGE = `The hold reason can be at most ${HOLD_REASON_MAX} characters.`;
+export const HOLD_ONLY_PENDING_MESSAGE = 'Only a capture that is waiting for review can be put on hold.';
+export const HOLD_ALREADY_MESSAGE = 'This capture is already on hold.';
+/** A held capture shown to an auditor (read-only). */
+export const HELD_READ_ONLY_TEXT = 'On hold — waiting for head office';
+export const HELD_AUDITOR_CANNOT_DECIDE_MESSAGE =
+  'This capture is on hold — only head office can approve or reject it now.';
+export const AUDIT_NOT_A_CAMPAIGN_CAPTURE_MESSAGE = 'This capture was not taken under a visibility campaign.';
+export const AUDIT_ALREADY_DECIDED_MESSAGE = 'This capture has already been reviewed. Refresh to see the latest.';
+/** Shown (and returned as a warning) when rejecting after the capture month ended. */
+export const REJECT_AFTER_MONTH_WARNING =
+  'The month for this capture has ended — the rep can no longer re-take it.';
+export const AUDITOR_NO_GRANT_MESSAGE =
+  'You do not have Visibility Auditor access for this client. Head office can turn it on for you on the Auditor access screen.';
+export const AUDITOR_GRANT_NOT_MIS_MESSAGE = 'Only an active MIS user of this client can be a Visibility Auditor.';
+export const AUDITOR_GRANT_ALREADY_MESSAGE = 'This user already has Visibility Auditor access.';
+export const AUDITOR_GRANT_NOT_FOUND_MESSAGE = 'This user does not have Visibility Auditor access.';
+
+/** Mirrors scratch approver grants (approver-grant.ts AUTO_REVOKE_TEXT). */
+export type AuditorAutoRevokeReason = 'USER_DEACTIVATED' | 'USER_REMOVED' | 'USER_NOT_MIS';
+export const AUDITOR_AUTO_REVOKE_TEXT: Record<AuditorAutoRevokeReason, string> = {
+  USER_DEACTIVATED: 'Turned off automatically: user was deactivated',
+  USER_REMOVED: 'Turned off automatically: user was removed',
+  USER_NOT_MIS: 'Turned off automatically: user is no longer an MIS user',
+};
+/** The only role an auditor grant can be given to / is honoured for. */
+export const AUDITOR_GRANT_ROLE = 'MIS_USER' as const;
+/** AuditLog.entityType for grant changes. */
+export const AUDITOR_GRANT_ENTITY = 'VisibilityAuditorGrant' as const;
+/** AuditLog.entityType for campaign changes (one row per VisibilityCampaignEvent). */
+export const CAMPAIGN_AUDIT_ENTITY = 'VisibilityCampaign' as const;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Status / label constants
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Campaign status — DERIVED, never stored (see deriveCampaignStatus). */
+export type CampaignStatus = 'SCHEDULED' | 'LIVE' | 'ENDED' | 'ARCHIVED';
+export const CAMPAIGN_STATUS_LABEL: Record<CampaignStatus, string> = {
+  SCHEDULED: 'Scheduled',
+  LIVE: 'Live',
+  ENDED: 'Ended',
+  ARCHIVED: 'Archived',
+};
+
+/**
+ * Derived status for `currentMonth` ('YYYY-MM', IST): archived wins; then by whole months (endMonth inclusive).
+ */
+export function deriveCampaignStatus(
+  c: { startMonth: string; endMonth: string; archivedAt: Date | string | null },
+  currentMonth: string,
+): CampaignStatus {
+  if (c.archivedAt) return 'ARCHIVED';
+  if (currentMonth < c.startMonth) return 'SCHEDULED';
+  if (currentMonth > c.endMonth) return 'ENDED';
+  return 'LIVE';
+}
+
+/** VisibilityCampaignEvent.action values (string column). */
+export const CAMPAIGN_EVENT_ACTIONS = [
+  'CREATED',
+  'UPDATED',
+  'OUTLETS_ADDED',
+  'OUTLETS_REMOVED',
+  'ENDED',
+  'ARCHIVED',
+  'FORM_PUBLISHED',
+] as const;
+export type CampaignEventAction = (typeof CAMPAIGN_EVENT_ACTIONS)[number];
+export const CAMPAIGN_EVENT_LABEL: Record<CampaignEventAction, string> = {
+  CREATED: 'Created the campaign',
+  UPDATED: 'Changed the campaign',
+  OUTLETS_ADDED: 'Added outlets',
+  OUTLETS_REMOVED: 'Removed outlets',
+  ENDED: 'Ended the campaign',
+  ARCHIVED: 'Archived the campaign',
+  FORM_PUBLISHED: 'Published the photo form',
+};
+
+/** Outlet preview row statuses (add-outlets preview → confirm). */
+export const OUTLET_PREVIEW_STATUSES = [
+  'WILL_ADD',
+  'ALREADY_IN',
+  'UNKNOWN_CODE',
+  'NOT_APPLICABLE',
+  'NOT_CAPTURABLE_WARN',
+  'DUPLICATE_IN_FILE',
+  'CLASH',
+] as const;
+export type OutletPreviewStatus = (typeof OUTLET_PREVIEW_STATUSES)[number];
+export const OUTLET_PREVIEW_STATUS_LABEL: Record<OutletPreviewStatus, string> = {
+  WILL_ADD: 'Will add',
+  ALREADY_IN: 'Already in this campaign',
+  UNKNOWN_CODE: 'Unknown outlet code',
+  NOT_APPLICABLE: 'Not applicable — outside visibility scope',
+  NOT_CAPTURABLE_WARN: 'Will add — but cannot be captured yet (KYC pending or parked)',
+  DUPLICATE_IN_FILE: 'Duplicate row in the file',
+  CLASH: 'Clash — already in another campaign',
+};
+/** Statuses that ARE added on confirm (the warning row is added, with its warning shown). */
+export const OUTLET_PREVIEW_ADDABLE: ReadonlySet<OutletPreviewStatus> = new Set(['WILL_ADD', 'NOT_CAPTURABLE_WARN']);
+
+/** Review state of a capture in the audit queue (On hold is NOT a capture status — it is SUBMITTED + holdAt). */
+export type AuditReviewState = 'PENDING' | 'ON_HOLD' | 'APPROVED' | 'REJECTED' | 'CHANGES_REQUESTED';
+export const AUDIT_REVIEW_STATE_LABEL: Record<AuditReviewState, string> = {
+  PENDING: 'Waiting for review',
+  ON_HOLD: 'On hold',
+  APPROVED: 'Approved',
+  REJECTED: 'Rejected',
+  CHANGES_REQUESTED: 'Needs re-take',
+};
+
+/** Capture status + hold columns → the audit review state. */
+export function auditReviewStateOf(c: { status: string; holdAt: Date | string | null }): AuditReviewState {
+  if (c.status === 'SUBMITTED') return c.holdAt ? 'ON_HOLD' : 'PENDING';
+  if (c.status === 'APPROVED' || c.status === 'REJECTED' || c.status === 'CHANGES_REQUESTED') return c.status;
+  return 'PENDING';
+}
+
+/** Review-history label for the new event (platform reviewActionLabel has the same words). */
+export const CAPTURE_ON_HOLD_EVENT_LABEL = 'Put on hold for head office';
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Month helpers (IST). Reuse the repo's IST + guide-month helpers — never re-derive.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** The current IST month as 'YYYY-MM'. */
+export function currentIstMonth(now: Date = new Date()): string {
+  return istMonthKey(now);
+}
+/** True for a real 'YYYY-MM'. */
+export function isCampaignMonth(v: unknown): v is string {
+  return isGuideMonth(v);
+}
+/** 'YYYY-MM' shifted by n months. */
+export function shiftCampaignMonth(month: string, n: number): string {
+  return shiftGuideMonth(month, n);
+}
+/** The month of a capture window key ('YYYY-MM-Pn' → 'YYYY-MM'). */
+export function monthOfWindowKey(windowKey: string): string {
+  return windowKey.slice(0, 7);
+}
+/** Inclusive month ranges overlap ('YYYY-MM' strings compare lexicographically = chronologically). */
+export function monthRangesOverlap(aFrom: string, aTo: string, bFrom: string, bTo: string): boolean {
+  return aFrom <= bTo && bFrom <= aTo;
+}
+/** True when `month` is inside fromMonth..toMonth (inclusive). */
+export function monthInRange(month: string, fromMonth: string, toMonth: string): boolean {
+  return fromMonth <= month && month <= toMonth;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// API shapes — campaigns (/v1/visibility/campaigns/*, GIFSY_ADMIN + CLIENT_ADMIN)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface ActorRef {
+  id: string;
+  name: string | null;
+  role: string | null;
+}
+
+export interface CampaignDto {
+  id: string;
+  name: string;
+  startMonth: string;
+  endMonth: string;
+  instructions: string | null;
+  sampleImageKeys: string[];
+  /** Auth-gated view paths for sampleImageKeys (same order). */
+  sampleImageUrls: string[];
+  status: CampaignStatus;
+  statusLabel: string;
+  archivedAt: string | null;
+  /** Active memberships (removedAt null). */
+  outletCount: number;
+  /** Published campaign-form version; null = not published yet (reps cannot capture). */
+  formVersion: number | null;
+  createdAt: string;
+  createdBy: ActorRef;
+  updatedAt: string;
+  updatedBy: ActorRef | null;
+}
+
+export interface CampaignListQuery {
+  status?: CampaignStatus;
+  q?: string;
+  page?: number;
+  limit?: number;
+}
+export interface CampaignListResponse {
+  campaigns: CampaignDto[];
+  pagination: { page: number; limit: number; total: number; pages: number };
+}
+
+export interface CreateCampaignRequest {
+  name: string;
+  startMonth: string;
+  endMonth: string;
+  instructions?: string | null;
+  sampleImageKeys?: string[];
+}
+/** Every key optional; an ABSENT key is unchanged. startMonth only before start; endMonth ≥ current month. */
+export type UpdateCampaignRequest = Partial<CreateCampaignRequest>;
+export interface CampaignResponse {
+  campaign: CampaignDto;
+}
+/** 409 body when a date edit / End now / un-archive / confirm is refused for clashes. */
+export interface CampaignClashError {
+  statusCode: 409;
+  message: string;
+  clashes: CampaignClash[]; // first CLASH_LIST_LIMIT
+  totalClashes: number;
+}
+
+export interface SampleImageUploadResponse {
+  key: string;
+  viewUrl: string;
+}
+
+/** Add-outlets by filter (JSON). Each list empty/absent = no narrowing on that field. */
+export interface OutletFilterPreviewRequest {
+  states?: string[];
+  zones?: string[];
+  outletTypes?: string[];
+  programs?: string[];
+  subPrograms?: string[];
+}
+
+export interface OutletPreviewRow {
+  /** Excel row number (1-based incl. header) for an upload; null for a filter preview. */
+  rowNumber: number | null;
+  outletCode: string;
+  outletId: string | null;
+  outletName: string | null;
+  state: string | null;
+  zone: string | null;
+  status: OutletPreviewStatus;
+  statusLabel: string;
+  /** Plain-words reason / warning; for CLASH = campaignClashMessage(clash). */
+  message: string | null;
+  clash: CampaignClash | null;
+}
+
+export interface OutletPreviewResponse {
+  previewId: string;
+  /** Membership months the confirm will write: max(startMonth, current month) .. endMonth. */
+  fromMonth: string;
+  toMonth: string;
+  rows: OutletPreviewRow[];
+  counts: Record<OutletPreviewStatus, number>;
+  /** Path to download the refused rows (everything not addable) as .xlsx. */
+  refusedDownloadUrl: string | null;
+}
+
+export interface OutletConfirmRequest {
+  previewId: string;
+}
+export interface OutletConfirmResponse {
+  added: number;
+  /** Rows refused at confirm (incl. clashes found under the lock that the preview did not see). */
+  refused: OutletPreviewRow[];
+  refusedDownloadUrl: string | null;
+  campaign: CampaignDto;
+}
+
+export interface OutletRemoveRequest {
+  outletIds: string[];
+}
+export interface OutletRemoveResponse {
+  removed: number;
+  /** Memberships that already had a capture → ended at the previous month (history stays valid). */
+  endedAtPreviousMonth: number;
+  campaign: CampaignDto;
+}
+
+export interface CampaignOutletRow {
+  membershipId: string;
+  outletId: string;
+  outletCode: string;
+  outletName: string | null;
+  state: string | null;
+  zone: string | null;
+  fromMonth: string;
+  toMonth: string;
+  addedAt: string;
+  addedBy: ActorRef;
+  removedAt: string | null;
+  removedBy: ActorRef | null;
+}
+export interface CampaignOutletListQuery {
+  q?: string;
+  includeRemoved?: boolean;
+  page?: number;
+  limit?: number;
+}
+export interface CampaignOutletListResponse {
+  outlets: CampaignOutletRow[];
+  pagination: { page: number; limit: number; total: number; pages: number };
+}
+
+/** One campaign history event (append-only VisibilityCampaignEvent). */
+export interface CampaignHistoryEvent {
+  id: string;
+  action: CampaignEventAction;
+  actionLabel: string;
+  /** { field: { before, after } } for CREATED/UPDATED; action-specific detail otherwise. */
+  changes: Record<string, unknown>;
+  outletCount: number | null;
+  outletCodes: string[] | null;
+  actor: { id: string; name: string; role: string };
+  createdAt: string;
+}
+export interface CampaignHistoryResponse {
+  events: CampaignHistoryEvent[]; // newest first
+}
+
+// Per-campaign photo form (owner decision 2026-12-31, open Q4) — reuses validateFormSchema + the existing builder.
+export interface CampaignFormSchemaSnapshot {
+  formSchema: Record<string, unknown>;
+  version: number;
+  publishedAt: string;
+  publishedBy: ActorRef | null;
+}
+export interface CampaignFormResponse {
+  campaignId: string;
+  published: CampaignFormSchemaSnapshot | null;
+  draft: { formSchema: Record<string, unknown>; savedAt: string; savedBy: ActorRef | null } | null;
+  /** The tenant form version the campaign form was first copied from (null = not copied yet). */
+  copiedFromTenantVersion: number | null;
+}
+export interface SaveCampaignFormDraftRequest {
+  formSchema: Record<string, unknown>;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// API shapes — audit (/v1/visibility/audit/*, MIS_USER with grant + CLIENT_ADMIN + GIFSY_ADMIN)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface HoldInfo {
+  heldAt: string;
+  heldBy: ActorRef;
+  reason: string;
+}
+
+export interface AuditQueueQuery {
+  month?: string;
+  campaignId?: string;
+  state?: string;
+  zone?: string;
+  status?: AuditReviewState;
+  q?: string;
+  page?: number;
+  limit?: number;
+}
+
+export interface AuditQueueRow {
+  id: string;
+  outletId: string;
+  outletCode: string;
+  outletName: string;
+  state: string | null;
+  zone: string | null;
+  windowKey: string;
+  month: string;
+  campaignId: string;
+  campaignName: string;
+  status: string;
+  reviewState: AuditReviewState;
+  reviewLabel: string;
+  hold: HoldInfo | null;
+  capturedAt: string | null;
+  receivedAt: string;
+  geoFenceOk: boolean | null;
+  submittedBy: { name: string | null; employeeCode: string | null } | null;
+}
+export interface AuditQueueResponse {
+  captures: AuditQueueRow[];
+  counts: Record<AuditReviewState, number>;
+  pagination: { page: number; limit: number; total: number; pages: number };
+}
+
+export interface AuditCaptureDetail extends AuditQueueRow {
+  formVersion: number;
+  formValues: Record<string, unknown> | null;
+  fieldLabels: Record<string, string>;
+  media: Array<{ fieldId: string; key: string; url: string }>;
+  photoReviews: Record<string, unknown>;
+  reviewHistory: Array<{
+    id: string;
+    action: string;
+    actionLabel: string;
+    reasonCode: string | null;
+    reason: string | null;
+    actorName: string | null;
+    actorRole: string | null;
+    createdAt: string;
+  }>;
+  /** Campaign instructions + reference images (the rep saw the same). */
+  campaign: { id: string; name: string; instructions: string | null; sampleImageUrls: string[] };
+  /** Whether THIS caller may approve / reject / hold now. */
+  canApprove: boolean;
+  canReject: boolean;
+  canHold: boolean;
+  /** Plain words when the caller cannot act (e.g. HELD_READ_ONLY_TEXT for an auditor on a held capture). */
+  readOnlyReason: string | null;
+  /** The capture's month has ended → a reject is final (REJECT_AFTER_MONTH_WARNING). */
+  monthEnded: boolean;
+}
+export interface AuditCaptureDetailResponse {
+  capture: AuditCaptureDetail;
+}
+
+export interface AuditRejectRequest {
+  /** One of the existing visibility reject-reason codes. */
+  reasonCode: string;
+  reason?: string | null;
+}
+export interface HoldCaptureRequest {
+  reason: string;
+}
+export interface AuditDecisionResponse {
+  capture: AuditQueueRow;
+  /** e.g. REJECT_AFTER_MONTH_WARNING. */
+  warnings: string[];
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// API shapes — auditor grants (/v1/visibility/audit/grants*, CLIENT_ADMIN + GIFSY_ADMIN)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface AuditorGrantRow {
+  userId: string;
+  name: string | null;
+  phone: string | null;
+  email: string | null;
+  /** Live grant AND user still an ACTIVE MIS user of this tenant. */
+  active: boolean;
+  grantedAt: string;
+  grantedBy: ActorRef | null;
+  revokedAt: string | null;
+  revokedBy: ActorRef | null;
+  revokedReason: AuditorAutoRevokeReason | null;
+  /** AUDITOR_AUTO_REVOKE_TEXT[revokedReason] or 'Turned off by <name>'; null while active. */
+  revokedText: string | null;
+}
+export interface AuditorGrantListResponse {
+  grants: AuditorGrantRow[];
+  /** Active MIS users of this tenant without a live grant (the "Give access" picker). */
+  eligibleUsers: Array<{ userId: string; name: string | null; phone: string | null; email: string | null }>;
+}
+export interface GrantAuditorRequest {
+  userId: string;
+}
+export interface AuditorGrantResponse {
+  grant: AuditorGrantRow;
+}

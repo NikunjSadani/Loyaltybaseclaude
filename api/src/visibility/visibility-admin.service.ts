@@ -16,6 +16,14 @@ import { validateFormSchema } from './visibility-form.helper';
 import { SetVisibilityConfigDto, ScopeOutletsQueryDto } from './dto/visibility-admin.dto';
 import { resolveVisibilityProgramLists, visibilityUniverseBase, withVisibilityProgramWhere } from './visibility-scope.helper';
 import { resolveSalesPhotoViewLevels, tenantSalesLevels } from './visibility-photo-levels';
+import {
+  CAMPAIGNS_AUDIT_KEY,
+  CAMPAIGNS_FREQUENCY_LOCKED_MESSAGE,
+  CAMPAIGNS_NEED_FREQUENCY_ONE_MESSAGE,
+  CAMPAIGNS_REQUIRED_FREQUENCY,
+  CAMPAIGNS_SWITCH_OWNER_ONLY_MESSAGE,
+  isCampaignsOn,
+} from './campaigns/campaigns.contract';
 
 /**
  * VisibilityAdminService — GIFSY_ADMIN authoring for the Visibility (POSM) feature:
@@ -127,6 +135,23 @@ export class VisibilityAdminService {
       );
     }
 
+    // Visibility campaigns (VISIBILITY-CAMPAIGNS-DESIGN.md — per-tenant switch, dormant by default): EXACTLY the
+    // approve-override pattern — ABSENT → carry the stored value; stored ONLY when true; a change is GIFSY_ADMIN-only
+    // with its own audit row. Plus the frequency lock: turning ON needs frequencyPerMonth 1, and while ON the frequency
+    // cannot move away from 1. A tenant that never turns it on (Bajaj) takes none of these branches → same JSON as today.
+    const campaignsBefore = isCampaignsOn(current.visibilityConfig);
+    const campaigns =
+      dto.campaigns === undefined || dto.campaigns === null ? campaignsBefore : dto.campaigns === true;
+    const campaignsChanged = campaigns !== campaignsBefore;
+    if (campaignsChanged && user.role !== 'GIFSY_ADMIN') {
+      throw new ForbiddenException(CAMPAIGNS_SWITCH_OWNER_ONLY_MESSAGE);
+    }
+    if (campaigns && dto.frequencyPerMonth !== CAMPAIGNS_REQUIRED_FREQUENCY) {
+      throw new BadRequestException(
+        campaignsBefore ? CAMPAIGNS_FREQUENCY_LOCKED_MESSAGE : CAMPAIGNS_NEED_FREQUENCY_ONE_MESSAGE,
+      );
+    }
+
     const value: Prisma.InputJsonValue = {
       outletScope: dto.outletScope,
       frequencyPerMonth: dto.frequencyPerMonth,
@@ -136,6 +161,7 @@ export class VisibilityAdminService {
       ...(lists.subPrograms.length ? { subPrograms: lists.subPrograms } : {}),
       ...(photoLevels.length ? { salesPhotoViewLevels: photoLevels } : {}),
       ...(allowApproveOverride ? { allowApproveOverride: true } : {}),
+      ...(campaigns ? { campaigns: true } : {}),
     };
 
     const setting = await this.prisma.programSetting.upsert({
@@ -172,6 +198,24 @@ export class VisibilityAdminService {
             key: 'visibilityConfig.allowApproveOverride',
             before: overrideBefore,
             after: allowApproveOverride,
+            actorRole: user.role,
+            actorName: user.name ?? null,
+          },
+        },
+      });
+    }
+    // Visibility campaigns: a DEDICATED row for the owner-only switch whenever it changes (before → after, who).
+    if (campaignsChanged) {
+      await this.prisma.auditLog.create({
+        data: {
+          action: 'UPDATE',
+          entityType: 'PROGRAM_SETTINGS',
+          entityId: setting.id,
+          actorId: user.sub,
+          metadata: {
+            key: CAMPAIGNS_AUDIT_KEY,
+            before: campaignsBefore,
+            after: campaigns,
             actorRole: user.role,
             actorName: user.name ?? null,
           },
