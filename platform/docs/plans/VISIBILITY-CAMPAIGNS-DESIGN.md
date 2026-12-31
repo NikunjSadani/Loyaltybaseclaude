@@ -1,4 +1,4 @@
-# Visibility campaigns + client Visibility Auditor (Deoleo) — DESIGN (not built)
+# Visibility campaigns + client Visibility Auditor (Deoleo) — DESIGN (backend Phase 1+2 built, unpushed; FE not built)
 
 Status: ✅ APPROVED by owner 2026-12-31 ("yes, approve as recommended") as a PLATFORM-WIDE change, with ONE change:
 open question 4 → **per-campaign photo form** (each campaign has its own form, created as a copy of the tenant form
@@ -95,8 +95,10 @@ Totals: ~64 agent-hours, ~22 wall-clock hours, 3 full gate runs.
 
 ## API contract (Phase 1)
 
-Status (2026-12-31): Phase 1 foundation built on `feat/visibility-campaigns` (not pushed): schema + 4 migrations, the
-switch, this contract. TypeScript twin (all copy, labels, helpers, request/response types):
+Status (2026-12-31): Phase 1 foundation (schema + 4 migrations, the switch, this contract) AND the Phase 2 backend
+(capture/scope, campaigns + per-campaign forms, review/hold/audit + auditor grants, report/Excel) built on
+`feat/visibility-campaigns` — committed locally, NOT pushed, NOT deployed; FE + staging verification still to do. The
+as-built endpoint list (with every Phase 2 deviation from the tables below) is in **"As built (Phase 2)"** at the end. TypeScript twin (all copy, labels, helpers, request/response types):
 `api/src/visibility/campaigns/campaigns.contract.ts` — lanes import from it; never re-type a message.
 
 ### Migrations (additive, dormant)
@@ -106,9 +108,16 @@ switch, this contract. TypeScript twin (all copy, labels, helpers, request/respo
 | `20261231100100_visibility_campaigns` | `visibility_campaigns`, `visibility_campaign_outlets` (FK campaign CASCADE, FK outlets CASCADE), `visibility_campaign_events`; partial unique `visibility_campaign_outlets_active_key` (campaignId, outletId) WHERE removedAt IS NULL |
 | `20261231100200_visibility_capture_campaign_columns` | nullable `campaignId/holdAt/holdByUserId/holdReason` on captures (+ index clientId,campaignId), `campaignId` on submissions, `actorRole` on review events |
 | `20261231100300_visibility_auditor_grants` | `visibility_auditor_grants` (unique clientId,userId) |
+| `20261231100400_visibility_campaign_forms` (Phase 2) | `visibility_campaign_forms` (campaignId unique: draft + published pointer + `copiedFromTenantVersion`), `visibility_campaign_form_versions` (campaignId+version unique, immutable snapshots), `visibility_campaign_outlet_previews` (add-outlets preview rows, TTL, single use) |
 Guarded by `api/src/visibility/campaigns/visibility-campaigns.migration.spec.ts` (PGlite: migration shape = Prisma shape + only the partial index).
 
-⚠️ **Per-campaign form storage — NOT built, owner/lead decision needed.** Adding `campaignId` to `VisibilityForm` means
+✅ **Per-campaign form storage — DECIDED + BUILT (Phase 2): the separate-tables option recommended below.** Tenant form
+tables are untouched. A capture taken under a campaign stores the CAMPAIGN form's version number, so every reader of
+"the form a capture was taken against" resolves `(campaignId, formVersion)` in `VisibilityCampaignFormVersion` on a
+campaigns tenant — capture, review detail / per-photo / approve completeness, audit detail, Excel export and the
+fraud-flag loader, all through `api/src/visibility/campaigns/campaign-form.helper.ts`. A missing campaign snapshot
+resolves to "no form", never the tenant form. Switch off → every reader uses the tenant form exactly as before (a
+leftover campaignId is ignored). Original analysis, kept for the record: adding `campaignId` to `VisibilityForm` means
 dropping its `clientId @unique`; every tenant-form read (`findUnique({ where: { clientId } })` in admin, capture, review,
 guide, metrics, export) would have to become `findFirst({ where: { clientId, campaignId: null } })`, and
 `VisibilityFormVersion` (unique clientId+version, `findMany({ where: { clientId } })`) would mix campaign versions into
@@ -172,3 +181,49 @@ pending + held. Gifsy (existing queue): approving/rejecting clears a hold.
 | POST `/` | `GrantAuditorRequest` | `AuditorGrantResponse` | 400 not an active MIS user; 409 already granted |
 | DELETE `/:userId` | — | `AuditorGrantResponse` (revoked) | 404 no grant |
 Auto-revoke text (`AUDITOR_AUTO_REVOKE_TEXT`) mirrors scratch approver grants.
+
+## As built (Phase 2, 2026-12-31 — `feat/visibility-campaigns`, unpushed)
+
+Every route still sits behind the Common rules above (switch off → 403 `CAMPAIGNS_OFF_MESSAGE`). Copy lives in
+`campaigns.contract.ts` plus `api/src/visibility/campaigns/campaign-messages.ts` (Phase 2 refusals the contract did not
+carry; each refusal has exactly one wording; nothing in it repeats a contract message). Where a row below differs from the Phase 1 table,
+**this section wins**.
+
+### Campaigns — `/v1/visibility/campaigns` (CLIENT_ADMIN of the tenant, or an ASSUMED GIFSY_ADMIN)
+| Method + path | As built |
+|---|---|
+| any | 403 "Open a client first …" for an un-assumed Gifsy admin; 403 for any other role |
+| GET `/` | `CampaignListResponse`; every row also carries **`progress`** (`{ month, outletsThisMonth, submitted, onHold, approved, rejected, changesRequested }`, current IST month), an additive field |
+| POST `/` | as Phase 1, plus: 400 name already used by this client; 400 the tenant has no published photo form. Create **seeds the campaign form**: draft = copy of the tenant's published form, published as campaign v1 at once (`copiedFromTenantVersion` records the tenant version), so reps can capture from day one |
+| POST `/sample-images` | multipart `file` → `SampleImageUploadResponse`; a key not of this tenant is refused on create/edit |
+| GET `/:id` · PATCH `/:id` | as Phase 1. Ended / archived campaigns are read-only (400) |
+| POST `/:id/end` | "End now" sets the end month to the **current** IST month (the campaign ends after this month). 400 only a live campaign; **400 when it already ends this month** ("This campaign already ends after …") |
+| POST `/:id/archive` | 400 only before start (status SCHEDULED); 400 already archived |
+| POST `/:id/unarchive` | 400 not archived; **400 once the start month has passed** ("… which has passed. Create a new campaign instead."); 409 clash |
+| POST `/:id/outlets/preview` | upload (.xlsx, "Outlet code") or JSON filter. Rows are stored in **`VisibilityCampaignOutletPreview`** (2 h TTL, single use; stale previews are swept). Filter: 400 no match ("No outlets in visibility scope match this filter …"), 400 more than 10,000 matches. Upload: 400 unreadable / no code column / no codes. **Re-adding an outlet whose earlier captured membership ended before a gap is refused** (row ALREADY_IN with "… can only be put back in the month it was taken out") |
+| POST `/:id/outlets/confirm` | as Phase 1 (re-checks clashes under the tenant lock); 400 expired / used preview |
+| GET `/:id/outlets/preview/:previewId/refused.xlsx` | as Phase 1 |
+| GET `/:id/outlets` | as Phase 1 |
+| POST `/:id/outlets/remove` | **three outcomes per outlet** (`outcomes[]` with `ENDS_AFTER_THIS_MONTH` = captured this month → stays this month, leaves next month · `ENDED_LAST_MONTH` = captured only earlier → ends at the previous month · `REMOVED` = never captured → soft removed), with counts `removed`, `endedAtPreviousMonth`, `endsAfterThisMonth`. 400 none selected; 400 an outlet not (any longer) in the campaign — whole request refused |
+| GET `/:id/history` | as Phase 1 |
+| GET `/:id/form` | `CampaignFormResponse` incl. **`copiedFromTenantVersion`** (the form was seeded at create — no copy on first read) |
+| PUT `/:id/form/draft` · POST `/:id/form/publish` | as Phase 1; publish 400 when the draft equals the published form; **both refused (400) on an ended or archived campaign** |
+
+### Audit — `/v1/visibility/audit` (MIS_USER with a live grant, CLIENT_ADMIN, assumed GIFSY_ADMIN)
+| Method + path | As built |
+|---|---|
+| GET `/captures` · GET `/captures/:id` · GET `/captures/media?key=` | as Phase 1. The detail renders the capture against its **campaign** form version |
+| POST `/captures/:id/approve` | body `{ expectedVersion? }` (409 if the capture changed). A required photo of the campaign form still missing → stays waiting + warning "A required photo is missing …" |
+| POST `/captures/:id/reject` | `{ reasonCode, reason?, expectedVersion? }`; response adds **`retakePossible: boolean`** (false + `REJECT_AFTER_MONTH_WARNING` once the month has ended) |
+| POST `/captures/:id/hold` | `{ reason, expectedVersion? }`. **Allowed for all three roles** (auditor, head office, Gifsy) on a PENDING capture; a HELD capture is read-only for the auditor only |
+
+### Auditor grants — `/v1/visibility/audit/grants` (CLIENT_ADMIN, assumed GIFSY_ADMIN)
+| Method + path | As built |
+|---|---|
+| GET `/` · POST `/` | as Phase 1 |
+| DELETE `/:userId` | **optional JSON body `{ reason? }`** (≤ 500 chars, recorded on the revoke); 404 no live grant |
+
+### Existing routes touched (additive, campaigns-on tenants only)
+- `GET /v1/visibility/sales/form?outletId=` — `outletId` is read only on a campaigns tenant (the outlet's live campaign form).
+- `GET /v1/visibility/report`, `/report/outlets`, `/report/tenant`, `/report/tenant/outlets` + `GET /v1/visibility/report/export` — optional `campaignId` filter (ignored when the switch is off).
+- Gifsy review detail (`GET /v1/visibility/captures/:id`) — adds `{ campaign, hold }` and renders against the campaign form; switch off → byte-identical payload.
