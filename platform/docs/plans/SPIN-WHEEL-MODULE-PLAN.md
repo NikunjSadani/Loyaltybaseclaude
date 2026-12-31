@@ -17,7 +17,7 @@
 | Shared-code changes (§9) | Approved for building 2026-12-25; owner approved the push to staging 2026-12-29. Production needs a separate OK |
 | Code | Phase 1 built and **on staging since 2026-12-29** (`85a2a9b4`, 3 add-only migrations applied to `gifsy_staging`). **Not on prod.** Switch ON for the Bajaj staging client only. Checked there: set-up, list upload, link sign-in, spins, gift, claim with PAN photo in real storage, results, Excel, sales view; the visitor address is stamped by the edge; Deoleo, Client B and Pladis have no wheel. Test campaign `STGTEST1` (https://uat-bajaj.gifsy.in/spin/stgtest1), ends 2027-01-12. **Not checked:** real phones, real OTP / SMS / WhatsApp, partner-portal door on staging (checked locally). |
 | Phase 2 (claim checking, editing, delivery, messages) | Built 2026-12-29, **on staging since 2026-12-30** (`86565b60`, merged with `develop`). **Not on prod.** Staging check 2026-12-30 (Bajaj staging, STGTEST1): claims list, one claim, messages, history and staff pages answer; the outlet link opens; refused without sign-in and from inside Deoleo. Later that day the one test claim (TEST Shop Winner) was edited, approved, marked sent and marked delivered through the staff pages; a wrong pincode and sending before the tax decision were refused. Its tax decision is a test note ("TEST ONLY, no real tax decision"), NOT a CA answer. Delivery reports are off on staging, so "Sent" there only means MSG91 accepted the message. No new migration and no shared file changed since phase 1. Checked on the laptop: independent audits with re-checks (server, UI/UX), every flow in a real browser, two race tests on a real Postgres (19/19, 9/9), files saved by real Microsoft Excel, full test run green (14,694 server, 8,774 screen, after the merge). **Not checked:** messages really going out (no provider locally; test template ids on staging), real phones; on staging: send back, failed / returned parcels, bulk delivery files, proof files. Known limits: end of §15 |
-| Phase 3 (tax recording, reports, clean-up) | Not started, not approved to start |
+| Phase 3 (reports, tax recording, clean-up) | Started 2026-12-31 (owner). **Reports: built and checked on the laptop, not on staging** (§16). Tax recording waits for the CA. Clean-up not built: nothing is due before December 2033 |
 | Waiting on others | O1: CA / legal answer. Does not block phase 1 |
 
 ## 2. Decisions
@@ -586,3 +586,20 @@ Dates are IST calendar days, never in the future, never before the win (dispatch
 **Screens** (`platform/src/app/wheel/claims/`, menu "Claims", Gifsy only): claim queue with the views as tabs; claim page (details, files, check /
 send back / edit / cancel, delivery, messages, history); delivery uploads. Setup gets: tax decision panel, "History", "Messages", rejected-rows
 download. Sales, client and zonal views stay as they are.
+
+## 16. Phase 3 reports (built 2026-12-31, `api/src/spin/results/`)
+
+| File | Who | Sheets |
+|---|---|---|
+| GET `spin/results/campaigns/:campaignId/export.xlsx` + filters | Gifsy, client admin, MIS | Outlets; Winners (now with parcels sent, courier, tracking number, sent on, delivered on, every failed delivery with its reason); Summary; Gift stock; About |
+| GET `spin/results/campaigns/:campaignId/ca-winners.xlsx` | Gifsy admin only (menu Results, "Download winners for the CA") | Winners with a gift: name, PAN, gift, value, delivery; About. Always the whole campaign. NO tax is calculated. Audited as `SpinCaWinnersExport`, `private, no-store` |
+
+- All sheets of a file come from one read. Summary is counted from the rows of the file, so it follows the filters; Gift stock is always the
+  whole campaign. A client never gets PAN numbers or win chances.
+- Owner 2026-12-31: clients see why a delivery FAILED, in the file and on the outlet screen (a PAN in the text is hidden). A remark on a
+  delivered parcel stays with Gifsy. The outcome form and the bulk file tell staff that the client can read it.
+- Stock adds up as: loaded = won + lost in delivery - winners waiting for a replacement + left. Cancelled claims are not in "won".
+- Winner rows keep the gift name and value from when the winner chose; Gift stock shows the set-up now.
+- The CA list shows `MISSING` for a PAN that is not there and counts whom it leaves out (gift not chosen, forfeited, cancelled).
+- A file holds up to 20,000 outlets; more is refused, never cut. Local check: 4,000 winners in about a second.
+- Known limit: courier and tracking number are free text and are shown to clients as typed.

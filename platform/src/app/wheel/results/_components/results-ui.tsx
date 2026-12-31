@@ -1,16 +1,17 @@
 'use client';
 
 /** Shared pieces of the wheel results screens: campaign header with its tabs, the scope notice and the Excel download. */
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { Download, Info } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
+import { getStoredUser } from '@/lib/auth-client';
 import { cn } from '@/lib/utils';
 import { downloadServerXlsx } from '@/lib/scratch/history';
 import { ErrorBox } from '../../../scratch/_components/scratch-shared';
 import { WHEEL_HOME_PATH } from '../../wheel-paths';
-import { exportUrl, listPath, summaryPath, type Campaign, type CampaignState, type OutletIdentity, type Scope } from '../_lib/results-api';
+import { caWinnersUrl, exportUrl, listPath, summaryPath, type Campaign, type CampaignState, type OutletIdentity, type Scope } from '../_lib/results-api';
 import { campaignDates, coversText, stateText } from '../_lib/results-text';
 
 export const LINK = 'font-medium text-[var(--brand-primary)] underline-offset-2 hover:underline';
@@ -114,20 +115,41 @@ export function CampaignHeader({ campaignId, tab, reply, actions }: { campaignId
  * team or a zone (the API refuses them too).
  */
 export function ExcelDownload({ campaign, scope, query, filtered }: { campaign: Campaign; scope: Scope; query: string; filtered: boolean }) {
-  const [state, setState] = useState<{ busy: boolean; error?: string; done?: string }>({ busy: false });
   if (scope.covers !== 'CLIENT') return null;
+  return (
+    <DownloadButton url={exportUrl(campaign.id, query)} fallbackName={`wheel-results-${campaign.code}.xlsx`} label={filtered ? 'Download Excel (these filters)' : 'Download Excel'} failed="Excel download failed">
+      Outlets, winners with delivery details, a summary and the gift stock.
+    </DownloadButton>
+  );
+}
+
+/** For Gifsy only: the API refuses everyone else. It has PAN numbers, so the button says so. */
+export function CaListDownload({ campaign }: { campaign: Campaign }) {
+  const [gifsy, setGifsy] = useState(false);
+  useEffect(() => setGifsy(getStoredUser()?.role === 'GIFSY_ADMIN'), []);
+  if (!gifsy) return null;
+  return (
+    <DownloadButton url={caWinnersUrl(campaign.id)} fallbackName={`wheel-winners-for-ca-${campaign.code}.xlsx`} label="Download winners for the CA" failed="Download of the winners for the CA failed">
+      Has PAN numbers. Every winner of the campaign with a gift. No tax is calculated.
+    </DownloadButton>
+  );
+}
+
+function DownloadButton({ url, fallbackName, label, failed, children }: { url: string; fallbackName: string; label: string; failed: string; children: React.ReactNode }) {
+  const [state, setState] = useState<{ busy: boolean; error?: string; done?: string }>({ busy: false });
   const download = async () => {
     setState({ busy: true });
-    const r = await downloadServerXlsx(exportUrl(campaign.id, query), `wheel-results-${campaign.code}.xlsx`);
+    const r = await downloadServerXlsx(url, fallbackName);
     setState(r.ok ? { busy: false, done: `Saved ${r.filename}.` } : { busy: false, error: r.message });
   };
   return (
     <div className="w-full space-y-2 sm:w-auto sm:max-w-sm">
       <Button variant="outline" className="min-h-11 w-full sm:w-auto" onClick={() => void download()} loading={state.busy}>
         {!state.busy && <Download className="h-4 w-4" aria-hidden="true" />}
-        {state.busy ? 'Preparing the file…' : filtered ? 'Download Excel (these filters)' : 'Download Excel'}
+        {state.busy ? 'Preparing the file…' : label}
       </Button>
-      {state.error && <ErrorBox message={`Excel download failed: ${state.error}`} />}
+      <p className="text-xs text-gray-600">{children}</p>
+      {state.error && <ErrorBox message={`${failed}: ${state.error}`} />}
       {state.done && (
         <p role="status" className="text-sm text-emerald-700">
           {state.done}

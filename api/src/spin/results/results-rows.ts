@@ -3,7 +3,7 @@
  * by field here, so a new column can never reach a role by accident. The spec pins the exact keys per role.
  *
  *   FIELD   (sales, zonal admin)     outlet, spins, win, claim progress
- *   CLIENT  (client admin, MIS)      + email, cases, gift value, winner's name and address
+ *   CLIENT  (client admin, MIS)      + email, cases, gift value, winner's name and address, why a delivery failed
  *   GIFSY                            + PAN number, win chances, forced losses, loss reasons
  */
 import type { Prisma, SpinClaimStatus } from '@prisma/client';
@@ -193,6 +193,7 @@ export function playRow(p: PlayIn, scope: SpinResultsScope) {
 }
 
 export const DISPATCH_SELECT = {
+  winId: true,
   attemptNo: true,
   courier: true,
   trackingNumber: true,
@@ -205,6 +206,9 @@ export const DISPATCH_SELECT = {
 export type DispatchIn = Prisma.SpinDispatchGetPayload<{ select: typeof DISPATCH_SELECT }>;
 
 export function deliveryRow(d: DispatchIn, scope: SpinResultsScope) {
+  const { kind } = scope;
+  // Typed by Gifsy, so it could quote a PAN. A client gets the reason of a failure, not a remark on a delivered parcel.
+  const forClient = d.outcome === 'FAILED' && d.outcomeNote ? hidePan(d.outcomeNote) : null;
   return {
     attemptNo: d.attemptNo,
     courier: d.courier,
@@ -212,6 +216,6 @@ export function deliveryRow(d: DispatchIn, scope: SpinResultsScope) {
     dispatchedAt: d.dispatchedAt,
     outcome: d.outcome,
     outcomeAt: d.outcomeAt,
-    ...(scope.kind === 'GIFSY' ? { outcomeNote: d.outcomeNote, failedParcel: d.failedParcel } : {}),
+    ...(kind === 'FIELD' ? {} : { outcomeNote: kind === 'GIFSY' ? d.outcomeNote : forClient, failedParcel: d.failedParcel }),
   };
 }

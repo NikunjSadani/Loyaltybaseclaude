@@ -326,6 +326,13 @@ describe('role matrix', () => {
     for (const who of FIELD) expect((await get(who, 'campaigns/c1/export.xlsx')).status).toBe(403);
   });
 
+  it('winners for the CA: Gifsy admin only', async () => {
+    const file = await get(GIFSY, 'campaigns/c1/ca-winners.xlsx');
+    expect([file.status, file.headers['cache-control']]).toEqual([200, 'private, no-store']);
+    expect((await get(GIFSY, 'campaigns/b1/ca-winners.xlsx')).status).toBe(404);
+    for (const who of [ADMIN, MIS, ...FIELD]) expect((await get(who, 'campaigns/c1/ca-winners.xlsx')).status).toBe(403);
+  });
+
   it('PAN photo: Gifsy admin only', async () => {
     for (const who of [ADMIN, MIS, ...FIELD]) {
       expect((await post(who, 'campaigns/c1/winners/w-e2/pan-photo-link')).status).toBe(403);
@@ -353,7 +360,7 @@ describe('fields per role', () => {
   const CLIENT_EXTRA = ['email', 'casesPurchased'];
   const EXPECTED = {
     FIELD: { outlet: OUTLET, claim: CLAIM, winner: [...IDENTITY, ...CLAIM], play: PLAY, delivery: DELIVERY },
-    CLIENT: { outlet: [...OUTLET, ...CLIENT_EXTRA, 'employeeCode'], claim: CLIENT_CLAIM, winner: [...IDENTITY, ...CLIENT_CLAIM, ...CLIENT_EXTRA], play: PLAY, delivery: DELIVERY },
+    CLIENT: { outlet: [...OUTLET, ...CLIENT_EXTRA, 'employeeCode'], claim: CLIENT_CLAIM, winner: [...IDENTITY, ...CLIENT_CLAIM, ...CLIENT_EXTRA], play: PLAY, delivery: [...DELIVERY, 'outcomeNote', 'failedParcel'] },
     GIFSY: {
       outlet: [...OUTLET, ...CLIENT_EXTRA, 'employeeCode', 'ownWinChanceBp', 'forcedLosses'],
       claim: GIFSY_CLAIM,
@@ -488,22 +495,22 @@ async function sheets(who: Login, path: string): Promise<Sheet[]> {
   });
   expect(res.status).toBe(200);
   const wb = XLSX.read(res.body as Buffer, { type: 'buffer' });
-  expect(wb.SheetNames).toEqual(['Outlets', 'Winners', 'About']);
+  expect(wb.SheetNames).toEqual(path.includes('ca-winners') ? ['Winners', 'About'] : ['Outlets', 'Winners', 'Summary', 'Gift stock', 'About']);
   return wb.SheetNames.map((n) => XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[n], { defval: null }));
 }
 
 describe('Excel', () => {
   it.each([['client admin', ADMIN], ['MIS', MIS]])('%s: same outlets and winners as the screen, no PAN, chance or forced loss', async (_n, who) => {
-    const [outlets, winners, about] = await sheets(who, 'campaigns/c1/export.xlsx');
+    const [outlets, winners, summary, stock, about] = await sheets(who, 'campaigns/c1/export.xlsx');
     expect(outlets.map((r) => r['Outlet ID']).sort()).toEqual(ALL.map((e) => e.toUpperCase()));
     expect(winners.map((r) => r['Outlet ID']).sort()).toEqual(['E1', 'E2', 'E5', 'E7']);
     expect(winners.find((r) => r['Outlet ID'] === 'E2')).toMatchObject({ 'Winner name': 'Asha', Address: '1 Main Rd', Gift: 'Mixer', 'Gift value (Rs)': 2500, 'Delivery status': 'Dispatched', 'Sales person': 'Name X1' });
     expect(about.find((r) => r.Item === 'Outlets in this file')?.Value).toBe(8);
-    const text = JSON.stringify([outlets, winners, about]);
+    const text = JSON.stringify([outlets, winners, summary, stock, about]);
     expect(text).not.toMatch(new RegExp(PAN, 'i'));
     expect(text).not.toMatch(/1234.?F/i);
     expect(winners.find((r) => r['Outlet ID'] === 'E7')).toMatchObject({ 'Reason sent back': 'PAN [PAN hidden] is unclear', 'Reason cancelled': 'Card says [PAN hidden] or [PAN hidden]' });
-    expect(Object.keys({ ...outlets[0], ...winners[0] }).join()).not.toMatch(/PAN|chance|lost|Re-check/i);
+    expect(Object.keys({ ...outlets[0], ...winners[0], ...summary[0], ...stock[0] }).join()).not.toMatch(/PAN|chance|Spins lost|winner limit|Re-check/i);
   });
 
   it('Gifsy: adds PAN number, own win chance and forced losses; a formula in a name is plain text; the download is audited', async () => {
@@ -666,5 +673,135 @@ describe('database slots', () => {
     const res = await get(ADMIN, 'campaigns/c1/summary');
     spy.mockRestore();
     expect([res.status, res.body]).toEqual([409, busy]);
+  });
+});
+
+describe('the reports: deliveries, summary, gift stock and the winners for the CA', () => {
+  const GIFT = { valuePaise: 250050n, sortOrder: 1 };
+  const own = { campaignId: 'rep', clientId: 'a' };
+  const day = (d: string) => new Date(`${d}T00:00:00+05:30`);
+  /** [entry, tier, zone, claim, delivery, parcels, PAN] */
+  type Case = [id: string, tier: string, zone: string, claim: string, delivery: string, parcels: object[], pan?: string | null];
+  const failed = (failedParcel: 'LOST' | 'RETURNED' | null, outcomeNote: string) => ({ outcome: 'FAILED', outcomeAt: day('2026-10-05'), outcomeNote, failedParcel });
+  const CASES: Case[] = [
+    ['r1', 'gold', 'North', 'CHECKED', 'DELIVERED', [failed('LOST', `Shop shut, PAN ${PAN}`), { outcome: 'DELIVERED', outcomeAt: day('2026-10-09'), outcomeNote: 'Remark for Gifsy' }], PAN],
+    ['r2', 'gold', 'north ', 'CHECKED', 'FAILED', [failed('LOST', 'Truck burnt')], PAN],
+    ['r3', 'gold', 'South', 'SUBMITTED', 'NOT_SENT', [], null],
+    ['r4', 'gold', 'South', 'CANCELLED', 'FAILED', [failed('RETURNED', 'Refused')], PAN],
+    ['r8', 'gold', 'South', 'CANCELLED', 'FAILED', [failed('LOST', 'Stolen'), failed('RETURNED', 'Refused')], PAN],
+    ['r5', 'gold', 'South', 'WON', 'NOT_SENT', []],
+    ['r6', 'silver', 'South', 'CHECKED', 'DISPATCHED', [{}], PAN],
+  ];
+
+  beforeAll(async () => {
+    const p = pg.prisma;
+    await p.spinCampaign.create({ data: { id: 'rep', clientId: 'a', code: 'rep', name: 'Report', status: 'LIVE', startAt: at(-10), endAt: at(10), createdById: 'gifsy' } });
+    // Silver is named so that A-Z would put it first: the campaign's own order must win.
+    await p.spinTier.createMany({ data: [{ id: 'rep-gold', ...own, name: 'Gold', nameKey: 'GOLD', sortOrder: 1 }, { id: 'rep-silver', ...own, name: 'A silver', nameKey: 'A SILVER', sortOrder: 2 }] });
+    for (const t of ['gold', 'silver']) await p.spinRule.create({ data: { id: `rep-${t}-r`, ...own, tierId: `rep-${t}`, zoneName: 'North', zoneKey: 'NORTH', winChanceBp: 5000, cap: 5 } });
+    await p.spinPrize.createMany({
+      data: [
+        // Units taken: r1 twice (one lost), r2 (lost, not replaced), r3, r8 once (lost). What came back from r4 and r8 is free again.
+        { id: 'rep-gold-p', ...own, ...GIFT, tierId: 'rep-gold', name: 'Mixer', stock: 10, reserved: 5, lostUnits: 3 },
+        { id: 'rep-silver-p', ...own, ...GIFT, tierId: 'rep-silver', name: 'Lamp', stock: 3, reserved: 1 },
+        { id: 'rep-silver-old', ...own, ...GIFT, sortOrder: 2, tierId: 'rep-silver', name: 'Old lamp', stock: 2, retiredAt: at(-1) },
+      ],
+    });
+    let mobile = 9_700_000_000;
+    for (const [id, tier, zoneName, claimStatus, fulfilmentStatus, parcels, panNumber] of [...CASES, ['r7', 'silver', 'North', '', '', []] as Case]) {
+      await p.spinEntry.create({
+        data: { id, ...own, outletKey: `ID:${id}`, outletCode: id.toUpperCase(), name: `Shop ${id}`, mobile: String(mobile++), tierId: `rep-${tier}`, zoneName, zoneKey: zoneName.trim().toUpperCase(), spinsTotal: 3, spinsUsed: claimStatus ? 2 : 0, createdById: 'gifsy' },
+      });
+      if (!claimStatus) continue;
+      await p.spinPlay.create({ data: { id: `pl-${id}`, ...own, entryId: id, seq: 1, requestKey: 'k1', result: 'WIN', chanceBp: 700, door: 'LINK' } });
+      await p.spinWin.create({
+        data: {
+          id: `w-${id}`, ...own, entryId: id, playId: `pl-${id}`, tierId: `rep-${tier}`, tierName: tier, ruleId: `rep-${tier}-r`, zoneKey: zoneName.trim().toUpperCase(), zoneName,
+          claimStatus: claimStatus as 'WON', fulfilmentStatus: fulfilmentStatus as 'NOT_SENT', claimantName: `Winner ${id}`, panNumber, panSource: panNumber ? 'KYC' : null,
+          ...(claimStatus === 'WON' ? {} : { prizeId: `rep-${tier}-p`, prizeName: tier === 'gold' ? 'Mixer' : 'Lamp', prizeValuePaise: GIFT.valuePaise, chosenAt: at(-2) }),
+        },
+      });
+      for (const [i, x] of parcels.entries()) {
+        await p.spinDispatch.create({
+          data: { ...own, winId: `w-${id}`, attemptNo: i + 1, prizeId: `rep-${tier}-p`, courier: 'BlueDart', trackingNumber: `${id}-T${i + 1}`, dispatchedAt: day('2026-10-03'), dispatchedById: 'gifsy', recipientName: 'A', recipientMobile: '9876543210', recipientAddress: 'X', ...x },
+        });
+      }
+    }
+  }, 60_000);
+
+  const row = (sheet: Sheet, id: string) => sheet.find((r) => r['Outlet ID'] === id)!;
+
+  it('winners: the latest parcel, every failure with its reason, and no PAN for the client', async () => {
+    const [, winners] = await sheets(ADMIN, 'campaigns/rep/export.xlsx');
+    expect(row(winners, 'R1')).toMatchObject({
+      'Delivery status': 'Delivered', 'Parcels sent': 2, 'Courier (latest parcel)': 'BlueDart', 'Tracking number (latest parcel)': 'r1-T2', 'Sent on (latest parcel)': '2026-10-03', 'Delivered on': '2026-10-09',
+      'Failed deliveries and why': 'Parcel 1, 2026-10-05: Shop shut, PAN [PAN hidden] (parcel lost)',
+    });
+    expect(row(winners, 'R3')).toMatchObject({ 'Parcels sent': 0, 'Tracking number (latest parcel)': null, 'Delivered on': null, 'Failed deliveries and why': null });
+    expect(row(winners, 'R6')).toMatchObject({ 'Delivery status': 'Dispatched', 'Delivered on': null });
+    expect(JSON.stringify(winners)).not.toMatch(/ABCDE1234F|Remark for Gifsy/);
+    const [, own] = await sheets(GIFSY, 'campaigns/rep/export.xlsx');
+    expect(String(row(own, 'R1')['Failed deliveries and why'])).toContain(PAN);
+  });
+
+  it('the client reads the reason of a failure on screen, but not a remark on a delivered parcel; the field reads neither', async () => {
+    const { claim } = await ok(ADMIN, 'campaigns/rep/outlets/r1');
+    expect(claim.deliveries.map((d: { outcomeNote: string; failedParcel: string }) => [d.outcomeNote, d.failedParcel])).toEqual([['Shop shut, PAN [PAN hidden]', 'LOST'], [null, null]]);
+  });
+
+  it('summary: one zone however it was typed, the order of the campaign, and the same counts as the screen', async () => {
+    const [, , summary] = await sheets(ADMIN, 'campaigns/rep/export.xlsx');
+    expect(summary.map((r) => [r.Split, r.Tier, r.Zone])).toEqual([
+      ['Total', 'All', 'All'], ['By tier', 'Gold', 'All'], ['By tier', 'A silver', 'All'], ['By zone', 'All', 'North'], ['By zone', 'All', 'South'],
+      ['By tier and zone', 'Gold', 'North'], ['By tier and zone', 'Gold', 'South'], ['By tier and zone', 'A silver', 'North'], ['By tier and zone', 'A silver', 'South'],
+    ]);
+    expect(summary[0]).toMatchObject({
+      Outlets: 8, 'Outlets that have spun': 7, 'Spins given': 24, 'Spins used': 14, 'Spins unused': 10, Winners: 7, Cancelled: 2, 'Winners sent a gift': 3, 'Gifts delivered': 1,
+      'Value of gifts chosen (Rs)': 10002, 'Value of gifts delivered (Rs)': 2500.5,
+    });
+    const screen = await ok(ADMIN, 'campaigns/rep/summary');
+    const same = (r: Record<string, unknown>, s: Record<string, number>) =>
+      expect([r.Outlets, r['Outlets that have spun'], r['Spins given'], r['Spins used'], r.Winners, r['Won, gift not chosen'], r['Gift chosen'], r['Details submitted'], r.Checked, r['Sent back for correction'], r.Cancelled, r['Spins unused'], r['Forfeited (gift not chosen in time)']]).toEqual(
+        [s.outletsListed, s.outletsSpun, s.spinsTotal, s.spinsUsed, s.wins, s.notChosen, s.chosen, s.submitted, s.checked, s.sentBack, s.cancelled, s.spinsUnused, s.forfeited],
+      );
+    same(summary[0], screen.totals);
+    screen.byTier.forEach((s: Record<string, number>, i: number) => same(summary[1 + i], s));
+    screen.byZone.forEach((s: Record<string, number>, i: number) => same(summary[3 + i], s));
+    screen.byTierAndZone.forEach((s: Record<string, number>, i: number) => same(summary[5 + i], s));
+    const [, , ended] = await sheets(ADMIN, 'campaigns/ended/export.xlsx');
+    same(ended[0], (await ok(ADMIN, 'campaigns/ended/summary')).totals);
+    expect(ended[0]['Forfeited (gift not chosen in time)']).toBe(1);
+    const [, about] = await sheets(GIFSY, 'campaigns/ended/ca-winners.xlsx');
+    expect(about.find((r) => r.Item === 'Left out: forfeited, gift not chosen in time')?.Value).toBe(1);
+  });
+
+  it('gift stock: always the whole campaign, and it adds up; the summary follows the filters', async () => {
+    const [, , summary, stock, about] = await sheets(ADMIN, 'campaigns/rep/export.xlsx?tierId=rep-silver');
+    expect(summary[0]).toMatchObject({ Outlets: 2, Winners: 1 });
+    expect(about.find((r) => r.Item === 'Summary sheet')?.Value).toMatch(/filters apply/);
+    expect(stock.map((r) => [r.Gift, r.Loaded, r.Won, r['Winners sent this gift'], r['On the way'], r.Delivered, r['Lost in delivery'], r['Winners waiting for a replacement'], r.Left])).toEqual([
+      ['Mixer', 10, 3, 2, 0, 1, 3, 1, 5],
+      ['Lamp', 3, 1, 1, 1, 0, 0, 0, 2],
+      ['Old lamp', 2, 0, 0, 0, 0, 0, 0, 2],
+    ]);
+    for (const r of stock) expect(r.Loaded).toBe(Number(r.Won) + Number(r['Lost in delivery']) - Number(r['Winners waiting for a replacement']) + Number(r.Left));
+    expect(stock.map((r) => r['Removed from the campaign'])).toEqual(['No', 'No', 'Yes']);
+  });
+
+  it('winners for the CA: every winner with a gift, a missing PAN in capitals, what was left out, and an audit row', async () => {
+    await pg.prisma.auditLog.deleteMany({});
+    const [winners, about] = await sheets(GIFSY, 'campaigns/rep/ca-winners.xlsx');
+    expect(winners.map((r) => [r['Outlet ID'], r['PAN number'], r['PAN from'], r['Details checked by Gifsy'], r['Gift value (Rs)'], r['Delivered on']])).toEqual([
+      ['R1', PAN, 'Approved KYC', 'Yes', 2500.5, '2026-10-09'],
+      ['R2', PAN, 'Approved KYC', 'Yes', 2500.5, null],
+      ['R3', 'MISSING', null, 'No', 2500.5, null],
+      ['R6', PAN, 'Approved KYC', 'Yes', 2500.5, null],
+    ]);
+    const said = Object.fromEntries(about.map((r) => [r.Item, r.Value]));
+    expect(said).toMatchObject({ 'Winners in this file': 4, 'Winners with NO PAN number': 1, 'Left out: gift not chosen yet': 1, 'Left out: cancelled claims': 2, 'Value of gifts delivered (Rs)': 2500.5 });
+    expect(said.Tax).toMatch(/NOT calculated/);
+    expect(await pg.prisma.auditLog.findMany()).toEqual([
+      expect.objectContaining({ actorId: 'gifsy', action: 'EXPORT', entityType: 'SpinCaWinnersExport', entityId: 'rep', newValues: { winners: 4, panMissing: 1 }, metadata: expect.objectContaining({ clientId: 'a', panNumbers: true }) }),
+    ]);
   });
 });

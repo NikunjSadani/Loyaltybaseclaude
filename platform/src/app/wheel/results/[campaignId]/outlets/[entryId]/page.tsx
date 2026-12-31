@@ -221,7 +221,7 @@ function Deliveries({ deliveries }: { deliveries: Delivery[] }) {
                 <Line label="Courier">{d.courier}</Line>
                 <Line label="Tracking number">{d.trackingNumber}</Line>
                 {'failedParcel' in d && d.outcome === 'FAILED' && <Line label="What happened to the parcel">{d.failedParcel ? failedParcelText(d.failedParcel) : 'Not known yet'}</Line>}
-                {d.outcomeNote && <Line label="Note">{d.outcomeNote}</Line>}
+                {d.outcomeNote && <Line label={d.outcome === 'FAILED' ? 'Why it failed' : 'Note'}>{d.outcomeNote}</Line>}
               </Lines>
             </Card>
           </li>
