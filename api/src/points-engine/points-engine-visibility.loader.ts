@@ -44,10 +44,12 @@ import type { EvalContext } from './points-engine.types';
 import { monthWindows } from '../visibility/visibility-metrics';
 import { windowRangeUtc } from '../visibility/visibility-report-scope';
 import {
+  visibilityCampaignMembershipWhere,
   visibilityNotApplicable,
   visibilityOutOfScopeReason,
   visibilityWindowUniverseWhere,
 } from '../visibility/visibility-scope.helper';
+import { isCampaignsOn, outOfCampaignReason } from '../visibility/campaigns/campaigns.contract';
 import {
   classifyWindowAgainstGoLive,
   importedWindowKeys,
@@ -111,7 +113,7 @@ export interface VisibilityInputData {
   countedOutsideByOutlet: Map<string, number>;
   /** outletCode → APPROVED captures NOT counted, by reason (so out-of-scope rows can say so). */
   excludedByOutlet: Map<string, ExcludedApprovals>;
-  scopeConfig?: { outletScope: string[]; programs: string[]; subPrograms: string[] };
+  scopeConfig?: { outletScope: string[]; programs: string[]; subPrograms: string[]; campaigns?: true };
 }
 
 /** Summary on ComputePreview.visibility (only when a rule used visibility). */
@@ -153,6 +155,8 @@ interface VisibilityConfigLike {
   frequencyPerMonth?: number | null;
   programs?: string[] | null;
   subPrograms?: string[] | null;
+  /** Visibility campaigns switch — only `=== true` is on (isCampaignsOn). */
+  campaigns?: boolean;
 }
 
 type LoaderPrisma = Pick<PrismaService, 'visibilityCapture' | 'outlet' | 'outletVisibilityRecord' | '$queryRaw'>;
@@ -222,10 +226,15 @@ export async function loadVisibilityInputs(
   if (outletScope.length === 0) {
     return unavailable(month, mode, 'No outlet types are in the visibility programme yet, so no outlet has a visibility result.', windows.length);
   }
-  const scopeCfg = {
+  // Visibility campaigns: carried ONLY when the switch is strictly on (so every other tenant's object — and every
+  // query built from it — is exactly what it was). With it, each window's universe requires a live campaign
+  // membership for the window's month (visibilityWindowUniverseWhere derives the month from the window).
+  const campaignsOn = isCampaignsOn(config);
+  const scopeCfg: { outletScope: string[]; programs: string[]; subPrograms: string[]; campaigns?: true } = {
     outletScope,
     programs: Array.isArray(config?.programs) ? config!.programs! : [],
     subPrograms: Array.isArray(config?.subPrograms) ? config!.subPrograms! : [],
+    ...(campaignsOn ? { campaigns: true as const } : {}),
   };
   const windowKeys = new Set(windows.map((w) => w.key));
   const closedOf = new Map(windows.map((w) => [w.key, w.closed]));
@@ -249,6 +258,16 @@ export async function loadVisibilityInputs(
             deactivatedAt: true,
             isActive: true,
             kycIntent: true,
+            // Campaigns-on tenants only: the outlet's live membership for this month (rule (b) still needs it).
+            ...(campaignsOn
+              ? {
+                  visibilityCampaignOutlets: {
+                    where: visibilityCampaignMembershipWhere(month),
+                    select: { id: true },
+                    take: 1,
+                  },
+                }
+              : {}),
           },
         },
       },
@@ -308,8 +327,14 @@ export async function loadVisibilityInputs(
     if (!universeByKey.get(c.windowKey)?.has(code)) {
       if (c.status !== 'APPROVED') continue; // not in this window's scope and not proven → not a visit due
       // ONLY the created / KYC-approval DATES are relaxed: every other in-scope rule (visibilityUniverseBase) holds.
-      if (visibilityOutOfScopeReason(o, scopeCfg) !== null) {
-        excludeFor(code, visibilityNotApplicable(o, scopeCfg) ? 'notInProgramme' : 'notLive');
+      const reason = campaignsOn
+        ? visibilityOutOfScopeReason(o, scopeCfg, { month })
+        : visibilityOutOfScopeReason(o, scopeCfg);
+      if (reason !== null) {
+        // Campaigns-on: an outlet in no live campaign for the month is "not in the visibility programme" that month.
+        const notInProgramme =
+          visibilityNotApplicable(o, scopeCfg) || (campaignsOn && reason === outOfCampaignReason(month));
+        excludeFor(code, notInProgramme ? 'notInProgramme' : 'notLive');
         continue;
       }
       // An approved capture of a live in-programme outlet is proof — counted despite its created / KYC dates.
@@ -397,7 +422,10 @@ export function visibilityFactsFor(
   const why =
     data.scopeConfig && visibilityNotApplicable(outlet, data.scopeConfig)
       ? `outlet type ${outlet.outletType?.code ?? '(none)'} / programme is not part of the visibility programme`
-      : 'the outlet was not live and KYC-approved during this month’s windows';
+      : data.scopeConfig?.campaigns === true
+        ? // Campaigns-on tenants: the window universe also needs a live campaign membership for the month.
+          'the outlet was not in a live visibility campaign, or not live and KYC-approved, during this month’s windows'
+        : 'the outlet was not live and KYC-approved during this month’s windows';
   const lost: string[] = [];
   if (excl.notInProgramme) lost.push(`${plural(excl.notInProgramme, 'approved capture')} not counted — outlet not in the visibility programme`);
   if (excl.notLive) lost.push(`${plural(excl.notLive, 'approved capture')} not counted — outlet removed / deactivated / not KYC-approved / parked`);

@@ -2300,10 +2300,76 @@ model VisibilityCampaign {
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 
-  outlets VisibilityCampaignOutlet[]
+  outlets        VisibilityCampaignOutlet[]
+  form           VisibilityCampaignForm?
+  formVersions   VisibilityCampaignFormVersion[]
+  outletPreviews VisibilityCampaignOutletPreview[]
 
   @@index([clientId, startMonth])
   @@map("visibility_campaigns")
+}
+
+// Per-campaign photo form (owner 2026-12-31, open Q4). SEPARATE from the tenant VisibilityForm / VisibilityFormVersion
+// (those tables + every query on them are untouched). One row per campaign: the editable draft + the current published
+// version number. On campaign create the tenant's current published form is copied in as the draft AND published as v1
+// (copiedFromTenantVersion = that tenant version). Captures under a campaign validate against + store the campaign's
+// published version (resolveCampaignFormVersion in api/src/visibility/campaigns/campaign-form.helper.ts).
+model VisibilityCampaignForm {
+  id                      String   @id @default(cuid())
+  clientId                String
+  campaignId              String   @unique
+  draftSchema             Json?
+  publishedVersion        Int?
+  copiedFromTenantVersion Int?
+  updatedById             String?
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
+
+  campaign VisibilityCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@index([clientId])
+  @@map("visibility_campaign_forms")
+}
+
+// Immutable published snapshots of a campaign form (version 1, 2, … per campaign).
+model VisibilityCampaignFormVersion {
+  id            String   @id @default(cuid())
+  clientId      String
+  campaignId    String
+  version       Int
+  formSchema    Json
+  publishedById String?
+  publishedAt   DateTime @default(now())
+
+  campaign VisibilityCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@unique([campaignId, version])
+  @@index([clientId])
+  @@map("visibility_campaign_form_versions")
+}
+
+// Add-outlets PREVIEW → CONFIRM handoff (Excel upload or filter). The preview request and its classified rows are kept
+// here (not in memory) so the confirm and the refused-rows .xlsx download work on ANY API instance. id = the previewId.
+// status PREVIEWED → CONFIRMED (one-shot) | DISCARDED (a newer preview of the same campaign replaces it). The confirm
+// RE-VALIDATES every requested outlet under the campaign advisory lock — the stored rows are only what was shown.
+// input = { kind: 'FILE', rows: [{ rowNumber, outletCode }] } | { kind: 'FILTER', filter }; rows / refusedRows =
+// OutletPreviewRow[] (contract). Expires after the service's preview TTL.
+model VisibilityCampaignOutletPreview {
+  id          String    @id @default(cuid())
+  clientId    String
+  campaignId  String
+  status      String // PREVIEWED | CONFIRMED | DISCARDED
+  input       Json
+  rows        Json
+  refusedRows Json?
+  createdById String
+  createdAt   DateTime  @default(now())
+  confirmedAt DateTime?
+
+  campaign VisibilityCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@index([campaignId, status])
+  @@map("visibility_campaign_outlet_previews")
 }
 
 // Campaign × outlet membership for fromMonth..toMonth (inclusive). Removing an outlet stamps removedAt (the row is kept

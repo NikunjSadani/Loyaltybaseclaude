@@ -14,6 +14,7 @@ import { PayoutsService } from '../../payouts/payouts.service';
 import { JwtPayload } from '../../common/decorators/current-user.decorator';
 import { isGifsyOperator } from '../../common/tenant-scope';
 import { visibilityUniverseWhere } from '../../visibility/visibility-scope.helper';
+import { isCampaignsOn } from '../../visibility/campaigns/campaigns.contract';
 import {
   approvalRatePct,
   FraudFlagResult,
@@ -496,7 +497,8 @@ export class OperationsDashboardService {
   private async buildPhotoVisibility(clientId: string, month: string, flagDetails: boolean) {
     const cfg = (await this.tenantSettings.getEffectiveSettings(clientId)).visibilityConfig;
     const scoped = cfg.outletScope.length > 0;
-    const universe = visibilityUniverseWhere(clientId, cfg);
+    // Campaigns-on tenants: membership for the dashboard's month (switch off → the exact call of before).
+    const universe = isCampaignsOn(cfg) ? visibilityUniverseWhere(clientId, cfg, { month }) : visibilityUniverseWhere(clientId, cfg);
     const [counts, flags, participating, inScope, importedMonth] = await Promise.all([
       loadMonthStatusCounts(this.prisma, clientId, cfg, month, { now: new Date(), freq: cfg.frequencyPerMonth }),
       this.fraudFlags(clientId, cfg, month),

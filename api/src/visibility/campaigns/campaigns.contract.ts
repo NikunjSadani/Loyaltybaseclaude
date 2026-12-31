@@ -11,8 +11,9 @@
  */
 import type { VisibilityConfigSettings } from '../../tenant/tenant-settings.service';
 import { istMonthKey, monthYearIST } from '../../common/ist-date';
-import { isGuideMonth } from '../visibility-guide.resolve';
-import { shiftGuideMonth } from '../visibility-guide.service';
+// Pure leaves only (no Nest / Prisma runtime): the guide SERVICE must never be imported here — it imports the scope
+// helper, which imports this contract (an import cycle).
+import { isGuideMonth, shiftGuideMonth } from '../visibility-guide.resolve';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // The switch

@@ -13,8 +13,18 @@ const ENUM = '20261231100000_visibility_review_action_on_hold';
 const CAMPAIGNS = '20261231100100_visibility_campaigns';
 const CAPTURE_COLS = '20261231100200_visibility_capture_campaign_columns';
 const GRANTS = '20261231100300_visibility_auditor_grants';
+// Phase 2 (Lane B): the per-campaign photo form tables.
+const FORMS = '20261231100400_visibility_campaign_forms';
 
-const NEW_TABLES = ['visibility_campaigns', 'visibility_campaign_outlets', 'visibility_campaign_events', 'visibility_auditor_grants'];
+const NEW_TABLES = [
+  'visibility_campaigns',
+  'visibility_campaign_outlets',
+  'visibility_campaign_events',
+  'visibility_auditor_grants',
+  'visibility_campaign_forms',
+  'visibility_campaign_form_versions',
+  'visibility_campaign_outlet_previews',
+];
 const NEW_COLUMNS: Array<[string, string]> = [
   ['visibility_captures', 'campaignId'],
   ['visibility_captures', 'holdAt'],
@@ -59,6 +69,7 @@ beforeAll(async () => {
   await sql(migrationSql(CAMPAIGNS));
   await sql(migrationSql(CAPTURE_COLS));
   await sql(migrationSql(GRANTS));
+  await sql(migrationSql(FORMS));
 }, 240_000);
 
 afterAll(async () => {
@@ -77,7 +88,7 @@ describe('visibility campaigns migrations', () => {
   });
 
   it('are additive: no DROP, no ALTER COLUMN, no default / NOT NULL on an added column of an existing table', () => {
-    for (const m of [ENUM, CAMPAIGNS, CAPTURE_COLS, GRANTS]) {
+    for (const m of [ENUM, CAMPAIGNS, CAPTURE_COLS, GRANTS, FORMS]) {
       const body = migrationSql(m).replace(/^--.*$/gm, '');
       // (FK clauses "ON DELETE CASCADE ON UPDATE CASCADE" are not data changes.)
       const stripped = body.replace(/ON (DELETE|UPDATE) (CASCADE|RESTRICT|SET NULL)/gi, '');
@@ -129,5 +140,21 @@ describe('visibility campaigns migrations', () => {
     await p.visibilityAuditorGrant.create({ data: { clientId: 't1', userId: 'mis1', grantedById: 'ca1' } });
     await expect(p.visibilityAuditorGrant.create({ data: { clientId: 't1', userId: 'mis1', grantedById: 'ca1' } })).rejects.toThrow();
     await p.visibilityAuditorGrant.create({ data: { clientId: 't2', userId: 'mis1', grantedById: 'ca2' } });
+  });
+
+  it('campaign form: one form per campaign, unique (campaign, version), both cascade with the campaign', async () => {
+    const p = pg.prisma;
+    await p.visibilityCampaign.create({
+      data: { id: 'vcf', clientId: 't1', name: 'Forms', startMonth: '2027-01', endMonth: '2027-01', createdById: 'u1', createdByRole: 'CLIENT_ADMIN' },
+    });
+    await p.visibilityCampaignForm.create({ data: { clientId: 't1', campaignId: 'vcf', draftSchema: { fields: [] }, publishedVersion: 1, copiedFromTenantVersion: 4 } });
+    await expect(p.visibilityCampaignForm.create({ data: { clientId: 't1', campaignId: 'vcf' } })).rejects.toThrow();
+    await p.visibilityCampaignFormVersion.create({ data: { clientId: 't1', campaignId: 'vcf', version: 1, formSchema: { fields: [] } } });
+    await expect(
+      p.visibilityCampaignFormVersion.create({ data: { clientId: 't1', campaignId: 'vcf', version: 1, formSchema: {} } }),
+    ).rejects.toThrow();
+    await p.visibilityCampaign.delete({ where: { id: 'vcf' } });
+    expect(await p.visibilityCampaignForm.count({ where: { campaignId: 'vcf' } })).toBe(0);
+    expect(await p.visibilityCampaignFormVersion.count({ where: { campaignId: 'vcf' } })).toBe(0);
   });
 });

@@ -4,6 +4,7 @@ import {
   Get,
   Param,
   Post,
+  Query,
   UploadedFile,
   UseInterceptors,
 } from '@nestjs/common';
@@ -48,8 +49,9 @@ export class VisibilityCaptureController {
   // ── Active capture form schema (sales-safe read; GIFSY owns authoring) ───────
   @Get('sales/form')
   @RequirePermission('visibility:read')
-  salesForm(@CurrentUser() user: JwtPayload) {
-    return this.capture.getSalesForm(user);
+  salesForm(@CurrentUser() user: JwtPayload, @Query('outletId') outletId?: string) {
+    // `outletId` is read ONLY on visibility-campaigns tenants (each campaign has its own form); ignored otherwise.
+    return this.capture.getSalesForm(user, outletId);
   }
 
   // ── One outlet: all windows of the current month ───────────────────────────

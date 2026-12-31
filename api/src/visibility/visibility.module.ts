@@ -13,6 +13,14 @@ import { VisibilityReportService } from './visibility-report.service';
 import { VisibilityNotifyService } from './visibility-notify.service';
 import { VisibilityGuideController } from './visibility-guide.controller';
 import { VisibilityGuideService } from './visibility-guide.service';
+// Visibility campaigns — client Visibility Auditor (/v1/visibility/audit/*; dormant unless visibilityConfig.campaigns).
+import { VisibilityAuditController, VisibilityAuditGrantsController } from './campaigns/audit.controller';
+import { VisibilityAuditService } from './campaigns/audit.service';
+import { VisibilityAuditGrantsService } from './campaigns/audit-grants.service';
+import { VisibilityAuditGate } from './campaigns/audit-gate';
+// Visibility campaigns — campaign management (/v1/visibility/campaigns/*; dormant unless visibilityConfig.campaigns).
+import { VisibilityCampaignController } from './campaigns/visibility-campaign.controller';
+import { VisibilityCampaignService } from './campaigns/visibility-campaign.service';
 
 /**
  * Visibility (POSM) module — recurring per-window, sales-captured, geo-fenced, Gifsy-approved
@@ -34,6 +42,9 @@ import { VisibilityGuideService } from './visibility-guide.service';
     VisibilityReportController,
     VisibilityNotifyController,
     VisibilityGuideController,
+    VisibilityAuditController,
+    VisibilityAuditGrantsController,
+    VisibilityCampaignController,
   ],
   providers: [
     VisibilityAdminService,
@@ -43,6 +54,10 @@ import { VisibilityGuideService } from './visibility-guide.service';
     VisibilityReportService,
     VisibilityNotifyService,
     VisibilityGuideService,
+    VisibilityAuditGate,
+    VisibilityAuditService,
+    VisibilityAuditGrantsService,
+    VisibilityCampaignService,
   ],
   exports: [VisibilityGuideService],
 })

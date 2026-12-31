@@ -5,8 +5,11 @@ import { ExportsService } from '../exports/exports.service';
 import { CurrentUser, JwtPayload } from '../common/decorators/current-user.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import { RequirePermission } from '../common/decorators/require-permission.decorator';
-import { VisibilityReportQueryDto } from './dto/visibility-capture.dto';
-import { VisibilityMonthReportQueryDto, VisibilityReportOutletsQueryDto } from './dto/visibility-report.dto';
+import {
+  VisibilityMonthReportQueryDto,
+  VisibilityReportExportQueryDto,
+  VisibilityReportOutletsQueryDto,
+} from './dto/visibility-report.dto';
 
 /**
  * Visibility (POSM) REPORT API (D15). Base path `/v1/visibility`.
@@ -63,7 +66,7 @@ export class VisibilityReportController {
   @RequirePermission('visibility:read')
   async export(
     @CurrentUser() user: JwtPayload,
-    @Query() query: VisibilityReportQueryDto,
+    @Query() query: VisibilityReportExportQueryDto,
     @Res({ passthrough: true }) res: Response,
   ) {
     await this.report.assertEnabled(user.clientId);

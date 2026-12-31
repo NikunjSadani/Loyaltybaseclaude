@@ -16,7 +16,9 @@
 import { Prisma, VisibilityCaptureStatus } from '@prisma/client';
 import { istDateKey, istMonthKey } from '../common/ist-date';
 import { isWindowClosed, windowsForMonth } from './visibility-window.helper';
-import { visibilityUniverseWhere, VisibilityProgramScopeLike } from './visibility-scope.helper';
+import { visibilityUniverseWhere, VisibilityProgramScopeLike, withoutCampaignScope } from './visibility-scope.helper';
+import { isCampaignsOn } from './campaigns/campaigns.contract';
+import { campaignFormKey, loadCampaignFormSchemas } from './campaigns/campaign-form.helper';
 import {
   MEDIA_FIELD_TYPES,
   readMediaValue,
@@ -130,7 +132,14 @@ type ScopeConfig = VisibilityProgramScopeLike & { outletScope: ReadonlyArray<str
 /** Read client for the loaders (PrismaService or a transaction client). */
 type MetricsPrisma = Pick<
   Prisma.TransactionClient,
-  'visibilityCapture' | 'visibilityImageHash' | 'visibilityFormVersion' | 'visibilityForm' | 'outlet' | 'kycSubmission' | 'client'
+  | 'visibilityCapture'
+  | 'visibilityImageHash'
+  | 'visibilityFormVersion'
+  | 'visibilityForm'
+  | 'visibilityCampaignFormVersion'
+  | 'outlet'
+  | 'kycSubmission'
+  | 'client'
 >;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -225,8 +234,16 @@ export async function loadMonthStatusCounts(
   },
 ): Promise<MonthStatusCounts> {
   if (!config.outletScope?.length) return foldStatusCounts(month, [], undefined, []);
-  const universe = visibilityUniverseWhere(clientId, config);
+  // Campaigns-on tenants: membership for THIS month (switch off → the exact call of before).
+  const universe = isCampaignsOn(config)
+    ? visibilityUniverseWhere(clientId, config, { month })
+    : visibilityUniverseWhere(clientId, config);
   const outlet = opts.extraOutlet ? { AND: [universe, opts.extraOutlet] } : universe;
+  // Gifsy's queue spans every month — on a campaigns tenant one month's membership must not hide another month's
+  // waiting capture, so the queue count drops the campaign clause (switch off → the same `outlet` as before).
+  const waitingUniverse = isCampaignsOn(config) ? visibilityUniverseWhere(clientId, withoutCampaignScope(config)) : universe;
+  const waitingOutlet =
+    waitingUniverse === universe ? outlet : opts.extraOutlet ? { AND: [waitingUniverse, opts.extraOutlet] } : waitingUniverse;
   const keep = opts.includeOutlet;
   const byOutlet = <T extends string>(by: T[]) => (keep ? [...by, 'outletId' as T] : by);
   const only = <R>(rows: R[]): R[] => (keep ? rows.filter((r) => keep(String((r as { outletId?: unknown }).outletId))) : rows);
@@ -238,7 +255,7 @@ export async function loadMonthStatusCounts(
   // Gifsy's queue is month-independent: every capture still waiting, whichever month it belongs to.
   const waitingRows = await prisma.visibilityCapture.groupBy({
     by: byOutlet(['windowKey']) as ['windowKey'],
-    where: { clientId, status: 'SUBMITTED', outlet },
+    where: { clientId, status: 'SUBMITTED', outlet: waitingOutlet },
     _count: { _all: true },
   });
   return foldStatusCounts(
@@ -356,14 +373,28 @@ export async function loadFraudFlags(
   };
   if (!config.outletScope?.length) return empty;
 
+  const campaignsOn = isCampaignsOn(config);
   const captures = await prisma.visibilityCapture.findMany({
-    where: { ...monthCaptureWhere(clientId, month), outlet: visibilityUniverseWhere(clientId, config) },
+    where: {
+      ...monthCaptureWhere(clientId, month),
+      // Campaigns-on tenants: membership for THIS month (switch off → the exact call of before).
+      outlet: campaignsOn
+        ? visibilityUniverseWhere(clientId, config, { month })
+        : visibilityUniverseWhere(clientId, config),
+    },
     select: {
       id: true, outletId: true, outletCode: true, outletName: true, windowKey: true, status: true,
       formVersion: true, formValues: true, geoFenceOk: true,
+      // Campaigns on: a campaign capture's formVersion is its CAMPAIGN form's version (switch off → the same select).
+      ...(campaignsOn ? { campaignId: true as const } : {}),
       outlet: { select: { latitude: true, longitude: true, partnerId: true } },
     },
   });
+  /** The campaign a capture was taken under (only ever selected on a campaigns tenant). */
+  const campaignOf = (c: object): string | null => {
+    const v = (c as { campaignId?: unknown }).campaignId;
+    return typeof v === 'string' && v.length > 0 ? v : null;
+  };
   if (captures.length === 0) return empty;
   const ids = captures.map((c) => c.id);
 
@@ -413,7 +444,23 @@ export async function loadFraudFlags(
   for (const [id, m] of dupOf) dupCount.set(id, Math.max(dupCount.get(id) ?? 0, m.size));
 
   // (b) outside the fence — the reviewer's per-photo policy, resolved in bulk.
-  const schemas = await loadFormSchemas(prisma, clientId, [...new Set(captures.map((c) => c.formVersion))]);
+  const tenantCaps = campaignsOn ? captures.filter((c) => !campaignOf(c)) : captures;
+  const schemas = await loadFormSchemas(prisma, clientId, [...new Set(tenantCaps.map((c) => c.formVersion))]);
+  // Campaigns on: campaign captures resolve against VisibilityCampaignFormVersion (one batched read; a missing
+  // snapshot → no schema, never the tenant form). Switch off → no read.
+  const campaignCaps = campaignsOn ? captures.filter((c) => campaignOf(c)) : [];
+  const campaignSchemas = campaignCaps.length
+    ? await loadCampaignFormSchemas(
+        prisma,
+        clientId,
+        campaignCaps.map((c) => ({ campaignId: campaignOf(c) as string, version: c.formVersion })),
+      )
+    : new Map<string, Prisma.JsonValue>();
+  const schemaOf = (c: (typeof captures)[number]): VisibilityFormSchema | null => {
+    const cid = campaignOf(c);
+    if (cid) return (campaignSchemas.get(campaignFormKey(cid, c.formVersion)) ?? null) as unknown as VisibilityFormSchema | null;
+    return schemas.get(c.formVersion) ?? null;
+  };
   const client = await prisma.client.findUnique({ where: { id: clientId }, select: { features: true } });
   const outletMaster = (client?.features as Record<string, unknown> | null)?.outletMasterGeo === true;
   const boardRef = outletMaster
@@ -431,7 +478,7 @@ export async function loadFraudFlags(
           radiusMeters: config.geoFence.radiusMeters,
           accuracyBuffer: false,
         };
-    const outsidePhotos = outsideFenceFields(c.formValues, schemas.get(c.formVersion) ?? null, policy);
+    const outsidePhotos = outsideFenceFields(c.formValues, schemaOf(c), policy);
     const isOutside = c.geoFenceOk === false || outsidePhotos.length > 0;
     const dups = [...(dupOf.get(c.id)?.values() ?? [])];
     const reasons: FlagReason[] = [];

@@ -5,7 +5,7 @@ import { TenantService } from '../tenant/tenant.service';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { currentWindowKey, windowBoundsForKey } from './visibility-window.helper';
-import { visibilityUniverseBase, withVisibilityProgramWhere } from './visibility-scope.helper';
+import { campaignMonthOpts, visibilityUniverseBase, withVisibilityProgramWhere } from './visibility-scope.helper';
 
 export interface WeeklyReminderResult {
   /** Eligible tenants examined (visibilityEnabled AND capture mode PHOTO_APPROVAL). */
@@ -115,6 +115,8 @@ export class VisibilityNotifyService {
           NOT: { visibilityCaptures: { some: { windowKey, status: 'APPROVED' } } },
         } as Prisma.OutletWhereInput,
         config,
+        // Campaigns-on tenants: membership for the reminded window's month (switch off → undefined, as before).
+        campaignMonthOpts(config, windowKey.slice(0, 7)),
       ),
       select: {
         id: true,

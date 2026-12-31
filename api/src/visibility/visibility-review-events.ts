@@ -70,6 +70,11 @@ export interface ReviewEventInput {
   reason?: string | null;
   actorUserId?: string | null;
   actorName?: string | null;
+  /**
+   * Visibility campaigns: the actor's role, recorded ONLY on the client audit paths (Visibility Auditor / head office).
+   * Absent on every other path → the column is not written (existing rows / payloads unchanged).
+   */
+  actorRole?: string | null;
   createdAt?: Date;
 }
 
@@ -93,6 +98,7 @@ export async function appendReviewEvents(tx: EventWriter, events: ReviewEventInp
       reason: e.reason ?? null,
       actorUserId: e.actorUserId ?? null,
       actorName: e.actorName ? e.actorName : null,
+      ...(e.actorRole ? { actorRole: e.actorRole } : {}),
       ...(e.createdAt ? { createdAt: e.createdAt } : {}),
     })),
   });

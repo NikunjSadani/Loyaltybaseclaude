@@ -1,0 +1,83 @@
+/**
+ * The gate for every /v1/visibility/audit/* route (Visibility campaigns — client Visibility Auditor). Explicit refusal
+ * for every case (no silent pass-through), checked FRESH on every call in this order:
+ *   1. role: MIS_USER (auditor) · CLIENT_ADMIN (head office) · GIFSY_ADMIN working inside the client (assumed token);
+ *      the grants screen: CLIENT_ADMIN + assumed GIFSY_ADMIN only;
+ *   2. visibility enabled for the tenant;  3. capture mode PHOTO_APPROVAL;
+ *   4. `visibilityConfig.campaigns === true` (cache busted — turning it off takes effect at once);
+ *   5. MIS_USER only: a live Visibility Auditor grant (auto-revoked here when the user is no longer an active MIS user).
+ * Tenant = the caller's JWT clientId (the assumed client for Gifsy) — never a request parameter.
+ */
+import { ForbiddenException, Injectable } from '@nestjs/common';
+import { PrismaService } from '../../prisma/prisma.service';
+import { TenantService } from '../../tenant/tenant.service';
+import { TenantSettingsService } from '../../tenant/tenant-settings.service';
+import type { JwtPayload } from '../../common/decorators/current-user.decorator';
+import { AUDITOR_GRANT_ROLE, AUDITOR_NO_GRANT_MESSAGE, CAMPAIGNS_OFF_MESSAGE, isCampaignsOn } from './campaigns.contract';
+import { hasActiveAuditorGrant } from './auditor-grant';
+
+export const AUDIT_ROLE_MESSAGE = 'Only a Visibility Auditor, head office or Gifsy can use the visibility audit.';
+export const AUDIT_GIFSY_ASSUME_MESSAGE = 'Open this client first (work inside the client) to use the visibility audit.';
+export const AUDIT_GRANTS_ROLE_MESSAGE = 'Only head office (client admin) or Gifsy can choose who is a Visibility Auditor.';
+export const VISIBILITY_NOT_ENABLED_MESSAGE = 'Visibility is not enabled for this tenant.';
+export const PHOTO_MODE_NOT_ACTIVE_MESSAGE = 'Visibility photo-approval mode is not active for this tenant.';
+
+/** AUDITOR = MIS user with a grant; HEAD_OFFICE = CLIENT_ADMIN; GIFSY = assumed GIFSY_ADMIN. */
+export type AuditCallerKind = 'AUDITOR' | 'HEAD_OFFICE' | 'GIFSY';
+
+export interface AuditCaller {
+  clientId: string;
+  kind: AuditCallerKind;
+  frequencyPerMonth: number;
+}
+
+@Injectable()
+export class VisibilityAuditGate {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly tenant: TenantService,
+    private readonly tenantSettings: TenantSettingsService,
+  ) {}
+
+  private kindOf(user: JwtPayload, allowAuditor: boolean): AuditCallerKind {
+    if (user.role === AUDITOR_GRANT_ROLE && allowAuditor) return 'AUDITOR';
+    if (user.role === 'CLIENT_ADMIN') return 'HEAD_OFFICE';
+    if (user.role === 'GIFSY_ADMIN') {
+      if (user.assumed !== true) throw new ForbiddenException(AUDIT_GIFSY_ASSUME_MESSAGE);
+      return 'GIFSY';
+    }
+    throw new ForbiddenException(allowAuditor ? AUDIT_ROLE_MESSAGE : AUDIT_GRANTS_ROLE_MESSAGE);
+  }
+
+  private async tenantGates(clientId: string): Promise<number> {
+    if (!(await this.tenant.resolveVisibilityEnabled(clientId))) {
+      throw new ForbiddenException(VISIBILITY_NOT_ENABLED_MESSAGE);
+    }
+    if ((await this.tenant.resolveVisibilityCaptureMode(clientId)) !== 'PHOTO_APPROVAL') {
+      throw new ForbiddenException(PHOTO_MODE_NOT_ACTIVE_MESSAGE);
+    }
+    this.tenantSettings.invalidate(clientId);
+    const cfg = (await this.tenantSettings.getEffectiveSettings(clientId)).visibilityConfig;
+    if (!isCampaignsOn(cfg)) throw new ForbiddenException(CAMPAIGNS_OFF_MESSAGE);
+    return cfg?.frequencyPerMonth ?? 1;
+  }
+
+  /** Queue / detail / media / approve / reject / hold. */
+  async forAudit(user: JwtPayload): Promise<AuditCaller> {
+    const kind = this.kindOf(user, true);
+    if (!user.clientId) throw new ForbiddenException(AUDIT_ROLE_MESSAGE);
+    const frequencyPerMonth = await this.tenantGates(user.clientId);
+    if (kind === 'AUDITOR' && !(await hasActiveAuditorGrant(this.prisma, user.clientId, user.sub))) {
+      throw new ForbiddenException(AUDITOR_NO_GRANT_MESSAGE);
+    }
+    return { clientId: user.clientId, kind, frequencyPerMonth };
+  }
+
+  /** The "Auditor access" screen (grant / revoke / list). */
+  async forGrants(user: JwtPayload): Promise<AuditCaller> {
+    const kind = this.kindOf(user, false);
+    if (!user.clientId) throw new ForbiddenException(AUDIT_GRANTS_ROLE_MESSAGE);
+    const frequencyPerMonth = await this.tenantGates(user.clientId);
+    return { clientId: user.clientId, kind, frequencyPerMonth };
+  }
+}

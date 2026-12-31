@@ -88,13 +88,29 @@ import {
 } from './visibility-photo-history';
 import { SubmitCaptureDto, ResubmitCaptureDto } from './dto/visibility-capture.dto';
 import {
-  OUT_OF_SCOPE_REASON_SELECT,
+  outOfScopeReasonSelect,
+  visibilityCampaignMembershipWhere,
+  visibilityCampaignOutletWhere,
   visibilityOutOfScopeReason,
   visibilityNotApplicable,
   visibilityUniverseBase,
   visibilityUniverseWhere,
+  withoutCampaignScope,
   withVisibilityProgramWhere,
 } from './visibility-scope.helper';
+import {
+  CAMPAIGN_FORM_NOT_PUBLISHED_MESSAGE,
+  formatCampaignMonth,
+  isCampaignsOn,
+  monthOfWindowKey,
+  outOfCampaignReason,
+} from './campaigns/campaigns.contract';
+import {
+  campaignFormKey,
+  isCampaignCaptureRef,
+  loadCampaignFormSchemas,
+  resolveCampaignFormVersion,
+} from './campaigns/campaign-form.helper';
 
 import { istMonthKey } from '../common/ist-date';
 import { guidePhotoFields, isGuideFolderKey } from './visibility-guide.read';
@@ -115,6 +131,35 @@ export const RECAPTURE_REOPEN_HINT = 'If you can’t see that field, the form wa
 /** Re-capture photo list refused on a tenant without photo-view levels (capture missing OR no longer re-capturable). */
 export const RECAPTURE_PHOTOS_UNAVAILABLE =
   "Your last photos aren't available — this visit can no longer be re-taken. Close and reopen to refresh.";
+
+/** Campaigns-on: 409 when an outlet has more than one live membership for the month (the overlap rule was broken). */
+export function campaignMembershipConflictMessage(outletCode: string, month: string, names: string[]): string {
+  const [a, b] = names;
+  return (
+    `Outlet ${outletCode} is in more than one live visibility campaign for ${formatCampaignMonth(month)} ` +
+    `("${a}" and "${b}"). Ask head office to remove it from one of them, then capture again.`
+  );
+}
+/** Campaigns-on: 409 when the outlet's live campaign changed between loading the form and saving the capture. */
+export const CAMPAIGN_CHANGED_MESSAGE =
+  "This outlet's visibility campaign changed while you were capturing. Close and reopen this outlet, then capture again.";
+/** Campaigns-on: 400 when the rep's capture sheet asks for the form without naming the outlet. */
+export const CAMPAIGN_FORM_NEEDS_OUTLET_MESSAGE =
+  'Each visibility campaign has its own photo form — open the form from an outlet so the right one is shown.';
+
+/** The capture columns added for campaigns — never sent to a tenant without the switch (payloads stay identical). */
+const CAMPAIGN_CAPTURE_COLUMNS = ['campaignId', 'holdAt', 'holdByUserId', 'holdReason'] as const;
+
+/** One live campaign as the sales app shows it (instructions + reference images next to the outlet). */
+export interface SalesCampaignCard {
+  id: string;
+  name: string;
+  startMonth: string;
+  endMonth: string;
+  instructions: string | null;
+  /** Reference images: the media key + its auth-gated view path. */
+  sampleImages: Array<{ key: string; url: string }>;
+}
 
 /** Object-key tenant folder for all visibility media (mirrors VisibilityMediaService). */
 const MEDIA_FOLDER_PREFIX = 'visibility-media/';
@@ -231,6 +276,94 @@ export class VisibilityCaptureService {
     return config.frequencyPerMonth;
   }
 
+  // ── Visibility campaigns (visibilityConfig.campaigns === true ONLY — every helper below is unused otherwise) ──
+
+  /** The outlets' ACTIVE campaign memberships covering `month` (+ the campaign card fields). */
+  private async liveMemberships(
+    db: Pick<Prisma.TransactionClient, 'visibilityCampaignOutlet'>,
+    clientId: string,
+    outletIds: string[],
+    month: string,
+  ) {
+    if (outletIds.length === 0) return [];
+    return db.visibilityCampaignOutlet.findMany({
+      where: { clientId, outletId: { in: outletIds }, ...visibilityCampaignMembershipWhere(month) },
+      select: {
+        outletId: true,
+        campaignId: true,
+        campaign: {
+          select: { id: true, name: true, startMonth: true, endMonth: true, instructions: true, sampleImageKeys: true },
+        },
+      },
+      orderBy: { addedAt: 'asc' },
+    });
+  }
+
+  /** The campaign as the sales app shows it. */
+  private campaignCard(c: {
+    id: string;
+    name: string;
+    startMonth: string;
+    endMonth: string;
+    instructions: string | null;
+    sampleImageKeys: Prisma.JsonValue;
+  }): SalesCampaignCard {
+    const keys = Array.isArray(c.sampleImageKeys)
+      ? c.sampleImageKeys.filter((k): k is string => typeof k === 'string' && k.length > 0)
+      : [];
+    return {
+      id: c.id,
+      name: c.name,
+      startMonth: c.startMonth,
+      endMonth: c.endMonth,
+      instructions: c.instructions ?? null,
+      sampleImages: keys.map((key) => ({ key, url: `/v1/visibility/captures/media?key=${encodeURIComponent(key)}` })),
+    };
+  }
+
+  /**
+   * THE campaign of one outlet for `month`: exactly one live membership, else an explicit refusal — none → 400
+   * (outOfCampaignReason), more than one → 409 naming both campaigns (the no-overlap rule was broken).
+   */
+  private async requireOneCampaign(
+    db: Pick<Prisma.TransactionClient, 'visibilityCampaignOutlet'>,
+    clientId: string,
+    outlet: { id: string; outletCode: string },
+    month: string,
+  ) {
+    const ms = await this.liveMemberships(db, clientId, [outlet.id], month);
+    if (ms.length === 0) throw new BadRequestException(outOfCampaignReason(month));
+    if (ms.length > 1) {
+      throw new ConflictException(
+        campaignMembershipConflictMessage(outlet.outletCode, month, ms.map((m) => m.campaign.name)),
+      );
+    }
+    return ms[0];
+  }
+
+  /** The campaign's PUBLISHED photo form (what a campaign capture is validated against + stores). Unpublished → 400. */
+  private async campaignPublishedForm(
+    db: Prisma.TransactionClient | PrismaService,
+    clientId: string,
+    campaignId: string,
+  ): Promise<{ formSchema: VisibilityFormSchema; version: number }> {
+    const f = await resolveCampaignFormVersion(db as Prisma.TransactionClient, clientId, campaignId);
+    if (!f) throw new BadRequestException(CAMPAIGN_FORM_NOT_PUBLISHED_MESSAGE);
+    return { formSchema: f.formSchema as unknown as VisibilityFormSchema, version: f.version };
+  }
+
+  /**
+   * Switch off: a capture row WITHOUT the campaign columns (campaignId / hold*) so every response is byte-identical to
+   * before the columns existed. Same object when none of the keys is present. Switch on: the row unchanged.
+   */
+  private stripCampaignColumns<T extends object>(row: T, config: VisibilityConfigSettings): T {
+    if (isCampaignsOn(config) || !row || typeof row !== 'object') return row;
+    if (!CAMPAIGN_CAPTURE_COLUMNS.some((k) => Object.prototype.hasOwnProperty.call(row, k))) return row;
+    const out = { ...(row as Record<string, unknown>) };
+    for (const k of CAMPAIGN_CAPTURE_COLUMNS) delete out[k];
+    return out as T;
+  }
+
   /**
    * Sales-safe read of the tenant's ACTIVE capture form schema (D9). GIFSY owns form
    * authoring (`GET /form` is GIFSY-only); this is the read a rendering rep needs to draw
@@ -239,10 +372,28 @@ export class VisibilityCaptureService {
    */
   async getSalesForm(
     user: JwtPayload,
-  ): Promise<{ formSchema: VisibilityFormSchema; version: number } | null> {
+    /** Campaigns-on tenants only: the outlet the sheet is for (each campaign has its own form). Ignored otherwise. */
+    outletId?: string,
+  ): Promise<{ formSchema: VisibilityFormSchema; version: number; campaignId?: string } | null> {
     await this.assertEnabled(user.clientId);
     await this.assertPhotoMode(user.clientId);
-    await this.requireCallerSalesUser(user);
+    const caller = await this.requireCallerSalesUser(user);
+    const config = await this.getConfig(user.clientId);
+    if (isCampaignsOn(config)) {
+      // Campaigns ON: the form of the outlet's live campaign this month (the one submit validates against).
+      if (typeof outletId !== 'string' || !outletId) throw new BadRequestException(CAMPAIGN_FORM_NEEDS_OUTLET_MESSAGE);
+      const reach = await this.reachOutletIds(user.clientId, caller.id);
+      if (!reach.has(outletId)) throw new ForbiddenException('This outlet is not within your team.');
+      const outlet = await this.prisma.outlet.findFirst({
+        where: { id: outletId, clientId: user.clientId, deletedAt: null },
+        select: { id: true, outletCode: true },
+      });
+      if (!outlet) throw new NotFoundException('Outlet not found.');
+      const month = monthOfWindowKey(currentWindowKey(new Date(), this.freqOf(config)));
+      const m = await this.requireOneCampaign(this.prisma, user.clientId, outlet, month);
+      const f = await this.campaignPublishedForm(this.prisma, user.clientId, m.campaignId);
+      return { formSchema: f.formSchema, version: f.version, campaignId: m.campaignId };
+    }
     const form = await this.prisma.visibilityForm.findUnique({
       where: { clientId: user.clientId },
       select: { formSchema: true, version: true },
@@ -411,6 +562,10 @@ export class VisibilityCaptureService {
       }
     }
 
+    // Visibility campaigns (switch on ONLY): the window's month — the scope requires a live membership for it.
+    const campaignsOn = isCampaignsOn(config);
+    const campaignMonth = monthOfWindowKey(windowKey);
+
     if (reach.size === 0 || config.outletScope.length === 0) {
       return {
         windowKey,
@@ -419,16 +574,24 @@ export class VisibilityCaptureService {
         ...photoFlag,
         members,
         outlets: [],
+        ...(campaignsOn ? { notInCampaign: 0 } : {}),
       };
     }
 
     const outlets = await this.prisma.outlet.findMany({
       // THE single in-scope rule (visibilityUniverseBase — shared with the report / dashboards / digest) ∩ the
       // caller's reach. APPLIES-TO (D12): programs/subPrograms narrow the type scope (no-op when neither is set).
-      where: withVisibilityProgramWhere(
-        { ...visibilityUniverseBase(user.clientId, config.outletScope), id: { in: [...reach] } },
-        config,
-      ),
+      // Campaigns on: + a live campaign membership for this window's month (switch off → the exact call of before).
+      where: campaignsOn
+        ? withVisibilityProgramWhere(
+            { ...visibilityUniverseBase(user.clientId, config.outletScope), id: { in: [...reach] } },
+            config,
+            { month: campaignMonth },
+          )
+        : withVisibilityProgramWhere(
+            { ...visibilityUniverseBase(user.clientId, config.outletScope), id: { in: [...reach] } },
+            config,
+          ),
       select: {
         id: true,
         outletCode: true,
@@ -462,9 +625,30 @@ export class VisibilityCaptureService {
         // A3 UX: on a photo-view tenant a caller whose level is NOT listed still sees their OWN captures' photos (also
         // the photo-beside-reason submitter rule — only ever needed in exactly this case).
         ...(ownCaptureFlag ? { submittedBySalesUserId: true } : {}),
+        // Campaigns on: the campaign the capture was taken under (its form labels the flagged photos). Never selected
+        // when the switch is off.
+        ...(campaignsOn ? { campaignId: true } : {}),
       },
     });
     const byOutlet = new Map(captures.map((c) => [c.outletId, c]));
+    // Campaigns on: each listed outlet's live campaign (the card the rep sees) + the team outlets in scope that are in
+    // NO live campaign this month (the "N outlets in your team are not in a campaign" banner). Off → no reads.
+    const campaignByOutlet = new Map<string, SalesCampaignCard>();
+    let notInCampaign = 0;
+    if (campaignsOn) {
+      const ms = await this.liveMemberships(this.prisma, user.clientId, outlets.map((o) => o.id), campaignMonth);
+      for (const m of ms) if (!campaignByOutlet.has(m.outletId)) campaignByOutlet.set(m.outletId, this.campaignCard(m.campaign));
+      notInCampaign = await this.prisma.outlet.count({
+        where: withVisibilityProgramWhere(
+          {
+            ...visibilityUniverseBase(user.clientId, config.outletScope),
+            id: { in: [...reach] },
+            NOT: visibilityCampaignOutletWhere(campaignMonth),
+          },
+          withoutCampaignScope(config),
+        ),
+      });
+    }
     // Flagged-photo labels: only CHANGES_REQUESTED captures need their form (one batched read for the few versions).
     const schemas = await this.schemasForCaptures(
       user.clientId,
@@ -542,8 +726,11 @@ export class VisibilityCaptureService {
           (cap as { submittedBySalesUserId?: string | null }).submittedBySalesUserId === caller.id
             ? { ownCapture: true as const }
             : {}),
+          // Campaigns on: the outlet's live campaign (instructions + reference images). Off → no key.
+          ...(campaignsOn ? { campaign: campaignByOutlet.get(o.id) ?? null } : {}),
         };
       }),
+      ...(campaignsOn ? { notInCampaign } : {}),
     };
   }
 
@@ -562,6 +749,11 @@ export class VisibilityCaptureService {
       throw new ForbiddenException('This outlet is not within your team.');
     }
 
+    const now = new Date();
+    const freq = this.freqOf(config);
+    const month = currentWindowKey(now, freq).slice(0, 7); // 'YYYY-MM'
+    // Visibility campaigns (switch on ONLY): scope + the reason are judged for this month's campaign membership.
+    const campaignsOn = isCampaignsOn(config);
     const outlet = await this.prisma.outlet.findFirst({
       where: { id: outletId, clientId: user.clientId, deletedAt: null },
       select: {
@@ -569,15 +761,13 @@ export class VisibilityCaptureService {
         outletCode: true,
         name: true,
         // The fields visibilityOutOfScopeReason reads (incl. the APPLIES-TO program facets) — not returned.
-        ...OUT_OF_SCOPE_REASON_SELECT,
+        // (Switch off → exactly OUT_OF_SCOPE_REASON_SELECT; on → + this month's live membership.)
+        ...outOfScopeReasonSelect(config, { month }),
         outletType: { select: { code: true, name: true } },
       },
     });
     if (!outlet) throw new NotFoundException('Outlet not found.');
 
-    const now = new Date();
-    const freq = this.freqOf(config);
-    const month = currentWindowKey(now, freq).slice(0, 7); // 'YYYY-MM'
     const windowKeys = windowsForMonth(month, freq);
     const levelAllowed = config.allowedSalesLevels.includes(caller.levelCode);
     // THE single in-scope rule (visibilityUniverseWhere — the same one submit enforces and the report counts),
@@ -585,7 +775,13 @@ export class VisibilityCaptureService {
     const inScope = await this.isOutletInScope(user.clientId, outletId, config);
     const notInScopeReason = inScope
       ? null
-      : visibilityOutOfScopeReason(outlet, config) ?? 'This outlet is not in the visibility scope.';
+      : (campaignsOn ? visibilityOutOfScopeReason(outlet, config, { month }) : visibilityOutOfScopeReason(outlet, config)) ??
+        'This outlet is not in the visibility scope.';
+    // Campaigns on: the outlet's live campaign card (null when in none). Off → no read, no key.
+    const campaign = campaignsOn
+      ? ((await this.liveMemberships(this.prisma, user.clientId, [outletId], month)).map((m) => this.campaignCard(m.campaign))[0] ??
+        null)
+      : undefined;
 
     // Sales photo view (tenant-scoped): the caller's level is listed in salesPhotoViewLevels (reach was checked above).
     // OFF → the exact select + response of before (no new keys).
@@ -602,7 +798,9 @@ export class VisibilityCaptureService {
     }> = await this.prisma.visibilityCapture.findMany({
       where: { clientId: user.clientId, outletId, windowKey: { in: windowKeys } },
       select: photoView
-        ? SALES_PHOTO_CAPTURE_SELECT
+        ? campaignsOn
+          ? { ...SALES_PHOTO_CAPTURE_SELECT, campaignId: true }
+          : SALES_PHOTO_CAPTURE_SELECT
         : {
             id: true,
             windowKey: true,
@@ -614,6 +812,8 @@ export class VisibilityCaptureService {
             photoReviews: true,
             // Photo-view tenant, level not listed: the caller's OWN sent-back capture still shows its photo by the reason.
             ...((config.salesPhotoViewLevels ?? []).length > 0 ? { submittedBySalesUserId: true } : {}),
+            // Campaigns on: the capture's campaign (its form labels the photos). Never selected when off.
+            ...(campaignsOn ? { campaignId: true } : {}),
           },
     });
     const byWindow = new Map(captures.map((c) => [c.windowKey, c]));
@@ -673,6 +873,8 @@ export class VisibilityCaptureService {
       /** Visibility never applies to this outlet (type / programme not covered) — the sales app hides the card. */
       notApplicable: !inScope && visibilityNotApplicable(outlet, config),
       canCapture: levelAllowed && inScope,
+      // Campaigns on: the outlet's live campaign this month (instructions + reference images), null when in none.
+      ...(campaignsOn ? { campaign } : {}),
       windows: windowKeys.map((key) => {
         const { startDay, endDay } = windowBoundsForKey(key, freq);
         const cap = byWindow.get(key) ?? null;
@@ -727,11 +929,7 @@ export class VisibilityCaptureService {
     try {
       // Cheap cached check first, so a client without an enabled guide (Deoleo) never reads the form for this.
       if (!(await this.guide.isGuideEnabled(user.clientId))) return { guide: null };
-      const form = await this.prisma.visibilityForm.findUnique({
-        where: { clientId: user.clientId },
-        select: { formSchema: true },
-      });
-      const schema = (form?.formSchema ?? null) as unknown as VisibilityFormSchema | null;
+      const schema = await this.guideFormSchema(user.clientId, outletId);
       const fields = guidePhotoFields(schema, outletContextValues(outlet), {});
       // Cached per client (60 s, busted on guide writes); null if the guide was switched off in between.
       const guide = await this.guide.resolveForOutlet(
@@ -747,6 +945,29 @@ export class VisibilityCaptureService {
       );
       throw new ServiceUnavailableException(GUIDE_UNAVAILABLE_MESSAGE);
     }
+  }
+
+  /**
+   * The form whose photos the guide lists for this outlet: the tenant form (exactly today's read) — or, campaigns on,
+   * the published form of the outlet's ONE live campaign this month (the form the rep will actually fill). An outlet in
+   * no / several campaigns, or a campaign without a published form, falls back to the tenant form here: the guide is
+   * display-only, and the capture sheet + submit refuse those cases explicitly.
+   */
+  private async guideFormSchema(clientId: string, outletId: string): Promise<VisibilityFormSchema | null> {
+    const config = await this.getConfig(clientId);
+    if (isCampaignsOn(config)) {
+      const month = monthOfWindowKey(currentWindowKey(new Date(), this.freqOf(config)));
+      const ms = await this.liveMemberships(this.prisma, clientId, [outletId], month);
+      if (ms.length === 1) {
+        const f = await resolveCampaignFormVersion(this.prisma as unknown as Prisma.TransactionClient, clientId, ms[0].campaignId);
+        if (f) return f.formSchema as unknown as VisibilityFormSchema;
+      }
+    }
+    const form = await this.prisma.visibilityForm.findUnique({
+      where: { clientId },
+      select: { formSchema: true },
+    });
+    return (form?.formSchema ?? null) as unknown as VisibilityFormSchema | null;
   }
 
   // ── Sales photo view (tenant-scoped: visibilityConfig.salesPhotoViewLevels) ──────────
@@ -859,9 +1080,12 @@ export class VisibilityCaptureService {
     ]);
     const subRows = subs ?? [];
     // The capture's own form first (display order), then any older version's form (a field since removed keeps its label).
+    // Campaigns on: every version of a campaign capture was taken on that campaign's form (the key is absent otherwise).
+    const campaignId = (capture as { campaignId?: string | null }).campaignId;
+    const campaignKey = typeof campaignId === 'string' && campaignId ? { campaignId } : {};
     const forms = await this.schemasForCaptures(user.clientId, [
-      { id: capture.id, formVersion: (capture as { formVersion?: number | null }).formVersion ?? null },
-      ...subRows.map((s, i) => ({ id: `__sub${i}`, formVersion: s.formVersion })),
+      { id: capture.id, formVersion: (capture as { formVersion?: number | null }).formVersion ?? null, ...campaignKey },
+      ...subRows.map((s, i) => ({ id: `__sub${i}`, formVersion: s.formVersion, ...campaignKey })),
     ]);
     const photos = buildPhotoAttemptHistory(
       capture,
@@ -890,7 +1114,8 @@ export class VisibilityCaptureService {
     const viewOn = (config.salesPhotoViewLevels ?? []).length > 0;
     const capture = await this.prisma.visibilityCapture.findFirst({
       where: { id: captureId, clientId: user.clientId },
-      select: SALES_PHOTO_CAPTURE_SELECT,
+      // Campaigns on: + the capture's campaign (its form labels the photos). Off → exactly the select of before.
+      select: isCampaignsOn(config) ? { ...SALES_PHOTO_CAPTURE_SELECT, campaignId: true } : SALES_PHOTO_CAPTURE_SELECT,
     });
     const roleDenied = () => new ForbiddenException('Your role cannot view visibility photos.');
     const reach = this.lazy(() => this.reachOutletIds(user.clientId, caller.id));
@@ -1039,23 +1264,38 @@ export class VisibilityCaptureService {
    */
   private async recaptureMissingFor(
     clientId: string,
-    captures: Array<{ id: string; outletId: string; photoReviews: Prisma.JsonValue | null }>,
+    captures: Array<{ id: string; outletId: string; photoReviews: Prisma.JsonValue | null; campaignId?: string | null }>,
     captureSchemas: Map<string, VisibilityFormSchema | null>,
     ctxOf: (c: { outletId: string }) => Record<string, unknown>,
   ): Promise<Map<string, RecaptureMissingFields>> {
     const out = new Map<string, RecaptureMissingFields>();
     if (captures.length === 0) return out;
+    // Campaigns on: a campaign capture is re-taken on its CAMPAIGN's current published form (what persistCapture
+    // validates against). The key is only present on campaigns tenants — otherwise exactly the reads of before.
+    const campaignIds = [
+      ...new Set(captures.map((c) => c.campaignId).filter((v): v is string => typeof v === 'string' && v.length > 0)),
+    ];
+    const tenantCaps = captures.filter((c) => !(typeof c.campaignId === 'string' && c.campaignId));
     const [form, rows] = await Promise.all([
-      this.prisma.visibilityForm.findUnique({ where: { clientId }, select: { formSchema: true } }),
+      tenantCaps.length > 0
+        ? this.prisma.visibilityForm.findUnique({ where: { clientId }, select: { formSchema: true } })
+        : Promise.resolve(null),
       this.prisma.visibilityCapture.findMany({
         where: { clientId, id: { in: captures.map((c) => c.id) } },
         select: { id: true, formValues: true },
       }),
     ]);
-    const schema = (form?.formSchema ?? null) as unknown as VisibilityFormSchema | null;
-    if (!schema) return out;
+    const tenantSchema = (form?.formSchema ?? null) as unknown as VisibilityFormSchema | null;
+    const campaignSchemas = new Map<string, VisibilityFormSchema | null>();
+    for (const id of campaignIds) {
+      const f = await resolveCampaignFormVersion(this.prisma as unknown as Prisma.TransactionClient, clientId, id);
+      campaignSchemas.set(id, f ? (f.formSchema as unknown as VisibilityFormSchema) : null);
+    }
     const valuesById = new Map((rows ?? []).map((r) => [r.id, r.formValues]));
     for (const c of captures) {
+      const schema =
+        typeof c.campaignId === 'string' && c.campaignId ? campaignSchemas.get(c.campaignId) ?? null : tenantSchema;
+      if (!schema) continue;
       const fv = valuesById.get(c.id);
       const prior = fv && typeof fv === 'object' && !Array.isArray(fv) ? (fv as Record<string, unknown>) : {};
       const res = recaptureMissingFields(
@@ -1076,10 +1316,27 @@ export class VisibilityCaptureService {
    */
   private async schemasForCaptures(
     clientId: string,
-    captures: Array<{ id: string; formVersion: number | null | undefined }>,
+    captures: Array<{ id: string; formVersion: number | null | undefined; campaignId?: string | null }>,
   ): Promise<Map<string, VisibilityFormSchema | null>> {
     const schemas = new Map<string, VisibilityFormSchema | null>();
     if (captures.length === 0) return schemas;
+    // Campaigns on: a campaign capture's formVersion is a version of ITS CAMPAIGN's form (VisibilityCampaignFormVersion).
+    // `campaignId` is only ever read on campaigns tenants — otherwise every capture takes the tenant path below.
+    const campaignCaps = captures.filter(isCampaignCaptureRef);
+    if (campaignCaps.length > 0) {
+      const byKey = await loadCampaignFormSchemas(
+        this.prisma,
+        clientId,
+        campaignCaps.map((c) => ({ campaignId: c.campaignId as string, version: c.formVersion as number })),
+      );
+      // A campaign capture always stores a published campaign version; one not found has no form to show (null).
+      for (const c of campaignCaps) {
+        const snap = typeof c.formVersion === 'number' ? byKey.get(campaignFormKey(c.campaignId as string, c.formVersion)) : undefined;
+        schemas.set(c.id, (snap ?? null) as unknown as VisibilityFormSchema | null);
+      }
+      captures = captures.filter((c) => !isCampaignCaptureRef(c));
+      if (captures.length === 0) return schemas;
+    }
     const versions = [
       ...new Set(captures.map((c) => c.formVersion).filter((v): v is number => typeof v === 'number')),
     ];
@@ -1135,20 +1392,45 @@ export class VisibilityCaptureService {
    * The tenant's photo field ids (CAMERA, current form + every stored version) and the active form's sample-image keys,
    * cached per tenant for PHOTO_FIELDS_TTL_MS so an image request does not re-read every form version.
    */
-  private async photoFieldInfo(clientId: string): Promise<{ fieldIds: string[]; sampleKeys: Set<string> }> {
+  private async photoFieldInfo(
+    clientId: string,
+    campaignsOn = false,
+  ): Promise<{ fieldIds: string[]; sampleKeys: Set<string> }> {
     const hit = this.photoFieldCache.get(clientId);
     if (hit && hit.exp > Date.now()) return hit.value;
     const form = await this.prisma.visibilityForm.findUnique({ where: { clientId }, select: { formSchema: true } });
     const formSchema = (form?.formSchema ?? null) as unknown as VisibilityFormSchema | null;
     const versions =
       (await this.prisma.visibilityFormVersion.findMany({ where: { clientId }, select: { formSchema: true } })) ?? [];
+    // Campaigns on: every campaign form version's photo fields + sample images, and every campaign's reference images
+    // (the rep's capture sheet / campaign card shows them). Off → no extra reads.
+    const campaignVersions = campaignsOn
+      ? ((await this.prisma.visibilityCampaignFormVersion.findMany({ where: { clientId }, select: { formSchema: true } })) ?? [])
+      : [];
+    const campaignRefs = campaignsOn
+      ? ((await this.prisma.visibilityCampaign.findMany({ where: { clientId }, select: { sampleImageKeys: true } })) ?? [])
+      : [];
     const ids = new Set<string>();
-    for (const s of [formSchema, ...versions.map((v) => v.formSchema as unknown as VisibilityFormSchema)]) {
+    for (const s of [
+      formSchema,
+      ...versions.map((v) => v.formSchema as unknown as VisibilityFormSchema),
+      ...campaignVersions.map((v) => v.formSchema as unknown as VisibilityFormSchema),
+    ]) {
       for (const f of s?.fields ?? []) if (f.type === 'CAMERA') ids.add(f.id);
     }
     const sampleKeys = new Set(
       (formSchema?.fields ?? []).map((f) => f.sampleImageKey).filter((k): k is string => typeof k === 'string' && !!k),
     );
+    for (const v of campaignVersions) {
+      for (const f of (v.formSchema as unknown as VisibilityFormSchema | null)?.fields ?? []) {
+        if (typeof f.sampleImageKey === 'string' && f.sampleImageKey) sampleKeys.add(f.sampleImageKey);
+      }
+    }
+    for (const c of campaignRefs) {
+      for (const k of Array.isArray(c.sampleImageKeys) ? c.sampleImageKeys : []) {
+        if (typeof k === 'string' && k) sampleKeys.add(k);
+      }
+    }
     const value = { fieldIds: [...ids], sampleKeys };
     boundedSet(this.photoFieldCache, clientId, { value, exp: Date.now() + PHOTO_FIELDS_TTL_MS });
     return value;
@@ -1205,7 +1487,9 @@ export class VisibilityCaptureService {
     // (capture card + per-photo "Expected" line) — never a capture photo, so no team / month check applies.
     if (isGuideMediaKey(key, user.clientId)) return;
 
-    const { fieldIds, sampleKeys } = await this.photoFieldInfo(user.clientId);
+    const { fieldIds, sampleKeys } = isCampaignsOn(config)
+      ? await this.photoFieldInfo(user.clientId, true)
+      : await this.photoFieldInfo(user.clientId);
     if (sampleKeys.has(key)) return;
 
     // The caller's own upload of this month. The key is stamped with the UTC month; the UTC-month form is accepted ONLY
@@ -1521,7 +1805,9 @@ export class VisibilityCaptureService {
     // Not in scope (or unknown): explain it in plain words — evaluated LIVE on the outlet's current attributes (D9).
     const raw = await this.prisma.outlet.findFirst({
       where: { id: outletId, clientId },
-      select: OUT_OF_SCOPE_REASON_SELECT,
+      // Switch off → exactly OUT_OF_SCOPE_REASON_SELECT; campaigns on → + this month's live membership (so the reason
+      // can say "not in a live visibility campaign for <month>").
+      select: outOfScopeReasonSelect(config),
     });
     if (!raw || raw.deletedAt) throw new NotFoundException('Outlet not found.');
     throw new BadRequestException(
@@ -1561,13 +1847,30 @@ export class VisibilityCaptureService {
       formVersion?: number | null;
       /** The row as read before the transaction — the resubmit's lost-update guard compares against it. */
       updatedAt?: Date | null;
+      /** Campaigns on: the campaign the capture was taken under (a re-take keeps it). */
+      campaignId?: string | null;
     } | null,
     /** Location gate: the phone's submit-time fix + clock (requireLocation tenants only; see visibility-location.helper). */
     gateInput: { captureGeo?: unknown; clientNow?: unknown } = {},
   ) {
-    const form = await this.prisma.visibilityForm.findUnique({
-      where: { clientId: user.clientId },
-    });
+    // ── VISIBILITY CAMPAIGNS (visibilityConfig.campaigns === true ONLY) ──────────────────────────────────────────
+    // The capture is stamped with the outlet's ONE live campaign for this window's month (none → 400, >1 → 409) and is
+    // validated against + records that CAMPAIGN's published form. A re-take keeps the capture's campaign. Switch off →
+    // nothing here runs: the tenant form, no campaignId key anywhere (byte-identical writes).
+    const campaignsOn = isCampaignsOn(config);
+    let stampCampaignId: string | null = null;
+    let form: { formSchema: Prisma.JsonValue; version: number } | null;
+    if (campaignsOn) {
+      const campaignMonth = monthOfWindowKey(windowKeyForDate(new Date(), this.freqOf(config)));
+      const membership = await this.requireOneCampaign(this.prisma, user.clientId, outlet, campaignMonth);
+      stampCampaignId = existing?.campaignId ?? membership.campaignId;
+      const cf = await this.campaignPublishedForm(this.prisma, user.clientId, stampCampaignId);
+      form = { formSchema: cf.formSchema as unknown as Prisma.JsonValue, version: cf.version };
+    } else {
+      form = await this.prisma.visibilityForm.findUnique({
+        where: { clientId: user.clientId },
+      });
+    }
     if (!form) {
       throw new BadRequestException('No visibility form is configured for this tenant.');
     }
@@ -1609,6 +1912,8 @@ export class VisibilityCaptureService {
           photoReviews: true,
           currentVersion: true,
           formVersion: true,
+          // Campaigns on: the prior version's form is a CAMPAIGN form version. Never selected when off.
+          ...(campaignsOn ? { campaignId: true } : {}),
         },
       }));
 
@@ -1636,7 +1941,12 @@ export class VisibilityCaptureService {
         typeof priorRow!.formVersion === 'number' && priorRow!.formVersion !== formVersion
           ? (
               await this.schemasForCaptures(user.clientId, [
-                { id: priorRow!.id, formVersion: priorRow!.formVersion },
+                {
+                  id: priorRow!.id,
+                  formVersion: priorRow!.formVersion,
+                  // Campaigns on only (the key is never read otherwise): the prior version's campaign form.
+                  ...(campaignsOn ? { campaignId: (priorRow as { campaignId?: string | null }).campaignId ?? null } : {}),
+                },
               ])
             ).get(priorRow!.id) ?? null
           : schema;
@@ -2054,6 +2364,15 @@ export class VisibilityCaptureService {
           throw new ConflictException('This window is already satisfied by an approved capture.');
         }
 
+        // Campaigns on: re-check the live membership INSIDE the transaction (an outlet removed / moved since the form
+        // was loaded is refused, never stamped with a stale campaign): none → 400, >1 → 409, a different campaign → 409.
+        if (campaignsOn) {
+          const m = await this.requireOneCampaign(tx, user.clientId, outlet, monthOfWindowKey(windowKey));
+          if (!existing?.campaignId && m.campaignId !== stampCampaignId) {
+            throw new ConflictException(CAMPAIGN_CHANGED_MESSAGE);
+          }
+        }
+
         // Re-read the current row inside the tx (or the passed REJECTED row for resubmit).
         const current = existing
           ? await tx.visibilityCapture.findUnique({ where: { id: existing.id } })
@@ -2093,9 +2412,16 @@ export class VisibilityCaptureService {
               capturedAt: repGeo.capturedAt,
               receivedAt: now,
               submittedBySalesUserId: caller.id,
+              // Campaigns on ONLY: the campaign this capture was taken under (no key at all when off).
+              ...(stampCampaignId ? { campaignId: stampCampaignId } : {}),
             },
           });
         } else if (current.status === 'REJECTED' || current.status === 'CHANGES_REQUESTED') {
+          // Campaigns on: a re-take stays under the capture's own campaign — one stamped with ANOTHER campaign than the
+          // form just validated against is refused (never silently re-stamped).
+          if (stampCampaignId && current.campaignId && current.campaignId !== stampCampaignId) {
+            throw new ConflictException(CAMPAIGN_CHANGED_MESSAGE);
+          }
           // Lost-update guard (same rule as the review side, persistReview): the carried-forward reviews were built
           // from the row as READ before this transaction (`existing`). Write only if it is still exactly that row
           // (status, version, updatedAt) — Postgres re-checks this WHERE under the row lock — so a per-photo review
@@ -2135,6 +2461,13 @@ export class VisibilityCaptureService {
               approvedByUserId: null,
               reviewedAt: null,
               updatedAt: now,
+              // Campaigns on ONLY: keep / set the capture's campaign (no key at all when off).
+              ...(stampCampaignId ? { campaignId: stampCampaignId } : {}),
+              // A re-take re-opens the capture for review: any hold is cleared — written ONLY when one was set, so a
+              // capture that was never held gets exactly the update of before.
+              ...(current.holdAt != null || current.holdByUserId != null || current.holdReason != null
+                ? { holdAt: null, holdByUserId: null, holdReason: null }
+                : {}),
             },
           });
           } catch (e) {
@@ -2172,6 +2505,8 @@ export class VisibilityCaptureService {
             distanceMeters,
             geoFenceOk,
             submittedBySalesUserId: caller.id,
+            // Campaigns on ONLY: the version's campaign (no key at all when off).
+            ...(stampCampaignId ? { campaignId: stampCampaignId } : {}),
           },
         });
 
@@ -2199,7 +2534,9 @@ export class VisibilityCaptureService {
         );
 
         return {
-          capture,
+          // Switch off: the row WITHOUT the campaign / hold columns — the response is exactly what it was before
+          // those columns existed (the create/update return the whole row).
+          capture: this.stripCampaignColumns(capture, config),
           version,
           geoFenceOk,
           distanceMeters,

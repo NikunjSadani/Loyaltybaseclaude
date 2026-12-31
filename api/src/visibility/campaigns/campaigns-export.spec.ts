@@ -1,0 +1,261 @@
+/**
+ * Visibility campaigns — the Visibility Excel (`visibility-captures` export kind), Lane D.
+ *
+ * 1. PARITY (Bajaj-shaped tenant, switch absent / false / malformed): the workbook is EXACTLY the pre-campaigns one.
+ *    The golden headers, About items and rows below were RECORDED from the pre-change code (HEAD 2ae1ba7e) run on this
+ *    same fixture — whose database already holds campaign rows, held captures and actorRole events, all ignored.
+ *    No campaign table is read and no campaign column is selected.
+ * 2. Switch ON: Campaign column, "On hold" status + count, Held by / on / reason, Reviewed by role (event actorRole,
+ *    else the reviewer's role), the campaign's own photo form, Not captured narrowed to live campaign members (with a
+ *    Campaign column), About paragraphs.
+ * 3. Campaign filter (switch on): one campaign's visits + outlets; unknown / other tenant's id → 400.
+ */
+/* eslint-disable @typescript-eslint/no-explicit-any */
+import { BadRequestException } from '@nestjs/common';
+import { TenantService } from '../../tenant/tenant.service';
+import { TenantSettingsService } from '../../tenant/tenant-settings.service';
+import { clearVisibilityGoLiveCache } from '../visibility-portal-go-live';
+import {
+  NO_CAMPAIGN_CELL,
+  VISIBILITY_CAPTURES_KIND,
+  VISIBILITY_NOT_CAPTURED_HEADERS,
+  VISIBILITY_ON_HOLD_STATUS,
+  VISIBILITY_REPORT_BASE_HEADERS,
+  reviewerRoleWords,
+  withCampaignCells,
+} from '../../exports/kinds/batch1/visibility-captures';
+import { expectSameWorkbook, fakeModuleRef, readBack, runKindToBuffer } from '../../exports/kinds/batch1/parity-testkit-spec';
+import { CAMPAIGN_NOT_FOUND_MESSAGE } from './campaigns.contract';
+import { CAMPAIGN_TABLE_CALLS, NOW, T, campaignDb, campaignPrisma, visibilityConfig } from './campaigns-export-testkit-spec';
+
+async function run(campaigns: unknown, params: Record<string, unknown> = { month: '2026-11' }) {
+  clearVisibilityGoLiveCache();
+  const prisma = campaignPrisma(campaignDb());
+  const res = await runKindToBuffer(VISIBILITY_CAPTURES_KIND, params, {
+    prisma,
+    moduleRef: fakeModuleRef([
+      [TenantService, { resolveVisibilityEnabled: async () => true, resolveVisibilityCaptureMode: async () => 'PHOTO_APPROVAL' }],
+      [TenantSettingsService, { getEffectiveSettings: async () => ({ visibilityConfig: visibilityConfig(campaigns) }) }],
+    ]),
+    user: { sub: 'a', role: 'CLIENT_ADMIN', clientId: T, phone: '', name: '' } as any,
+    now: NOW,
+  });
+  const back = readBack(res.buffer);
+  const sheet = (n: string) => back.rows[n] as unknown[][];
+  const header = sheet('Visibility')[0] as string[];
+  const rowOf = (code: string) => {
+    const r = sheet('Visibility').find((x) => x[0] === code) as unknown[];
+    if (!r) throw new Error(`no row ${code}`);
+    return (h: string) => {
+      const i = header.indexOf(h);
+      if (i < 0) throw new Error(`no column ${h}`);
+      return r[i];
+    };
+  };
+  const about = new Map(sheet('About').slice(1).map((r) => [r[0] as string, r[1]]));
+  return { res, back, sheet, header, rowOf, about, prisma };
+}
+
+// ── Golden (recorded from the pre-change code on this fixture) ──
+const GOLDEN_VIS_HEADERS = [
+  'Outlet Code', 'Outlet Name', 'Outlet Type', 'Programme', 'Sub-programme', 'City', 'State', 'Window', 'Source',
+  'Status', 'Captured by', 'Rep code', 'Rep designation', 'Manager', 'Captured on', 'Submitted on', 'Re-takes',
+  'Location check', 'Duplicate photo', 'Reviewed by', 'Reviewed on', 'Overall remark',
+  'Window 1 – Photo', 'Window 1 – Decision', 'Window 1 – Reason', 'Window 1 – Reviewed by', 'Window 1 – Reviewed on', 'Window 1 – Location',
+];
+const GOLDEN_NC_HEADERS = [
+  'Outlet Code', 'Outlet Name', 'Outlet Type', 'Programme', 'Sub-programme', 'City', 'State', 'Assigned rep', 'Rep code',
+  'Manager', 'Window', 'Status',
+];
+const GOLDEN_ABOUT_ITEMS = [
+  'Item', 'Report', 'Covers', 'Generated on', 'Visits in the Visibility sheet', '  Approved', '  Waiting for review',
+  '  Needs re-take', '  Rejected', '  Not approved — window closed', '  of which imported from the old app',
+  'Rows in the Review history sheet', 'Not captured yet (window still open)', 'Missed (window closed, no capture)',
+  'No approved record (window partly on the old app)', 'Not started (window has not begun)', '', 'STATUS',
+  'Waiting for review', 'Approved', 'Needs re-take', 'Rejected', 'Not approved — window closed',
+  'Not captured yet / Missed / Not started', 'No approved record — part of this window was on the old app', '', 'COLUMNS',
+  'Source', 'Captured by / Rep code / Rep designation', 'Manager', 'Captured on / Submitted on', 'Re-takes',
+  'Location check', 'Duplicate photo', 'Reviewed by / Reviewed on', 'Overall remark', '<Photo> – Photo',
+  '<Photo> – Decision', '<Photo> – Reason / Reviewed by / Reviewed on', '<Photo> – Location', '', 'PHOTO LINKS',
+  'REVIEW HISTORY', 'NOT CAPTURED',
+];
+const GOLDEN_VIS_ROWS = [
+  ['A001', 'Shop 1', 'Retailer', '', '', 'Pune', 'MH', '2026-11-P1', 'Portal app', 'Approved', '', '', '', '', '05 Nov 2026, 10:30 am', '05 Nov 2026, 10:31 am', 0, 'Inside fence (12 m, ±5 m)', 'No', 'Asha Auditor', '06 Nov 2026, 9:31 am', '', 'Open photo', 'Approved', '', 'Asha Auditor', '06 Nov 2026, 9:30 am', ''],
+  ['A002', 'Shop 2', 'Retailer', '', '', 'Pune', 'MH', '2026-11-P1', 'Portal app', 'Waiting for review', '', '', '', '', '05 Nov 2026, 10:30 am', '05 Nov 2026, 10:31 am', 0, 'Inside fence (12 m, ±5 m)', 'No', '', '', '', 'Open photo', 'Pending', '', '', '', ''],
+  ['A003', 'Shop 3', 'Retailer', '', '', 'Pune', 'MH', '2026-11-P1', 'Portal app', 'Rejected', '', '', '', '', '05 Nov 2026, 10:30 am', '05 Nov 2026, 10:31 am', 0, 'Inside fence (12 m, ±5 m)', 'No', 'Chitra Head', '08 Nov 2026, 11:30 am', 'Wrong outlet', 'Open photo', 'Rejected', 'Wrong outlet', 'Chitra Head', '08 Nov 2026, 11:30 am', ''],
+  ['A004', 'Shop 4', 'Retailer', '', '', 'Pune', 'MH', '2026-11-P1', 'Portal app', 'Approved', '', '', '', '', '05 Nov 2026, 10:30 am', '05 Nov 2026, 10:31 am', 0, 'Inside fence (12 m, ±5 m)', 'No', 'Gifsy Ops', '09 Nov 2026, 11:30 am', '', 'Open photo', 'Approved', '', 'Gifsy Ops', '09 Nov 2026, 11:30 am', ''],
+];
+const GOLDEN_PHOTO_LINKS =
+  'Each link opens the photo in the portal (rewards.bajaj.example). You must be signed in with an account that may view visibility photos; if you are not signed in, the portal asks you to sign in and then opens the photo. The link never works for anyone outside the programme.';
+
+const savedEnv = { ...process.env };
+beforeEach(() => {
+  process.env.TENANT_LINK_ENV = 'production';
+  delete process.env.PLATFORM_DOMAIN;
+  jest.useFakeTimers({ now: NOW, doNotFake: ['nextTick', 'setImmediate'] });
+});
+afterEach(() => jest.useRealTimers());
+afterAll(() => {
+  process.env = savedEnv;
+});
+
+describe('visibility campaigns — Excel, switch OFF (Bajaj-shaped): byte-identical to the pre-campaigns workbook', () => {
+  it('switch absent: headers, rows, Not captured and About items = the recorded golden', async () => {
+    const { header, sheet, about, back } = await run(undefined);
+    expect(back.names).toEqual(['Visibility', 'Review history', 'Not captured', 'About']);
+    expect(header).toEqual(GOLDEN_VIS_HEADERS);
+    expect(sheet('Visibility').slice(1)).toEqual(GOLDEN_VIS_ROWS);
+    expect(sheet('Not captured')[0]).toEqual(GOLDEN_NC_HEADERS);
+    // Not in any campaign scope: every in-scope outlet without a capture is listed (o5, o6), no Campaign column.
+    expect(sheet('Not captured').slice(1).map((r) => [r[0], r.length])).toEqual([['A005', 12], ['A006', 12]]);
+    expect(sheet('About').map((r) => r[0])).toEqual(GOLDEN_ABOUT_ITEMS);
+    expect(about.get('  Waiting for review')).toBe(1); // the held capture is still just "Waiting for review"
+    expect(about.get('PHOTO LINKS')).toBe(GOLDEN_PHOTO_LINKS);
+    expect(JSON.stringify(back.rows)).not.toMatch(/On hold|Diwali|Summer Shelf|Campaign|Held by|Reviewed by role|OTHER-TENANT/);
+  });
+
+  it('no campaign table is read, and no campaign / hold column is selected', async () => {
+    const { prisma } = await run(undefined);
+    for (const k of CAMPAIGN_TABLE_CALLS) expect(prisma.calls[k]).toBeUndefined();
+    for (const a of prisma.calls['visibilityCapture.findMany'] ?? []) {
+      for (const k of ['campaignId', 'holdAt', 'holdByUserId', 'holdReason']) expect(a.select?.[k]).toBeUndefined();
+      expect(JSON.stringify(a.where)).not.toContain('campaignId');
+    }
+    for (const a of prisma.calls['visibilityCaptureSubmission.findMany'] ?? []) expect(a.select?.campaignId).toBeUndefined();
+    for (const a of prisma.calls['outlet.findMany'] ?? []) expect(JSON.stringify(a.where)).not.toContain('visibilityCampaignOutlets');
+  });
+
+  it.each([[false], ['true'], [1], [null]])('switch = %p (not strictly true) → the same workbook as switch absent', async (sw) => {
+    const off = await run(undefined);
+    const other = await run(sw);
+    expectSameWorkbook(other.res.buffer, off.res.buffer);
+    expect(other.res.rowCount).toBe(off.res.rowCount);
+  });
+
+  it('a campaignId param on a switch-OFF tenant is ignored (same workbook, same file name)', async () => {
+    const off = await run(undefined, { month: '2026-11' });
+    const withParam = await run(undefined, { month: '2026-11', campaignId: 'K1' });
+    expectSameWorkbook(withParam.res.buffer, off.res.buffer);
+    expect(withParam.res.fileName).toBe(off.res.fileName);
+    for (const k of CAMPAIGN_TABLE_CALLS) expect(withParam.prisma.calls[k]).toBeUndefined();
+  });
+});
+
+describe('visibility campaigns — Excel, switch ON', () => {
+  it('column plan: Campaign after State, Reviewed by role after Reviewed on, hold columns after Overall remark; campaign form photos', async () => {
+    const { header } = await run(true);
+    const fixed = withCampaignCells<string>(VISIBILITY_REPORT_BASE_HEADERS, {
+      campaign: 'Campaign', role: 'Reviewed by role', hold: ['Held by', 'Held on', 'Hold reason'],
+    });
+    expect(header.slice(0, fixed.length)).toEqual(fixed);
+    expect(header.slice(header.indexOf('State'), header.indexOf('State') + 3)).toEqual(['State', 'Campaign', 'Window']);
+    expect(header.slice(header.indexOf('Reviewed on'), header.indexOf('Reviewed on') + 6)).toEqual([
+      'Reviewed on', 'Reviewed by role', 'Overall remark', 'Held by', 'Held on', 'Hold reason',
+    ]);
+    // Campaign K1's form adds a "Shelf" photo → its own column group (validated against the CAMPAIGN form version).
+    expect(header).toContain('Window 1 – Photo');
+    expect(header).toContain('Shelf – Photo');
+    expect(header.length).toBe(fixed.length + 12);
+  });
+
+  it('rows: campaign names, On hold status + hold cells, Reviewed by role (event actorRole, else the reviewer role)', async () => {
+    const { rowOf } = await run(true);
+    const c1 = rowOf('A001');
+    expect(c1('Campaign')).toBe('Diwali Windows');
+    expect(c1('Status')).toBe('Approved');
+    expect(c1('Reviewed by')).toBe('Asha Auditor');
+    expect(c1('Reviewed by role')).toBe('Visibility Auditor'); // event actorRole MIS_USER
+    expect([c1('Held by'), c1('Held on'), c1('Hold reason')]).toEqual(['', '', '']);
+    expect(c1('Shelf – Photo')).toBe('Open photo');
+    expect(c1('Shelf – Decision')).toBe('Approved');
+
+    const c2 = rowOf('A002');
+    expect(c2('Status')).toBe(VISIBILITY_ON_HOLD_STATUS);
+    expect(c2('Status')).toBe('On hold');
+    expect(c2('Held by')).toBe('Asha Auditor');
+    expect(c2('Held on')).toBe('07 Nov 2026, 2:00 pm'); // IST, the same format as the other date columns
+    expect(c2('Hold reason')).toBe('Brand not clear — head office to check');
+    expect(c2('Reviewed by')).toBe('');
+    expect(c2('Reviewed by role')).toBe('');
+
+    const c3 = rowOf('A003');
+    expect(c3('Campaign')).toBe('Summer Shelf');
+    expect(c3('Status')).toBe('Rejected');
+    expect(c3('Reviewed by role')).toBe('Head office (Client Admin)'); // event has no actorRole → user role
+    expect(c3('Shelf – Photo')).toBe('Not applicable'); // K2's form has no Shelf photo
+
+    const c4 = rowOf('A004');
+    expect(c4('Campaign')).toBe(NO_CAMPAIGN_CELL);
+    expect(c4('Reviewed by role')).toBe('Gifsy Admin');
+  });
+
+  it('Not captured: only live campaign members (removed / never-members dropped), with their Campaign', async () => {
+    const { sheet } = await run(true);
+    const nc = sheet('Not captured');
+    const hdr: string[] = [...VISIBILITY_NOT_CAPTURED_HEADERS];
+    hdr.splice(hdr.indexOf('State') + 1, 0, 'Campaign');
+    expect(nc[0]).toEqual(hdr);
+    expect(nc.slice(1).map((r) => [r[0], r[hdr.indexOf('Campaign')], r[hdr.indexOf('Status')]])).toEqual([
+      ['A005', 'Diwali Windows', 'Not captured yet'],
+    ]);
+  });
+
+  it('About: On hold count (out of Waiting for review), status + column legends, CAMPAIGNS paragraph', async () => {
+    const { about, sheet } = await run(true);
+    expect(about.get('Visits in the Visibility sheet')).toBe(4);
+    expect(about.get('  Waiting for review')).toBe(0);
+    expect(about.get('  On hold')).toBe(1);
+    const items = sheet('About').map((r) => r[0]);
+    expect(items.indexOf('  On hold')).toBe(items.indexOf('  Not approved — window closed') + 1);
+    expect(items.indexOf('On hold')).toBe(items.indexOf('Waiting for review') + 1);
+    expect(about.get('On hold')).toMatch(/head office/);
+    expect(about.get('Campaign')).toMatch(/Not in a campaign/);
+    expect(about.get('Reviewed by role')).toMatch(/Visibility Auditor/);
+    expect(about.get('Held by / Held on / Hold reason')).toMatch(/On hold right now/);
+    expect(about.get('CAMPAIGNS')).toMatch(/only outlets that were in a campaign/);
+    expect(about.get('Covers')).toBe('November 2026 — every window of the month');
+    // Every original About item is still there, in the same order.
+    expect(items.filter((i) => GOLDEN_ABOUT_ITEMS.includes(i as string))).toEqual(GOLDEN_ABOUT_ITEMS);
+  });
+
+  it('Review history uses the campaign form (the Shelf photo of K1 visits is listed)', async () => {
+    const { sheet } = await run(true);
+    const rows = sheet('Review history').slice(1).map((r) => `${r[0]}:${r[5]}:${r[7]}`);
+    expect(rows).toEqual(['A001:Window 1:Approved', 'A001:Shelf:Approved', 'A002:Window 1:Pending', 'A002:Shelf:Pending', 'A004:Window 1:Approved']);
+  });
+
+  it('reviewerRoleWords: plain words; unknown role passes through; none → blank', () => {
+    expect(reviewerRoleWords('MIS_USER')).toBe('Visibility Auditor');
+    expect(reviewerRoleWords('CLIENT_ADMIN')).toBe('Head office (Client Admin)');
+    expect(reviewerRoleWords('GIFSY_STAFF')).toBe('Gifsy Staff');
+    expect(reviewerRoleWords('SOMETHING')).toBe('SOMETHING');
+    expect(reviewerRoleWords(null)).toBe('');
+  });
+});
+
+describe('visibility campaigns — Excel campaign filter (switch ON)', () => {
+  it('campaignId=K1: only K1 visits, history and outlets; Covers + CAMPAIGNS name the campaign', async () => {
+    const { sheet, about } = await run(true, { month: '2026-11', campaignId: 'K1' });
+    expect(sheet('Visibility').slice(1).map((r) => r[0])).toEqual(['A001', 'A002']);
+    expect([...new Set(sheet('Review history').slice(1).map((r) => r[0]))]).toEqual(['A001', 'A002']);
+    expect(sheet('Not captured').slice(1).map((r) => r[0])).toEqual(['A005']);
+    expect(about.get('Covers')).toBe('November 2026 — every window of the month — campaign "Diwali Windows" only');
+    expect(about.get('CAMPAIGNS')).toMatch(/This file covers the campaign "Diwali Windows" only\./);
+  });
+
+  it('campaignId=K2: o3 only; nothing to list as not captured', async () => {
+    const { sheet } = await run(true, { month: '2026-11', campaignId: 'K2' });
+    expect(sheet('Visibility').slice(1).map((r) => r[0])).toEqual(['A003']);
+    expect(sheet('Not captured').slice(1)).toEqual([]);
+  });
+
+  it.each([['KX'], ['nope']])('campaignId=%p (another tenant / unknown) → 400 with the contract message', async (id) => {
+    await expect(run(true, { month: '2026-11', campaignId: id })).rejects.toThrow(new BadRequestException(CAMPAIGN_NOT_FOUND_MESSAGE));
+  });
+
+  it('parseParams: campaignId is trimmed + passed through; too long → 400; absent → no key', () => {
+    expect(VISIBILITY_CAPTURES_KIND.parseParams({ month: '2026-11', campaignId: ' K1 ' }, undefined as any)).toEqual({ month: '2026-11', campaignId: 'K1' });
+    expect(VISIBILITY_CAPTURES_KIND.parseParams({ month: '2026-11' }, undefined as any)).toEqual({ month: '2026-11' });
+    expect(() => VISIBILITY_CAPTURES_KIND.parseParams({ campaignId: 'x'.repeat(65) }, undefined as any)).toThrow(BadRequestException);
+  });
+});

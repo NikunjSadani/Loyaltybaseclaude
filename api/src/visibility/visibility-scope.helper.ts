@@ -14,11 +14,70 @@ import { Prisma } from '@prisma/client';
 import type { PrismaService } from '../prisma/prisma.service';
 import { AppliesTo, AppliesToOutletFacets, appliesToOutlet, isUnscoped, normalizeAppliesTo } from '../common/applies-to/applies-to';
 import { appliesToOutletWhere } from '../common/applies-to/applies-to.prisma';
+import { istMonthKey } from '../common/ist-date';
+import { isCampaignsOn, outOfCampaignReason } from './campaigns/campaigns.contract';
 
 /** The config slice these helpers read (programs/subPrograms tolerated absent on legacy rows). */
 export interface VisibilityProgramScopeLike {
   programs?: ReadonlyArray<string> | null;
   subPrograms?: ReadonlyArray<string> | null;
+  /**
+   * Visibility campaigns switch (VISIBILITY-CAMPAIGNS-DESIGN.md) — ONLY `=== true` is on (isCampaignsOn). When on, an
+   * outlet is in scope for month M only while it has an ACTIVE campaign membership covering M. Absent (every tenant
+   * without the switch — Bajaj) → every helper below returns exactly what it returned before.
+   */
+  campaigns?: boolean;
+}
+
+/** Which month ('YYYY-MM', IST) the campaign clause is evaluated for. Omitted → the current IST month. */
+export interface VisibilityScopeMonthOpts {
+  month?: string;
+}
+
+/**
+ * The ACTIVE campaign membership covering `month`: not removed, fromMonth ≤ M ≤ toMonth, campaign not archived.
+ * (Campaigns-on tenants only — the single definition every scope / stamping read uses.)
+ */
+export function visibilityCampaignMembershipWhere(month: string): Prisma.VisibilityCampaignOutletWhereInput {
+  return {
+    removedAt: null,
+    fromMonth: { lte: month },
+    toMonth: { gte: month },
+    campaign: { archivedAt: null },
+  };
+}
+
+/** The Outlet clause "in a live campaign for `month`" (campaigns-on tenants only). */
+export function visibilityCampaignOutletWhere(month: string): Prisma.OutletWhereInput {
+  return { visibilityCampaignOutlets: { some: visibilityCampaignMembershipWhere(month) } };
+}
+
+/** The month the campaign clause uses: the explicit one, else the current IST month. */
+function scopeMonth(opts: VisibilityScopeMonthOpts | undefined): string {
+  return opts?.month ?? istMonthKey(new Date());
+}
+
+/**
+ * `{ month }` for a caller working on a specific (possibly past) month — ONLY when campaigns are on; undefined when the
+ * switch is off, so a caller can pass it through without changing a single argument of today's calls.
+ */
+export function campaignMonthOpts(
+  cfg: VisibilityProgramScopeLike | null | undefined,
+  month: string,
+): VisibilityScopeMonthOpts | undefined {
+  return isCampaignsOn(cfg) ? { month } : undefined;
+}
+
+/**
+ * The config WITHOUT the campaign clause — for month-independent capture reads (e.g. Gifsy's whole "waiting for
+ * review" queue across every month), where one month's membership must not hide another month's capture. Switch off →
+ * the SAME object (no copy).
+ */
+export function withoutCampaignScope<T extends VisibilityProgramScopeLike>(cfg: T): T {
+  if (!isCampaignsOn(cfg)) return cfg;
+  const { campaigns: _off, ...rest } = cfg;
+  void _off;
+  return rest as T;
 }
 
 /** The program/sub-program narrowing as an AppliesTo (outletTypes always empty — outletScope owns types). */
@@ -45,14 +104,19 @@ export function visibilityProgramMatches(
  * Merge the program/sub-program narrowing into an existing Outlet where. Unscoped → returns `base`
  * UNCHANGED (same object, byte-identical query); scoped → `{ AND: [base, programWhere] }` (never a
  * spread — `base` may carry its own OR/AND).
+ *
+ * Campaigns ON (`cfg.campaigns === true`) → the live-campaign membership clause for `opts.month` (default: the current
+ * IST month) is AND-ed in as well. Switch off → exactly the result above (same object when unscoped).
  */
 export function withVisibilityProgramWhere(
   base: Prisma.OutletWhereInput,
   cfg: VisibilityProgramScopeLike | null | undefined,
+  opts?: VisibilityScopeMonthOpts,
 ): Prisma.OutletWhereInput {
   const scope = visibilityProgramScope(cfg);
-  if (isUnscoped(scope)) return base;
-  return { AND: [base, appliesToOutletWhere(scope)] };
+  const campaign = isCampaignsOn(cfg) ? visibilityCampaignOutletWhere(scopeMonth(opts)) : null;
+  if (isUnscoped(scope)) return campaign ? { AND: [base, campaign] } : base;
+  return campaign ? { AND: [base, appliesToOutletWhere(scope), campaign] } : { AND: [base, appliesToOutletWhere(scope)] };
 }
 
 /**
@@ -87,10 +151,22 @@ export function visibilityUniverseWhere(
      * Omitted → today's universe (every other caller, and every open / not-started window).
      */
     activeDuring?: { start: Date; end: Date };
+    /**
+     * Campaigns-on tenants only: the month ('YYYY-MM', IST) whose live campaign membership is required. Omitted → the
+     * IST month of `activeDuring.start` for a closed period, else the current IST month. Ignored when the switch is off.
+     */
+    month?: string;
   } = {},
 ): Prisma.OutletWhereInput {
-  if (!opts.activeDuring) return withVisibilityProgramWhere(visibilityUniverseBase(clientId, cfg.outletScope), cfg);
+  if (!opts.activeDuring) {
+    return withVisibilityProgramWhere(
+      visibilityUniverseBase(clientId, cfg.outletScope),
+      cfg,
+      opts.month !== undefined ? { month: opts.month } : undefined,
+    );
+  }
   const { start, end } = opts.activeDuring;
+  const monthOpts = isCampaignsOn(cfg) ? { month: opts.month ?? istMonthKey(start) } : undefined;
   return withVisibilityProgramWhere(
     {
       clientId,
@@ -104,6 +180,7 @@ export function visibilityUniverseWhere(
       ],
     },
     cfg,
+    monthOpts,
   );
 }
 
@@ -129,6 +206,14 @@ export function visibilityWindowUniverseWhere(
   cfg: VisibilityProgramScopeLike & { outletScope: ReadonlyArray<string> },
   window: { start: Date; end: Date; closed: boolean },
 ): Prisma.OutletWhereInput {
+  // Campaigns-on tenants: the campaign membership is checked for THE WINDOW'S month (its IST start day's month) — a
+  // past / future window is never judged by today's campaigns. Switch off → the exact calls of before.
+  if (isCampaignsOn(cfg)) {
+    const month = istMonthKey(window.start);
+    return window.closed
+      ? visibilityUniverseWhere(clientId, cfg, { activeDuring: { start: window.start, end: window.end }, month })
+      : visibilityUniverseWhere(clientId, cfg, { month });
+  }
   return window.closed
     ? visibilityUniverseWhere(clientId, cfg, { activeDuring: { start: window.start, end: window.end } })
     : visibilityUniverseWhere(clientId, cfg);
@@ -162,6 +247,26 @@ export const OUT_OF_SCOPE_REASON_SELECT = {
 } as const;
 
 /**
+ * The select for {@link visibilityOutOfScopeReason}: switch off → {@link OUT_OF_SCOPE_REASON_SELECT} itself (same
+ * object, byte-identical query); campaigns on → plus the outlet's active membership covering `month` (≤ 1 row), so the
+ * reason can say "not in a live campaign" in plain words.
+ */
+export function outOfScopeReasonSelect(
+  cfg: VisibilityProgramScopeLike | null | undefined,
+  opts?: VisibilityScopeMonthOpts,
+) {
+  if (!isCampaignsOn(cfg)) return OUT_OF_SCOPE_REASON_SELECT;
+  return {
+    ...OUT_OF_SCOPE_REASON_SELECT,
+    visibilityCampaignOutlets: {
+      where: visibilityCampaignMembershipWhere(scopeMonth(opts)),
+      select: { id: true },
+      take: 1,
+    },
+  } as const;
+}
+
+/**
  * True when visibility can NEVER apply to this outlet as it stands — its outlet type is not in the programme's
  * outlet scope, or its programme / sub-programme is not covered (owner 2026-11-21: "if something is not applicable,
  * hide it" — e.g. wholesalers). Checked independently of the temporary states (KYC pending, parked, deactivated…),
@@ -179,6 +284,11 @@ export function visibilityNotApplicable(
  * WHY an outlet is not in visibility scope, in plain words — for the 400 a rep gets and the reason shown instead of
  * the "Capture Visibility" button. This only EXPLAINS a decision: whether an outlet is in scope is always decided by
  * the database query on {@link visibilityUniverseWhere}. Checks run in the rule's order; null = no rule fails here.
+ *
+ * Campaigns ON: after every other rule passes, an outlet with no active membership covering `opts.month` (default:
+ * the current IST month) gets {@link outOfCampaignReason}. Read the outlet with {@link outOfScopeReasonSelect} so
+ * `visibilityCampaignOutlets` holds that membership; when the field was not read the outlet is treated as having
+ * none (fail-closed — this only explains a decision the database already made). Switch off → unchanged.
  */
 export function visibilityOutOfScopeReason(
   outlet: {
@@ -189,8 +299,10 @@ export function visibilityOutOfScopeReason(
     programName?: string | null;
     programCategory?: string | null;
     outletType?: { code: string } | null;
+    visibilityCampaignOutlets?: ReadonlyArray<unknown> | null;
   },
   cfg: VisibilityProgramScopeLike & { outletScope: ReadonlyArray<string> },
+  opts?: VisibilityScopeMonthOpts,
 ): string | null {
   if (outlet.deletedAt) return 'This outlet has been removed, so visibility cannot be captured for it.';
   if (outlet.deactivatedAt) return 'This outlet is deactivated, so visibility cannot be captured for it.';
@@ -203,6 +315,9 @@ export function visibilityOutOfScopeReason(
   }
   if (!visibilityProgramMatches(cfg, { program: outlet.programName ?? null, subProgram: outlet.programCategory ?? null })) {
     return "This outlet's programme / sub-programme is not part of the visibility programme.";
+  }
+  if (isCampaignsOn(cfg) && !(outlet.visibilityCampaignOutlets && outlet.visibilityCampaignOutlets.length > 0)) {
+    return outOfCampaignReason(scopeMonth(opts));
   }
   return null;
 }
