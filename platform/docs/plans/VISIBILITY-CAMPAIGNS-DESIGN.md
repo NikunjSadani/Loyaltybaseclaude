@@ -17,6 +17,37 @@ nothing goes to staging without the owner's OK.
 7. Reject → rep can re-take (same month window).
 8. Payouts stay on Excel upload.
 
+## Owner decisions 2027-01-01 — SUPERSEDE the filter model wherever this doc says otherwise
+1. **ADDITIVE model (restates decision 1).** "The outlets mapped for visibility in the outlet-level configuration will
+   anyways be there for visibility. Campaigns are for specific months where ADDITIONAL outlets will have this
+   visibility." Scope for month M = STANDING (today's rule, unchanged) ∪ (outlet guards + a live campaign membership
+   covering M) — only for months inside a recorded campaign period. A campaign never removes a standing outlet.
+   Campaign-only outlets keep every outlet-level guard (same tenant, not removed / deactivated, KYC-approved, not Not
+   interested / Parked) but need not be of a standing outlet type or programme. Sales levels allowed to capture stay
+   tenant-wide. No "not in a campaign" banner / section / refusal any more.
+2. **Two captures.** A standing outlet that is ALSO in a live campaign for M is captured TWICE that month: one STANDING
+   capture (tenant form, campaignId null) and one CAMPAIGN capture (the campaign's form). Uniqueness + frequency 1/month
+   are per stream: partial unique indexes (client, outlet, window) WHERE campaignId IS NULL and (client, outlet, window,
+   campaign) WHERE campaignId IS NOT NULL (migration `20270101110000_visibility_capture_streams` — builds two unique
+   indexes on `visibility_captures` and drops the old one: QUIET WINDOW). The rep list shows such an outlet in the
+   standing section AND under its campaign card (rows keyed `rowKey`, each with its own capture); submit / sales form /
+   outlet status / guide take `campaignId` (= the stream; absent = standing; refused 400 when the switch is off).
+   Audit queue, report, Excel, dashboards and reminders count per (outlet, window, stream) — two rows for that outlet,
+   Campaign column "Standing" vs the campaign name; filters: a campaign or "Standing (no campaign)" (`STANDING`).
+3. **Q3** Head office may add ANY active outlet of the client to a campaign (standing or not); the overlap rule is
+   unchanged (one live campaign per outlet).
+4. **Q4 Reviewer.** The client's Visibility Auditor queue shows ALL the tenant's captures (standing + campaign); hold /
+   approve / reject / notifications per capture (campaign tenants only). For campaign tenants **Gifsy is VIEW-ONLY**:
+   trigger = the tenant has campaign scope info (switch on OR recorded campaign periods — `hasCampaignScopeConfig`).
+   Gifsy's own review queue shows their captures read-only (`reviewReadOnlyReason`; approve / reject / photo-review →
+   403 `GIFSY_VIEW_ONLY_MESSAGE`); an assumed Gifsy admin on `/visibility/audit` can view but not decide. Bajaj and every
+   non-campaign tenant: Gifsy reviews exactly as today.
+5. **Q5 Switch-off mid-month.** Campaign outlets stop being ADDED from that month (the open period closes at the
+   previous month); standing never changes; captures already taken stay recorded; earlier campaign months are never
+   rewritten (reports / Excel keep their campaign outlets).
+6. **Q6 Points.** The points engine uses ONLY the standing capture over the standing universe, exactly as today;
+   campaign captures feed reports and Excel only.
+
 ## Current state (verified)
 - Review is Gifsy-only today: `api/src/visibility/visibility-review.controller.ts:25` `@Roles('GIFSY_ADMIN')`.
 - One scope helper decides who can be captured: `visibility-scope.helper.ts:49` `withVisibilityProgramWhere`, `:72` `visibilityUniverseWhere` (used by rep list, reports, Excel, dashboards, reminders, guide, points loader).
@@ -247,9 +278,9 @@ doesn't rewrite campaign months either."
 - `campaignRuleApplies(cfg, month)` = the month is inside a period — REGARDLESS of the switch (the switch only controls
   whether NEW campaign behaviour — stamping, screens, queue — is active now). No period but switch on → every month (the
   pre-decision behaviour); an open period with the switch off (inconsistent data) counts only up to last month.
-- Consumers: the scope helper (`withVisibilityProgramWhere`, out-of-scope reason + select, closed-window universe) — so
-  the report screen, Excel, dashboards, metrics, reminders and the guide preview follow it — and the points loader's
-  `scopeCfg` per compute month. Month-aware callers pass the month whenever the config carries campaign scope info
+- Consumers: the scope helper (`withVisibilityProgramWhere` = standing OR campaign branch, out-of-scope reason +
+  select, closed-window universe) — so the report screen, Excel, dashboards, metrics, reminders and the guide preview
+  follow it. (The points loader does NOT: Q6 — standing only.) Month-aware callers pass the month whenever the config carries campaign scope info
   (`hasCampaignScopeConfig`), not only when the switch is on. With the switch off, campaign columns / filters stay hidden
   (only the SCOPE of a campaign month is kept).
 
@@ -275,6 +306,10 @@ doesn't rewrite campaign months either."
 - U14 `AuditQueueResponse.heldTotal` — every held campaign capture of the tenant, independent of the filters.
 
 ### Cutover notes — migrations (S8)
+- `20270101110000_visibility_capture_streams` touches the LIVE `visibility_captures` table of every tenant (Bajaj):
+  it creates the two partial unique indexes (writes wait while each builds) and then drops the old unique index. Existing
+  rows all have campaignId NULL, so the standing index enforces exactly the old uniqueness. ⚠️ Run in the quiet window;
+  if the table lock cannot be taken within `lock_timeout` (5 s — busy writers) the file fails cleanly — re-run (idempotent) after `migrate resolve --rolled-back`.
 - Every campaigns migration is RETRY-SAFE: `CREATE TABLE/INDEX IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`, FKs in
   `DO $$ … EXCEPTION WHEN duplicate_object` blocks; the enum value stays alone in its own file (`ADD VALUE IF NOT EXISTS`).
   Guarded by `visibility-campaigns.migration.spec.ts` (runs every file twice → same shape).
