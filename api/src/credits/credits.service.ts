@@ -163,6 +163,7 @@ import {
   fileSnapshotMetadata,
   payoutDownloadCopyFile,
   payoutDownloadCopyPreview,
+  type PayoutCopyAckFlags,
   type PayoutCopyPreview,
 } from './payout-download-copy';
 import {
@@ -5116,7 +5117,7 @@ export class CreditsService {
   async payoutDownloadCopyFile(
     user: JwtPayload,
     id: string,
-    ack: { acknowledgeChanged?: boolean; acknowledgeSent?: boolean } = {},
+    ack: PayoutCopyAckFlags = {},
   ) {
     return payoutDownloadCopyFile(this.prisma, user, id, ack);
   }

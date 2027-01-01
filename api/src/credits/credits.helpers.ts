@@ -496,7 +496,9 @@ export function parseUtrUpload(
     };
   }
 
-  // "Download again" (owner 2026-12-22): a MARKED copy (rows paid/changed since) is never a results file.
+  // "Download again" (owner 2026-12-22): a MARKED copy (rows paid/changed since) is never a results file. An UNMARKED
+  // rebuilt copy (owner 2027-01-01, Option B) carries the normal title + headers and is accepted: rows are matched by
+  // the "Outlet ID" column below (never by position), so its row order and today's Phone/Deactivated cells are inert.
   // Belt-and-braces (re-audit I1): the "Status now" column exists ONLY in a marked copy, so a copy whose title row was
   // edited or replaced is still refused.
   if (
@@ -505,7 +507,7 @@ export function parseUtrUpload(
   ) {
     return {
       headerError:
-        'This is a COPY of a payout file ("Download again"), made after some rows were already paid or changed — it cannot be used to upload UTR results. Fill in and upload the ORIGINAL file of this download.',
+        'This is a COPY of a payout file ("Download again"), made after some rows were already paid or changed (or rebuilt from records that do not match the original) — it cannot be used to upload UTR results. Fill in and upload the ORIGINAL file of this download.',
       rows: [],
       hasErrors: false,
       canProceed: false,

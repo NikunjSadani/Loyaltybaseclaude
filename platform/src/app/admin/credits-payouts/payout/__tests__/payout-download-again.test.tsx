@@ -11,6 +11,8 @@
  * DA6: X-Copy-Changed-Rows differs from the preview → not saved, new counts shown, must confirm again
  * DA7: a 409 with a fresh preview → new counts + re-confirm; other errors show the server text, never "Nothing was saved"
  * DA8: Close is labelled with the code and returns focus to the trigger
+ * DA9: unmarked REBUILT copy (owner 2027-01-01) → case note + double-payment warning + notes; record-only confirm →
+ *      acknowledgeRecordOnly=true; a 409 with a now-marked preview → re-confirm
  */
 
 import React from 'react';
@@ -166,6 +168,49 @@ describe('Download again', () => {
     await userEvent.click(await screen.findByRole('button', { name: 'Close copy of PD-2026-11-003' }));
     expect(screen.queryByRole('region', { name: /Copy of PD-2026-11-003/ })).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getByRole('button', { name: 'Download again PD-2026-11-003' })).toHaveFocus());
+  });
+
+  it('DA9 (owner 2027-01-01, Option B): unmarked REBUILT copy → case note + double-payment warning + rebuild notes; record-only confirm → acknowledgeRecordOnly', async () => {
+    const REBUILT_OK = {
+      ...UNCHANGED, source: 'REBUILT', rebuiltUnmarked: true, requiredAck: 'acknowledgeRecordOnly', originalRowCount: null,
+      caseNote: 'Rebuilt copy — every row is still awaiting the bank result and the total matches the original exactly (12 rows, ₹12345.00), so it is not marked and can be used to upload UTRs.',
+      rebuildNotes: ["This file was made before exact copies were kept, so it was rebuilt from the payout records. Bank details are the ones frozen with the original file; the Phone and Deactivated columns show TODAY's values, and the row order may differ from the original."],
+    };
+    const calls = install([REBUILT_OK], () => xlsx('0'));
+    const { unmount } = render(<DownloadAgain downloadId="d1" downloadCode="PD-2026-11-003" />);
+    await openIt();
+    expect(await screen.findByText(/so it is not marked and can be used to upload UTRs/)).toBeInTheDocument();
+    // The double-payment warning stays visible, and so do the rebuild notes.
+    expect(screen.getByText(/Sending this copy as well could pay these outlets twice/)).toBeInTheDocument();
+    expect(screen.getByText(/row order may differ from the original/)).toBeInTheDocument();
+    // Never the "checked with finance … NOT uploaded" box — the bank already has the original.
+    expect(screen.queryByRole('checkbox', { name: /checked with finance/ })).not.toBeInTheDocument();
+    const box = screen.getByRole('checkbox', {
+      name: "I'll use this copy only to record bank results (UTRs). I will NOT send it to the bank — the original was already sent.",
+    });
+    expect(screen.getByRole('button', { name: /Download copy/ })).toBeDisabled();
+    await userEvent.click(box);
+    await userEvent.click(screen.getByRole('button', { name: /Download copy/ }));
+    await waitFor(() => expect(downloadBlob).toHaveBeenCalledTimes(1));
+    expect(calls.at(-1)).toEqual({ url: '/api/admin/credits/payout-downloads/d1/file?acknowledgeRecordOnly=true', method: 'GET' });
+    unmount();
+    vi.unstubAllGlobals();
+    downloadBlob.mockReset();
+
+    // A row settles between preview and download → the server refuses (409) with a MARKED preview → re-confirm.
+    const NOW_MARKED = {
+      ...PREVIEW, source: 'REBUILT', rebuiltUnmarked: false, changed: { total: 1, byState: { PAID: 1 } },
+      caseNote: 'Rebuilt copy — marked as a COPY because 1 row has changed since. It cannot be used to upload UTRs.',
+    };
+    install([REBUILT_OK], () => json({ success: false, error: 'No copy was made', details: { preview: NOW_MARKED } }, 409));
+    render(<DownloadAgain downloadId="d1" downloadCode="PD-2026-11-003" />);
+    await openIt();
+    await userEvent.click(await screen.findByRole('checkbox', { name: /only to record bank results/ }));
+    await userEvent.click(screen.getByRole('button', { name: /Download copy/ }));
+    expect(await screen.findByText(/statuses changed while the copy was being prepared/)).toBeInTheDocument();
+    expect(screen.getByText(/It cannot be used to upload UTRs\./)).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: /must NOT be uploaded/ })).not.toBeChecked();
+    expect(downloadBlob).not.toHaveBeenCalled();
   });
 
   it('changedSummary: singular wording', () => {
