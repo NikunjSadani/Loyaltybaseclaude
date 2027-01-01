@@ -12,7 +12,11 @@
  *  - rows changed (or an incomplete rebuilt copy) → the file is MARKED as a COPY not to upload; tick "I understand…"
  *    (`acknowledgeChanged=true`);
  *  - nothing changed → the file content is the original's, but the original was very likely already handed to the
- *    bank; tick "I've checked with finance that the original file was NOT uploaded" (`acknowledgeSent=true`).
+ *    bank; tick "I've checked with finance that the original file was NOT uploaded" (`acknowledgeSent=true`);
+ *  - REBUILT copy with nothing changed and a total matching the original exactly (owner 2027-01-01, Option B) → NOT
+ *    marked, so the UTR upload accepts it; tick "I'll use this copy only to record bank results (UTRs)…"
+ *    (`acknowledgeRecordOnly=true`). The double-payment warning and the rebuild notes stay visible.
+ * The flag sent is always the server's `requiredAck` (the server enforces it).
  * If statuses change between the preview and the download, the copy is not saved: the new counts are shown and the
  * operator confirms again.
  */
@@ -24,6 +28,10 @@ import { downloadBlob } from '@/lib/download';
 import { readJsonSafe, responseErrorMessage, networkErrorMessage } from '@/lib/safe-response';
 
 type ChangedState = 'PAID' | 'FAILED' | 'CANCELLED' | 'REVERSED' | 'MOVED' | 'MIXED';
+type CopyAck = 'acknowledgeChanged' | 'acknowledgeSent' | 'acknowledgeRecordOnly';
+
+export const RECORD_ONLY_ACK =
+  "I'll use this copy only to record bank results (UTRs). I will NOT send it to the bank — the original was already sent.";
 
 export interface PayoutCopyPreview {
   downloadId: string;
@@ -36,7 +44,11 @@ export interface PayoutCopyPreview {
   incomplete: boolean;
   blocked?: boolean;
   marked?: boolean;
-  requiredAck?: 'acknowledgeChanged' | 'acknowledgeSent';
+  /** REBUILT, nothing changed, total matches → not marked; usable to upload UTRs (owner 2027-01-01). */
+  rebuiltUnmarked?: boolean;
+  requiredAck?: CopyAck;
+  /** Server's plain-words statement of which case applies. */
+  caseNote?: string;
   changed: { total: number; byState: Partial<Record<ChangedState, number>> };
   rebuildNotes: string[];
 }
@@ -64,6 +76,11 @@ function isPreview(v: unknown): v is PayoutCopyPreview {
 /** Older API builds send no `marked` — derive it the same way the server does. */
 function isMarked(p: PayoutCopyPreview): boolean {
   return p.marked ?? (p.changed.total > 0 || p.incomplete || p.source === 'REBUILT');
+}
+
+/** The acknowledgement the server requires — its own `requiredAck`, else derived the way older builds did. */
+function requiredAckOf(p: PayoutCopyPreview): CopyAck {
+  return p.requiredAck ?? (isMarked(p) ? 'acknowledgeChanged' : 'acknowledgeSent');
 }
 
 /** "3 rows have since been marked PAID (2) / marked FAILED (1)". */
@@ -137,7 +154,7 @@ export default function DownloadAgain({ downloadId, downloadCode }: { downloadId
     setError('');
     setRecheck(false);
     setDone(false);
-    const flag = isMarked(preview) ? 'acknowledgeChanged' : 'acknowledgeSent';
+    const flag = requiredAckOf(preview);
     try {
       const res = await fetch(`${base}/file?${flag}=true`);
       const type = res.headers?.get?.('Content-Type') ?? '';
@@ -170,6 +187,7 @@ export default function DownloadAgain({ downloadId, downloadCode }: { downloadId
   }
 
   const marked = !!preview && isMarked(preview);
+  const recordOnly = !!preview && !marked && requiredAckOf(preview) === 'acknowledgeRecordOnly';
   const blocked = !!preview && !!preview.blocked;
   const canDownload = !!preview && preview.rowCount > 0 && !blocked;
 
@@ -257,6 +275,17 @@ export default function DownloadAgain({ downloadId, downloadCode }: { downloadId
                 </p>
               )}
 
+              {/* Which case applies, in the server's words (no silent pass-through) — every rebuilt copy says why it is / is not marked. */}
+              {!blocked && preview.source === 'REBUILT' && (recordOnly || preview.caseNote) && (
+                <p className="flex items-start gap-1.5 font-medium">
+                  <Info className="w-3.5 h-3.5 mt-0.5 shrink-0 text-gray-500" />
+                  <span>
+                    {preview.caseNote ??
+                      'Rebuilt copy — every row still awaiting the bank result and totals match, so it can be used to upload UTRs.'}
+                  </span>
+                </p>
+              )}
+
               {preview.source === 'REBUILT' && preview.rebuildNotes.length > 0 && (
                 <ul className="space-y-0.5">
                   {preview.rebuildNotes.map((n) => (
@@ -276,7 +305,9 @@ export default function DownloadAgain({ downloadId, downloadCode }: { downloadId
                         ? preview.changed.total > 0 || preview.incomplete
                           ? 'I understand some rows were already paid or changed — this copy must NOT be uploaded to the bank as-is.'
                           : 'I understand this is a rebuilt copy, not the original file — it must NOT be uploaded to the bank as-is.'
-                        : "I've checked with finance that the original file was NOT uploaded to the bank."}
+                        : recordOnly
+                          ? RECORD_ONLY_ACK
+                          : "I've checked with finance that the original file was NOT uploaded to the bank."}
                     </span>
                   </label>
                   <div className="flex items-center gap-2">
