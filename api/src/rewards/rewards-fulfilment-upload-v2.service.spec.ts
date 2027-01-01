@@ -28,6 +28,13 @@ const gifsy: JwtPayload = { sub: 'admin1', role: 'GIFSY_ADMIN', clientId: 'deole
 /** IST day key `n` days before now, and its DD-MM-YYYY sheet text. */
 const daysAgo = (n: number) => istDateKey(new Date(Date.now() - n * DAY));
 const sheetText = (key: string) => key.split('-').reverse().join('-');
+/**
+ * Notices minus the calendar-driven ones (earlier quarter / previous FY). `daysAgo(n)` falls in the previous quarter
+ * (or FY) during the first n days of a quarter, where those notices are CORRECT — they have their own tests below, so
+ * tests about other behaviour ignore them instead of failing on the first days of January / April / July / October.
+ */
+const nonCalendarNotices = <T extends { kind: string }>(ns: T[] | undefined): T[] =>
+  (ns ?? []).filter((n) => n.kind !== 'EARLIER_QUARTER_DELIVERY' && n.kind !== 'PREVIOUS_FY_DELIVERY');
 const istNoon = (key: string) => {
   const [y, m, d] = key.split('-').map(Number);
   return new Date(Date.UTC(y, m - 1, d, 12) - 330 * 60_000);
@@ -284,7 +291,8 @@ describe('bulk fulfilment upload v2 (real transitionOrder)', () => {
       const dispatch = daysAgo(10);
       const delivery = daysAgo(5);
       const res = await service.uploadFulfilment(gifsy, file(['', '', '', 'DELIVERED', sheetText(dispatch), sheetText(delivery)]));
-      expect(res).toMatchObject({ succeeded: 1, failed: 0, notices: [] });
+      expect(res).toMatchObject({ succeeded: 1, failed: 0 });
+      expect(nonCalendarNotices(res.notices)).toEqual([]);
       expect(order.dispatchedAt).toEqual(istNoon(dispatch));
       expect(order.deliveredAt).toEqual(istNoon(delivery));
       expect(history.map((h) => (h.metadata as { effectiveAt?: string } | undefined)?.effectiveAt)).toEqual([
@@ -403,8 +411,9 @@ describe('bulk fulfilment upload v2 (real transitionOrder)', () => {
       expect(res.succeeded).toBe(1);
       expect(order.dispatchedAt).toEqual(istNoon(d));
       // ONE grouped line (not a per-row notice); the inherited steps say where their date came from.
-      expect(res.notices).toEqual([expect.objectContaining({ kind: 'DISPATCH_FROM_DELIVERY_DATE', row: null, count: 1 })]);
-      expect(res.notices![0].message).toMatch(/^1 order had no Dispatch date, so the dispatch was recorded on the Delivery date \(RDM-1\)\./);
+      const notices = nonCalendarNotices(res.notices);
+      expect(notices).toEqual([expect.objectContaining({ kind: 'DISPATCH_FROM_DELIVERY_DATE', row: null, count: 1 })]);
+      expect(notices[0].message).toMatch(/^1 order had no Dispatch date, so the dispatch was recorded on the Delivery date \(RDM-1\)\./);
       expect(history.map((h) => (h.metadata as { effectiveAtSource?: string }).effectiveAtSource)).toEqual([
         'INHERITED_FROM_DELIVERY_DATE', 'INHERITED_FROM_DELIVERY_DATE', 'FULFILMENT_SHEET',
       ]);
