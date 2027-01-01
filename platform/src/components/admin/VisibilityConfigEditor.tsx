@@ -15,6 +15,8 @@
  *     sales app; none ticked = OFF.
  *   - allowApproveOverride (optional, tenant-scoped, default OFF): reviewers may approve a capture whose photo
  *     was rejected ("Approve anyway"), recorded as an override.
+ *   - campaigns (optional, per-tenant switch, default OFF — VISIBILITY-CAMPAIGNS-DESIGN.md): Gifsy Admin only, needs
+ *     frequency 1 (the server refuses otherwise; its reason is shown). Sent only when changed, like the override.
  *
  * The WHOLE block is saved via `visibilityApi.setConfig` (REPLACE-WHOLE PUT /config).
  * Cloned-and-adapted from the Scheme admin UX; it does NOT import the scheme feature.
@@ -22,7 +24,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Save, AlertCircle, CheckCircle, Loader2, MapPin, Layers, CalendarClock, Users, Camera, ShieldCheck,
+  Save, AlertCircle, CheckCircle, Loader2, MapPin, Layers, CalendarClock, Users, Camera, ShieldCheck, Flag,
 } from 'lucide-react';
 import { visibilityApi } from '@/lib/visibility';
 import { formCapturesLocation, type VisibilityConfig } from '@/lib/visibility-types';
@@ -34,6 +36,7 @@ import { ScopeMultiSelect } from '@/components/admin/scope-multi-select';
 import { MatchingOutletCount, ScopeOptionsStatus } from '@/components/admin/applies-to-fields';
 import { useScopeOptions, valueOptions } from '@/lib/kpi-scope';
 import { useIsGifsyAdmin } from '@/lib/use-is-gifsy-admin';
+import { refreshGifsySettings } from '@/lib/gifsy-settings';
 
 const SALES_LEVELS: SalesRole[] = ['XSR', 'SO', 'ASM', 'RSM', 'ZNM', 'NSM'];
 
@@ -78,6 +81,8 @@ export function VisibilityConfigEditor() {
   // tab saving other settings can never flip it back.
   const isOwner = useIsGifsyAdmin();
   const [loadedOverride, setLoadedOverride] = useState(false);
+  // Visibility campaigns switch (VISIBILITY-CAMPAIGNS-DESIGN.md): same owner-only + send-only-when-changed rules.
+  const [loadedCampaigns, setLoadedCampaigns] = useState(false);
 
   const hydrate = useCallback(async () => {
     setLoading(true);
@@ -101,8 +106,10 @@ export function VisibilityConfigEditor() {
         subPrograms: strList(d?.subPrograms),
         salesPhotoViewLevels: strList(d?.salesPhotoViewLevels),
         allowApproveOverride: d?.allowApproveOverride === true,
+        campaigns: d?.campaigns === true,
       });
       setLoadedOverride(d?.allowApproveOverride === true);
+      setLoadedCampaigns(d?.campaigns === true);
     } else {
       setLoadError(res.error);
     }
@@ -174,6 +181,9 @@ export function VisibilityConfigEditor() {
   // Geo-fence enabled but the active form produces NO device location = the fence can never
   // be evaluated → it silently passes everything (defeats D10). Warn + block save.
   const geoFenceNeedsGps = config.geoFence.enabled && formHasLocation === false;
+  const campaignsChanged = (config.campaigns === true) !== loadedCampaigns;
+  // Campaigns need exactly one capture a month (the server refuses otherwise — this only warns ahead of it).
+  const campaignsFrequencyClash = config.campaigns === true && config.frequencyPerMonth !== 1;
 
   const save = async () => {
     setMsg(null);
@@ -201,12 +211,17 @@ export function VisibilityConfigEditor() {
       ...((config.allowApproveOverride === true) !== loadedOverride
         ? { allowApproveOverride: config.allowApproveOverride === true }
         : {}),
+      // Campaigns switch: sent ONLY when changed here (absent → the server keeps the stored value).
+      ...(campaignsChanged ? { campaigns: config.campaigns === true } : {}),
     });
     setSaving(false);
     if (res.success) {
       // The saved value is now the baseline (a second save without touching the toggle omits it again).
       setLoadedOverride(config.allowApproveOverride === true);
+      setLoadedCampaigns(config.campaigns === true);
       setMsg({ kind: 'ok', text: 'Visibility configuration saved.' });
+      // The Campaigns tab / screens follow the tenant settings — refresh them so the change shows now.
+      if (campaignsChanged) void refreshGifsySettings({ force: true });
     }
     else setMsg({ kind: 'err', text: res.error });
   };
@@ -432,8 +447,46 @@ export function VisibilityConfigEditor() {
         </label>
       </div>
 
+      {/* Visibility campaigns (per-tenant switch, OFF by default; Gifsy Admin only; needs 1 capture a month) */}
+      <div className="bg-white border border-gray-200 rounded-xl p-4 space-y-3" data-testid="visibility-campaigns-switch">
+        <div className="flex items-center gap-2">
+          <Flag className="w-4 h-4 text-[var(--brand-primary)]" aria-hidden />
+          <p className="text-sm font-semibold text-gray-800">Visibility campaigns</p>
+        </div>
+        <label className={`flex items-start gap-3 ${isOwner ? 'cursor-pointer' : 'cursor-not-allowed'}`}>
+          <button type="button" aria-pressed={config.campaigns === true}
+            aria-label="Turn on visibility campaigns"
+            disabled={!isOwner}
+            aria-describedby={!isOwner ? 'campaigns-owner-only' : undefined}
+            onClick={() => setConfig((c) => ({ ...c, campaigns: !(c.campaigns === true) }))}
+            className={`w-9 h-5 rounded-full transition-colors flex-shrink-0 mt-0.5 relative disabled:opacity-60 ${config.campaigns ? 'bg-[var(--brand-primary)]' : 'bg-gray-200'}`}>
+            <div className={`w-4 h-4 bg-white rounded-full absolute top-0.5 shadow transition-all ${config.campaigns ? 'left-4' : 'left-0.5'}`} />
+          </button>
+          <div>
+            <p className="text-xs font-medium text-gray-800">Only outlets in a live campaign are captured</p>
+            <p className="text-[11px] text-gray-500">
+              When on, reps capture only outlets that are in a live visibility campaign for the month (one capture a
+              month), each campaign has its own photo form, and the client&apos;s head office can create and manage
+              campaigns. When off, nothing about visibility changes.
+            </p>
+            {!isOwner && (
+              <p id="campaigns-owner-only" className="text-[11px] text-gray-600 mt-0.5" data-testid="campaigns-owner-only">
+                Only a Gifsy Admin can turn this on or off. Saving this page keeps the current setting.
+              </p>
+            )}
+          </div>
+        </label>
+        {campaignsFrequencyClash && (
+          <p role="status" data-testid="campaigns-frequency-warning"
+            className="flex items-start gap-1.5 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden />
+            Campaigns need one capture a month. Set Capture frequency to 1 — saving with {config.frequencyPerMonth}× will be refused.
+          </p>
+        )}
+      </div>
+
       {msg && (
-        <p className={`text-xs flex items-center gap-1.5 ${msg.kind === 'ok' ? 'text-green-600' : 'text-red-500'}`}>
+        <p role={msg.kind === 'err' ? 'alert' : 'status'} className={`text-xs flex items-center gap-1.5 ${msg.kind === 'ok' ? 'text-green-600' : 'text-red-500'}`}>
           {msg.kind === 'ok' ? <CheckCircle className="w-3.5 h-3.5" /> : <AlertCircle className="w-3.5 h-3.5" />}{msg.text}
         </p>
       )}

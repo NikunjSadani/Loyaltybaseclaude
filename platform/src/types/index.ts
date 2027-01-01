@@ -558,6 +558,8 @@ export interface GifsySettings {
     };
     programs?:          string[];
     subPrograms?:       string[];
+    /** Visibility campaigns switch — present (true) only when ON; absent = OFF (VISIBILITY-CAMPAIGNS-DESIGN.md). */
+    campaigns?:         boolean;
   };
   /**
    * Per-tenant identity/payout uniqueness policy. GIFSY_ADMIN-only write. REPLACE-WHOLE nested
