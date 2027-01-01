@@ -115,6 +115,23 @@ const statusWrites = () =>
 describe('bulk fulfilment upload v2 (real transitionOrder)', () => {
   let service: RewardsService;
 
+  // Dates here are "n days ago" and several tests expect NO "earlier quarter" TDS notice. Near a quarter start (e.g. 1 Jan)
+  // "5 days ago" is in the previous quarter and that notice correctly appears. So pin the clock (Date only) for the whole
+  // file — fixtures included — to the middle of the PREVIOUS IST quarter, computed from the real date: always in the
+  // past, never within 45 days of a quarter boundary.
+  beforeEach(() => {
+    const ist = new Date(Date.now() + 330 * 60_000); // IST wall clock
+    const qStartMonth = Math.floor(ist.getUTCMonth() / 3) * 3;
+    const qStartUtc = Date.UTC(ist.getUTCFullYear(), qStartMonth, 1) - 330 * 60_000;
+    jest.useFakeTimers({
+      now: new Date(qStartUtc - 45 * DAY + 6 * 3_600_000),
+      doNotFake: ['nextTick', 'setImmediate', 'clearImmediate', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask', 'hrtime', 'performance'],
+    });
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
   beforeEach(async () => {
     jest.clearAllMocks();
     history.length = 0;
