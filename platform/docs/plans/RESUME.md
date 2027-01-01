@@ -399,7 +399,9 @@ Detailed runbooks: [`runbooks/PROD-CUTOVER-RECORD.md`](runbooks/PROD-CUTOVER-REC
   counts as on file). On a field-flagged re-KYC the payment group then OPENS as if flagged (server `withPayoutNotOnFile`
   in `common/rekyc-fields`; wizard reads `existingKyc.payoutNotOnFile` — never re-judged). The server refuses a re-KYC
   that could set a payout but leaves none (`resolveReKycPayout` rule e); reviewers see getOne
-  `payoutMissingAfterApproval` as a red warning. Re-KYC Excel: ONE "Payment details (Bank or UPI)" column (Yes = the
+  `payoutMissingAfterApproval` as a red warning. Stale page: the wizard declares `paymentDetails` in
+  `reKycOpenedFields`; if a payout was saved meanwhile (payment locked again) the server refuses ("Payment details were
+  added for this outlet while you had this form open — reload…; nothing was saved.") — never a silent drop. Re-KYC Excel: ONE "Payment details (Bank or UPI)" column (Yes = the
   five payout text flags → whole group); old files with the six per-field payment columns are still accepted (OR'd).
 - ⚠️ **Known issue, OPEN (not fixed) — re-KYC for a multi-outlet partner:** the on-file docs are computed per
   PARTNER, not per outlet; and approval writes the staged address to the

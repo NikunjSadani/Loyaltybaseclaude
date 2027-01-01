@@ -28,7 +28,7 @@ import {
   hasReKycFlags, isReKycActionable, reKycRemarks, flaggedLabels,
   isWizardFieldFlagged, isWizardFieldEditable, isWizardFieldMissingOnFile, isDocOnFile, wizardTextIssue, REKYC_FIELDS,
   isWizardFieldFlaggedItself, isPayoutGroupOpen, PAYOUT_GROUP_LABEL,
-  withPayoutNotOnFile, PAYOUT_NOT_ON_FILE_NOTICE,
+  withPayoutNotOnFile, PAYOUT_NOT_ON_FILE_NOTICE, REKYC_PAYMENT_OPENED_FIELD,
   type ReKycFlags, type ReKycOnFile, type TextIssue,
 } from '@/lib/rekyc-fields';
 import { useTenantFeatures, normalizeFeatures } from '@/lib/tenant-features';
@@ -2253,6 +2253,13 @@ export default function NewKYCPage() {
         // onFileTextIssues, or the fallback in isSlotEditable). If a valid PAN is on file by submit time the server must
         // REFUSE (stale page) rather than silently pin it over what the rep typed. STANDARD never opens the PAN.
         if (isSS && ssPanOpenedByRule) fields.push('panNumber');
+        // "Nothing on file ⇒ payment opens" (2027-01-01): the payment group is open ONLY because no payout method was on
+        // file. If one is saved meanwhile the server locks payment again — it must REFUSE (stale page), never silently
+        // drop the bank / UPI the rep typed. Declared with the same stale-page mechanism as the text fields above.
+        if (
+          isPayoutGroupOpen(selectedOutlet?.reKycFlags)
+          && !isPayoutGroupOpen(selectedOutlet?.reKycFlagsRaw ?? selectedOutlet?.reKycFlags)
+        ) fields.push(REKYC_PAYMENT_OPENED_FIELD);
         const docTypes = (Object.keys(DOC_TYPE_MAP) as DocKey[])
           .filter((k) => isMissingOnFile(k) && !!docs[k])
           .map((k) => docTypeOf(k));

@@ -19,7 +19,9 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
-import { KycService, reKycNotOnFileFromHistory, REKYC_FIRST_CHEQUE_MESSAGE } from './kyc.service';
+import {
+  KycService, reKycNotOnFileFromHistory, REKYC_FIRST_CHEQUE_MESSAGE, REKYC_PAYMENT_STALE_MESSAGE,
+} from './kyc.service';
 import { NO_PAYOUT_ON_FILE_MESSAGE } from '../common/payout-rail.helper';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -3554,6 +3556,34 @@ describe('KycService', () => {
         expect(staged.ifscCode).toBeUndefined();
         expect(staged.bankName).toBeUndefined();
         expect(staged.payoutRail).toBeUndefined();
+      });
+
+      it('STALE PAGE: payment opened by "nothing on file" but a payout was saved meanwhile → refused, nothing written', async () => {
+        primeReentry({ mobileNumber: true }, []); // a payout IS on file now (STORED_PARTNER bank + UPI) → payment locked
+        await expect(
+          service.create(so, {
+            ...baseDto, paymentMode: 'bank', accountNumber: '777', ifscCode: 'SBIN0001', bankName: 'SBI',
+            documents: [CHEQUE], reKycOpenedFields: ['paymentDetails'],
+          } as never),
+        ).rejects.toThrow(REKYC_PAYMENT_STALE_MESSAGE);
+        expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+        expect(mockPrisma.kycStatusHistory.create).not.toHaveBeenCalled();
+      });
+
+      it('STALE PAGE control: still nothing on file + declared → accepted (payment still open)', async () => {
+        primeReentry({ mobileNumber: true }, [], {}, NO_PAYOUT);
+        await expect(
+          service.create(so, { ...baseDto, paymentMode: 'bank', documents: [CHEQUE], reKycOpenedFields: ['paymentDetails'] } as never),
+        ).resolves.toMatchObject({ submissionId: 'sub-1' });
+      });
+
+      it('STALE PAGE control: the ADMIN flagged payment itself → declared-or-not, payment stays open (never refused for it)', async () => {
+        primeReentry({ mobileNumber: true, accountNumber: true }, []);
+        await expect(
+          service.create(so, {
+            ...baseDto, paymentMode: 'bank', accountNumber: '777', documents: [CHEQUE], reKycOpenedFields: ['paymentDetails'],
+          } as never),
+        ).resolves.toMatchObject({ submissionId: 'sub-1' });
       });
 
       it('CONTROL — a cheque dropped on a locked payout is ignored when a payout is on file', async () => {
