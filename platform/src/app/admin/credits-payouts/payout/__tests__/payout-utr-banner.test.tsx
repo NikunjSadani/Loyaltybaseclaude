@@ -79,6 +79,10 @@ function mockFetch(
     if (url.includes('/fields')) {
       return json({ success: true, data: [] });
     }
+    // An API without the background apply (2027-01-01) → the page falls back to the synchronous apply tested here.
+    if (url.includes('/utr-apply-jobs')) {
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({ success: false, error: 'Cannot POST /v1/admin/credits/payout-downloads/d1/utr-apply-jobs' }) });
+    }
     if (url.includes('/utr?apply=true')) {
       return json({ success: true, data: applyData });
     }

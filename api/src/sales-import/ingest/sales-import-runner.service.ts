@@ -37,6 +37,28 @@ export class SalesImportRunnerService {
     this.extraDrains.push(fn);
   }
 
+  /**
+   * "Is there work for the worker?" checks of other job tables the same worker drains (the background UTR apply,
+   * 2027-01-01) — read by the drain endpoint so a queued / heartbeat-stale job of theirs also kicks the worker.
+   */
+  private readonly extraClaimables: Array<() => Promise<boolean>> = [];
+
+  registerClaimable(fn: () => Promise<boolean>): void {
+    this.extraClaimables.push(fn);
+  }
+
+  /** True when any registered job table has claimable work (a failing check counts as "no", never throws). */
+  async hasExtraClaimable(): Promise<boolean> {
+    for (const fn of this.extraClaimables) {
+      try {
+        if (await fn()) return true;
+      } catch (e) {
+        this.logger.warn(`Sales Import drain: a job-table check failed: ${(e as Error).message}`);
+      }
+    }
+    return false;
+  }
+
   constructor(
     private readonly processor: SalesImportProcessorService,
     private readonly retention?: SalesImportRetentionService,
