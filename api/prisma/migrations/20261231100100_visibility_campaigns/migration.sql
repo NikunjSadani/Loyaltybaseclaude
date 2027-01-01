@@ -6,10 +6,14 @@
 -- Body generated with `prisma migrate diff --from-schema <before> --to-schema prisma/schema.prisma --script`.
 -- The partial unique index at the end is guarded by api/src/visibility/campaigns/visibility-campaigns.migration.spec.ts —
 -- never drop it if `migrate diff` proposes it.
+-- RETRY-SAFE (audit S8, 2027-01-01): every statement is IF NOT EXISTS / duplicate-tolerant, so re-running this file
+-- after a partial apply is a no-op for what already exists. Prisma sends the file to Postgres as one script (an
+-- implicit transaction — the reason CREATE INDEX CONCURRENTLY cannot be used in a Prisma migration), so a failure
+-- normally leaves nothing behind; see the design doc cutover notes for the `migrate resolve` recovery.
 SET lock_timeout = '5s';
 
 -- CreateTable
-CREATE TABLE "visibility_campaigns" (
+CREATE TABLE IF NOT EXISTS "visibility_campaigns" (
     "id" TEXT NOT NULL,
     "clientId" TEXT NOT NULL,
     "name" TEXT NOT NULL,
@@ -28,7 +32,7 @@ CREATE TABLE "visibility_campaigns" (
 );
 
 -- CreateTable
-CREATE TABLE "visibility_campaign_outlets" (
+CREATE TABLE IF NOT EXISTS "visibility_campaign_outlets" (
     "id" TEXT NOT NULL,
     "clientId" TEXT NOT NULL,
     "campaignId" TEXT NOT NULL,
@@ -45,7 +49,7 @@ CREATE TABLE "visibility_campaign_outlets" (
 );
 
 -- CreateTable
-CREATE TABLE "visibility_campaign_events" (
+CREATE TABLE IF NOT EXISTS "visibility_campaign_events" (
     "id" TEXT NOT NULL,
     "clientId" TEXT NOT NULL,
     "campaignId" TEXT NOT NULL,
@@ -62,25 +66,31 @@ CREATE TABLE "visibility_campaign_events" (
 );
 
 -- CreateIndex
-CREATE INDEX "visibility_campaigns_clientId_startMonth_idx" ON "visibility_campaigns"("clientId", "startMonth");
+CREATE INDEX IF NOT EXISTS "visibility_campaigns_clientId_startMonth_idx" ON "visibility_campaigns"("clientId", "startMonth");
 
 -- CreateIndex
-CREATE INDEX "visibility_campaign_outlets_clientId_outletId_idx" ON "visibility_campaign_outlets"("clientId", "outletId");
+CREATE INDEX IF NOT EXISTS "visibility_campaign_outlets_clientId_outletId_idx" ON "visibility_campaign_outlets"("clientId", "outletId");
 
 -- CreateIndex
-CREATE INDEX "visibility_campaign_outlets_campaignId_idx" ON "visibility_campaign_outlets"("campaignId");
+CREATE INDEX IF NOT EXISTS "visibility_campaign_outlets_campaignId_idx" ON "visibility_campaign_outlets"("campaignId");
 
 -- CreateIndex
-CREATE INDEX "visibility_campaign_events_campaignId_createdAt_idx" ON "visibility_campaign_events"("campaignId", "createdAt");
+CREATE INDEX IF NOT EXISTS "visibility_campaign_events_campaignId_createdAt_idx" ON "visibility_campaign_events"("campaignId", "createdAt");
+
+-- AddForeignKey (retry-safe: Postgres has no ADD CONSTRAINT IF NOT EXISTS → skip when it already exists)
+DO $$ BEGIN
+  ALTER TABLE "visibility_campaign_outlets" ADD CONSTRAINT "visibility_campaign_outlets_campaignId_fkey" FOREIGN KEY ("campaignId") REFERENCES "visibility_campaigns"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 
 -- AddForeignKey
-ALTER TABLE "visibility_campaign_outlets" ADD CONSTRAINT "visibility_campaign_outlets_campaignId_fkey" FOREIGN KEY ("campaignId") REFERENCES "visibility_campaigns"("id") ON DELETE CASCADE ON UPDATE CASCADE;
-
--- AddForeignKey
-ALTER TABLE "visibility_campaign_outlets" ADD CONSTRAINT "visibility_campaign_outlets_outletId_fkey" FOREIGN KEY ("outletId") REFERENCES "outlets"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+DO $$ BEGIN
+  ALTER TABLE "visibility_campaign_outlets" ADD CONSTRAINT "visibility_campaign_outlets_outletId_fkey" FOREIGN KEY ("outletId") REFERENCES "outlets"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 
 -- ── Migration-only constraint (Prisma cannot model it) ─────────────────────────────────────────
 -- At most one ACTIVE membership per (campaign, outlet); a removed membership (removedAt set) is history and may repeat.
-CREATE UNIQUE INDEX "visibility_campaign_outlets_active_key" ON "visibility_campaign_outlets" ("campaignId", "outletId") WHERE "removedAt" IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS "visibility_campaign_outlets_active_key" ON "visibility_campaign_outlets" ("campaignId", "outletId") WHERE "removedAt" IS NULL;
 
 RESET lock_timeout;

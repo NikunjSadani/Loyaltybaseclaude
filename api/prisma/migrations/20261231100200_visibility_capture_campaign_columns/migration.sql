@@ -7,21 +7,22 @@
 --   visibility_capture_submissions + campaignId
 --   visibility_review_events       + actorRole
 -- Body generated with `prisma migrate diff --from-schema <before> --to-schema prisma/schema.prisma --script`.
+-- RETRY-SAFE (audit S8, 2027-01-01): ADD COLUMN IF NOT EXISTS / CREATE INDEX IF NOT EXISTS — a re-run is a no-op.
 SET lock_timeout = '5s';
 
 -- AlterTable
-ALTER TABLE "visibility_captures" ADD COLUMN     "campaignId" TEXT,
-ADD COLUMN     "holdAt" TIMESTAMP(3),
-ADD COLUMN     "holdByUserId" TEXT,
-ADD COLUMN     "holdReason" TEXT;
+ALTER TABLE "visibility_captures" ADD COLUMN IF NOT EXISTS "campaignId" TEXT,
+ADD COLUMN IF NOT EXISTS "holdAt" TIMESTAMP(3),
+ADD COLUMN IF NOT EXISTS "holdByUserId" TEXT,
+ADD COLUMN IF NOT EXISTS "holdReason" TEXT;
 
 -- AlterTable
-ALTER TABLE "visibility_capture_submissions" ADD COLUMN     "campaignId" TEXT;
+ALTER TABLE "visibility_capture_submissions" ADD COLUMN IF NOT EXISTS "campaignId" TEXT;
 
 -- AlterTable
-ALTER TABLE "visibility_review_events" ADD COLUMN     "actorRole" TEXT;
+ALTER TABLE "visibility_review_events" ADD COLUMN IF NOT EXISTS "actorRole" TEXT;
 
 -- CreateIndex
-CREATE INDEX "visibility_captures_clientId_campaignId_idx" ON "visibility_captures"("clientId", "campaignId");
+CREATE INDEX IF NOT EXISTS "visibility_captures_clientId_campaignId_idx" ON "visibility_captures"("clientId", "campaignId");
 
 RESET lock_timeout;

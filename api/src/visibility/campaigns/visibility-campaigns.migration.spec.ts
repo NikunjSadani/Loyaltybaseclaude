@@ -15,6 +15,9 @@ const CAPTURE_COLS = '20261231100200_visibility_capture_campaign_columns';
 const GRANTS = '20261231100300_visibility_auditor_grants';
 // Phase 2 (Lane B): the per-campaign photo form tables.
 const FORMS = '20261231100400_visibility_campaign_forms';
+// Audit fix S4 (2027-01-01): the early-ended membership marker.
+const ENDED_EARLY = '20270101100000_visibility_campaign_outlet_ended_early';
+const ALL = [ENUM, CAMPAIGNS, CAPTURE_COLS, GRANTS, FORMS, ENDED_EARLY];
 
 const NEW_TABLES = [
   'visibility_campaigns',
@@ -70,6 +73,7 @@ beforeAll(async () => {
   await sql(migrationSql(CAPTURE_COLS));
   await sql(migrationSql(GRANTS));
   await sql(migrationSql(FORMS));
+  await sql(migrationSql(ENDED_EARLY));
 }, 240_000);
 
 afterAll(async () => {
@@ -87,8 +91,20 @@ describe('visibility campaigns migrations', () => {
     expect(extra[0]).toContain('WHERE ("removedAt" IS NULL)');
   });
 
+  it('S8: are RETRY-SAFE — running every migration file a second time succeeds and changes nothing', async () => {
+    const before = await shape();
+    for (const m of ALL) await sql(migrationSql(m));
+    expect(await shape()).toEqual(before);
+  });
+
+  it('S4: the early-ended marker columns are nullable with no default (metadata-only)', () => {
+    const body = migrationSql(ENDED_EARLY).replace(/^--.*$/gm, '');
+    expect(body).toMatch(/ADD COLUMN IF NOT EXISTS "endedEarlyAt" TIMESTAMP\(3\)/);
+    expect(body).not.toMatch(/NOT NULL|DEFAULT/i);
+  });
+
   it('are additive: no DROP, no ALTER COLUMN, no default / NOT NULL on an added column of an existing table', () => {
-    for (const m of [ENUM, CAMPAIGNS, CAPTURE_COLS, GRANTS, FORMS]) {
+    for (const m of ALL) {
       const body = migrationSql(m).replace(/^--.*$/gm, '');
       // (FK clauses "ON DELETE CASCADE ON UPDATE CASCADE" are not data changes.)
       const stripped = body.replace(/ON (DELETE|UPDATE) (CASCADE|RESTRICT|SET NULL)/gi, '');

@@ -15,7 +15,17 @@ import {
   visibilityProgramScope,
   visibilityWindowUniverseWhere,
 } from './visibility-scope.helper';
-import { CAMPAIGN_NOT_FOUND_MESSAGE, isCampaignsOn } from './campaigns/campaigns.contract';
+import { CAMPAIGN_NOT_FOUND_MESSAGE, CAMPAIGNS_OFF_MESSAGE, isCampaignsOn } from './campaigns/campaigns.contract';
+
+/**
+ * S9: a `campaignId` filter on a tenant whose campaigns switch is OFF is refused (400, plain words) instead of being
+ * silently ignored. Absent / empty → nothing (every existing call — Bajaj never sends it — is unchanged).
+ */
+export function assertNoCampaignFilterWhenOff(campaignId: string | null | undefined): void {
+  if (typeof campaignId === 'string' && campaignId.trim() !== '') {
+    throw new BadRequestException(CAMPAIGNS_OFF_MESSAGE);
+  }
+}
 import {
   monthCaptureWhere,
   monthWindows,
@@ -257,6 +267,7 @@ export class VisibilityReportService {
     const freq = config.frequencyPerMonth ?? 1;
     // Campaigns-on tenants: an unknown campaign filter is a 404 before any file is queued (ignored when the switch is off).
     if (isCampaignsOn(config)) await this.resolveCampaignFilter(clientId, query.campaignId);
+    else assertNoCampaignFilterWhenOff(query.campaignId);
     const hasCaptures = windowKey
       ? (await this.prisma.visibilityCapture.count({ where: { clientId, windowKey } })) > 0
       : false;
@@ -294,6 +305,8 @@ export class VisibilityReportService {
     // Visibility campaigns — ONLY for a tenant with the switch on. Off (Bajaj and every other tenant): campaignsOn is
     // false, campaignFilter is null, and every query / payload below is exactly what it was before.
     const campaignsOn = isCampaignsOn(config);
+    // A campaign filter sent while the switch is off is refused in plain words (never silently ignored — S9).
+    if (!campaignsOn) assertNoCampaignFilterWhenOff(q.campaignId);
     const campaignFilter = campaignsOn ? await this.resolveCampaignFilter(clientId, q.campaignId) : null;
     const selectedKeys = sel.selected.map((w) => w.key);
     const closedByKey = new Map(sel.selected.map((w) => [w.key, w.closed]));

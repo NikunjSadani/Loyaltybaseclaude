@@ -2179,6 +2179,20 @@ export class AdminCoreService {
           dto.value = { ...curCampaigns, campaigns: true } as typeof dto.value;
         }
       }
+      // The month campaigns were first switched on (owner 2027-01-01) is SERVER-SET on PUT /visibility/config only:
+      // this writer refuses any change to it and carries a stored value when the key is absent. Nothing stored and
+      // nothing sent (Bajaj) → no branch runs.
+      const storedFromMonth = isPlainObj(stored?.settingValue)
+        ? (stored!.settingValue as { campaignsFromMonth?: unknown }).campaignsFromMonth
+        : undefined;
+      const curFrom = dto.value as Record<string, unknown>;
+      const sentFromMonth = curFrom.campaignsFromMonth;
+      if (sentFromMonth !== undefined && sentFromMonth !== null && sentFromMonth !== storedFromMonth) {
+        throw new ForbiddenException(CAMPAIGNS_SWITCH_SETTINGS_PANEL_MESSAGE);
+      }
+      if ((sentFromMonth === undefined || sentFromMonth === null) && typeof storedFromMonth === 'string') {
+        dto.value = { ...curFrom, campaignsFromMonth: storedFromMonth } as typeof dto.value;
+      }
     }
 
     // For the TDS policy (a money-path config), capture the PRIOR value BEFORE the write so

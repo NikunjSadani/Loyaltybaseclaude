@@ -119,7 +119,12 @@ describe('VisibilityCampaignController route table', () => {
         'GET :id/form',
         'PUT :id/form/draft',
         'POST :id/form/publish',
+        // U7 (audit fix 2027-01-01): the switch confirm-dialog numbers.
+        'GET switch-summary',
       ].sort(),
     );
+    // The static `switch-summary` must be declared BEFORE `GET :id`, or Nest would read it as a campaign id.
+    const names = Object.getOwnPropertyNames(proto);
+    expect(names.indexOf('switchSummary')).toBeLessThan(names.indexOf('get'));
   });
 });

@@ -1,17 +1,17 @@
 /**
  * Visibility campaigns — the report screen endpoints (VisibilityReportService), Lane D.
- *   - Switch OFF (Bajaj-shaped): no new key anywhere, a `campaignId` param is ignored (identical payload), no campaign
+ *   - Switch OFF (Bajaj-shaped): no new key anywhere, a `campaignId` param is refused with 400 (S9), no campaign
  *     table read.
  *   - Switch ON: summary + breakdown rows gain `onHold`; outlet rows gain `campaignId` / `campaign` / `onHold`; the
  *     scope is the live campaign members (scope helper clause); `campaignId` narrows every number to that campaign;
  *     unknown / another tenant's campaign → 404 (report) and 404 before an export is queued.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { NotFoundException } from '@nestjs/common';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
 import { REPORT_NO_CAMPAIGN_LABEL, VisibilityReportService } from '../visibility-report.service';
 import { clearVisibilityGoLiveCache } from '../visibility-portal-go-live';
-import { CAMPAIGN_NOT_FOUND_MESSAGE } from './campaigns.contract';
+import { CAMPAIGN_NOT_FOUND_MESSAGE, CAMPAIGNS_OFF_MESSAGE } from './campaigns.contract';
 import { CAMPAIGN_TABLE_CALLS, NOW, T, campaignDb, campaignPrisma, visibilityConfig } from './campaigns-export-testkit-spec';
 
 const gifsy: JwtPayload = { sub: 'g', role: 'GIFSY_ADMIN', clientId: T, phone: '', name: '' };
@@ -56,13 +56,21 @@ describe('visibility report — campaigns switch OFF (Bajaj-shaped)', () => {
     expect(b).toEqual(a);
   });
 
-  it('a campaignId param is ignored: identical report and outlet list, no campaign read', async () => {
-    const a = svc(undefined);
+  // S9 (audit fix 2027-01-01): a campaign filter on a switched-off tenant is REFUSED in plain words (was: ignored).
+  it('a campaignId param → 400 "Visibility campaigns are not turned on…" on report, outlets and export pre-check; no campaign read', async () => {
     const b = svc(undefined);
-    expect(await b.service.gifsyReport(gifsy, { month: '2026-11', campaignId: 'K1' })).toEqual(await a.service.gifsyReport(gifsy, { month: '2026-11' }));
-    expect(await b.service.gifsyOutlets(gifsy, { month: '2026-11', campaignId: 'nope' })).toEqual(await a.service.gifsyOutlets(gifsy, { month: '2026-11' }));
-    await expect(b.service.assertExportScope(T, { month: '2026-11', campaignId: 'nope' }, NOW)).resolves.toBeUndefined();
+    const err = new BadRequestException(CAMPAIGNS_OFF_MESSAGE);
+    await expect(b.service.gifsyReport(gifsy, { month: '2026-11', campaignId: 'K1' })).rejects.toThrow(err);
+    await expect(b.service.gifsyOutlets(gifsy, { month: '2026-11', campaignId: 'nope' })).rejects.toThrow(err);
+    await expect(b.service.tenantReport(clientAdmin, { month: '2026-11', campaignId: 'K1' })).rejects.toThrow(err);
+    await expect(b.service.assertExportScope(T, { month: '2026-11', campaignId: 'nope' }, NOW)).rejects.toThrow(err);
     for (const k of CAMPAIGN_TABLE_CALLS) expect(b.prisma.calls[k]).toBeUndefined();
+  });
+
+  it('a blank / absent campaignId on a switched-off tenant is no filter (identical payload)', async () => {
+    const a = await svc(undefined).service.gifsyReport(gifsy, { month: '2026-11' });
+    expect(await svc(undefined).service.gifsyReport(gifsy, { month: '2026-11', campaignId: ' ' })).toEqual(a);
+    await expect(svc(undefined).service.assertExportScope(T, { month: '2026-11' }, NOW)).resolves.toBeUndefined();
   });
 });
 

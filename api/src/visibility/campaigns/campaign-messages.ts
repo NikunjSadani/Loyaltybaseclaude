@@ -44,6 +44,21 @@ export const CAMPAIGN_REMOVE_OUTCOME_MESSAGE: Record<CampaignRemoveOutcome, stri
   REMOVED: 'Removed from the campaign.',
 };
 export const CAMPAIGN_REMOVE_NONE_SELECTED_MESSAGE = 'Select at least one outlet to remove.';
+/** Remove-outlets body with both a selection and "all matching" (or neither) — U3. */
+export const CAMPAIGN_REMOVE_BODY_INVALID_MESSAGE =
+  'Send either the selected outlets or "all matching outlets" with the number you saw — not both. Nothing was changed.';
+/** "Remove all matching": the number the admin confirmed no longer matches (the list changed meanwhile) — U3. */
+export function campaignRemoveMatchingChangedMessage(now: number): string {
+  const n = now.toLocaleString('en-IN');
+  return `The list changed — ${n} outlet${now === 1 ? '' : 's'} now match. Nothing was removed; check the list and try again.`;
+}
+/** "Remove all matching" over the 10,000 ceiling — U3. */
+export function campaignRemoveMatchingTooManyMessage(total: number): string {
+  return `${total.toLocaleString('en-IN')} outlets match — at most 10,000 can be removed at once. Narrow the search. Nothing was removed.`;
+}
+/** S12: a campaign form photo field's sample image that is not one of this client's reference (guide) images. */
+export const CAMPAIGN_FORM_SAMPLE_IMAGE_INVALID_MESSAGE =
+  'A sample image on this form is not a reference image of this client. Upload the sample image again on the campaign form. Nothing was saved.';
 
 export function campaignAlreadyEndsThisMonthMessage(month: string): string {
   return `This campaign already ends after ${formatCampaignMonth(month)}. Nothing was changed.`;

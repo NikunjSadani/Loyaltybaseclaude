@@ -41,7 +41,8 @@ export const VISIBILITY_CAMPAIGN_ROLES = ['GIFSY_ADMIN', 'CLIENT_ADMIN'] as cons
  * GIFSY_ADMIN (assumed) + CLIENT_ADMIN. Every route: the service's `access` refuses with 403 CAMPAIGNS_OFF_MESSAGE
  * unless the tenant's visibility is on (PHOTO_APPROVAL) AND `visibilityConfig.campaigns === true` — so a tenant without
  * the switch (Bajaj) gets nothing here.
- * Route order: the only static segment (`POST sample-images`) has no `POST :id` sibling, so nothing is swallowed.
+ * Route order: `POST sample-images` has no `POST :id` sibling; `GET switch-summary` is declared before `GET :id`, so
+ * nothing is swallowed. `switch-summary` is the ONE route answered with the switch off (assumed Gifsy admin only).
  */
 @Controller('visibility/campaigns')
 @Roles(...VISIBILITY_CAMPAIGN_ROLES)
@@ -74,6 +75,16 @@ export class VisibilityCampaignController {
     await this.campaigns.access(user);
     const { key } = await this.media.uploadMedia(user, file, { folder: 'guide' });
     return { key, viewUrl: campaignMediaViewUrl(key) };
+  }
+
+  /**
+   * U7: numbers for the switch confirm dialog (assumed GIFSY_ADMIN; answered with the switch on OR off). Declared
+   * BEFORE `GET :id` so the static segment is never read as a campaign id.
+   */
+  @Get('switch-summary')
+  @RequirePermission('visibility:read')
+  switchSummary(@CurrentUser() user: JwtPayload) {
+    return this.campaigns.switchSummary(user);
   }
 
   @Get(':id')
@@ -147,7 +158,11 @@ export class VisibilityCampaignController {
   @Post(':id/outlets/remove')
   @RequirePermission('visibility:write')
   removeOutlets(@CurrentUser() user: JwtPayload, @Param('id') id: string, @Body() dto: CampaignOutletRemoveDto) {
-    return this.campaigns.removeOutlets(user, id, dto.outletIds);
+    return this.campaigns.removeOutlets(user, id, {
+      outletIds: dto.outletIds,
+      matching: dto.matching,
+      expectedTotal: dto.expectedTotal,
+    });
   }
 
   @Get(':id/history')

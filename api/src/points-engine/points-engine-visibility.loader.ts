@@ -49,7 +49,7 @@ import {
   visibilityOutOfScopeReason,
   visibilityWindowUniverseWhere,
 } from '../visibility/visibility-scope.helper';
-import { isCampaignsOn, outOfCampaignReason } from '../visibility/campaigns/campaigns.contract';
+import { campaignRuleApplies, outOfCampaignReason } from '../visibility/campaigns/campaigns.contract';
 import {
   classifyWindowAgainstGoLive,
   importedWindowKeys,
@@ -157,6 +157,8 @@ interface VisibilityConfigLike {
   subPrograms?: string[] | null;
   /** Visibility campaigns switch — only `=== true` is on (isCampaignsOn). */
   campaigns?: boolean;
+  /** The month campaigns were first switched on — the campaign rule applies only from it (campaignRuleApplies). */
+  campaignsFromMonth?: string;
 }
 
 type LoaderPrisma = Pick<PrismaService, 'visibilityCapture' | 'outlet' | 'outletVisibilityRecord' | '$queryRaw'>;
@@ -226,10 +228,11 @@ export async function loadVisibilityInputs(
   if (outletScope.length === 0) {
     return unavailable(month, mode, 'No outlet types are in the visibility programme yet, so no outlet has a visibility result.', windows.length);
   }
-  // Visibility campaigns: carried ONLY when the switch is strictly on (so every other tenant's object — and every
-  // query built from it — is exactly what it was). With it, each window's universe requires a live campaign
+  // Visibility campaigns: carried ONLY when the switch is strictly on AND this month is on/after the month campaigns
+  // were switched on (owner 2027-01-01 — campaignRuleApplies), so every other tenant's object (and every earlier month's)
+  // — and every query built from it — is exactly what it was. With it, each window's universe requires a live campaign
   // membership for the window's month (visibilityWindowUniverseWhere derives the month from the window).
-  const campaignsOn = isCampaignsOn(config);
+  const campaignsOn = campaignRuleApplies(config, month);
   const scopeCfg: { outletScope: string[]; programs: string[]; subPrograms: string[]; campaigns?: true } = {
     outletScope,
     programs: Array.isArray(config?.programs) ? config!.programs! : [],

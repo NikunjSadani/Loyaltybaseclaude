@@ -87,6 +87,10 @@ import {
   campaignRemoveNotMembersMessage,
   campaignUnarchiveStartPassedMessage,
   campaignOutletsTooManyMatchMessage,
+  CAMPAIGN_REMOVE_BODY_INVALID_MESSAGE,
+  CAMPAIGN_FORM_SAMPLE_IMAGE_INVALID_MESSAGE,
+  campaignRemoveMatchingChangedMessage,
+  campaignRemoveMatchingTooManyMessage,
 } from './campaign-messages';
 import {
   CAMPAIGN_OUTLETS_MAX_ROWS,
@@ -202,6 +206,38 @@ export class VisibilityCampaignService {
     const settings = await this.tenantSettings.getEffectiveSettings(clientId);
     if (!isCampaignsOn(settings.visibilityConfig)) throw new ForbiddenException(CAMPAIGNS_OFF_MESSAGE);
     return { clientId, cfg: settings.visibilityConfig };
+  }
+
+  /**
+   * U7: what turning the switch on / off would affect — for the Gifsy config editor's confirm dialog. GIFSY_ADMIN
+   * ASSUMED into the client only (the switch is theirs); answered whether the switch is on or off (it is read-only and
+   * names no outlet). Live = not archived and covering the current IST month.
+   */
+  async switchSummary(
+    user: JwtPayload,
+  ): Promise<{ campaignsOn: boolean; liveCampaigns: number; liveOutlets: number; heldCaptures: number }> {
+    if (user.role !== 'GIFSY_ADMIN') throw new ForbiddenException(CAMPAIGN_ROLE_REFUSED_MESSAGE);
+    if (!user.assumed || !user.clientId || user.clientId === REPORTS_CLIENT_ID) {
+      throw new BadRequestException(CAMPAIGN_ASSUME_FIRST_MESSAGE);
+    }
+    const clientId = user.clientId;
+    const cur = currentIstMonth();
+    this.tenantSettings.invalidate(clientId);
+    const settings = await this.tenantSettings.getEffectiveSettings(clientId);
+    const [liveCampaigns, liveOutlets, heldCaptures] = await Promise.all([
+      this.prisma.visibilityCampaign.count({ where: { clientId, archivedAt: null, startMonth: { lte: cur }, endMonth: { gte: cur } } }),
+      this.prisma.visibilityCampaignOutlet.count({
+        where: {
+          clientId,
+          removedAt: null,
+          fromMonth: { lte: cur },
+          toMonth: { gte: cur },
+          campaign: { archivedAt: null, startMonth: { lte: cur }, endMonth: { gte: cur } },
+        },
+      }),
+      this.prisma.visibilityCapture.count({ where: { clientId, campaignId: { not: null }, status: 'SUBMITTED', holdAt: { not: null } } }),
+    ]);
+    return { campaignsOn: isCampaignsOn(settings.visibilityConfig), liveCampaigns, liveOutlets, heldCaptures };
   }
 
   // ── Shared internals ──────────────────────────────────────────────────────────
@@ -436,15 +472,18 @@ export class VisibilityCampaignService {
   /**
    * Re-fit every ACTIVE membership of the campaign to new campaign months: a membership that started at the old start
    * moves with it (only possible before the start); one that ran to the old end runs to the new end; nothing may run
-   * past the new end. A membership already ended early (outlet removed after a capture) keeps its own end.
+   * past the new end. A membership already ended early (outlet removed after a capture) keeps its own end — marked
+   * EXPLICITLY by `endedEarlyAt` (audit S4): its toMonth may equal the old end month (taken out in the campaign's last
+   * month), and without the marker an end-month extension would silently put the outlet back.
    */
-  private static refit(
-    m: { fromMonth: string; toMonth: string },
+  static refit(
+    m: { fromMonth: string; toMonth: string; endedEarlyAt?: Date | null },
     old: { startMonth: string; endMonth: string },
     next: { startMonth: string; endMonth: string },
   ): { fromMonth: string; toMonth: string } {
     const fromMonth = m.fromMonth === old.startMonth ? next.startMonth : maxMonth(m.fromMonth, next.startMonth);
-    const toMonth = m.toMonth === old.endMonth ? next.endMonth : minMonth(m.toMonth, next.endMonth);
+    const toMonth =
+      m.toMonth === old.endMonth && !m.endedEarlyAt ? next.endMonth : minMonth(m.toMonth, next.endMonth);
     return { fromMonth, toMonth };
   }
 
@@ -457,7 +496,7 @@ export class VisibilityCampaignService {
   ): Promise<void> {
     const ms = await tx.visibilityCampaignOutlet.findMany({
       where: { campaignId: c.id, removedAt: null },
-      select: { id: true, outletId: true, outletCode: true, fromMonth: true, toMonth: true },
+      select: { id: true, outletId: true, outletCode: true, fromMonth: true, toMonth: true, endedEarlyAt: true },
     });
     const planned = ms.map((m) => ({ ...m, ...VisibilityCampaignService.refit(m, c, next) }));
     const clashes = await this.clashesFor(tx, clientId, c.id, planned);
@@ -856,7 +895,11 @@ export class VisibilityCampaignService {
         }
         const extendIds = extends_.map((r) => (r.action as { membershipId: string }).membershipId);
         for (const part of chunks(extendIds)) {
-          await tx.visibilityCampaignOutlet.updateMany({ where: { id: { in: part }, campaignId: c.id }, data: { toMonth: range.toMonth } });
+          // Put back in (S4): the membership runs with the campaign again — the early-end marker is cleared.
+          await tx.visibilityCampaignOutlet.updateMany({
+            where: { id: { in: part }, campaignId: c.id },
+            data: { toMonth: range.toMonth, endedEarlyAt: null, endedEarlyById: null },
+          });
         }
         const refused = rows.filter((r) => !isAddable(r)).map(publicRow);
         const claimed = await tx.visibilityCampaignOutletPreview.updateMany({
@@ -911,6 +954,31 @@ export class VisibilityCampaignService {
 
   // ── Outlets: list + remove ────────────────────────────────────────────────────
 
+  /** The outlet search of the list (code or name, case-insensitive). */
+  private static outletSearchWhere(q: string | undefined): Prisma.VisibilityCampaignOutletWhereInput {
+    const text = q?.trim();
+    if (!text) return {};
+    return {
+      OR: [
+        { outletCode: { contains: text, mode: 'insensitive' } },
+        { outlet: { name: { contains: text, mode: 'insensitive' } } },
+      ],
+    };
+  }
+
+  /**
+   * Memberships Remove can act on (U3 "select all N matching"): active (not removed) and still running this month or
+   * later, matching the list's search. ONE rule for the list's `removableTotal` and the remove itself.
+   */
+  static removableWhere(
+    campaignId: string,
+    clientId: string,
+    cur: string,
+    q: string | undefined,
+  ): Prisma.VisibilityCampaignOutletWhereInput {
+    return { campaignId, clientId, removedAt: null, toMonth: { gte: cur }, ...VisibilityCampaignService.outletSearchWhere(q) };
+  }
+
   async listOutlets(
     user: JwtPayload,
     id: string,
@@ -920,17 +988,18 @@ export class VisibilityCampaignService {
     const c = await this.loadCampaign(this.prisma, clientId, id);
     const page = Math.max(1, Math.floor(q.page ?? 1));
     const limit = Math.min(200, Math.max(1, Math.floor(q.limit ?? 50)));
-    const where: Prisma.VisibilityCampaignOutletWhereInput = { campaignId: c.id, clientId };
-    if (!q.includeRemoved) where.removedAt = null;
-    const text = q.q?.trim();
-    if (text) {
-      where.OR = [
-        { outletCode: { contains: text, mode: 'insensitive' } },
-        { outlet: { name: { contains: text, mode: 'insensitive' } } },
-      ];
-    }
-    const [total, rows] = await Promise.all([
+    const where: Prisma.VisibilityCampaignOutletWhereInput = {
+      campaignId: c.id,
+      clientId,
+      ...(q.includeRemoved ? {} : { removedAt: null }),
+      ...VisibilityCampaignService.outletSearchWhere(q.q),
+    };
+    const [total, removableTotal, rows] = await Promise.all([
       this.prisma.visibilityCampaignOutlet.count({ where }),
+      // U3: how many "Remove all matching" would act on (same search; ignores includeRemoved).
+      this.prisma.visibilityCampaignOutlet.count({
+        where: VisibilityCampaignService.removableWhere(c.id, clientId, currentIstMonth(), q.q),
+      }),
       this.prisma.visibilityCampaignOutlet.findMany({
         where,
         include: { outlet: { select: { name: true, state: true, zone: true } } },
@@ -956,6 +1025,7 @@ export class VisibilityCampaignService {
         removedBy: VisibilityCampaignService.actorOf(actors, r.removedById),
       })),
       pagination: { page, limit, total, pages: Math.max(1, Math.ceil(total / limit)) },
+      removableTotal,
     };
   }
 
@@ -968,16 +1038,39 @@ export class VisibilityCampaignService {
    * The outcome (+ a plain message) is returned per outlet and written to the campaign event. Every selected outlet must
    * currently be in the campaign, else nothing changes (explicit 400).
    */
-  async removeOutlets(user: JwtPayload, id: string, outletIds: string[]): Promise<CampaignRemoveResponse> {
+  async removeOutlets(
+    user: JwtPayload,
+    id: string,
+    body: string[] | { outletIds?: string[]; matching?: { q?: string } | null; expectedTotal?: number },
+  ): Promise<CampaignRemoveResponse> {
     const { clientId } = await this.access(user);
-    const ids = [...new Set((outletIds ?? []).filter((x) => typeof x === 'string' && x))];
-    if (ids.length === 0) throw new BadRequestException(CAMPAIGN_REMOVE_NONE_SELECTED_MESSAGE);
+    const req = Array.isArray(body) ? { outletIds: body } : (body ?? {});
+    const byMatching = req.matching !== undefined && req.matching !== null;
+    if (byMatching && (req.outletIds !== undefined || typeof req.expectedTotal !== 'number')) {
+      throw new BadRequestException(CAMPAIGN_REMOVE_BODY_INVALID_MESSAGE);
+    }
+    const picked = [...new Set((req.outletIds ?? []).filter((x) => typeof x === 'string' && x))];
+    if (!byMatching && picked.length === 0) throw new BadRequestException(CAMPAIGN_REMOVE_NONE_SELECTED_MESSAGE);
     const res = await this.prisma.$transaction(
       async (tx) => {
         await this.lock(tx, clientId);
         const cur = currentIstMonth();
         const c = await this.loadCampaign(tx, clientId, id);
         this.assertEditable(c, cur);
+        // U3 "select all N matching": resolved HERE, under the lock, with the SAME rule the list's `removableTotal`
+        // uses; the count the admin confirmed must still be the count now (else 409 — nothing removed).
+        let ids = picked;
+        if (byMatching) {
+          const where = VisibilityCampaignService.removableWhere(c.id, clientId, cur, req.matching?.q);
+          const total = await tx.visibilityCampaignOutlet.count({ where });
+          if (total > CAMPAIGN_OUTLETS_MAX_ROWS) throw new BadRequestException(campaignRemoveMatchingTooManyMessage(total));
+          if (total !== req.expectedTotal) {
+            throw new ConflictException(campaignRemoveMatchingChangedMessage(total));
+          }
+          if (total === 0) throw new BadRequestException(CAMPAIGN_REMOVE_NONE_SELECTED_MESSAGE);
+          const rows = await tx.visibilityCampaignOutlet.findMany({ where, select: { outletId: true } });
+          ids = [...new Set(rows.map((r) => r.outletId))];
+        }
         const members: Array<{ id: string; outletId: string; outletCode: string; fromMonth: string; toMonth: string }> = [];
         for (const part of chunks(ids)) {
           members.push(
@@ -1020,13 +1113,20 @@ export class VisibilityCampaignService {
           }
           outcomes.push({ outletId: m.outletId, outletCode: m.outletCode, outcome, message: CAMPAIGN_REMOVE_OUTCOME_MESSAGE[outcome] });
         }
+        const now = new Date();
+        // S4: both early ends are MARKED (endedEarlyAt/By) so a later end-month change never extends them again.
         for (const part of chunks(keepIds)) {
-          await tx.visibilityCampaignOutlet.updateMany({ where: { id: { in: part } }, data: { toMonth: cur } });
+          await tx.visibilityCampaignOutlet.updateMany({
+            where: { id: { in: part } },
+            data: { toMonth: cur, endedEarlyAt: now, endedEarlyById: user.sub },
+          });
         }
         for (const part of chunks(endIds)) {
-          await tx.visibilityCampaignOutlet.updateMany({ where: { id: { in: part } }, data: { toMonth: prev } });
+          await tx.visibilityCampaignOutlet.updateMany({
+            where: { id: { in: part } },
+            data: { toMonth: prev, endedEarlyAt: now, endedEarlyById: user.sub },
+          });
         }
-        const now = new Date();
         for (const part of chunks(removeIds)) {
           await tx.visibilityCampaignOutlet.updateMany({ where: { id: { in: part } }, data: { removedAt: now, removedById: user.sub } });
         }
@@ -1044,6 +1144,8 @@ export class VisibilityCampaignService {
             endsAfterThisMonth: keepIds.length,
             previousMonth: prev,
             currentMonth: cur,
+            // How the outlets were chosen (U3): the rows picked, or every removable outlet matching the search.
+            selection: byMatching ? { kind: 'ALL_MATCHING', q: req.matching?.q?.trim() || null } : { kind: 'SELECTED' },
             // Per-outlet outcome + plain message (bounded; the codes are on the event's outletCodes).
             outcomes: outcomes.slice(0, 500).map((o) => ({ outletCode: o.outletCode, outcome: o.outcome, message: o.message })),
           },
@@ -1123,21 +1225,53 @@ export class VisibilityCampaignService {
     if (!has) {
       const tenantForm = await tenantPublishedForm(this.prisma, clientId);
       if (tenantForm) {
-        await this.prisma.visibilityCampaignForm.createMany({
-          data: [
-            {
-              clientId,
-              campaignId: c.id,
-              draftSchema: tenantForm.formSchema as Prisma.InputJsonValue,
-              copiedFromTenantVersion: tenantForm.version,
-              updatedById: user.sub,
-            },
-          ],
-          skipDuplicates: true,
+        // S10: the copy is a write — recorded (campaign event + AuditLog) in the same transaction, only when THIS call
+        // actually created the row (a concurrent first read that lost the race writes nothing).
+        await this.prisma.$transaction(async (tx) => {
+          const made = await tx.visibilityCampaignForm.createMany({
+            data: [
+              {
+                clientId,
+                campaignId: c.id,
+                draftSchema: tenantForm.formSchema as Prisma.InputJsonValue,
+                copiedFromTenantVersion: tenantForm.version,
+                updatedById: user.sub,
+              },
+            ],
+            skipDuplicates: true,
+          });
+          if (made.count > 0) {
+            await this.writeEvent(tx, user, clientId, c.id, 'FORM_COPIED', { copiedFromTenantVersion: tenantForm.version, into: 'draft' });
+          }
         });
       }
     }
     return this.formResponse(this.prisma, clientId, c.id);
+  }
+
+  /**
+   * S12: every photo field's `sampleImageKey` on a CAMPAIGN form must be one of this client's reference (guide) images —
+   * what the campaign form builder uploads (POST /campaigns/sample-images → the guide folder). A sample key is shown to
+   * every rep of the tenant (the media check whitelists it), so any other key (e.g. another rep's capture photo) is
+   * refused. Keys copied from the client's own photo form (seeded from the tenant form, set by a Gifsy admin) stay valid.
+   */
+  private async assertCampaignFormSampleKeys(db: Db, clientId: string, formSchema: Record<string, unknown>): Promise<void> {
+    const fields = Array.isArray((formSchema as { fields?: unknown }).fields)
+      ? ((formSchema as { fields: Array<Record<string, unknown>> }).fields ?? [])
+      : [];
+    const keys = [...new Set(fields.map((f) => f?.sampleImageKey).filter((k): k is string => typeof k === 'string' && k !== ''))];
+    const other = keys.filter((k) => !isGuideMediaKey(k, clientId));
+    if (other.length === 0) return;
+    const tenantKeys = new Set<string>();
+    const [form, versions] = await Promise.all([
+      db.visibilityForm.findUnique({ where: { clientId }, select: { formSchema: true } }),
+      db.visibilityFormVersion.findMany({ where: { clientId }, select: { formSchema: true } }),
+    ]);
+    for (const s of [form?.formSchema, ...versions.map((v) => v.formSchema)]) {
+      const fs = (s as { fields?: Array<{ sampleImageKey?: unknown }> } | null | undefined)?.fields ?? [];
+      for (const f of Array.isArray(fs) ? fs : []) if (typeof f?.sampleImageKey === 'string') tenantKeys.add(f.sampleImageKey);
+    }
+    if (other.some((k) => !tenantKeys.has(k))) throw new BadRequestException(CAMPAIGN_FORM_SAMPLE_IMAGE_INVALID_MESSAGE);
   }
 
   async saveFormDraft(user: JwtPayload, id: string, formSchema: Record<string, unknown>): Promise<CampaignFormResponse> {
@@ -1147,11 +1281,19 @@ export class VisibilityCampaignService {
     // The SAME validation (and message) as the tenant form (VisibilityAdminService.upsertForm).
     const errors = validateFormSchema(formSchema);
     if (errors.length > 0) throw new BadRequestException(`Form validation failed: ${errors.join(' | ')}`);
+    await this.assertCampaignFormSampleKeys(this.prisma, clientId, formSchema);
     const schemaJson = formSchema as Prisma.InputJsonValue;
-    await this.prisma.visibilityCampaignForm.upsert({
-      where: { campaignId: c.id },
-      update: { draftSchema: schemaJson, updatedById: user.sub },
-      create: { clientId, campaignId: c.id, draftSchema: schemaJson, updatedById: user.sub },
+    await this.prisma.$transaction(async (tx) => {
+      await tx.visibilityCampaignForm.upsert({
+        where: { campaignId: c.id },
+        update: { draftSchema: schemaJson, updatedById: user.sub },
+        create: { clientId, campaignId: c.id, draftSchema: schemaJson, updatedById: user.sub },
+      });
+      // S10: the draft save is recorded (campaign history + AuditLog), like every other campaign write.
+      const fieldCount = Array.isArray((formSchema as { fields?: unknown }).fields)
+        ? (formSchema as { fields: unknown[] }).fields.length
+        : 0;
+      await this.writeEvent(tx, user, clientId, c.id, 'FORM_DRAFT_SAVED', { fieldCount });
     });
     return this.formResponse(this.prisma, clientId, c.id);
   }
@@ -1166,6 +1308,7 @@ export class VisibilityCampaignService {
       if (!form || form.draftSchema == null) throw new BadRequestException(CAMPAIGN_FORM_NO_DRAFT_MESSAGE);
       const errors = validateFormSchema(form.draftSchema);
       if (errors.length > 0) throw new BadRequestException(`Form validation failed: ${errors.join(' | ')}`);
+      await this.assertCampaignFormSampleKeys(tx, clientId, form.draftSchema as Record<string, unknown>);
       if (form.publishedVersion != null) {
         const cur = await tx.visibilityCampaignFormVersion.findUnique({
           where: { campaignId_version: { campaignId: c.id, version: form.publishedVersion } },

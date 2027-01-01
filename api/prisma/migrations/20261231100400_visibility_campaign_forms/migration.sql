@@ -6,10 +6,11 @@
 -- NOT touched. Dormant unless a tenant turns visibilityConfig.campaigns on.
 -- Body in `prisma migrate diff --from-schema <before> --to-schema prisma/schema.prisma --script` form; its shape is
 -- guarded by api/src/visibility/campaigns/visibility-campaigns.migration.spec.ts.
+-- RETRY-SAFE (audit S8, 2027-01-01): IF NOT EXISTS + duplicate-tolerant FKs — a re-run is a no-op.
 SET lock_timeout = '5s';
 
 -- CreateTable
-CREATE TABLE "visibility_campaign_forms" (
+CREATE TABLE IF NOT EXISTS "visibility_campaign_forms" (
     "id" TEXT NOT NULL,
     "clientId" TEXT NOT NULL,
     "campaignId" TEXT NOT NULL,
@@ -24,7 +25,7 @@ CREATE TABLE "visibility_campaign_forms" (
 );
 
 -- CreateTable
-CREATE TABLE "visibility_campaign_form_versions" (
+CREATE TABLE IF NOT EXISTS "visibility_campaign_form_versions" (
     "id" TEXT NOT NULL,
     "clientId" TEXT NOT NULL,
     "campaignId" TEXT NOT NULL,
@@ -37,7 +38,7 @@ CREATE TABLE "visibility_campaign_form_versions" (
 );
 
 -- CreateTable
-CREATE TABLE "visibility_campaign_outlet_previews" (
+CREATE TABLE IF NOT EXISTS "visibility_campaign_outlet_previews" (
     "id" TEXT NOT NULL,
     "clientId" TEXT NOT NULL,
     "campaignId" TEXT NOT NULL,
@@ -53,27 +54,36 @@ CREATE TABLE "visibility_campaign_outlet_previews" (
 );
 
 -- CreateIndex
-CREATE UNIQUE INDEX "visibility_campaign_forms_campaignId_key" ON "visibility_campaign_forms"("campaignId");
+CREATE UNIQUE INDEX IF NOT EXISTS "visibility_campaign_forms_campaignId_key" ON "visibility_campaign_forms"("campaignId");
 
 -- CreateIndex
-CREATE INDEX "visibility_campaign_forms_clientId_idx" ON "visibility_campaign_forms"("clientId");
+CREATE INDEX IF NOT EXISTS "visibility_campaign_forms_clientId_idx" ON "visibility_campaign_forms"("clientId");
 
 -- CreateIndex
-CREATE INDEX "visibility_campaign_form_versions_clientId_idx" ON "visibility_campaign_form_versions"("clientId");
+CREATE INDEX IF NOT EXISTS "visibility_campaign_form_versions_clientId_idx" ON "visibility_campaign_form_versions"("clientId");
 
 -- CreateIndex
-CREATE UNIQUE INDEX "visibility_campaign_form_versions_campaignId_version_key" ON "visibility_campaign_form_versions"("campaignId", "version");
+CREATE UNIQUE INDEX IF NOT EXISTS "visibility_campaign_form_versions_campaignId_version_key" ON "visibility_campaign_form_versions"("campaignId", "version");
 
 -- CreateIndex
-CREATE INDEX "visibility_campaign_outlet_previews_campaignId_status_idx" ON "visibility_campaign_outlet_previews"("campaignId", "status");
+CREATE INDEX IF NOT EXISTS "visibility_campaign_outlet_previews_campaignId_status_idx" ON "visibility_campaign_outlet_previews"("campaignId", "status");
+
+-- AddForeignKey (retry-safe: skipped when it already exists)
+DO $$ BEGIN
+  ALTER TABLE "visibility_campaign_forms" ADD CONSTRAINT "visibility_campaign_forms_campaignId_fkey" FOREIGN KEY ("campaignId") REFERENCES "visibility_campaigns"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 
 -- AddForeignKey
-ALTER TABLE "visibility_campaign_forms" ADD CONSTRAINT "visibility_campaign_forms_campaignId_fkey" FOREIGN KEY ("campaignId") REFERENCES "visibility_campaigns"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+DO $$ BEGIN
+  ALTER TABLE "visibility_campaign_form_versions" ADD CONSTRAINT "visibility_campaign_form_versions_campaignId_fkey" FOREIGN KEY ("campaignId") REFERENCES "visibility_campaigns"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 
 -- AddForeignKey
-ALTER TABLE "visibility_campaign_form_versions" ADD CONSTRAINT "visibility_campaign_form_versions_campaignId_fkey" FOREIGN KEY ("campaignId") REFERENCES "visibility_campaigns"("id") ON DELETE CASCADE ON UPDATE CASCADE;
-
--- AddForeignKey
-ALTER TABLE "visibility_campaign_outlet_previews" ADD CONSTRAINT "visibility_campaign_outlet_previews_campaignId_fkey" FOREIGN KEY ("campaignId") REFERENCES "visibility_campaigns"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+DO $$ BEGIN
+  ALTER TABLE "visibility_campaign_outlet_previews" ADD CONSTRAINT "visibility_campaign_outlet_previews_campaignId_fkey" FOREIGN KEY ("campaignId") REFERENCES "visibility_campaigns"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
 
 RESET lock_timeout;

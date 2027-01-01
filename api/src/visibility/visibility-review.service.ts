@@ -299,6 +299,18 @@ export class VisibilityReviewService {
     }
   }
 
+  /**
+   * S5 switch-off parity for the Gifsy DECISION responses (approve / reject / per-photo review): the written row comes
+   * back with every column, so on a tenant WITHOUT the switch the campaign columns (campaignId + hold*) are stripped —
+   * the payload is exactly the pre-campaign one. Settings are read only when such a key is present; switch on → as is.
+   */
+  private async decisionParity<R extends { capture: object }>(clientId: string, res: R): Promise<R> {
+    const keys = ['campaignId', 'holdAt', 'holdByUserId', 'holdReason'];
+    if (!res?.capture || !keys.some((k) => Object.prototype.hasOwnProperty.call(res.capture, k))) return res;
+    if (isCampaignsOn((await this.tenantSettings.getEffectiveSettings(clientId))?.visibilityConfig)) return res;
+    return { ...res, capture: stripCampaignColumns(res.capture) };
+  }
+
   /** Load a capture (tenant enforced from the row); 404 on miss. */
   private async loadCapture(user: JwtPayload, captureId: string) {
     const capture = await this.prisma.visibilityCapture.findFirst({
@@ -464,7 +476,7 @@ export class VisibilityReviewService {
     }
     // Approving a photo that is ALREADY approved changes nothing → no write, no second history event.
     if (decision === 'APPROVED' && readPhotoReviews(capture.photoReviews)[fieldId]?.status === 'APPROVED') {
-      return { capture };
+      return this.decisionParity(capture.clientId, { capture });
     }
 
     // Approving a photo that is currently REJECTED (owner decision 2026-12-23, ⚠️ PLATFORM-WIDE, approved): with the
@@ -531,11 +543,12 @@ export class VisibilityReviewService {
       events.push({ ...base, action: 'CHANGES_REQUESTED_RESULT', statusAfter: derived });
     }
     const updated = await this.persistReview(capture, data, events);
-    // Campaign captures only (campaignId is never set without the switch): the rep hears "Re-take needed".
-    if (derived === 'CHANGES_REQUESTED' && capture.status !== 'CHANGES_REQUESTED') {
+    // Campaign captures only (campaignId is never set without the switch): the rep hears "Re-take needed" — once (S11:
+    // not again when the capture was already REJECTED / CHANGES_REQUESTED).
+    if (derived === 'CHANGES_REQUESTED' && capture.status !== 'CHANGES_REQUESTED' && capture.status !== 'REJECTED') {
       await this.notifyRetakeNeeded(capture);
     }
-    return { capture: updated };
+    return this.decisionParity(capture.clientId, { capture: updated });
   }
 
   /**
@@ -554,7 +567,7 @@ export class VisibilityReviewService {
     this.assertGifsy(user);
     const capture = await this.loadCapture(user, captureId);
     await this.assertEnabled(capture.clientId);
-    return this.approveCore(user, capture, opts);
+    return this.decisionParity(capture.clientId, await this.approveCore(user, capture, opts));
   }
 
   /**
@@ -626,8 +639,10 @@ export class VisibilityReviewService {
       photoReviews: Object.keys(next).length
         ? (next as unknown as Prisma.InputJsonValue)
         : Prisma.JsonNull,
-      // Visibility campaigns: a decision clears a hold. Never-held capture (every tenant without campaigns) → no keys.
-      ...(capture.holdAt ? HOLD_CLEARED : {}),
+      // Visibility campaigns: a decision clears a hold — but only when it actually moves the capture out of "waiting"
+      // (S6: an approve that leaves it SUBMITTED because a required photo is missing keeps the hold). Never-held capture
+      // (every tenant without campaigns) → no keys.
+      ...(capture.holdAt && derived !== 'SUBMITTED' ? HOLD_CLEARED : {}),
     }, [
       overridden.length > 0
         ? {
@@ -659,7 +674,7 @@ export class VisibilityReviewService {
     }
     const capture = await this.loadCapture(user, captureId);
     await this.assertEnabled(capture.clientId);
-    return this.rejectCore(user, capture, reasonCode, reason);
+    return this.decisionParity(capture.clientId, await this.rejectCore(user, capture, reasonCode, reason));
   }
 
   /**
@@ -725,8 +740,11 @@ export class VisibilityReviewService {
       reasonCode,
       reason: reason ?? null,
     }], client?.lockInTx ? { lockInTx: client.lockInTx } : {});
-    // Campaign captures only (campaignId is never set without the switch): the rep hears "Re-take needed".
-    await this.notifyRetakeNeeded(capture);
+    // Campaign captures only (campaignId is never set without the switch): the rep hears "Re-take needed" — once (S11:
+    // a capture that was already REJECTED / CHANGES_REQUESTED has already been told).
+    if (capture.status !== 'REJECTED' && capture.status !== 'CHANGES_REQUESTED') {
+      await this.notifyRetakeNeeded(capture);
+    }
     return { capture: updated };
   }
 
@@ -795,7 +813,13 @@ export class VisibilityReviewService {
         where: { id: capture.submittedBySalesUserId, clientId: capture.clientId },
         select: { userId: true },
       });
-      if (!rep?.userId) return;
+      if (!rep?.userId) {
+        // S11: said, never silent — the rep has no login to notify.
+        this.notifyLogger.warn(
+          `[visibility-audit] capture ${capture.id}: rep ${capture.submittedBySalesUserId} has no user login — no re-take notification sent`,
+        );
+        return;
+      }
       await this.pushInApp(
         rep.userId,
         RETAKE_NEEDED_SUBJECT,

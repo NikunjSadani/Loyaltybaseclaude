@@ -272,6 +272,17 @@ export class VisibilityCaptureService {
     return settings.visibilityConfig;
   }
 
+  /**
+   * S2 (audit 2027-01-01): the config read FRESH (this instance's ≤5-min settings cache busted first) — for the writes
+   * that must see the campaigns switch as it is NOW (submit / resubmit → persistCapture, and the sales form the capture
+   * sheet renders). Without it a capture right after the switch turned on (on another instance) would be taken as a
+   * non-campaign capture with the tenant form. Same value for every other tenant — just one fresh settings read.
+   */
+  private async getConfigFresh(clientId: string): Promise<VisibilityConfigSettings> {
+    this.tenantSettings.invalidate(clientId);
+    return this.getConfig(clientId);
+  }
+
   private freqOf(config: VisibilityConfigSettings): number {
     return config.frequencyPerMonth;
   }
@@ -378,7 +389,7 @@ export class VisibilityCaptureService {
     await this.assertEnabled(user.clientId);
     await this.assertPhotoMode(user.clientId);
     const caller = await this.requireCallerSalesUser(user);
-    const config = await this.getConfig(user.clientId);
+    const config = await this.getConfigFresh(user.clientId);
     if (isCampaignsOn(config)) {
       // Campaigns ON: the form of the outlet's live campaign this month (the one submit validates against).
       if (typeof outletId !== 'string' || !outletId) throw new BadRequestException(CAMPAIGN_FORM_NEEDS_OUTLET_MESSAGE);
@@ -1619,7 +1630,7 @@ export class VisibilityCaptureService {
   async submitCapture(user: JwtPayload, dto: SubmitCaptureDto) {
     await this.assertEnabled(user.clientId);
     await this.assertPhotoMode(user.clientId);
-    const config = await this.getConfig(user.clientId);
+    const config = await this.getConfigFresh(user.clientId);
     const caller = await this.requireCallerSalesUser(user);
 
     // AUTH fail-closed (D8): allowed level AND the outlet in the caller's subtree.
@@ -1720,7 +1731,7 @@ export class VisibilityCaptureService {
   async resubmitCapture(user: JwtPayload, captureId: string, dto: ResubmitCaptureDto) {
     await this.assertEnabled(user.clientId);
     await this.assertPhotoMode(user.clientId);
-    const config = await this.getConfig(user.clientId);
+    const config = await this.getConfigFresh(user.clientId);
     const caller = await this.requireCallerSalesUser(user);
 
     const capture = await this.prisma.visibilityCapture.findFirst({
@@ -2367,6 +2378,13 @@ export class VisibilityCaptureService {
         // Campaigns on: re-check the live membership INSIDE the transaction (an outlet removed / moved since the form
         // was loaded is refused, never stamped with a stale campaign): none → 400, >1 → 409, a different campaign → 409.
         if (campaignsOn) {
+          // S1 (audit 2027-01-01): hold the campaign tenant lock SHARED for the rest of this transaction — the SAME key
+          // the campaign service takes EXCLUSIVELY for every membership write (remove outlets, date edits, End now…:
+          // `pg_advisory_xact_lock(hashtext('viscamp:' || clientId))`). A remove-outlets running now waits for this
+          // capture to commit (and then sees it → "ends after this month", never a soft remove under a fresh capture);
+          // a remove that committed first is seen by the membership re-check below (→ refused). Captures do not block
+          // each other (shared).
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('viscamp:' || ${user.clientId}::text))`;
           const m = await this.requireOneCampaign(tx, user.clientId, outlet, monthOfWindowKey(windowKey));
           if (!existing?.campaignId && m.campaignId !== stampCampaignId) {
             throw new ConflictException(CAMPAIGN_CHANGED_MESSAGE);

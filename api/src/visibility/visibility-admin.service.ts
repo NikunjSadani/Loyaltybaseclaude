@@ -22,6 +22,7 @@ import {
   CAMPAIGNS_NEED_FREQUENCY_ONE_MESSAGE,
   CAMPAIGNS_REQUIRED_FREQUENCY,
   CAMPAIGNS_SWITCH_OWNER_ONLY_MESSAGE,
+  currentIstMonth,
   isCampaignsOn,
 } from './campaigns/campaigns.contract';
 
@@ -151,6 +152,13 @@ export class VisibilityAdminService {
         campaignsBefore ? CAMPAIGNS_FREQUENCY_LOCKED_MESSAGE : CAMPAIGNS_NEED_FREQUENCY_ONE_MESSAGE,
       );
     }
+    // Owner decision 2027-01-01: the month campaigns were FIRST switched on. Server-set (never from the request): stamped
+    // with the current IST month on an off → on change when none is stored yet; otherwise the stored value is carried
+    // unchanged — kept when switched off, and NOT moved when switched on again (the original earliest month stays, so
+    // the earlier campaign months stay campaign months). A tenant that never switches on (Bajaj) never gets the key.
+    const storedFromMonth = current.visibilityConfig.campaignsFromMonth;
+    const campaignsFromMonth =
+      storedFromMonth ?? (campaigns && !campaignsBefore ? currentIstMonth() : undefined);
 
     const value: Prisma.InputJsonValue = {
       outletScope: dto.outletScope,
@@ -162,6 +170,7 @@ export class VisibilityAdminService {
       ...(photoLevels.length ? { salesPhotoViewLevels: photoLevels } : {}),
       ...(allowApproveOverride ? { allowApproveOverride: true } : {}),
       ...(campaigns ? { campaigns: true } : {}),
+      ...(campaignsFromMonth ? { campaignsFromMonth } : {}),
     };
 
     const setting = await this.prisma.programSetting.upsert({
@@ -216,6 +225,7 @@ export class VisibilityAdminService {
             key: CAMPAIGNS_AUDIT_KEY,
             before: campaignsBefore,
             after: campaigns,
+            campaignsFromMonth: campaignsFromMonth ?? null,
             actorRole: user.role,
             actorName: user.name ?? null,
           },

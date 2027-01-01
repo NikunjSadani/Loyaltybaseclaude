@@ -274,6 +274,28 @@ describe('points-engine visibility loader — scopeCfg carries the switch', () =
     expect(data.byOutlet.get('Y')).toMatchObject({ approvedWindows: 1, countedOutsideDatedScope: 1 });
     expect(visibilityFactsFor(data, { outletCode: 'Z', outletType: { code: 'SSS' } })!.note).toMatch(/not in a live visibility campaign/);
   });
+
+  it('owner 2027-01-01: a compute month BEFORE campaignsFromMonth is exactly the OFF load; the from-month itself gets the clause', async () => {
+    const before = await load({ ...BAJAJ, frequencyPerMonth: 1, campaigns: true, campaignsFromMonth: '2026-11' });
+    expect(before.scopeConfig).toEqual({ outletScope: BAJAJ.outletScope, programs: [], subPrograms: [] });
+    expect(Object.keys(lp.visibilityCapture.findMany.mock.calls[0][0].select.outlet.select)).not.toContain('visibilityCampaignOutlets');
+    const r = windowRangeUtc('2026-10-P1', 1);
+    expect(lp.outlet.findMany.mock.calls[0][0].where).toEqual(oldPast(T, BAJAJ.outletScope, r.start, r.end));
+    jest.clearAllMocks();
+    lp.visibilityCapture.findMany.mockResolvedValue([]);
+    lp.outlet.findMany.mockResolvedValue([]);
+    const from = await load({ ...BAJAJ, frequencyPerMonth: 1, campaigns: true, campaignsFromMonth: '2026-10' });
+    expect(from.scopeConfig).toEqual({ ...BAJAJ, campaigns: true });
+    expect(lp.outlet.findMany.mock.calls[0][0].where).toEqual({
+      AND: [oldPast(T, BAJAJ.outletScope, r.start, r.end), campaignClause('2026-10')],
+    });
+  });
+
+  it('owner 2027-01-01: switched OFF after campaign months (from-month kept) → the OFF load for every month', async () => {
+    await load({ ...BAJAJ, frequencyPerMonth: 1, campaignsFromMonth: '2026-09' });
+    const r = windowRangeUtc('2026-10-P1', 1);
+    expect(lp.outlet.findMany.mock.calls[0][0].where).toEqual(oldPast(T, BAJAJ.outletScope, r.start, r.end));
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -322,9 +344,11 @@ describe('VisibilityCaptureService — campaigns', () => {
     visibilityCampaignFormVersion: { findUnique: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     $transaction: jest.fn((arg: any) => (typeof arg === 'function' ? arg(prisma) : Promise.all(arg))),
+    // S1: the shared campaign lock a campaign capture takes inside its transaction (switch on only).
+    $executeRaw: jest.fn().mockResolvedValue(1),
   };
   const tenant = { resolveVisibilityEnabled: jest.fn(), resolveVisibilityCaptureMode: jest.fn() };
-  const settings = { getEffectiveSettings: jest.fn() };
+  const settings = { getEffectiveSettings: jest.fn(), invalidate: jest.fn() };
   const storage = { openBoundedObject: jest.fn() };
   const media = { computeImageHashFromStream: jest.fn(), recordImageHashes: jest.fn(), uploadMedia: jest.fn() };
   const user: JwtPayload = { sub: 'u1', role: 'SALES_SO', clientId: 't1', phone: '9', name: 'Rep' };
@@ -404,6 +428,7 @@ describe('VisibilityCaptureService — campaigns', () => {
       const subData = prisma.visibilityCaptureSubmission.create.mock.calls[0][0].data;
       expect(capData).not.toHaveProperty('campaignId');
       expect(subData).not.toHaveProperty('campaignId');
+      expect(prisma.$executeRaw).not.toHaveBeenCalled(); // S1: no campaign lock when the switch is off
       expect(capData.formVersion).toBe(3);
       expect(prisma.visibilityForm.findUnique).toHaveBeenCalledWith({ where: { clientId: 't1' } });
       expect(prisma.visibilityCampaignOutlet.findMany).not.toHaveBeenCalled();
@@ -468,9 +493,35 @@ describe('VisibilityCaptureService — campaigns', () => {
       expect(prisma.visibilityForm.findUnique).not.toHaveBeenCalledWith({ where: { clientId: 't1' } });
       // Membership read for the window's month, before validation AND again inside the transaction.
       expect(prisma.visibilityCampaignOutlet.findMany).toHaveBeenCalledTimes(2);
+      // S1: the in-transaction re-check runs under the SHARED campaign tenant lock (same key as the campaign service's
+      // exclusive lock), taken BEFORE that re-check.
+      const lockCall = prisma.$executeRaw.mock.calls.find((c: unknown[]) =>
+        (c[0] as string[]).join('?').includes('pg_advisory_xact_lock_shared'),
+      );
+      expect(lockCall).toBeDefined();
+      expect((lockCall![0] as string[]).join('?')).toBe("SELECT pg_advisory_xact_lock_shared(hashtext('viscamp:' || ?::text))");
+      expect(lockCall![1]).toBe('t1');
+      expect(prisma.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(
+        prisma.visibilityCampaignOutlet.findMany.mock.invocationCallOrder[1],
+      );
       expect(prisma.visibilityCampaignOutlet.findMany.mock.calls[0][0].where).toEqual({
         clientId: 't1', outletId: { in: ['o1'] }, ...visibilityCampaignMembershipWhere(CUR_MONTH),
       });
+    });
+
+    it('S2: the switch is read FRESH — a capture / sales form right after switch-on (stale cache said OFF) is a campaign one', async () => {
+      // A cached (stale) OFF config until the cache is busted; the fresh read says ON.
+      let fresh = false;
+      settings.invalidate.mockImplementation(() => { fresh = true; });
+      settings.getEffectiveSettings.mockImplementation(async () => {
+        const cfg = fresh ? ON_CFG : OFF_CFG;
+        fresh = false; // the next read without a bust is the stale one again
+        return { visibilityConfig: cfg };
+      });
+      expect(await service.getSalesForm(user, 'o1')).toEqual({ formSchema: campaignSchema, version: 2, campaignId: 'camp1' });
+      await service.submitCapture(user, { outletId: 'o1', formValues: values });
+      expect(prisma.visibilityCapture.create.mock.calls[0][0].data).toMatchObject({ campaignId: 'camp1', formVersion: 2 });
+      expect(settings.invalidate).toHaveBeenCalledWith('t1');
     });
 
     it('campaign form is enforced: a field only the campaign form requires is required', async () => {

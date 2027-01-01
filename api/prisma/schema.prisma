@@ -2389,6 +2389,11 @@ model VisibilityCampaignOutlet {
   addedById   String
   removedAt   DateTime?
   removedById String?
+  // Set when the outlet was taken out EARLY (remove-outlets after a capture → the membership ends before the campaign
+  // does). A later change of the campaign's end month never moves an early-ended membership's toMonth again
+  // (audit S4, 2027-01-01). Null = runs with the campaign.
+  endedEarlyAt   DateTime?
+  endedEarlyById String?
 
   campaign VisibilityCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
   outlet   Outlet             @relation(fields: [outletId], references: [id], onDelete: Cascade)

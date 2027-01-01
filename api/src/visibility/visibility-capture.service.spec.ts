@@ -77,7 +77,7 @@ const mockTenant = {
   resolveVisibilityEnabled: jest.fn(),
   resolveVisibilityCaptureMode: jest.fn(),
 };
-const mockSettings = { getEffectiveSettings: jest.fn() };
+const mockSettings = { getEffectiveSettings: jest.fn(), invalidate: jest.fn() };
 const mockStorage = { openBoundedObject: jest.fn() };
 const mockMedia = {
   computeImageHash: jest.fn(),

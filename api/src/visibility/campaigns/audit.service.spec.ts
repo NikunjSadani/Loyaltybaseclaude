@@ -329,8 +329,8 @@ describe('VisibilityAuditService (client Visibility Auditor)', () => {
           { status: 'SUBMITTED', holdAt: { not: null } },
         ]),
       );
-      // One count per review state (badges) + the total.
-      expect(mockPrisma.visibilityCapture.count).toHaveBeenCalledTimes(6);
+      // One count per review state (badges) + the total + the filter-independent held total (U14).
+      expect(mockPrisma.visibilityCapture.count).toHaveBeenCalledTimes(7);
     });
 
     it('a bad month / status → 400 with plain words', async () => {
@@ -673,6 +673,111 @@ describe('VisibilityAuditService (client Visibility Auditor)', () => {
         }),
       );
       expect((res.capture.reviewHistory as Array<Record<string, unknown>>)[0].actorRole).toBe('MIS_USER');
+    });
+  });
+
+  // ── Audit fix round 2027-01-01 ──────────────────────────────────────────────────────────────────────────────────
+  describe('audit fixes (S5 / S6 / S7 / S11 / U14)', () => {
+    const CAMPAIGN_KEYS = ['campaignId', 'holdAt', 'holdByUserId', 'holdReason'];
+
+    it('S5: switch OFF — approve / reject / per-photo review responses carry NO campaign column (parity)', async () => {
+      for (const act of [
+        () => review.approve(bajajGifsy, 'cap1'),
+        () => review.reject(bajajGifsy, 'cap1', 'BLURRY'),
+        () => review.reviewPhoto(bajajGifsy, 'cap1', 'photo', 'REJECTED', 'BLURRY'),
+      ]) {
+        setRow(baseCapture({ clientId: BAJAJ, campaignId: null }));
+        const res = (await act()) as { capture: Record<string, unknown> };
+        for (const k of CAMPAIGN_KEYS) expect(res.capture).not.toHaveProperty(k);
+        expect(res.capture).toHaveProperty('status');
+      }
+      // A row that never had the columns comes back as the SAME object (nothing copied, no settings read needed).
+      const { campaignId: _a, holdAt: _b, holdByUserId: _c, holdReason: _d, ...plain } = baseCapture({ clientId: BAJAJ });
+      setRow(plain);
+      const res = (await review.approve(bajajGifsy, 'cap1')) as { capture: Record<string, unknown> };
+      expect(Object.keys(res.capture).some((k) => CAMPAIGN_KEYS.includes(k))).toBe(false);
+    });
+
+    it('S5: switch ON — the Gifsy decision response keeps the campaign columns', async () => {
+      const res = (await review.reject(gifsyAssumed, 'cap1', 'BLURRY')) as { capture: Record<string, unknown> };
+      expect(res.capture.campaignId).toBe('camp1');
+    });
+
+    it('S6: an approve that leaves the capture waiting (a required photo missing) KEEPS the hold', async () => {
+      mockPrisma.visibilityCampaignFormVersion.findUnique.mockResolvedValue({
+        clientId: CAMPAIGN_TENANT,
+        version: 1,
+        formSchema: {
+          fields: [
+            { id: 'photo', type: 'CAMERA', label: 'Photo', required: true, order: 1 },
+            { id: 'endcap', type: 'CAMERA', label: 'End cap', required: true, order: 2 },
+          ],
+        },
+      });
+      setRow(baseCapture({ holdAt: new Date(), holdByUserId: 'mis1', holdReason: 'check' }));
+      const res = await audit.approve(ho, 'cap1');
+      expect(res.capture.reviewState).toBe('ON_HOLD');
+      expect(lastUpdateData()).not.toHaveProperty('holdAt');
+      expect(res.warnings.length).toBe(1);
+    });
+
+    it('S7: a photo already rejected → canApprove false with the reason naming it; reject / hold still offered', async () => {
+      mockPrisma.visibilityCampaignFormVersion.findUnique.mockResolvedValue({
+        clientId: CAMPAIGN_TENANT,
+        version: 1,
+        formSchema: {
+          fields: [
+            { id: 'photo', type: 'CAMERA', label: 'Photo', required: true, order: 1 },
+            { id: 'extra', type: 'CAMERA', label: 'Extra shelf', required: false, order: 2 },
+          ],
+        },
+      });
+      setRow(
+        baseCapture({
+          formValues: { photo: 'visibility-media/t1/x.jpg', extra: 'visibility-media/t1/y.jpg' },
+          photoReviews: { extra: { status: 'REJECTED', reasonCode: 'BLURRY', reviewedAt: new Date().toISOString(), reviewedByUserId: 'g1' } },
+        }),
+      );
+      const { capture } = await audit.getCapture(ho, 'cap1');
+      expect(capture.canApprove).toBe(false);
+      expect(capture.canReject).toBe(true);
+      expect(capture.canHold).toBe(true);
+      expect(capture.approveBlockedReason).toMatch(/Gifsy rejected the photo "Extra shelf"/);
+      setRow(baseCapture());
+      expect((await audit.getCapture(ho, 'cap1')).capture).toMatchObject({ canApprove: true, approveBlockedReason: null });
+    });
+
+    it('S11: rejecting a capture that was already REJECTED / CHANGES_REQUESTED sends no second "Re-take needed"', async () => {
+      for (const status of ['REJECTED', 'CHANGES_REQUESTED']) {
+        mockNotifications.writeInApp.mockClear();
+        setRow(baseCapture({ status }));
+        await review.reject(gifsyAssumed, 'cap1', 'BLURRY');
+        expect(mockNotifications.writeInApp).not.toHaveBeenCalled();
+      }
+      mockNotifications.writeInApp.mockClear();
+      setRow(baseCapture());
+      await review.reject(gifsyAssumed, 'cap1', 'BLURRY');
+      expect(mockNotifications.writeInApp).toHaveBeenCalledWith(expect.objectContaining({ subject: RETAKE_NEEDED_SUBJECT }));
+    });
+
+    it('S11: a rep with no user login → no notification, and it is logged (warn)', async () => {
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ userId: null });
+      const warn = jest.spyOn((review as unknown as { notifyLogger: { warn: (m: string) => void } }).notifyLogger, 'warn').mockImplementation(() => undefined);
+      await review.reject(gifsyAssumed, 'cap1', 'BLURRY');
+      expect(mockNotifications.writeInApp).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('has no user login'));
+    });
+
+    it('U14: heldTotal counts every held campaign capture of the tenant, ignoring the filters', async () => {
+      mockPrisma.visibilityCapture.count.mockImplementation((args: { where: Record<string, unknown> }) =>
+        Promise.resolve(JSON.stringify(args.where).includes('"holdAt":{"not":null}') && !('AND' in args.where) ? 7 : 1),
+      );
+      const res = await audit.listCaptures(ho, { month: currentIstMonth(), zone: 'South', q: 'OC' });
+      expect(res.heldTotal).toBe(7);
+      const heldCall = mockPrisma.visibilityCapture.count.mock.calls.find(
+        (c: [{ where: Record<string, unknown> }]) => !('AND' in c[0].where),
+      );
+      expect(heldCall![0].where).toEqual({ clientId: CAMPAIGN_TENANT, campaignId: { not: null }, status: 'SUBMITTED', holdAt: { not: null } });
     });
   });
 });

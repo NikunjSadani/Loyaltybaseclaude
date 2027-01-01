@@ -162,7 +162,7 @@ export class VisibilityAuditService {
     const filtered: Prisma.VisibilityCaptureWhereInput = { ...base, AND: and };
     const where: Prisma.VisibilityCaptureWhereInput = statusWhere ? { ...base, AND: [...and, statusWhere] } : filtered;
 
-    const [rows, total, ...stateCounts] = await Promise.all([
+    const [rows, total, heldTotal, ...stateCounts] = await Promise.all([
       this.prisma.visibilityCapture.findMany({
         where,
         select: ROW_SELECT,
@@ -172,6 +172,8 @@ export class VisibilityAuditService {
         take: limit,
       }),
       this.prisma.visibilityCapture.count({ where }),
+      // U14: every held campaign capture of the tenant — independent of the filters ("On hold — waiting for you").
+      this.prisma.visibilityCapture.count({ where: { ...base, ...stateWhere('ON_HOLD') } }),
       ...AUDIT_REVIEW_STATES.map((s) =>
         this.prisma.visibilityCapture.count({ where: { ...base, AND: [...and, stateWhere(s)] } }),
       ),
@@ -181,7 +183,7 @@ export class VisibilityAuditService {
       number
     >;
     const captures = await this.toRows(caller.clientId, rows);
-    return { captures, counts, pagination: { page, limit, total, pages: Math.ceil(total / limit) } };
+    return { captures, counts, heldTotal, pagination: { page, limit, total, pages: Math.ceil(total / limit) } };
   }
 
   // ── Detail ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -217,7 +219,7 @@ export class VisibilityAuditService {
       ? (campaign!.sampleImageKeys as unknown[]).filter((k): k is string => typeof k === 'string')
       : [];
     const monthEnded = windowClosedSafe(rowRec.windowKey, new Date(), caller.frequencyPerMonth);
-    const perms = permissionsFor(caller, row.reviewState);
+    const perms = withRejectedPhotoBlock(permissionsFor(caller, row.reviewState), detail.photoReviews, detail.fieldLabels);
     return {
       capture: {
         ...row,
@@ -442,6 +444,27 @@ export function stateWhere(s: AuditReviewState): Prisma.VisibilityCaptureWhereIn
     default:
       return { status: s };
   }
+}
+
+/**
+ * S7: a photo of this capture was already REJECTED (by a Gifsy per-photo review — e.g. an optional photo, which leaves
+ * the capture waiting) → "Approve" would be refused by the approve core (PHOTO_REJECTED_APPROVE_MESSAGE), so it is not
+ * offered: canApprove false + `approveBlockedReason` naming the photo(s). Reject / hold stay as they were.
+ */
+export function withRejectedPhotoBlock<P extends { canApprove: boolean }>(
+  perms: P,
+  photoReviews: Record<string, unknown> | null | undefined,
+  fieldLabels: Record<string, string> | null | undefined,
+): P & { approveBlockedReason: string | null } {
+  const rejected = Object.entries(photoReviews ?? {})
+    .filter(([, r]) => (r as { status?: unknown } | null)?.status === 'REJECTED')
+    .map(([id]) => fieldLabels?.[id] || id);
+  if (!perms.canApprove || rejected.length === 0) return { ...perms, approveBlockedReason: null };
+  return {
+    ...perms,
+    canApprove: false,
+    approveBlockedReason: `Cannot approve: Gifsy rejected ${rejected.length === 1 ? 'the photo' : 'these photos'} "${rejected.join('", "')}" — the rep must take ${rejected.length === 1 ? 'it' : 'them'} again first. You can still reject or put it on hold.`,
+  };
 }
 
 /** What THIS caller may do on a capture in `state` (+ the plain words when nothing). */

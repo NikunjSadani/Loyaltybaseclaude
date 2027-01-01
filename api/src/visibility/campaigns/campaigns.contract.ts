@@ -31,6 +31,28 @@ export function isCampaignsOn(cfg: Pick<VisibilityConfigSettings, 'campaigns'> |
   return cfg?.campaigns === true;
 }
 
+/** The settings key (inside `visibilityConfig`) of the month campaigns were FIRST switched on ('YYYY-MM', IST). */
+export const CAMPAIGNS_FROM_MONTH_KEY = 'campaignsFromMonth' as const;
+
+/**
+ * Owner decision 2027-01-01: the campaign scope rule ("only outlets in a live campaign for month M") applies ONLY from
+ * the month campaigns were switched on. `campaignsFromMonth` is set by the server when the switch first turns on, KEPT
+ * when it is turned off (so turning it on again later keeps the original earliest month — the campaign months stay
+ * campaign months) and never moved afterwards. Months before it behave exactly as before campaigns.
+ *
+ * True ⇔ the switch is on AND (month ≥ campaignsFromMonth, or no valid from-month is stored — a tenant switched on
+ * before the from-month existed keeps the rule for every month, i.e. the pre-decision behaviour). Switch off → false.
+ */
+export function campaignRuleApplies(
+  cfg: Pick<VisibilityConfigSettings, 'campaigns' | 'campaignsFromMonth'> | null | undefined,
+  month: string,
+): boolean {
+  if (!isCampaignsOn(cfg)) return false;
+  const from = cfg?.campaignsFromMonth;
+  if (typeof from !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(from)) return true;
+  return month >= from;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // User-facing copy (refusals / warnings). Every refusal is explicit — no silent pass-through.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -131,7 +153,7 @@ export const CAMPAIGN_FORM_NO_DRAFT_MESSAGE = 'There is no draft to publish. Sav
 export function notInCampaignBanner(count: number): string {
   return count === 1
     ? '1 outlet in your team is not in a campaign this month.'
-    : `${count} outlets in your team are not in a campaign this month.`;
+    : `${count.toLocaleString('en-IN')} outlets in your team are not in a campaign this month.`;
 }
 
 // Review / hold / auditor copy.
@@ -204,6 +226,9 @@ export const CAMPAIGN_EVENT_ACTIONS = [
   'ENDED',
   'ARCHIVED',
   'FORM_PUBLISHED',
+  // Audit S10 (2027-01-01): the draft save and the first-read copy of the tenant form are recorded too.
+  'FORM_DRAFT_SAVED',
+  'FORM_COPIED',
 ] as const;
 export type CampaignEventAction = (typeof CAMPAIGN_EVENT_ACTIONS)[number];
 export const CAMPAIGN_EVENT_LABEL: Record<CampaignEventAction, string> = {
@@ -214,6 +239,8 @@ export const CAMPAIGN_EVENT_LABEL: Record<CampaignEventAction, string> = {
   ENDED: 'Ended the campaign',
   ARCHIVED: 'Archived the campaign',
   FORM_PUBLISHED: 'Published the photo form',
+  FORM_DRAFT_SAVED: 'Saved a draft of the photo form',
+  FORM_COPIED: "Copied the client's photo form into this campaign",
 };
 
 /** Outlet preview row statuses (add-outlets preview → confirm). */
@@ -408,9 +435,10 @@ export interface OutletConfirmResponse {
   campaign: CampaignDto;
 }
 
-export interface OutletRemoveRequest {
-  outletIds: string[];
-}
+/** EITHER the selected outlets OR every removable outlet matching the list's search (U3 "select all N matching"). */
+export type OutletRemoveRequest =
+  | { outletIds: string[] }
+  | { matching: { q?: string }; expectedTotal: number };
 export interface OutletRemoveResponse {
   removed: number;
   /** Memberships that already had a capture → ended at the previous month (history stays valid). */
@@ -441,6 +469,8 @@ export interface CampaignOutletListQuery {
 export interface CampaignOutletListResponse {
   outlets: CampaignOutletRow[];
   pagination: { page: number; limit: number; total: number; pages: number };
+  /** U3: memberships "Remove all matching" would act on for this search (active, running this month or later). */
+  removableTotal: number;
 }
 
 /** One campaign history event (append-only VisibilityCampaignEvent). */
@@ -521,6 +551,8 @@ export interface AuditQueueRow {
 export interface AuditQueueResponse {
   captures: AuditQueueRow[];
   counts: Record<AuditReviewState, number>;
+  /** U14: every held campaign capture of the tenant, regardless of the filters ("On hold — waiting for you"). */
+  heldTotal: number;
   pagination: { page: number; limit: number; total: number; pages: number };
 }
 
@@ -548,6 +580,8 @@ export interface AuditCaptureDetail extends AuditQueueRow {
   canHold: boolean;
   /** Plain words when the caller cannot act (e.g. HELD_READ_ONLY_TEXT for an auditor on a held capture). */
   readOnlyReason: string | null;
+  /** S7: why Approve is not offered although the capture is otherwise decidable (a photo already rejected), else null. */
+  approveBlockedReason?: string | null;
   /** The capture's month has ended → a reject is final (REJECT_AFTER_MONTH_WARNING). */
   monthEnded: boolean;
   /**

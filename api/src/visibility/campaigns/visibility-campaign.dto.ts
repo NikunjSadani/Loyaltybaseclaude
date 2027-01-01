@@ -3,8 +3,20 @@
  * rule (name required / length, month format, end ≥ start, image count, …) is checked by the service so the caller gets
  * the contract's plain-words message rather than a generic validation error.
  */
-import { Transform } from 'class-transformer';
-import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import { Transform, Type } from 'class-transformer';
+import {
+  ArrayMaxSize,
+  IsArray,
+  IsBoolean,
+  IsIn,
+  IsInt,
+  IsOptional,
+  IsString,
+  Max,
+  MaxLength,
+  Min,
+  ValidateNested,
+} from 'class-validator';
 import type { CampaignStatus } from './campaigns.contract';
 
 const STATUSES: CampaignStatus[] = ['SCHEDULED', 'LIVE', 'ENDED', 'ARCHIVED'];
@@ -100,11 +112,35 @@ export class CampaignOutletConfirmDto {
   previewId!: string;
 }
 
+/** "Select all N matching" (audit U3): the list's search term; the service resolves the matching memberships. */
+export class CampaignOutletRemoveMatchingDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  q?: string;
+}
+
+/**
+ * EITHER `outletIds` (the rows picked on the page) OR `matching` + `expectedTotal` (every removable outlet matching the
+ * list's search — U3). The service refuses a body with neither / both in plain words.
+ */
 export class CampaignOutletRemoveDto {
+  @IsOptional()
   @IsArray()
   @ArrayMaxSize(10_000)
   @IsString({ each: true })
-  outletIds!: string[];
+  outletIds?: string[];
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => CampaignOutletRemoveMatchingDto)
+  matching?: CampaignOutletRemoveMatchingDto;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(1_000_000)
+  expectedTotal?: number;
 }
 
 export class CampaignOutletListQueryDto {

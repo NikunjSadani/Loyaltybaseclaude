@@ -21,6 +21,7 @@ import {
   CAMPAIGNS_NEED_FREQUENCY_ONE_MESSAGE,
   CAMPAIGNS_SWITCH_OWNER_ONLY_MESSAGE,
   CAMPAIGNS_SWITCH_SETTINGS_PANEL_MESSAGE,
+  currentIstMonth,
 } from './campaigns.contract';
 
 const owner: JwtPayload = { sub: 'u1', role: 'GIFSY_ADMIN', clientId: 't1', phone: '9', name: 'Owner' };
@@ -149,7 +150,15 @@ describe('visibilityConfig.campaigns — PUT /visibility/config (VisibilityAdmin
         entityType: 'PROGRAM_SETTINGS',
         entityId: 'ps1',
         actorId: 'u1',
-        metadata: { key: 'visibilityConfig.campaigns', before: false, after: true, actorRole: 'GIFSY_ADMIN', actorName: 'Owner' },
+        // + the from-month stamped by this switch-on (owner 2027-01-01).
+        metadata: {
+          key: 'visibilityConfig.campaigns',
+          before: false,
+          after: true,
+          actorRole: 'GIFSY_ADMIN',
+          actorName: 'Owner',
+          campaignsFromMonth: currentIstMonth(),
+        },
       }),
     ]);
     mockPrisma.auditLog.create.mockClear();
@@ -254,6 +263,24 @@ describe('visibilityConfig.campaigns — generic Gifsy Settings writer (AdminCor
     storedRow({ ...oneAMonth, campaigns: true });
     await service.upsertSetting(gifsy, { key: 'visibilityConfig', value: { ...oneAMonth, campaigns: true } });
     expect(written().campaigns).toBe(true);
+  });
+
+  it('campaignsFromMonth (owner 2027-01-01): an ABSENT key carries the stored month (also while OFF); a change → 403', async () => {
+    storedRow({ ...oneAMonth, campaignsFromMonth: '2027-01' });
+    await service.upsertSetting(gifsy, { key: 'visibilityConfig', value: oneAMonth });
+    expect(written()).toEqual({ ...oneAMonth, campaignsFromMonth: '2027-01' });
+    mockPrisma.programSetting.upsert.mockClear();
+    storedRow({ ...oneAMonth, campaignsFromMonth: '2027-01' });
+    await service.upsertSetting(gifsy, { key: 'visibilityConfig', value: { ...oneAMonth, campaignsFromMonth: '2027-01' } });
+    expect(written().campaignsFromMonth).toBe('2027-01');
+    for (const stored of [{ ...oneAMonth, campaignsFromMonth: '2027-01' }, oneAMonth]) {
+      mockPrisma.programSetting.upsert.mockClear();
+      storedRow(stored);
+      await expect(
+        service.upsertSetting(gifsy, { key: 'visibilityConfig', value: { ...oneAMonth, campaignsFromMonth: '2026-06' } }),
+      ).rejects.toThrow(new ForbiddenException(CAMPAIGNS_SWITCH_SETTINGS_PANEL_MESSAGE));
+      expect(mockPrisma.programSetting.upsert).not.toHaveBeenCalled();
+    }
   });
 
   it('while ON the frequency stays locked at 1 — 400, nothing written', async () => {

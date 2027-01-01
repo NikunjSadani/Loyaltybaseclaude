@@ -241,6 +241,12 @@ export interface VisibilityConfigSettings {
    * present on the effective config when the tenant stored `true`, so every other tenant (Bajaj) stays byte-identical.
    */
   campaigns?: boolean;
+  /**
+   * The IST month ('YYYY-MM') campaigns were FIRST switched on (owner 2027-01-01) — the campaign scope rule applies only
+   * from this month (campaignRuleApplies). Set by the server on the first switch-on, kept when switched off, never moved.
+   * Present only when stored; never present for a tenant that never switched on (Bajaj).
+   */
+  campaignsFromMonth?: string;
 }
 
 /**
@@ -902,6 +908,11 @@ export class TenantSettingsService {
               ...(v.allowApproveOverride === true ? { allowApproveOverride: true } : {}),
               // Visibility campaigns: present ONLY when stored strictly `true` (absent = OFF, byte-identical).
               ...(v.campaigns === true ? { campaigns: true } : {}),
+              // The month campaigns were first switched on (owner 2027-01-01): present ONLY when a valid 'YYYY-MM' is
+              // stored — it is kept after a switch-off; a tenant that never switched on (Bajaj) never has it.
+              ...(typeof v.campaignsFromMonth === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(v.campaignsFromMonth)
+                ? { campaignsFromMonth: v.campaignsFromMonth }
+                : {}),
             };
           }
           break;

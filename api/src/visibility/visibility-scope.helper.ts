@@ -15,7 +15,7 @@ import type { PrismaService } from '../prisma/prisma.service';
 import { AppliesTo, AppliesToOutletFacets, appliesToOutlet, isUnscoped, normalizeAppliesTo } from '../common/applies-to/applies-to';
 import { appliesToOutletWhere } from '../common/applies-to/applies-to.prisma';
 import { istMonthKey } from '../common/ist-date';
-import { isCampaignsOn, outOfCampaignReason } from './campaigns/campaigns.contract';
+import { campaignRuleApplies, isCampaignsOn, outOfCampaignReason } from './campaigns/campaigns.contract';
 
 /** The config slice these helpers read (programs/subPrograms tolerated absent on legacy rows). */
 export interface VisibilityProgramScopeLike {
@@ -27,6 +27,11 @@ export interface VisibilityProgramScopeLike {
    * without the switch — Bajaj) → every helper below returns exactly what it returned before.
    */
   campaigns?: boolean;
+  /**
+   * The month campaigns were first switched on (owner 2027-01-01): the campaign clause applies only for months ≥ it
+   * (campaignRuleApplies). Absent with the switch on → every month (pre-decision behaviour).
+   */
+  campaignsFromMonth?: string;
 }
 
 /** Which month ('YYYY-MM', IST) the campaign clause is evaluated for. Omitted → the current IST month. */
@@ -114,7 +119,9 @@ export function withVisibilityProgramWhere(
   opts?: VisibilityScopeMonthOpts,
 ): Prisma.OutletWhereInput {
   const scope = visibilityProgramScope(cfg);
-  const campaign = isCampaignsOn(cfg) ? visibilityCampaignOutletWhere(scopeMonth(opts)) : null;
+  // Owner 2027-01-01: only for a month on/after the month campaigns were switched on (earlier months: as before).
+  const month = scopeMonth(opts);
+  const campaign = campaignRuleApplies(cfg, month) ? visibilityCampaignOutletWhere(month) : null;
   if (isUnscoped(scope)) return campaign ? { AND: [base, campaign] } : base;
   return campaign ? { AND: [base, appliesToOutletWhere(scope), campaign] } : { AND: [base, appliesToOutletWhere(scope)] };
 }
@@ -255,7 +262,7 @@ export function outOfScopeReasonSelect(
   cfg: VisibilityProgramScopeLike | null | undefined,
   opts?: VisibilityScopeMonthOpts,
 ) {
-  if (!isCampaignsOn(cfg)) return OUT_OF_SCOPE_REASON_SELECT;
+  if (!campaignRuleApplies(cfg, scopeMonth(opts))) return OUT_OF_SCOPE_REASON_SELECT;
   return {
     ...OUT_OF_SCOPE_REASON_SELECT,
     visibilityCampaignOutlets: {
@@ -316,7 +323,10 @@ export function visibilityOutOfScopeReason(
   if (!visibilityProgramMatches(cfg, { program: outlet.programName ?? null, subProgram: outlet.programCategory ?? null })) {
     return "This outlet's programme / sub-programme is not part of the visibility programme.";
   }
-  if (isCampaignsOn(cfg) && !(outlet.visibilityCampaignOutlets && outlet.visibilityCampaignOutlets.length > 0)) {
+  if (
+    campaignRuleApplies(cfg, scopeMonth(opts)) &&
+    !(outlet.visibilityCampaignOutlets && outlet.visibilityCampaignOutlets.length > 0)
+  ) {
     return outOfCampaignReason(scopeMonth(opts));
   }
   return null;
