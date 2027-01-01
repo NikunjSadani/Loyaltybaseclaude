@@ -137,6 +137,8 @@ export interface ReportOutletsPage {
 export interface ReportQuery {
   month?: string;
   windowKey?: string;
+  /** Visibility campaigns tenants only: narrow to one campaign (the API ignores it when the switch is off). */
+  campaignId?: string;
 }
 
 export interface OutletsQuery extends ReportQuery {
