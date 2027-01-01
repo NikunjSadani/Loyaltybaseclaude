@@ -44,6 +44,7 @@ import {
   type GovRegistrationDocType,
 } from '../common/gov-registration';
 import { hasReKycFlags, reKycTextIssues, type ReKycFlags } from '../common/rekyc-fields';
+import { isPayoutMissingOnFile } from '../common/payout-rail.helper';
 import { loadGovRegistrationDocs } from '../kyc/gov-registration-scope';
 import {
   SS_SUBMITTER_MESSAGE, SUBSTOCKIST_POLICY, isSubstockistSubmitterLevel, substockistPanIssueOnFile,
@@ -3689,6 +3690,18 @@ export class SalesService {
                           pincode: outlet.pincode,
                         }),
                       }
+                    : {}),
+                  // Field-flagged re-KYC only: "nothing on file ⇒ payment opens" (owner 2027-01-01). TRUE when the
+                  // partner has NO payout method on file (RAW columns — isPayoutMissingOnFile, the SAME verdict
+                  // KycService.create() applies) → the wizard opens the payment group (rekyc-fields withPayoutNotOnFile)
+                  // and requires it. Key absent otherwise (every other payload unchanged).
+                  ...(hasReKycFlags(outlet.reKycFlags as ReKycFlags) &&
+                  isPayoutMissingOnFile({
+                    upiId: partner.upiId,
+                    accountNumber: partner.bankAccountNumber,
+                    ifscCode: partner.ifscCode,
+                  })
+                    ? { payoutNotOnFile: true as const }
                     : {}),
                   ...(govRegDocsBySubmission
                     ? {

@@ -28,7 +28,8 @@ import {
   hasReKycFlags, isReKycActionable, reKycRemarks, flaggedLabels,
   isWizardFieldFlagged, isWizardFieldEditable, isWizardFieldMissingOnFile, isDocOnFile, wizardTextIssue, REKYC_FIELDS,
   isWizardFieldFlaggedItself, isPayoutGroupOpen, PAYOUT_GROUP_LABEL,
-  type ReKycOnFile, type TextIssue,
+  withPayoutNotOnFile, PAYOUT_NOT_ON_FILE_NOTICE,
+  type ReKycFlags, type ReKycOnFile, type TextIssue,
 } from '@/lib/rekyc-fields';
 import { useTenantFeatures, normalizeFeatures } from '@/lib/tenant-features';
 import { authHeader } from '@/lib/api-client';
@@ -127,8 +128,12 @@ interface AssignedOutlet {
   pendingKycUnavailable?: boolean;
   /** Latest KYC submission id (for deep-link / reference) */
   kycId?:        string;
-  /** Fields that must be re-captured; keys match form field names */
+  /** Fields that must be re-captured — the EFFECTIVE flags every lock decision reads: the admin's flags, with the
+   *  payment group OPENED when the server reports no payout method on file (existingKyc.payoutNotOnFile —
+   *  lib/rekyc-fields withPayoutNotOnFile). */
   reKycFlags?:   Partial<Record<string, boolean>>;
+  /** The admin's OWN flags (Outlet.reKycFlags as sent) — wording only ("Re-KYC requested for …", "Re-enter required"). */
+  reKycFlagsRaw?: Partial<Record<string, boolean>>;
   /** Existing KYC data — pre-fills the form for Re-KYC outlets */
   existingKyc?:  {
     partnerName: string; mobile: string; gstNumber: string; panNumber: string;
@@ -160,6 +165,9 @@ interface AssignedOutlet {
     onFileTextIssues?: Partial<Record<string, TextIssue>>;
     /** The server could not read what is on file → blocking notice + Retry (like govRegistrationUnavailable). */
     onFileUnavailable?: boolean;
+    /** FIELD-FLAGGED re-KYC only, server-judged: the partner has NO payout method on file (no UPI ID and no account
+     *  number + IFSC) → the payment group opens and is required (owner 2027-01-01). Absent otherwise. */
+    payoutNotOnFile?: boolean;
   };
   reKycRemarks?: string;
   /** Wave-3 grouped-before-KYC child: present ONLY when this outlet has an APPROVED
@@ -351,7 +359,13 @@ function parseOutletsBody(body: any): { outlets: AssignedOutlet[]; phones: Regis
     pendingKycUnavailable: o.pendingKycUnavailable === true,
     kycId:        o.kycId,
     existingKyc:  o.existingKyc ?? undefined,
-    reKycFlags:   o.reKycFlags ?? undefined,
+    // "Nothing on file ⇒ payment opens": the EFFECTIVE flags (payment group opened when the server says no payout
+    // method is on file); the raw admin flags are kept for wording.
+    reKycFlags:   (withPayoutNotOnFile(
+      (o.reKycFlags ?? undefined) as ReKycFlags,
+      o.existingKyc?.payoutNotOnFile === true,
+    ) ?? undefined) as Partial<Record<string, boolean>> | undefined,
+    reKycFlagsRaw: o.reKycFlags ?? undefined,
     reKycRemarks: o.kycRejectionReason ?? o.reKycFlags?.remarks ?? undefined,
     programName:     o.programName ?? '',
     programCategory: o.programCategory ?? '',
@@ -2609,7 +2623,7 @@ export default function NewKYCPage() {
   const FlagBadge = ({ field }: { field: string }) =>
     isReKYCFlagged(field) ? (
       <span id={field === 'businessDoc' ? undefined : `rekyc-note-${field}`} className="ml-1.5 text-[10px] font-semibold text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded-full border border-amber-200 align-middle">
-        {isWizardFieldFlaggedItself(selectedOutlet?.reKycFlags, field) ? 'Re-enter required' : 'Open in this re-KYC'}
+        {isWizardFieldFlaggedItself(selectedOutlet?.reKycFlagsRaw ?? selectedOutlet?.reKycFlags, field) ? 'Re-enter required' : 'Open in this re-KYC'}
       </span>
     ) : !isSubmitted && isMissingOnFile(field) ? (
       // Unflagged, but nothing valid on file → editable; tell the rep why (same amber style as a flag). The
@@ -3147,11 +3161,15 @@ export default function NewKYCPage() {
   /* Re-KYC payment notice — the payment details are ONE group (owner 2026-12-07): any payout flag opens the whole
    * section. States ONLY what the rep can actually do (the cheque line follows the real slot + rail state). */
   const paymentGroupOpen = isPayoutGroupOpen(selectedOutlet?.reKycFlags);
+  /** The payment group is open ONLY because no payout method is on file (server existingKyc.payoutNotOnFile). */
+  const payoutOpenedNotOnFile =
+    paymentGroupOpen && !isPayoutGroupOpen(selectedOutlet?.reKycFlagsRaw ?? selectedOutlet?.reKycFlags);
   const payoutFieldNotes: Partial<Record<PayoutNoteField, { flagged: boolean }>> | undefined =
     paymentGroupOpen && !isSubmitted
       ? Object.fromEntries(
           (['bankName', 'accountHolderName', 'accountNumber', 'ifscCode', 'upiId'] as const).map((f) => [
-            f, { flagged: isWizardFieldFlaggedItself(selectedOutlet?.reKycFlags, f) },
+            // Wording reads the ADMIN's own flags: a field opened by "nothing on file" is not "Re-enter required".
+            f, { flagged: isWizardFieldFlaggedItself(selectedOutlet?.reKycFlagsRaw ?? selectedOutlet?.reKycFlags, f) },
           ]),
         )
       : undefined;
@@ -3174,6 +3192,7 @@ export default function NewKYCPage() {
     } else if (!bankMode) {
       cheque = ' No cancelled cheque is needed for UPI.';
     }
+    if (payoutOpenedNotOnFile) return `${PAYOUT_NOT_ON_FILE_NOTICE}${cheque}`;
     return `${PAYOUT_GROUP_LABEL} can be changed in this re-KYC — check or update the highlighted payment fields.${cheque}`;
   })();
   if (paymentMode === 'bank') {
@@ -3361,7 +3380,7 @@ export default function NewKYCPage() {
             {hasReKycFlags(selectedOutlet?.reKycFlags) ? (
               <>
                 <p className="text-xs font-semibold text-amber-800" data-testid="rekyc-summary-banner">
-                  Re-KYC requested for: {flaggedLabels(selectedOutlet?.reKycFlags, { govReg: govRegOn })
+                  Re-KYC requested for: {flaggedLabels(selectedOutlet?.reKycFlagsRaw ?? selectedOutlet?.reKycFlags, { govReg: govRegOn })
                     // A non-GST registration document hides the GST field → don't list what the rep can't act on.
                     .filter((l) => !(govRegNonGst && l === REKYC_FIELDS.gstNumber.label))
                     .join(', ')}.

@@ -189,6 +189,38 @@ export function isPayoutGroupOpen(flags: ReKycFlags): boolean {
   return !!flags && PAYOUT_GROUP_FLAG_KEYS.some((k) => flags[k] === true);
 }
 
+/** The keys withPayoutNotOnFile sets — the payout TEXT fields (the cheque then counts as flagged via the group). */
+const PAYOUT_NOT_ON_FILE_OPEN_KEYS: readonly ReKycFlagKey[] = [
+  'bankName',
+  'accountHolderName',
+  'accountNumber',
+  'ifscCode',
+  'upiId',
+];
+
+/**
+ * "NOTHING ON FILE ⇒ PAYMENT OPENS" (owner-approved platform-wide 2027-01-01) — mirror of
+ * api/src/common/rekyc-fields.ts withPayoutNotOnFile. On a FIELD-FLAGGED re-KYC whose partner has NO payout method on
+ * file (server-judged: existingKyc.payoutNotOnFile — never re-judged here), the payment group is OPEN as if flagged:
+ * the rep chooses bank or UPI within the permitted rails and must fill it. Returns the EFFECTIVE flags (the wizard's
+ * lock decisions); the admin's own flags stay untouched for wording ("Re-KYC requested for …").
+ */
+export function withPayoutNotOnFile(flags: ReKycFlags, payoutNotOnFile: boolean): ReKycFlags {
+  if (!payoutNotOnFile || !flags || !hasReKycFlags(flags) || isPayoutGroupOpen(flags)) return flags;
+  const out: Partial<Record<ReKycFlagKey, boolean>> & { remarks?: string } = { ...flags };
+  for (const k of PAYOUT_NOT_ON_FILE_OPEN_KEYS) out[k] = true;
+  return out;
+}
+
+/** Reviewer warning (server getOne payoutMissingAfterApproval): approval leaves the outlet unpayable. */
+export const PAYOUT_MISSING_REVIEW_WARNING =
+  'No payment details — this outlet has no bank account or UPI ID on file, and this KYC does not add one. ' +
+  'Approving leaves it unable to receive payouts. Reject it for Payment details so the rep captures bank or UPI.';
+
+/** Rep notice when the payment group opened ONLY because no payout method is on file. */
+export const PAYOUT_NOT_ON_FILE_NOTICE =
+  'No payment details are on file for this outlet — choose Bank or UPI and enter the payment details.';
+
 /**
  * The flagged keys (booleans that are true), in canonical order — THE single place the payment group is expanded:
  * when any payment-group flag is set, every payment-group key counts as flagged, so isWizardFieldFlagged /
@@ -307,6 +339,8 @@ export const NOT_ON_FILE_FIELD_LABELS: Readonly<Record<string, string>> = {
   pincode: 'Pincode',
   // Sub-Stockist KYC only (audit F4): a PAN empty / invalid on file, opened and re-entered on a re-KYC.
   panNumber: 'PAN',
+  // The payment group opened because NO payout method was on file (withPayoutNotOnFile) and the rep set one.
+  paymentDetails: 'Payment details (bank / UPI)',
 };
 export const NOT_ON_FILE_DOC_LABELS: Readonly<Record<string, string>> = {
   SELFIE: 'Owner photo',

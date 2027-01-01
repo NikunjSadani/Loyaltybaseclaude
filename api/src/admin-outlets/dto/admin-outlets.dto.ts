@@ -173,6 +173,12 @@ export class ReKycFlagRowDto {
   @IsOptional() @IsString() storeBoardPhoto?: string = '';
   @IsOptional() @IsString() cancelledCheque?: string = '';
   @IsOptional() @IsString() selfDeclaration?: string = '';
+  /**
+   * The single template column "Payment details (Bank or UPI)" (owner 2027-01-01). "Yes" opens the WHOLE payment group
+   * (the five payout text flags → the cheque via the group). OR'd with the per-field payment cells above (old template).
+   * The platform parser folds this column into the five cells itself, so it normally arrives blank/absent.
+   */
+  @IsOptional() @IsString() paymentDetails?: string = '';
   @IsOptional() @IsString() remarks?: string = '';
 }
 

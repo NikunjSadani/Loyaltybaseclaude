@@ -238,6 +238,32 @@ export function livePayoutRail(stored: PayoutRailValues): PayoutRail | null {
   return null;
 }
 
+/**
+ * THE "no payout method on file" definition (owner 2027-01-01): the partner's RAW stored routing values carry NO
+ * complete rail — no non-empty UPI ID AND not (a non-empty account number AND a non-empty IFSC). Bank name / account
+ * holder alone route nothing and don't count. A stored-but-hidden (unverified self-captured) rail IS on file.
+ * Pass the RAW partner columns (never the display-hidden copy). Mirror: platform/src/lib/payout-rail.ts (the wizard
+ * reads the server's verdict, existingKyc.payoutNotOnFile — it never re-judges).
+ */
+export function isPayoutMissingOnFile(stored: PayoutRailValues | null | undefined): boolean {
+  return livePayoutRail(stored ?? {}) === null;
+}
+
+/** 400 when a re-KYC could set a payout method, none is on file, and the rep chose / entered none (both rails allowed). */
+export const NO_PAYOUT_ON_FILE_MESSAGE =
+  'This outlet has no payment details on file — choose Bank or UPI and enter the payment details before submitting.';
+
+/** The NO_PAYOUT_ON_FILE message for the rails the mandate / tenant UPI gate permit (names only what the rep can pick). */
+export function noPayoutOnFileMessage(permitted: readonly PayoutRail[]): string {
+  if (permitted.length === 1 && permitted[0] === 'bank') {
+    return 'This outlet has no payment details on file — enter the bank details before submitting.';
+  }
+  if (permitted.length === 1 && permitted[0] === 'upi') {
+    return 'This outlet has no payment details on file — enter a UPI ID before submitting.';
+  }
+  return NO_PAYOUT_ON_FILE_MESSAGE;
+}
+
 export interface ReKycPayoutInput {
   /** body.paymentMode as sent (anything other than 'upi' | 'bank' counts as not sent). */
   requestedMode: unknown;
@@ -291,10 +317,23 @@ export function resolveReKycPayoutRail(input: Omit<ReKycPayoutInput, 'submitted'
  *     fields of the other rail are ignored.
  *  d. payoutRail (and paymentMode) = C only when a routing field of C is staged — only then does
  *     approval clear the other rail.
+ *  e. C null, NO payout method on file (isPayoutMissingOnFile) and a permitted rail IS reachable → error
+ *     NO_PAYOUT_ON_FILE_MESSAGE (never a silent re-KYC that leaves the partner unpayable).
  */
 export function resolveReKycPayout(input: ReKycPayoutInput): ReKycPayoutDecision {
   const rail = resolveReKycPayoutRail(input);
-  if (!rail) return { rail: null, stageFields: [], payoutRail: null, error: null };
+  if (!rail) {
+    // e. NO SILENT PASS-THROUGH (owner 2027-01-01): the partner has NO payout method on file and the rep COULD set one
+    //    (a permitted rail is reachable — e.g. the payment group is open) but chose none → refuse with a reason the rep
+    //    can act on. A re-KYC that can't reach any rail (payment locked) is never refused for it.
+    const usable = (['bank', 'upi'] as const).filter(
+      (r) => input.isRailAllowed(r) && isPayoutRailReachable(r, input.editable, input.stored),
+    );
+    if (usable.length > 0 && isPayoutMissingOnFile(input.stored)) {
+      return { rail: null, stageFields: [], payoutRail: null, error: noPayoutOnFileMessage(usable) };
+    }
+    return { rail: null, stageFields: [], payoutRail: null, error: null };
+  }
   const { editable, submitted, stored } = input;
   if (!isPayoutRailCompleteForSubmission(rail, editable, submitted, stored)) {
     const missing = missingEditablePayoutRoutingFields(rail, editable, submitted);

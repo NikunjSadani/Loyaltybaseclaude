@@ -1533,6 +1533,45 @@ describe('AdminOutletsService', () => {
       expect(mockPrisma.outlet.update.mock.calls[0][0].data.reKycFlags).toBe(Prisma.DbNull);
     });
 
+    // Single "Payment details (Bank or UPI)" column (owner 2027-01-01).
+    const PAY_TEXT = ['bankName', 'accountHolderName', 'accountNumber', 'ifscCode', 'upiId'] as const;
+    it('PAYMENT column "Yes" → the five payout text flags (cheque left as sent, i.e. false)', async () => {
+      mockPrisma.outlet.findUnique.mockResolvedValue({ id: 'o1' });
+      await service.rekycFlag(admin, { rows: [{ rowNum: 2, outletId: 'OUT-1', paymentDetails: 'yes' }] });
+      const f = mockPrisma.outlet.update.mock.calls[0][0].data.reKycFlags;
+      for (const k of PAY_TEXT) expect(f[k]).toBe(true);
+      expect(f.cancelledCheque).toBe(false);
+      expect(f.mobileNumber).toBe(false);
+    });
+
+    it('OLD per-field payment columns still work unchanged (UPI ID only → only upiId)', async () => {
+      mockPrisma.outlet.findUnique.mockResolvedValue({ id: 'o1' });
+      await service.rekycFlag(admin, { rows: [{ rowNum: 2, outletId: 'OUT-1', upiId: 'Yes', cancelledCheque: 'Yes' }] });
+      const f = mockPrisma.outlet.update.mock.calls[0][0].data.reKycFlags;
+      expect(f.upiId).toBe(true);
+      expect(f.cancelledCheque).toBe(true);
+      expect(f.bankName).toBe(false);
+    });
+
+    it('BOTH present → OR (payment column + old cheque + mobile)', async () => {
+      mockPrisma.outlet.findUnique.mockResolvedValue({ id: 'o1' });
+      await service.rekycFlag(admin, {
+        rows: [{ rowNum: 2, outletId: 'OUT-1', paymentDetails: 'Yes', cancelledCheque: 'Yes', mobileNumber: 'Yes' }],
+      });
+      const f = mockPrisma.outlet.update.mock.calls[0][0].data.reKycFlags;
+      for (const k of PAY_TEXT) expect(f[k]).toBe(true);
+      expect(f.cancelledCheque).toBe(true);
+      expect(f.mobileNumber).toBe(true);
+    });
+
+    it('flags REPLACE (not merge): a mobile-only row writes a fresh object with every payment flag false', async () => {
+      mockPrisma.outlet.findUnique.mockResolvedValue({ id: 'o1' });
+      await service.rekycFlag(admin, { rows: [{ rowNum: 2, outletId: 'OUT-1', mobileNumber: 'Yes', paymentDetails: '' }] });
+      const f = mockPrisma.outlet.update.mock.calls[0][0].data.reKycFlags;
+      expect(f.mobileNumber).toBe(true);
+      for (const k of [...PAY_TEXT, 'cancelledCheque'] as const) expect(f[k]).toBe(false);
+    });
+
     it('marks a row ERROR when the outlet is not in the tenant', async () => {
       mockPrisma.outlet.findUnique.mockResolvedValue(null);
       const res = await service.rekycFlag(admin, {

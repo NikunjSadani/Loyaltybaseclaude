@@ -101,6 +101,7 @@ import {
   isNotOnFileRuleInScope,
   isReKycFlagSet,
   notOnFileDocTypes,
+  withPayoutNotOnFile,
   REKYC_OPENED_META_KEY,
   REKYC_OPENED_NOT_ON_FILE,
   type ReKycFlags,
@@ -134,6 +135,8 @@ import {
   PAYOUT_CARRIED_KEY,
   stripPayoutCarried,
   incompletePayoutRailMessage,
+  isPayoutMissingOnFile,
+  livePayoutRail,
   payoutFieldEditability,
   payoutRailFor,
   isPayoutRailFullyStaged,
@@ -348,7 +351,11 @@ const REKYC_TEXT_LABELS: Record<string, string> = {
   pincode: 'Pincode',
   // Sub-Stockist only (audit F4): the PAN opens when it is empty / invalid on file — never present for STANDARD.
   panNumber: 'PAN',
+  // Payment group opened because NO payout method was on file (withPayoutNotOnFile) — recorded in reKycNotOnFile.fields.
+  paymentDetails: 'Payment details (bank / UPI)',
 };
+/** reKycNotOnFile.fields entry: the payment group was opened because no payout method was on file. */
+export const REKYC_PAYMENT_NOT_ON_FILE_FIELD = 'paymentDetails';
 /** Rep-facing names of document types (stale-list refusal for an upload the server can no longer accept). */
 const REKYC_DOC_LABELS: Record<string, string> = {
   SELFIE: 'Owner photo',
@@ -360,6 +367,8 @@ const REKYC_DOC_LABELS: Record<string, string> = {
 };
 export const REKYC_NEW_CHEQUE_MESSAGE =
   'Upload a cancelled cheque for the new bank account — the cheque on file is for the old account.';
+export const REKYC_FIRST_CHEQUE_MESSAGE =
+  'Upload a cancelled cheque for this bank account — no bank account was on file for this outlet.';
 export const GOV_REG_NON_GST_ONLY_MESSAGE =
   'No GSTIN is on file and the GST number can’t be changed in this re-KYC — choose a non-GST registration document (FSSAI, Trade licence, Shop & Establishment, Udyam or Other).';
 export const reKycStaleDocMessage = (types: string[]): string =>
@@ -2785,7 +2794,11 @@ export class KycService {
     // field the admin did not flag). Only meaningful on the re-entry branch (the outlet
     // already has a partner); first-time/blanket re-KYC (no field flags) → full form
     // editable, `text` passes through unchanged (guard rails a/b/c).
-    const reKycFlags = outlet.reKycFlags as unknown as ReKycFlags;
+    // EFFECTIVE flags for this submission (never persisted): the outlet's flags, with the payment group OPENED when the
+    // partner has NO payout method on file (withPayoutNotOnFile — reassigned below once the partner is loaded).
+    let reKycFlags = outlet.reKycFlags as unknown as ReKycFlags;
+    // True when the payment group was opened ONLY because nothing was on file (reviewer "newly captured" record).
+    let payoutOpenedNotOnFile = false;
     // Text fields keyed by their CreateKycDto dtoField names (the SAME keys REKYC_FIELDS
     // uses), so applyReKycTextLock can compare incoming↔stored per field.
     const incomingText: Record<string, unknown> = {
@@ -2835,6 +2848,18 @@ export class KycService {
           ifscCode: true, upiId: true, upiCaptureMethod: true, paymentDetailsStatus: true,
         },
       });
+      // "Nothing on file ⇒ payment opens" (owner 2027-01-01): NO payout method on file (raw columns) → the payment
+      // group is open on this re-KYC exactly as if flagged (the rep picks bank / UPI; resolveReKycPayout then requires it).
+      const rawFlags = reKycFlags;
+      reKycFlags = withPayoutNotOnFile(
+        reKycFlags,
+        isPayoutMissingOnFile({
+          upiId: storedPartner?.upiId,
+          accountNumber: storedPartner?.bankAccountNumber,
+          ifscCode: storedPartner?.ifscCode,
+        }),
+      );
+      payoutOpenedNotOnFile = reKycFlags !== rawFlags;
       // "Nothing on file" cheque rule: the bank rail must be reachable — account number AND IFSC each flagged OR
       // VISIBLY stored (a hidden self-captured payout counts as empty) — the wizard's isRailReachable('bank').
       const payoutVisible = !this.isPayoutHidden(storedPartner?.paymentDetailsStatus);
@@ -3254,7 +3279,11 @@ export class KycService {
             priorKeys = new Set((p?.documents ?? []).map((d) => d.fileKey));
           }
           const hasNewCheque = incoming.some((d) => !d.fileKey || !priorKeys.has(d.fileKey));
-          if (!hasNewCheque) throw new BadRequestException(REKYC_NEW_CHEQUE_MESSAGE);
+          if (!hasNewCheque) {
+            // No bank account on file (e.g. the "nothing on file" payment group) → there is no OLD account to mention.
+            const hadAccount = String(storedPayout?.bankAccountNumber ?? '').trim() !== '';
+            throw new BadRequestException(hadAccount ? REKYC_NEW_CHEQUE_MESSAGE : REKYC_FIRST_CHEQUE_MESSAGE);
+          }
         }
       }
     }
@@ -4020,6 +4049,8 @@ export class KycService {
         ...(govRegPlan?.openedNotOnFile && govRegPlan.incomingDoc?.type ? [govRegPlan.incomingDoc.type as string] : []),
       ]),
     ].sort();
+    // The payment group opened ONLY because no payout method was on file, and the rep set one → "Payment details".
+    if (payoutOpenedNotOnFile && payoutRail) openedTextFields.push(REKYC_PAYMENT_NOT_ON_FILE_FIELD);
     const reKycNotOnFile =
       openedTextFields.length || openedDocsCaptured.length
         ? { fields: [...openedTextFields].sort(), docTypes: openedDocsCaptured }
@@ -4796,6 +4827,23 @@ export class KycService {
     // queue (removedRailFor) from the UNHIDDEN live partner. A rail NAME, never a value, so the detail
     // page can show a value-free removal notice even when the live payout values are hidden/masked.
     const removedRail = this.removedRailFor(submission.partner, submission.proposedPartner);
+    // NO SILENT PASS-THROUGH (owner 2027-01-01): would the partner still have NO payout method after approving this
+    // KYC? (RAW live routing columns, overlaid with the effective proposal — non-empty staged values + explicit-null
+    // clears — exactly what approval writes.) → the reviewer sees a loud "no payment details" warning. Flag only; the
+    // key is present (true) only then, so every other detail JSON is unchanged.
+    const payoutMissingAfterApproval = (() => {
+      const live = (submission.partner ?? null) as Record<string, unknown> | null;
+      if (!live) return false;
+      const prop = (proposedEffective ?? {}) as Record<string, unknown>;
+      const after = (k: string): unknown =>
+        k in prop && (prop[k] === null || (typeof prop[k] === 'string' && (prop[k] as string).trim() !== ''))
+          ? prop[k]
+          : live[k];
+      return (
+        livePayoutRail({ upiId: after('upiId'), accountNumber: after('bankAccountNumber'), ifscCode: after('ifscCode') }) ===
+        null
+      );
+    })();
     const proposedMasked = proposedEffective
       ? this.maskPartnerSensitiveFields(proposedEffective, masked)
       : null;
@@ -5085,6 +5133,8 @@ export class KycService {
         // Re-KYC "nothing on file": { fields, docTypes } captured in slots the rule opened (from the DRAFT history row
         // create() wrote) → reviewers tag them "Newly captured — nothing was on file". Absent otherwise.
         ...reKycNotOnFileFromHistory(submission.statusHistory),
+        // Reviewer warning: approving leaves the outlet with NO payout method (bank or UPI). Key absent otherwise.
+        ...(payoutMissingAfterApproval ? { payoutMissingAfterApproval: true } : {}),
         // UI audit A (flag ON only): the exact GST Registration Types gstDetails / approval accept now + whether a
         // group GSTIN exists. Present for grouped AND ungrouped outlets (classificationLock is null when unlocked).
         ...(govRegOn && classification?.signals ? { govRegClassification: classification.signals } : {}),

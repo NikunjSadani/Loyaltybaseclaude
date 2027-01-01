@@ -10,6 +10,9 @@ import {
   incompletePayoutRailMessage,
   isCompletePayoutRail,
   isPayoutFieldEditable,
+  isPayoutMissingOnFile,
+  NO_PAYOUT_ON_FILE_MESSAGE,
+  noPayoutOnFileMessage,
   isPayoutRailCompleteForSubmission,
   isPayoutRailFullyStaged,
   isPayoutRailReachable,
@@ -220,6 +223,67 @@ describe('payout-rail.helper', () => {
         submitted: {}, stored: { ifscCode: 'I' },
       });
       expect(miss.error).toBe('Enter the account number');
+    });
+
+    describe('NOTHING ON FILE (owner 2027-01-01) — isPayoutMissingOnFile + rule e (no silent pass-through)', () => {
+      it('isPayoutMissingOnFile: no UPI AND no COMPLETE bank rail (account + IFSC); bank name alone is nothing', () => {
+        expect(isPayoutMissingOnFile({})).toBe(true);
+        expect(isPayoutMissingOnFile(null)).toBe(true);
+        expect(isPayoutMissingOnFile({ upiId: '  ', accountNumber: '1' })).toBe(true); // half a bank rail
+        expect(isPayoutMissingOnFile({ ifscCode: 'HDFC0001' })).toBe(true);
+        expect(isPayoutMissingOnFile({ upiId: 'a@upi' })).toBe(false);
+        expect(isPayoutMissingOnFile({ accountNumber: '1', ifscCode: 'I' })).toBe(false);
+      });
+
+      it('nothing on file + group open + no mode sent (ANY, UPI on) → refused with a clear message', () => {
+        const d = resolveReKycPayout({ ...base, requestedMode: undefined, editable: all, submitted: {}, stored: {} });
+        expect(d.error).toBe(NO_PAYOUT_ON_FILE_MESSAGE);
+        expect(d.stageFields).toEqual([]);
+      });
+
+      it('nothing on file + group open + mode sent but empty → the rail-specific message', () => {
+        expect(resolveReKycPayout({ ...base, requestedMode: 'upi', editable: all, submitted: {}, stored: {} }).error).toBe('Enter a UPI ID');
+        expect(resolveReKycPayout({ ...base, requestedMode: 'bank', editable: all, submitted: {}, stored: {} }).error)
+          .toBe('Enter both account number and IFSC');
+      });
+
+      it('nothing on file + UPI entered → accepted + staged (payoutRail upi)', () => {
+        const d = resolveReKycPayout({ ...base, requestedMode: 'upi', editable: all, submitted: { upiId: 'new@upi' }, stored: {} });
+        expect(d).toEqual({ rail: 'upi', stageFields: ['upiId'], payoutRail: 'upi', error: null });
+      });
+
+      it('nothing on file + bank entered → accepted + every bank field staged', () => {
+        const d = resolveReKycPayout({
+          ...base, requestedMode: 'bank', editable: all,
+          submitted: { bankName: 'HDFC', accountHolderName: 'H', accountNumber: '12', ifscCode: 'HDFC0001' }, stored: {},
+        });
+        expect(d.payoutRail).toBe('bank');
+        expect(d.error).toBeNull();
+        expect(d.stageFields).toEqual(['bankName', 'accountHolderName', 'accountNumber', 'ifscCode']);
+      });
+
+      it('mandate BANK (UPI forbidden) + nothing on file: the mandate pins bank (no mode sent → bank demanded)', () => {
+        const bankOnly = { mandateMode: 'bank' as const, isRailAllowed: (r: string) => r === 'bank' };
+        expect(resolveReKycPayout({ ...bankOnly, requestedMode: undefined, editable: all, submitted: {}, stored: {} }).error)
+          .toBe('Enter both account number and IFSC');
+        // a UPI request is not permitted → falls back, nothing live → still refused (never a silent accept)
+        expect(resolveReKycPayout({ ...bankOnly, requestedMode: 'upi', editable: all, submitted: { upiId: 'x@upi' }, stored: {} }).error)
+          .toBe('This outlet has no payment details on file — enter the bank details before submitting.');
+        // the message names only what the rep can pick
+        expect(noPayoutOnFileMessage(['upi'])).toBe('This outlet has no payment details on file — enter a UPI ID before submitting.');
+        expect(noPayoutOnFileMessage(['bank', 'upi'])).toBe(NO_PAYOUT_ON_FILE_MESSAGE);
+      });
+
+      it('payment LOCKED (no rail reachable) + nothing on file → never refused for it (the rep could not fix it)', () => {
+        const d = resolveReKycPayout({ ...base, requestedMode: undefined, editable: editableOnly(), submitted: {}, stored: {} });
+        expect(d).toEqual({ rail: null, stageFields: [], payoutRail: null, error: null });
+      });
+
+      it('a payout ON FILE + no mode sent → the live rail, no error (unchanged)', () => {
+        const d = resolveReKycPayout({ ...base, requestedMode: undefined, editable: all, submitted: { upiId: 'a@upi' }, stored: { upiId: 'a@upi' } });
+        expect(d.error).toBeNull();
+        expect(d.rail).toBe('upi');
+      });
     });
   });
 

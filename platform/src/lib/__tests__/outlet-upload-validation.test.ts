@@ -49,6 +49,10 @@ import {
   getUnparkTemplateData,
   buildOutletUploadErrorReport,
   isYes,
+  REKYC_PAYMENT_COLUMN,
+  reKycPaymentCell,
+  getReKYCFlagTemplateData,
+  generateOutletGuideHtml,
 } from '../outlet-upload';
 import type { OutletTypeOption } from '../outlet-upload';
 import type {
@@ -628,6 +632,88 @@ describe('re-KYC flag header validation', () => {
   it('O42 — rejects missing re-KYC flag header', () => {
     const without = REKYC_FLAG_HEADERS.filter(h => h !== 'Outlet ID');
     expect(validateReKYCFlagHeaders(without)).toMatch(/Outlet ID/);
+  });
+});
+
+// ─── Re-KYC template: ONE "Payment details (Bank or UPI)" column (owner 2027-01-01) ──────────────────
+describe('re-KYC template — single Payment details column + old-template compatibility', () => {
+  const OLD_PAYMENT = ['Bank Name', 'Account Holder Name', 'Account Number', 'IFSC Code', 'UPI ID', 'Cancelled Cheque (Document)'];
+  const PAY_TEXT = ['bankName', 'accountHolderName', 'accountNumber', 'ifscCode', 'upiId'] as const;
+  const OLD_HEADERS = [
+    ...REKYC_FLAG_HEADERS.filter(h => h !== REKYC_PAYMENT_COLUMN),
+    ...OLD_PAYMENT,
+  ];
+
+  it('the template has ONE payment column and none of the six old ones', () => {
+    expect(REKYC_FLAG_HEADERS).toContain('Payment details (Bank or UPI)');
+    for (const h of OLD_PAYMENT) expect(REKYC_FLAG_HEADERS as readonly string[]).not.toContain(h);
+    expect(REKYC_FLAG_HEADERS).toHaveLength(17);
+  });
+
+  it('example row is ALIGNED: one cell per header, each value under its own column', () => {
+    const { headers, exampleRows } = getReKYCFlagTemplateData();
+    expect(exampleRows[0]).toHaveLength(headers.length);
+    const at = (h: string) => exampleRows[0][headers.indexOf(h)];
+    expect(at('Outlet ID')).toBe('OUT-2026-001');
+    expect(at('Owner / Contact Name')).toBe('Yes');
+    expect(at('Payment details (Bank or UPI)')).toBe('Yes');
+    expect(at('Owner Photo (Document)')).toBe('Yes');
+    expect(at('Mobile Number')).toBe('');
+    expect(at('Remarks')).toMatch(/payment details/);
+  });
+
+  it('Dos & Don\'ts explain: Yes opens bank OR UPI (rep picks), new bank → new cheque, nothing on file always opens', () => {
+    const text = getReKYCFlagTemplateData().dosAndDonts.map(r => r.join(' ')).join('\n');
+    expect(text).toMatch(/Bank OR UPI/);
+    expect(text).toMatch(/new cancelled cheque/);
+    expect(text).toMatch(/no bank account or UPI ID on file/);
+    expect(text).toMatch(/older template/i);
+  });
+
+  it('in-app guide explains the payment column the same way', () => {
+    const html = generateOutletGuideHtml();
+    expect(html).toContain('Payment details (Bank or UPI)');
+    expect(html).toMatch(/picks <strong>Bank<\/strong> or <strong>UPI<\/strong>/);
+    expect(html).toMatch(/new cancelled cheque/);
+    expect(html).toMatch(/no bank account or UPI ID on file/);
+  });
+
+  it('headers: NEW file passes; OLD file (six payment columns, no new one) still passes; neither → missing Payment column', () => {
+    expect(validateReKYCFlagHeaders(REKYC_FLAG_HEADERS)).toBeNull();
+    expect(validateReKYCFlagHeaders(OLD_HEADERS)).toBeNull();
+    const neither = REKYC_FLAG_HEADERS.filter(h => h !== REKYC_PAYMENT_COLUMN);
+    expect(validateReKYCFlagHeaders(neither)).toMatch(/Payment details \(Bank or UPI\)/);
+  });
+
+  it('parser: NEW column "Yes" → the five payout text flags (cheque not flagged itself)', () => {
+    const [r] = parseReKYCFlagRows([{ 'Outlet ID': 'OUT-1', 'Payment details (Bank or UPI)': 'yes' }]);
+    for (const k of PAY_TEXT) expect(r[k]).toBe('Yes');
+    expect(r.cancelledCheque).toBe('');
+    expect(r.mobileNumber).toBe('');
+  });
+
+  it('parser: OLD columns read cell-for-cell (UPI ID only → only upiId)', () => {
+    const [r] = parseReKYCFlagRows([{ 'Outlet ID': 'OUT-1', 'UPI ID': 'Yes', 'Cancelled Cheque (Document)': 'Yes' }]);
+    expect(r.upiId).toBe('Yes');
+    expect(r.cancelledCheque).toBe('Yes');
+    expect(r.bankName).toBe('');
+  });
+
+  it('parser: BOTH present → OR', () => {
+    const [r] = parseReKYCFlagRows([{ 'Outlet ID': 'OUT-1', 'Payment details (Bank or UPI)': 'Yes', 'Bank Name': '', 'Cancelled Cheque (Document)': 'Yes' }]);
+    for (const k of PAY_TEXT) expect(r[k]).toBe('Yes');
+    expect(r.cancelledCheque).toBe('Yes');
+    const [r2] = parseReKYCFlagRows([{ 'Outlet ID': 'OUT-1', 'Payment details (Bank or UPI)': '', 'IFSC Code': 'Yes' }]);
+    expect(r2.ifscCode).toBe('Yes');
+    expect(r2.bankName).toBe('');
+  });
+
+  it('a row whose ONLY flag is the Payment column counts as flagged (not "at least one field" error)', () => {
+    const rows = parseReKYCFlagRows([{ 'Outlet ID': 'OUT-1', 'Payment details (Bank or UPI)': 'Yes' }]);
+    const res = validateReKYCFlagUpload(rows, [{ outletId: 'OUT-1', kycStatus: KYCStatus.APPROVED }]);
+    expect(res.rows[0].status).toBe('OK');
+    expect(reKycPaymentCell(rows[0])).toBe('Yes');
+    expect(reKycPaymentCell(parseReKYCFlagRows([{ 'Outlet ID': 'OUT-1', 'Mobile Number': 'Yes' }])[0])).toBe('');
   });
 });
 
