@@ -2193,6 +2193,23 @@ export class AdminCoreService {
       if ((sentFromMonth === undefined || sentFromMonth === null) && typeof storedFromMonth === 'string') {
         dto.value = { ...curFrom, campaignsFromMonth: storedFromMonth } as typeof dto.value;
       }
+      // The months campaigns ran (`campaignPeriods`, owner 2027-01-01) — server-owned the same way: an ABSENT key carries
+      // the stored periods; any different value → 403; nothing stored and nothing sent (Bajaj) → no branch runs.
+      const storedPeriods = isPlainObj(stored?.settingValue)
+        ? (stored!.settingValue as { campaignPeriods?: unknown }).campaignPeriods
+        : undefined;
+      const curPeriods = dto.value as Record<string, unknown>;
+      const sentPeriods = curPeriods.campaignPeriods;
+      if (
+        sentPeriods !== undefined &&
+        sentPeriods !== null &&
+        JSON.stringify(sentPeriods) !== JSON.stringify(storedPeriods ?? null)
+      ) {
+        throw new ForbiddenException(CAMPAIGNS_SWITCH_SETTINGS_PANEL_MESSAGE);
+      }
+      if ((sentPeriods === undefined || sentPeriods === null) && Array.isArray(storedPeriods) && storedPeriods.length > 0) {
+        dto.value = { ...curPeriods, campaignPeriods: storedPeriods } as typeof dto.value;
+      }
     }
 
     // For the TDS policy (a money-path config), capture the PRIOR value BEFORE the write so

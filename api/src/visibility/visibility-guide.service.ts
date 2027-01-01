@@ -16,7 +16,7 @@ import { VisibilityMediaService } from './visibility-media.service';
 import { outletContextValues, VisibilityFormSchema } from './visibility-types';
 import { EnabledGuide, guidePhotoFields, loadEnabledGuide } from './visibility-guide.read';
 import { visibilityUniverseWhere } from './visibility-scope.helper';
-import { isCampaignsOn } from './campaigns/campaigns.contract';
+import { hasCampaignScopeConfig } from './campaigns/campaigns.contract';
 import {
   formatGuideMonth,
   isGuideMediaKey,
@@ -975,7 +975,7 @@ export class VisibilityGuideService {
           where: {
             AND: [
               // Campaigns-on tenants: membership for the previewed month (switch off → the exact call of before).
-              isCampaignsOn(settings.visibilityConfig)
+              hasCampaignScopeConfig(settings.visibilityConfig)
                 ? visibilityUniverseWhere(clientId, settings.visibilityConfig, { month })
                 : visibilityUniverseWhere(clientId, settings.visibilityConfig),
               { id: o.id },

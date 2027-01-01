@@ -275,8 +275,8 @@ describe('points-engine visibility loader — scopeCfg carries the switch', () =
     expect(visibilityFactsFor(data, { outletCode: 'Z', outletType: { code: 'SSS' } })!.note).toMatch(/not in a live visibility campaign/);
   });
 
-  it('owner 2027-01-01: a compute month BEFORE campaignsFromMonth is exactly the OFF load; the from-month itself gets the clause', async () => {
-    const before = await load({ ...BAJAJ, frequencyPerMonth: 1, campaigns: true, campaignsFromMonth: '2026-11' });
+  it('owner 2027-01-01: a compute month BEFORE the campaign period is exactly the OFF load; the period\'s first month gets the clause', async () => {
+    const before = await load({ ...BAJAJ, frequencyPerMonth: 1, campaigns: true, campaignPeriods: [{ fromMonth: '2026-11', toMonth: null }] });
     expect(before.scopeConfig).toEqual({ outletScope: BAJAJ.outletScope, programs: [], subPrograms: [] });
     expect(Object.keys(lp.visibilityCapture.findMany.mock.calls[0][0].select.outlet.select)).not.toContain('visibilityCampaignOutlets');
     const r = windowRangeUtc('2026-10-P1', 1);
@@ -284,16 +284,31 @@ describe('points-engine visibility loader — scopeCfg carries the switch', () =
     jest.clearAllMocks();
     lp.visibilityCapture.findMany.mockResolvedValue([]);
     lp.outlet.findMany.mockResolvedValue([]);
-    const from = await load({ ...BAJAJ, frequencyPerMonth: 1, campaigns: true, campaignsFromMonth: '2026-10' });
+    const from = await load({ ...BAJAJ, frequencyPerMonth: 1, campaigns: true, campaignPeriods: [{ fromMonth: '2026-10', toMonth: null }] });
     expect(from.scopeConfig).toEqual({ ...BAJAJ, campaigns: true });
     expect(lp.outlet.findMany.mock.calls[0][0].where).toEqual({
       AND: [oldPast(T, BAJAJ.outletScope, r.start, r.end), campaignClause('2026-10')],
     });
   });
 
-  it('owner 2027-01-01: switched OFF after campaign months (from-month kept) → the OFF load for every month', async () => {
-    await load({ ...BAJAJ, frequencyPerMonth: 1, campaignsFromMonth: '2026-09' });
+  it('owner 2027-01-01: switched OFF after campaign months — a campaign month KEEPS the clause; a later / gap month is the OFF load', async () => {
     const r = windowRangeUtc('2026-10-P1', 1);
+    // 2026-10 ran under campaigns (period closed at 2026-10 when switched off in 2026-11): still a campaign month.
+    const kept = await load({ ...BAJAJ, frequencyPerMonth: 1, campaignPeriods: [{ fromMonth: '2026-09', toMonth: '2026-10' }] });
+    expect(kept.scopeConfig).toEqual({ ...BAJAJ, campaigns: true });
+    expect(lp.outlet.findMany.mock.calls[0][0].where).toEqual({
+      AND: [oldPast(T, BAJAJ.outletScope, r.start, r.end), campaignClause('2026-10')],
+    });
+    // 2026-10 in a GAP between two periods → exactly the OFF load.
+    jest.clearAllMocks();
+    lp.visibilityCapture.findMany.mockResolvedValue([]);
+    lp.outlet.findMany.mockResolvedValue([]);
+    const gap = await load({
+      ...BAJAJ,
+      frequencyPerMonth: 1,
+      campaignPeriods: [{ fromMonth: '2026-07', toMonth: '2026-09' }, { fromMonth: '2026-11', toMonth: '2026-12' }],
+    });
+    expect(gap.scopeConfig).toEqual({ outletScope: BAJAJ.outletScope, programs: [], subPrograms: [] });
     expect(lp.outlet.findMany.mock.calls[0][0].where).toEqual(oldPast(T, BAJAJ.outletScope, r.start, r.end));
   });
 });

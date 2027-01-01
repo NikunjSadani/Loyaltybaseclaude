@@ -28,14 +28,18 @@ import { expectSameWorkbook, fakeModuleRef, readBack, runKindToBuffer } from '..
 import { CAMPAIGN_NOT_FOUND_MESSAGE } from './campaigns.contract';
 import { CAMPAIGN_TABLE_CALLS, NOW, T, campaignDb, campaignPrisma, visibilityConfig } from './campaigns-export-testkit-spec';
 
-async function run(campaigns: unknown, params: Record<string, unknown> = { month: '2026-11' }) {
+async function run(
+  campaigns: unknown,
+  params: Record<string, unknown> = { month: '2026-11' },
+  extra: Record<string, unknown> = {},
+) {
   clearVisibilityGoLiveCache();
   const prisma = campaignPrisma(campaignDb());
   const res = await runKindToBuffer(VISIBILITY_CAPTURES_KIND, params, {
     prisma,
     moduleRef: fakeModuleRef([
       [TenantService, { resolveVisibilityEnabled: async () => true, resolveVisibilityCaptureMode: async () => 'PHOTO_APPROVAL' }],
-      [TenantSettingsService, { getEffectiveSettings: async () => ({ visibilityConfig: visibilityConfig(campaigns) }) }],
+      [TenantSettingsService, { getEffectiveSettings: async () => ({ visibilityConfig: visibilityConfig(campaigns, extra) }) }],
     ]),
     user: { sub: 'a', role: 'CLIENT_ADMIN', clientId: T, phone: '', name: '' } as any,
     now: NOW,
@@ -138,6 +142,25 @@ describe('visibility campaigns — Excel, switch OFF (Bajaj-shaped): byte-identi
     expectSameWorkbook(withParam.res.buffer, off.res.buffer);
     expect(withParam.res.fileName).toBe(off.res.fileName);
     for (const k of CAMPAIGN_TABLE_CALLS) expect(withParam.prisma.calls[k]).toBeUndefined();
+  });
+});
+
+describe('visibility campaigns — Excel, campaign periods (owner 2027-01-01)', () => {
+  it('switched OFF, the month ran under campaigns → Not captured keeps the campaign scope (no campaign columns)', async () => {
+    const { sheet, header } = await run(undefined, { month: '2026-11' }, { campaignPeriods: [{ fromMonth: '2026-10', toMonth: '2026-11' }] });
+    expect(sheet('Not captured').slice(1).map((r) => r[0])).toEqual(['A005']);
+    expect(header).toEqual(GOLDEN_VIS_HEADERS);
+  });
+
+  it('switched OFF, the month is after the campaign period → exactly the switch-off workbook', async () => {
+    const off = await run(undefined);
+    const after = await run(undefined, { month: '2026-11' }, { campaignPeriods: [{ fromMonth: '2026-08', toMonth: '2026-10' }] });
+    expectSameWorkbook(after.res.buffer, off.res.buffer);
+  });
+
+  it('switch ON, the month is before the period began → exactly the switch-off workbook scope (Not captured A005, A006)', async () => {
+    const before = await run(true, { month: '2026-11' }, { campaignPeriods: [{ fromMonth: '2026-12', toMonth: null }] });
+    expect(before.sheet('Not captured').slice(1).map((r) => r[0])).toEqual(['A005', 'A006']);
   });
 });
 

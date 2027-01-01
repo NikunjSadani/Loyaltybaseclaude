@@ -15,7 +15,7 @@ import type { PrismaService } from '../prisma/prisma.service';
 import { AppliesTo, AppliesToOutletFacets, appliesToOutlet, isUnscoped, normalizeAppliesTo } from '../common/applies-to/applies-to';
 import { appliesToOutletWhere } from '../common/applies-to/applies-to.prisma';
 import { istMonthKey } from '../common/ist-date';
-import { campaignRuleApplies, isCampaignsOn, outOfCampaignReason } from './campaigns/campaigns.contract';
+import { campaignRuleApplies, hasCampaignScopeConfig, outOfCampaignReason } from './campaigns/campaigns.contract';
 
 /** The config slice these helpers read (programs/subPrograms tolerated absent on legacy rows). */
 export interface VisibilityProgramScopeLike {
@@ -28,9 +28,11 @@ export interface VisibilityProgramScopeLike {
    */
   campaigns?: boolean;
   /**
-   * The month campaigns were first switched on (owner 2027-01-01): the campaign clause applies only for months ≥ it
-   * (campaignRuleApplies). Absent with the switch on → every month (pre-decision behaviour).
+   * The months campaigns ran (owner 2027-01-01): the campaign clause applies to a month iff it is inside a period
+   * (campaignRuleApplies) — regardless of the switch. Absent with the switch on → every month (pre-decision behaviour).
    */
+  campaignPeriods?: ReadonlyArray<{ fromMonth: string; toMonth: string | null }> | null;
+  /** LEGACY first switch-on month (read as a fallback only — campaignPeriodsOf). */
   campaignsFromMonth?: string;
 }
 
@@ -63,25 +65,28 @@ function scopeMonth(opts: VisibilityScopeMonthOpts | undefined): string {
 }
 
 /**
- * `{ month }` for a caller working on a specific (possibly past) month — ONLY when campaigns are on; undefined when the
- * switch is off, so a caller can pass it through without changing a single argument of today's calls.
+ * `{ month }` for a caller working on a specific (possibly past) month — ONLY when the config carries campaign scope
+ * information (switch on, or recorded campaign periods — a switched-off tenant's past campaign months still apply);
+ * undefined otherwise, so a caller can pass it through without changing a single argument of today's calls (Bajaj).
  */
 export function campaignMonthOpts(
   cfg: VisibilityProgramScopeLike | null | undefined,
   month: string,
 ): VisibilityScopeMonthOpts | undefined {
-  return isCampaignsOn(cfg) ? { month } : undefined;
+  return hasCampaignScopeConfig(cfg) ? { month } : undefined;
 }
 
 /**
  * The config WITHOUT the campaign clause — for month-independent capture reads (e.g. Gifsy's whole "waiting for
- * review" queue across every month), where one month's membership must not hide another month's capture. Switch off →
- * the SAME object (no copy).
+ * review" queue across every month), where one month's membership must not hide another month's capture. Drops the
+ * switch AND the recorded periods. No campaign key present (Bajaj) → the SAME object (no copy).
  */
 export function withoutCampaignScope<T extends VisibilityProgramScopeLike>(cfg: T): T {
-  if (!isCampaignsOn(cfg)) return cfg;
-  const { campaigns: _off, ...rest } = cfg;
+  if (!hasCampaignScopeConfig(cfg)) return cfg;
+  const { campaigns: _off, campaignPeriods: _p, campaignsFromMonth: _f, ...rest } = cfg;
   void _off;
+  void _p;
+  void _f;
   return rest as T;
 }
 
@@ -173,7 +178,7 @@ export function visibilityUniverseWhere(
     );
   }
   const { start, end } = opts.activeDuring;
-  const monthOpts = isCampaignsOn(cfg) ? { month: opts.month ?? istMonthKey(start) } : undefined;
+  const monthOpts = hasCampaignScopeConfig(cfg) ? { month: opts.month ?? istMonthKey(start) } : undefined;
   return withVisibilityProgramWhere(
     {
       clientId,
@@ -215,7 +220,7 @@ export function visibilityWindowUniverseWhere(
 ): Prisma.OutletWhereInput {
   // Campaigns-on tenants: the campaign membership is checked for THE WINDOW'S month (its IST start day's month) — a
   // past / future window is never judged by today's campaigns. Switch off → the exact calls of before.
-  if (isCampaignsOn(cfg)) {
+  if (hasCampaignScopeConfig(cfg)) {
     const month = istMonthKey(window.start);
     return window.closed
       ? visibilityUniverseWhere(clientId, cfg, { activeDuring: { start: window.start, end: window.end }, month })

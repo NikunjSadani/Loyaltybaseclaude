@@ -227,20 +227,31 @@ carry; each refusal has exactly one wording; nothing in it repeats a contract me
 
 ## Audit fix round (2027-01-01 — branch `feat/vc-fix`, unpushed)
 
-### Owner decision 2027-01-01 — the campaign rule applies only from the switch-on month
-- `visibilityConfig.campaignsFromMonth` ('YYYY-MM', IST) is SERVER-SET on PUT `/visibility/config` the first time the
-  switch goes off → on (never from the request); KEPT when switched off; NOT moved when switched on again (the original
-  earliest month stays, so the campaign months stay campaign months). The generic Gifsy Settings writer carries it and
-  refuses any change (403). The settings reader returns it only when a valid month is stored (Bajaj never has it).
-- `campaignRuleApplies(cfg, month)` (contract) = switch on AND month ≥ campaignsFromMonth (no valid from-month with the
-  switch on → every month, the pre-decision behaviour). Used by the scope helper (`withVisibilityProgramWhere`, the
-  out-of-scope reason + its select) — so the rep list, report screen, Excel, dashboards, metrics and reminders all follow
-  it — and by the points loader's `scopeCfg` (per compute month). Months before it: exactly the switch-off queries.
-- Switched OFF: every month uses the normal scope again (the design's "switch off ⇒ identical" guarantee is unchanged).
-  ⚠️ Interpretation to confirm with the owner: after a switch-off the earlier campaign months are NOT re-scoped to
-  campaign members in reports (the alternative — keep the campaign rule for the months that ran under campaigns while
-  off — needs a list of on/off periods; not built). A gap between switch-off and a later switch-on is treated as
-  campaign months once the switch is back on (the earliest from-month is kept, as decided).
+### Owner decision 2027-01-01 — campaign months are recorded and never rewritten
+Approved wording: "The system records the month campaigns were turned on; the campaign rule applies only from that
+month onwards. Earlier months' reports, Excel and points stay exactly as they were. Turning the switch off later
+doesn't rewrite campaign months either."
+- `visibilityConfig.campaignPeriods = [{ fromMonth: 'YYYY-MM', toMonth: 'YYYY-MM' | null }]` (IST; `null` = still on),
+  SERVER-OWNED: written only by PUT `/visibility/config` when the switch changes (`nextCampaignPeriods`, contract):
+  - off → on: reopen the last period if it ended last month or later (no one-month gap period is invented), else append
+    `{ fromMonth: <this month>, toMonth: null }`;
+  - on → off: close the open period at the PREVIOUS month — the month being switched off runs under the normal scope
+    from then on (reps see every in-scope outlet again at once; its campaign captures stay in scope because campaign
+    outlets are in the normal scope too). A period opened in the same month is dropped. (Chosen over "the off month
+    still counts": otherwise reps would stay limited to campaign outlets for the rest of the month although the switch
+    is off, with captures no longer stamped.)
+  - The generic Gifsy Settings writer carries the stored periods and refuses any change (403). The settings reader
+    returns them only when at least one valid period is stored. Bajaj never gets the key.
+  - Legacy `campaignsFromMonth` (written only by an unreleased build of this branch) is read as one open period while
+    the switch is on, and migrated into `campaignPeriods` on the next config save.
+- `campaignRuleApplies(cfg, month)` = the month is inside a period — REGARDLESS of the switch (the switch only controls
+  whether NEW campaign behaviour — stamping, screens, queue — is active now). No period but switch on → every month (the
+  pre-decision behaviour); an open period with the switch off (inconsistent data) counts only up to last month.
+- Consumers: the scope helper (`withVisibilityProgramWhere`, out-of-scope reason + select, closed-window universe) — so
+  the report screen, Excel, dashboards, metrics, reminders and the guide preview follow it — and the points loader's
+  `scopeCfg` per compute month. Month-aware callers pass the month whenever the config carries campaign scope info
+  (`hasCampaignScopeConfig`), not only when the switch is on. With the switch off, campaign columns / filters stay hidden
+  (only the SCOPE of a campaign month is kept).
 
 ### Fixes
 - S1 campaign capture: the in-transaction membership re-check runs under `pg_advisory_xact_lock_shared(hashtext('viscamp:'

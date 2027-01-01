@@ -150,14 +150,15 @@ describe('visibilityConfig.campaigns — PUT /visibility/config (VisibilityAdmin
         entityType: 'PROGRAM_SETTINGS',
         entityId: 'ps1',
         actorId: 'u1',
-        // + the from-month stamped by this switch-on (owner 2027-01-01).
+        // + the campaign periods before / after this switch-on (owner 2027-01-01).
         metadata: {
           key: 'visibilityConfig.campaigns',
           before: false,
           after: true,
           actorRole: 'GIFSY_ADMIN',
           actorName: 'Owner',
-          campaignsFromMonth: currentIstMonth(),
+          campaignPeriodsBefore: [],
+          campaignPeriodsAfter: [{ fromMonth: currentIstMonth(), toMonth: null }],
         },
       }),
     ]);
@@ -278,6 +279,28 @@ describe('visibilityConfig.campaigns — generic Gifsy Settings writer (AdminCor
       storedRow(stored);
       await expect(
         service.upsertSetting(gifsy, { key: 'visibilityConfig', value: { ...oneAMonth, campaignsFromMonth: '2026-06' } }),
+      ).rejects.toThrow(new ForbiddenException(CAMPAIGNS_SWITCH_SETTINGS_PANEL_MESSAGE));
+      expect(mockPrisma.programSetting.upsert).not.toHaveBeenCalled();
+    }
+  });
+
+  it('campaignPeriods (owner 2027-01-01): an ABSENT key carries the stored periods (also while OFF); any change → 403', async () => {
+    const periods = [{ fromMonth: '2027-01', toMonth: '2027-02' }];
+    storedRow({ ...oneAMonth, campaignPeriods: periods });
+    await service.upsertSetting(gifsy, { key: 'visibilityConfig', value: oneAMonth });
+    expect(written()).toEqual({ ...oneAMonth, campaignPeriods: periods });
+    mockPrisma.programSetting.upsert.mockClear();
+    storedRow({ ...oneAMonth, campaignPeriods: periods });
+    await service.upsertSetting(gifsy, { key: 'visibilityConfig', value: { ...oneAMonth, campaignPeriods: periods } });
+    expect(written().campaignPeriods).toEqual(periods);
+    for (const stored of [{ ...oneAMonth, campaignPeriods: periods }, oneAMonth]) {
+      mockPrisma.programSetting.upsert.mockClear();
+      storedRow(stored);
+      await expect(
+        service.upsertSetting(gifsy, {
+          key: 'visibilityConfig',
+          value: { ...oneAMonth, campaignPeriods: [{ fromMonth: '2026-01', toMonth: null }] },
+        }),
       ).rejects.toThrow(new ForbiddenException(CAMPAIGNS_SWITCH_SETTINGS_PANEL_MESSAGE));
       expect(mockPrisma.programSetting.upsert).not.toHaveBeenCalled();
     }

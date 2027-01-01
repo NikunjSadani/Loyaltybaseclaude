@@ -126,7 +126,7 @@ describe('VCS — confirm before the switch changes (U7)', () => {
     expect(q).toContain('Turn ON visibility campaigns');
     expect(q).toContain('reps will only see outlets that are in a live campaign');
     expect(q).toContain('3 live campaigns have 12,345 outlets');
-    expect(q).toContain('months before it are not affected');
+    expect(q).toContain('months before it stay exactly as they were');
     await waitFor(() => expect(screen.getByRole('button', { name: /save configuration/i })).toBeEnabled());
     expect(v.setConfig).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: 'Turn on visibility campaigns' })).toHaveAttribute('aria-pressed', 'true');
@@ -153,7 +153,7 @@ describe('VCS — confirm before the switch changes (U7)', () => {
     expect(q).toContain('Turn OFF visibility campaigns');
     expect(q).toContain('The campaign screens and the visibility audit queue will be hidden.');
     expect(q).toContain('1,500 captures on hold will be hidden too.');
-    expect(q).toContain('use the normal visibility scope for every month');
+    expect(q).toContain('stay campaign months in reports, Excel and points');
     expect(v.setConfig.mock.calls[0][0].campaigns).toBe(false);
   });
 

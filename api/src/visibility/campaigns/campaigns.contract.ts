@@ -31,26 +31,101 @@ export function isCampaignsOn(cfg: Pick<VisibilityConfigSettings, 'campaigns'> |
   return cfg?.campaigns === true;
 }
 
-/** The settings key (inside `visibilityConfig`) of the month campaigns were FIRST switched on ('YYYY-MM', IST). */
+/** The settings key (inside `visibilityConfig`) of the months campaigns ran (server-owned). */
+export const CAMPAIGN_PERIODS_KEY = 'campaignPeriods' as const;
+/** LEGACY (written only by an unreleased build of this branch): the first switch-on month. Read as a fallback only. */
 export const CAMPAIGNS_FROM_MONTH_KEY = 'campaignsFromMonth' as const;
 
+/** One stretch of whole IST months during which campaigns were on. `toMonth: null` = still on (open). */
+export interface CampaignPeriod {
+  fromMonth: string;
+  toMonth: string | null;
+}
+
+const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+/** A stored `campaignPeriods` value → the valid periods, sorted by fromMonth (malformed entries dropped). */
+export function parseCampaignPeriods(raw: unknown): CampaignPeriod[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CampaignPeriod[] = [];
+  for (const p of raw) {
+    const f = (p as { fromMonth?: unknown } | null)?.fromMonth;
+    const t = (p as { toMonth?: unknown } | null)?.toMonth;
+    if (typeof f !== 'string' || !MONTH_RE.test(f)) continue;
+    if (t === null || t === undefined) out.push({ fromMonth: f, toMonth: null });
+    else if (typeof t === 'string' && MONTH_RE.test(t) && t >= f) out.push({ fromMonth: f, toMonth: t });
+  }
+  return out.sort((a, b) => a.fromMonth.localeCompare(b.fromMonth));
+}
+
+/** The config slice the campaign-period helpers read (loose: stored JSON, the settings type or a scope config). */
+type CampaignCfg = { campaigns?: boolean; campaignPeriods?: unknown; campaignsFromMonth?: string };
+
 /**
- * Owner decision 2027-01-01: the campaign scope rule ("only outlets in a live campaign for month M") applies ONLY from
- * the month campaigns were switched on. `campaignsFromMonth` is set by the server when the switch first turns on, KEPT
- * when it is turned off (so turning it on again later keeps the original earliest month — the campaign months stay
- * campaign months) and never moved afterwards. Months before it behave exactly as before campaigns.
- *
- * True ⇔ the switch is on AND (month ≥ campaignsFromMonth, or no valid from-month is stored — a tenant switched on
- * before the from-month existed keeps the rule for every month, i.e. the pre-decision behaviour). Switch off → false.
+ * The months campaigns ran, as periods. Source: `campaignPeriods`; else the LEGACY `campaignsFromMonth` as one open
+ * period — only while the switch is on (a switched-off legacy value has no known end, so it is not guessed).
  */
-export function campaignRuleApplies(
-  cfg: Pick<VisibilityConfigSettings, 'campaigns' | 'campaignsFromMonth'> | null | undefined,
-  month: string,
-): boolean {
-  if (!isCampaignsOn(cfg)) return false;
+export function campaignPeriodsOf(cfg: CampaignCfg | null | undefined): CampaignPeriod[] {
+  const periods = parseCampaignPeriods(cfg?.campaignPeriods);
+  if (periods.length) return periods;
   const from = cfg?.campaignsFromMonth;
-  if (typeof from !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(from)) return true;
-  return month >= from;
+  if (isCampaignsOn(cfg) && typeof from === 'string' && MONTH_RE.test(from)) return [{ fromMonth: from, toMonth: null }];
+  return [];
+}
+
+/** True when the config carries ANY campaign scope information (switch on, or recorded periods) — month-aware callers. */
+export function hasCampaignScopeConfig(cfg: CampaignCfg | null | undefined): boolean {
+  return isCampaignsOn(cfg) || campaignPeriodsOf(cfg).length > 0;
+}
+
+/**
+ * Owner decision 2027-01-01 (approved wording): "The system records the month campaigns were turned on; the campaign
+ * rule applies only from that month onwards. Earlier months' reports, Excel and points stay exactly as they were.
+ * Turning the switch off later doesn't rewrite campaign months either."
+ *
+ * True ⇔ `month` falls inside a recorded campaign period — REGARDLESS of the switch's current position (the switch only
+ * controls whether NEW campaign behaviour — stamping, screens, queue — is active now). An open period counts up to
+ * "forever" while the switch is on; if the data says OFF with an open period (inconsistent), it counts up to the
+ * previous IST month only (never today's capture scope). No period recorded but the switch on (a tenant switched on
+ * before periods existed) → every month, the pre-decision behaviour. Nothing recorded and off (Bajaj) → false.
+ */
+export function campaignRuleApplies(cfg: CampaignCfg | null | undefined, month: string, now: Date = new Date()): boolean {
+  const periods = campaignPeriodsOf(cfg);
+  if (periods.length === 0) return isCampaignsOn(cfg);
+  const openEnd = isCampaignsOn(cfg) ? null : shiftCampaignMonth(currentIstMonth(now), -1);
+  return periods.some((p) => {
+    const to = p.toMonth ?? openEnd;
+    return month >= p.fromMonth && (to === null || month <= to);
+  });
+}
+
+/**
+ * The periods after a switch write at IST month `cur` (server-owned — never from the request):
+ *   - off → on: reopen the last period when it ended in the previous month or later (contiguous — no one-month gap
+ *     period is invented); else append `{ fromMonth: cur, toMonth: null }`.
+ *   - on → off: close the open period at the PREVIOUS month (the month being switched off runs under the normal scope
+ *     from now on — reps see every in-scope outlet again at once; its captures taken under the campaign stay in scope
+ *     because campaign outlets are in the normal scope too). A period opened this same month is then dropped (empty).
+ *     No open period recorded (legacy on-without-periods) → nothing to close.
+ *   - unchanged → the periods as they are.
+ */
+export function nextCampaignPeriods(stored: CampaignPeriod[], before: boolean, after: boolean, cur: string): CampaignPeriod[] {
+  const periods = stored.map((p) => ({ ...p }));
+  if (before === after) return periods;
+  const prev = shiftCampaignMonth(cur, -1);
+  const last = periods[periods.length - 1];
+  if (after) {
+    if (last && last.toMonth === null) return periods;
+    if (last && last.toMonth !== null && last.toMonth >= prev) {
+      last.toMonth = null;
+      return periods;
+    }
+    return [...periods, { fromMonth: cur, toMonth: null }];
+  }
+  if (!last || last.toMonth !== null) return periods;
+  if (last.fromMonth > prev) return periods.slice(0, -1);
+  last.toMonth = prev;
+  return periods;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

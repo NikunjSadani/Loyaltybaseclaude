@@ -157,7 +157,9 @@ interface VisibilityConfigLike {
   subPrograms?: string[] | null;
   /** Visibility campaigns switch — only `=== true` is on (isCampaignsOn). */
   campaigns?: boolean;
-  /** The month campaigns were first switched on — the campaign rule applies only from it (campaignRuleApplies). */
+  /** The months campaigns ran — the campaign rule applies to a month inside one (campaignRuleApplies). */
+  campaignPeriods?: Array<{ fromMonth: string; toMonth: string | null }> | null;
+  /** LEGACY first switch-on month (fallback read only). */
   campaignsFromMonth?: string;
 }
 

@@ -17,11 +17,11 @@ import { CAMPAIGN_TABLE_CALLS, NOW, T, campaignDb, campaignPrisma, visibilityCon
 const gifsy: JwtPayload = { sub: 'g', role: 'GIFSY_ADMIN', clientId: T, phone: '', name: '' };
 const clientAdmin: JwtPayload = { sub: 'c', role: 'CLIENT_ADMIN', clientId: T, phone: '', name: '' };
 
-function svc(campaigns: unknown) {
+function svc(campaigns: unknown, extra: Record<string, unknown> = {}) {
   clearVisibilityGoLiveCache();
   const prisma = campaignPrisma(campaignDb());
   const tenant = { resolveVisibilityEnabled: async () => true, resolveVisibilityCaptureMode: async () => 'PHOTO_APPROVAL' };
-  const settings = { getEffectiveSettings: async () => ({ visibilityConfig: visibilityConfig(campaigns) }) };
+  const settings = { getEffectiveSettings: async () => ({ visibilityConfig: visibilityConfig(campaigns, extra) }) };
   return { service: new VisibilityReportService(prisma as any, tenant as any, settings as any), prisma };
 }
 
@@ -71,6 +71,25 @@ describe('visibility report — campaigns switch OFF (Bajaj-shaped)', () => {
     const a = await svc(undefined).service.gifsyReport(gifsy, { month: '2026-11' });
     expect(await svc(undefined).service.gifsyReport(gifsy, { month: '2026-11', campaignId: ' ' })).toEqual(a);
     await expect(svc(undefined).service.assertExportScope(T, { month: '2026-11' }, NOW)).resolves.toBeUndefined();
+  });
+});
+
+describe('visibility report — campaign periods (owner 2027-01-01)', () => {
+  it('switched OFF, the month ran under campaigns → the campaign scope stays (no campaign keys in the payload)', async () => {
+    const rep = await svc(undefined, { campaignPeriods: [{ fromMonth: '2026-10', toMonth: '2026-11' }] }).service.gifsyReport(gifsy, { month: '2026-11' });
+    expect(rep.summary).toMatchObject({ inScope: 4, notCaptured: 1 });
+    for (const k of NEW_KEYS) expect(keysDeep(rep).has(k)).toBe(false);
+  });
+
+  it('switched OFF, the month is outside every period → exactly the switch-off report', async () => {
+    const a = await svc(undefined).service.gifsyReport(gifsy, { month: '2026-11' });
+    const b = await svc(undefined, { campaignPeriods: [{ fromMonth: '2026-08', toMonth: '2026-10' }] }).service.gifsyReport(gifsy, { month: '2026-11' });
+    expect(b).toEqual(a);
+  });
+
+  it('switch ON, the month is before the period began → the switch-off scope (every in-scope outlet)', async () => {
+    const rep = await svc(true, { campaignPeriods: [{ fromMonth: '2026-12', toMonth: null }] }).service.gifsyReport(gifsy, { month: '2026-11' });
+    expect(rep.summary).toMatchObject({ inScope: 6 });
   });
 });
 

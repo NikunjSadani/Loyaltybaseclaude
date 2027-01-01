@@ -22,8 +22,10 @@ import {
   CAMPAIGNS_NEED_FREQUENCY_ONE_MESSAGE,
   CAMPAIGNS_REQUIRED_FREQUENCY,
   CAMPAIGNS_SWITCH_OWNER_ONLY_MESSAGE,
+  campaignPeriodsOf,
   currentIstMonth,
   isCampaignsOn,
+  nextCampaignPeriods,
 } from './campaigns/campaigns.contract';
 
 /**
@@ -152,13 +154,12 @@ export class VisibilityAdminService {
         campaignsBefore ? CAMPAIGNS_FREQUENCY_LOCKED_MESSAGE : CAMPAIGNS_NEED_FREQUENCY_ONE_MESSAGE,
       );
     }
-    // Owner decision 2027-01-01: the month campaigns were FIRST switched on. Server-set (never from the request): stamped
-    // with the current IST month on an off → on change when none is stored yet; otherwise the stored value is carried
-    // unchanged — kept when switched off, and NOT moved when switched on again (the original earliest month stays, so
-    // the earlier campaign months stay campaign months). A tenant that never switches on (Bajaj) never gets the key.
-    const storedFromMonth = current.visibilityConfig.campaignsFromMonth;
-    const campaignsFromMonth =
-      storedFromMonth ?? (campaigns && !campaignsBefore ? currentIstMonth() : undefined);
+    // Owner decision 2027-01-01: the months campaigns ran, as periods — SERVER-OWNED (never from the request). A switch
+    // change appends / reopens / closes a period at the current IST month (nextCampaignPeriods); otherwise carried
+    // unchanged. A legacy `campaignsFromMonth` (unreleased build) is migrated into the periods here and no longer stored.
+    // A tenant that never switches on (Bajaj) never gets the key.
+    const periodsBefore = campaignPeriodsOf(current.visibilityConfig);
+    const campaignPeriods = nextCampaignPeriods(periodsBefore, campaignsBefore, campaigns, currentIstMonth());
 
     const value: Prisma.InputJsonValue = {
       outletScope: dto.outletScope,
@@ -170,7 +171,7 @@ export class VisibilityAdminService {
       ...(photoLevels.length ? { salesPhotoViewLevels: photoLevels } : {}),
       ...(allowApproveOverride ? { allowApproveOverride: true } : {}),
       ...(campaigns ? { campaigns: true } : {}),
-      ...(campaignsFromMonth ? { campaignsFromMonth } : {}),
+      ...(campaignPeriods.length ? { campaignPeriods: campaignPeriods as unknown as Prisma.InputJsonValue } : {}),
     };
 
     const setting = await this.prisma.programSetting.upsert({
@@ -225,7 +226,8 @@ export class VisibilityAdminService {
             key: CAMPAIGNS_AUDIT_KEY,
             before: campaignsBefore,
             after: campaigns,
-            campaignsFromMonth: campaignsFromMonth ?? null,
+            campaignPeriodsBefore: periodsBefore as unknown as Prisma.InputJsonValue,
+            campaignPeriodsAfter: campaignPeriods as unknown as Prisma.InputJsonValue,
             actorRole: user.role,
             actorName: user.name ?? null,
           },

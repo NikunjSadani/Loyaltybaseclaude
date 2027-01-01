@@ -344,7 +344,7 @@ export const CAMPAIGN_TABLE_CALLS = [
 ];
 
 /** The tenant's effective visibility config; `campaigns` exactly as given (absent when undefined). */
-export function visibilityConfig(campaigns?: unknown) {
+export function visibilityConfig(campaigns?: unknown, extra: Record<string, unknown> = {}) {
   return {
     geoFence: { radiusMeters: 50 },
     frequencyPerMonth: 1,
@@ -352,5 +352,6 @@ export function visibilityConfig(campaigns?: unknown) {
     programs: [],
     subPrograms: [],
     ...(campaigns === undefined ? {} : { campaigns }),
+    ...extra,
   };
 }

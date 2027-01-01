@@ -91,7 +91,7 @@ export function campaignsSwitchQuestion(turningOn: boolean, summary: CampaignSwi
       'Turn ON visibility campaigns for this client?',
       'From this month on, reps will only see outlets that are in a live campaign.',
       live,
-      'The month you first turn this on is recorded; months before it are not affected.',
+      'This month is recorded as a campaign month; months before it stay exactly as they were in reports, Excel and points.',
     ].join('\n\n');
   }
   const held = !summary
@@ -103,9 +103,9 @@ export function campaignsSwitchQuestion(turningOn: boolean, summary: CampaignSwi
     'Turn OFF visibility campaigns for this client?',
     'The campaign screens and the visibility audit queue will be hidden.',
     held,
-    // Owner decision 2027-01-01 (server: campaignRuleApplies): switched off, every month uses the normal visibility scope
-    // again; the first switch-on month is kept, so turning campaigns on later keeps the original campaign months.
-    'Reports and points then use the normal visibility scope for every month. The month campaigns were first turned on is kept, so turning them on again later keeps the campaign months.',
+    // Owner decision 2027-01-01 (server: campaignPeriods + campaignRuleApplies): switching off closes the campaign period
+    // at LAST month — this month and later use the normal scope; months that ran under campaigns are never rewritten.
+    'From this month on, reps see every outlet in the visibility scope again. Months that ran under campaigns (up to last month) stay campaign months in reports, Excel and points.',
   ].join('\n\n');
 }
 

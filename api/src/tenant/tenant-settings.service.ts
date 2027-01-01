@@ -242,10 +242,13 @@ export interface VisibilityConfigSettings {
    */
   campaigns?: boolean;
   /**
-   * The IST month ('YYYY-MM') campaigns were FIRST switched on (owner 2027-01-01) — the campaign scope rule applies only
-   * from this month (campaignRuleApplies). Set by the server on the first switch-on, kept when switched off, never moved.
-   * Present only when stored; never present for a tenant that never switched on (Bajaj).
+   * The months campaigns ran (owner 2027-01-01): `[{ fromMonth, toMonth | null }]`, server-owned (PUT /visibility/config
+   * appends / reopens / closes a period when the switch changes). The campaign scope rule applies to a month iff it is
+   * inside a period (campaignRuleApplies) — regardless of the switch's current position. Present only when stored;
+   * never present for a tenant that never switched on (Bajaj).
    */
+  campaignPeriods?: Array<{ fromMonth: string; toMonth: string | null }>;
+  /** LEGACY (an unreleased build of this branch): the first switch-on month — read as a fallback only (campaignPeriodsOf). */
   campaignsFromMonth?: string;
 }
 
@@ -913,6 +916,11 @@ export class TenantSettingsService {
               ...(typeof v.campaignsFromMonth === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(v.campaignsFromMonth)
                 ? { campaignsFromMonth: v.campaignsFromMonth }
                 : {}),
+              // The months campaigns ran: present ONLY when at least one valid period is stored (Bajaj: never).
+              ...(() => {
+                const periods = this.campaignPeriodList(v.campaignPeriods);
+                return periods.length ? { campaignPeriods: periods } : {};
+              })(),
             };
           }
           break;
@@ -996,6 +1004,26 @@ export class TenantSettingsService {
       );
     }
     return { section: section as TdsSection, methodology: methodology as TdsMethodology };
+  }
+
+  /**
+   * Stored `visibilityConfig.campaignPeriods` → the valid periods ({ fromMonth 'YYYY-MM', toMonth 'YYYY-MM' ≥ from | null }),
+   * sorted; malformed entries dropped. (Same rule as the contract's parseCampaignPeriods — kept local to avoid an
+   * import cycle: the contract imports this file's types.)
+   */
+  private campaignPeriodList(v: unknown): Array<{ fromMonth: string; toMonth: string | null }> {
+    if (!Array.isArray(v)) return [];
+    const re = /^\d{4}-(0[1-9]|1[0-2])$/;
+    const out: Array<{ fromMonth: string; toMonth: string | null }> = [];
+    for (const p of v) {
+      if (!this.isObj(p)) continue;
+      const f = p.fromMonth;
+      const t = p.toMonth;
+      if (typeof f !== 'string' || !re.test(f)) continue;
+      if (t === null || t === undefined) out.push({ fromMonth: f, toMonth: null });
+      else if (typeof t === 'string' && re.test(t) && t >= f) out.push({ fromMonth: f, toMonth: t });
+    }
+    return out.sort((a, b) => a.fromMonth.localeCompare(b.fromMonth));
   }
 
   /**

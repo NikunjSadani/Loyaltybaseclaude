@@ -17,7 +17,7 @@ import { Prisma, VisibilityCaptureStatus } from '@prisma/client';
 import { istDateKey, istMonthKey } from '../common/ist-date';
 import { isWindowClosed, windowsForMonth } from './visibility-window.helper';
 import { visibilityUniverseWhere, VisibilityProgramScopeLike, withoutCampaignScope } from './visibility-scope.helper';
-import { isCampaignsOn } from './campaigns/campaigns.contract';
+import { hasCampaignScopeConfig, isCampaignsOn } from './campaigns/campaigns.contract';
 import { campaignFormKey, loadCampaignFormSchemas } from './campaigns/campaign-form.helper';
 import {
   MEDIA_FIELD_TYPES,
@@ -235,13 +235,16 @@ export async function loadMonthStatusCounts(
 ): Promise<MonthStatusCounts> {
   if (!config.outletScope?.length) return foldStatusCounts(month, [], undefined, []);
   // Campaigns-on tenants: membership for THIS month (switch off → the exact call of before).
-  const universe = isCampaignsOn(config)
+  // (recorded campaign periods count even with the switch off — owner 2027-01-01)
+  const universe = hasCampaignScopeConfig(config)
     ? visibilityUniverseWhere(clientId, config, { month })
     : visibilityUniverseWhere(clientId, config);
   const outlet = opts.extraOutlet ? { AND: [universe, opts.extraOutlet] } : universe;
   // Gifsy's queue spans every month — on a campaigns tenant one month's membership must not hide another month's
   // waiting capture, so the queue count drops the campaign clause (switch off → the same `outlet` as before).
-  const waitingUniverse = isCampaignsOn(config) ? visibilityUniverseWhere(clientId, withoutCampaignScope(config)) : universe;
+  const waitingUniverse = hasCampaignScopeConfig(config)
+    ? visibilityUniverseWhere(clientId, withoutCampaignScope(config))
+    : universe;
   const waitingOutlet =
     waitingUniverse === universe ? outlet : opts.extraOutlet ? { AND: [waitingUniverse, opts.extraOutlet] } : waitingUniverse;
   const keep = opts.includeOutlet;
@@ -378,7 +381,8 @@ export async function loadFraudFlags(
     where: {
       ...monthCaptureWhere(clientId, month),
       // Campaigns-on tenants: membership for THIS month (switch off → the exact call of before).
-      outlet: campaignsOn
+      // (recorded campaign periods count even with the switch off now — owner 2027-01-01)
+      outlet: hasCampaignScopeConfig(config)
         ? visibilityUniverseWhere(clientId, config, { month })
         : visibilityUniverseWhere(clientId, config),
     },
