@@ -13,6 +13,9 @@ import {
   isPayoutMissingOnFile,
   NO_PAYOUT_ON_FILE_MESSAGE,
   noPayoutOnFileMessage,
+  payoutOnFileSnapshot,
+  payoutOnFileChangedSinceSubmit,
+  PAYOUT_ON_FILE_SNAPSHOT_KEY,
   isPayoutRailCompleteForSubmission,
   isPayoutRailFullyStaged,
   isPayoutRailReachable,
@@ -233,6 +236,26 @@ describe('payout-rail.helper', () => {
         expect(isPayoutMissingOnFile({ ifscCode: 'HDFC0001' })).toBe(true);
         expect(isPayoutMissingOnFile({ upiId: 'a@upi' })).toBe(false);
         expect(isPayoutMissingOnFile({ accountNumber: '1', ifscCode: 'I' })).toBe(false);
+      });
+
+      it('ALLOWED RAILS: a stored rail the outlet may not use counts as missing (audit #3)', () => {
+        const bankOnly = (r: string) => r === 'bank';
+        const upiOnly = (r: string) => r === 'upi';
+        expect(isPayoutMissingOnFile({ upiId: 'a@upi' }, bankOnly)).toBe(true);
+        expect(isPayoutMissingOnFile({ accountNumber: '1', ifscCode: 'I' }, upiOnly)).toBe(true);
+        expect(isPayoutMissingOnFile({ accountNumber: '1', ifscCode: 'I' }, bankOnly)).toBe(false);
+        expect(isPayoutMissingOnFile({ upiId: 'a@upi', accountNumber: '1', ifscCode: 'I' }, bankOnly)).toBe(false);
+        expect(isPayoutMissingOnFile({ upiId: 'a@upi' }, () => true)).toBe(false);
+      });
+
+      it('approval-race snapshot: canonical, changed-since detection, stripped from outward surfaces', () => {
+        const snap = payoutOnFileSnapshot({ upiId: ' A@UPI ', bankAccountNumber: null, ifscCode: 'hdfc0001' });
+        expect(snap).toEqual({ upiId: 'a@upi', bankAccountNumber: '', ifscCode: 'HDFC0001' });
+        const proposal = { upiId: 'n@upi', [PAYOUT_ON_FILE_SNAPSHOT_KEY]: payoutOnFileSnapshot({}) };
+        expect(payoutOnFileChangedSinceSubmit(proposal, {})).toBe(false);
+        expect(payoutOnFileChangedSinceSubmit(proposal, { bankAccountNumber: '9', ifscCode: 'X' })).toBe(true);
+        expect(payoutOnFileChangedSinceSubmit({ upiId: 'n@upi' }, { upiId: 'z@upi' })).toBe(false); // no snapshot → no check
+        expect(stripPayoutCarried(proposal)).toEqual({ upiId: 'n@upi' });
       });
 
       it('nothing on file + group open + no mode sent (ANY, UPI on) → refused with a clear message', () => {

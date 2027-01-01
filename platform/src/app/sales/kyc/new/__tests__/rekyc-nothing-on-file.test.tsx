@@ -188,7 +188,7 @@ describe('lib/rekyc-fields — nothing-on-file + Option A + payment group', () =
     expect(d.allowed).toEqual(['bank', 'upi']);
     expect(isPayoutFieldEditable('upiId', ctx({ ownerPhoto: true }))).toBe(false); // no payout flag → locked
   });
-  it('the payment group is listed ONCE as "Payment details (bank or UPI)"', () => {
+  it('the payment group is listed ONCE as "Payment details (Bank or UPI)"', () => {
     expect(flaggedLabels({ ownerPhoto: true, upiId: true, ifscCode: true })).toEqual([PAYOUT_GROUP_LABEL, 'Owner Photo']);
   });
 });

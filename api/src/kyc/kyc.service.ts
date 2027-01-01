@@ -134,10 +134,14 @@ import {
   effectiveProposedPayout,
   payoutCarriedChanged,
   PAYOUT_CARRIED_KEY,
+  PAYOUT_ON_FILE_SNAPSHOT_KEY,
+  payoutOnFileSnapshot,
+  payoutOnFileChangedSinceSubmit,
   stripPayoutCarried,
   incompletePayoutRailMessage,
   isPayoutMissingOnFile,
   livePayoutRail,
+  isCompletePayoutRail,
   payoutFieldEditability,
   payoutRailFor,
   isPayoutRailFullyStaged,
@@ -353,13 +357,16 @@ const REKYC_TEXT_LABELS: Record<string, string> = {
   // Sub-Stockist only (audit F4): the PAN opens when it is empty / invalid on file — never present for STANDARD.
   panNumber: 'PAN',
   // Payment group opened because NO payout method was on file (withPayoutNotOnFile) — recorded in reKycNotOnFile.fields.
-  paymentDetails: 'Payment details (bank / UPI)',
+  paymentDetails: 'Payment details (Bank or UPI)',
 };
 /** reKycNotOnFile.fields entry: the payment group was opened because no payout method was on file. */
 export const REKYC_PAYMENT_NOT_ON_FILE_FIELD = 'paymentDetails';
 /** Stale page: payment was opened because nothing was on file, but a payout method was saved while the form was open. */
 export const REKYC_PAYMENT_STALE_MESSAGE =
-  'Payment details were added for this outlet while you had this form open — reload the outlet to see them; nothing was saved.';
+  'Payment details were added for this outlet while you had this form open — nothing was saved. Go back to the KYC list, reopen the outlet and submit again.';
+/** Old cached wizard: payment opened because nothing is on file, but the page could not show it (no declaration). */
+export const REKYC_PAYMENT_OLD_PAGE_MESSAGE =
+  'This outlet has no payment details on file, so bank or UPI must be added in this re-KYC — nothing was saved. Go back to the KYC list, reopen the outlet and submit again.';
 /** Rep-facing names of document types (stale-list refusal for an upload the server can no longer accept). */
 const REKYC_DOC_LABELS: Record<string, string> = {
   SELFIE: 'Owner photo',
@@ -2854,14 +2861,18 @@ export class KycService {
       });
       // "Nothing on file ⇒ payment opens" (owner 2027-01-01): NO payout method on file (raw columns) → the payment
       // group is open on this re-KYC exactly as if flagged (the rep picks bank / UPI; resolveReKycPayout then requires it).
+      // A stored method the outlet may not use (mandate / tenant UPI gate) counts as missing (audit #3).
       const rawFlags = reKycFlags;
       reKycFlags = withPayoutNotOnFile(
         reKycFlags,
-        isPayoutMissingOnFile({
-          upiId: storedPartner?.upiId,
-          accountNumber: storedPartner?.bankAccountNumber,
-          ifscCode: storedPartner?.ifscCode,
-        }),
+        isPayoutMissingOnFile(
+          {
+            upiId: storedPartner?.upiId,
+            accountNumber: storedPartner?.bankAccountNumber,
+            ifscCode: storedPartner?.ifscCode,
+          },
+          (r) => isPaymentModeAllowed(outlet.requiredPaymentType, r, salesApp.upiEnabled),
+        ),
       );
       payoutOpenedNotOnFile = reKycFlags !== rawFlags;
       // "Nothing on file" cheque rule: the bank rail must be reachable — account number AND IFSC each flagged OR
@@ -3175,7 +3186,14 @@ export class KycService {
           ifscCode: storedPayout?.ifscCode,
         },
       });
-      if (decision.error) throw new BadRequestException(decision.error);
+      if (decision.error) {
+        // Old cached wizard (audit #9): payment opened by "nothing on file" but the page didn't declare it — it could not
+        // have shown the payment fields, so a field-level message would be unfixable there → ask for a reload instead.
+        if (payoutOpenedNotOnFile && !(dto.reKycOpenedFields ?? []).includes(REKYC_PAYMENT_NOT_ON_FILE_FIELD)) {
+          throw new BadRequestException(REKYC_PAYMENT_OLD_PAGE_MESSAGE);
+        }
+        throw new BadRequestException(decision.error);
+      }
       // The rail this re-KYC is evaluated against (null = nothing payout-related staged).
       effectiveMode = decision.rail ?? undefined;
       payoutRail = decision.payoutRail ?? undefined;
@@ -3294,7 +3312,10 @@ export class KycService {
           const hasNewCheque = incoming.some((d) => !d.fileKey || !priorKeys.has(d.fileKey));
           if (!hasNewCheque) {
             // No bank account on file (e.g. the "nothing on file" payment group) → there is no OLD account to mention.
-            const hadAccount = String(storedPayout?.bankAccountNumber ?? '').trim() !== '';
+            // A COMPLETE bank rail on file (account + IFSC) — same definition as everywhere else (audit #7).
+            const hadAccount =
+              storedPayout != null &&
+              isCompletePayoutRail('bank', { accountNumber: storedPayout.bankAccountNumber, ifscCode: storedPayout.ifscCode });
             throw new BadRequestException(hadAccount ? REKYC_NEW_CHEQUE_MESSAGE : REKYC_FIRST_CHEQUE_MESSAGE);
           }
         }
@@ -3783,6 +3804,10 @@ export class KycService {
           [PAYOUT_CARRIED_KEY]: payoutRail
             ? carriedPayoutRouting(payoutRail, partnerDetails as Record<string, unknown>, storedPayout)
             : undefined,
+          // Approval race (owner 2027-01-01): payment opened ONLY because no usable payout was on file → record what
+          // WAS on file; approval refuses (409) if the partner's payout changed since (payoutOnFileChangedSinceSubmit).
+          // Internal bookkeeping (stripped like payoutCarried). Absent otherwise.
+          [PAYOUT_ON_FILE_SNAPSHOT_KEY]: payoutOpenedNotOnFile ? payoutOnFileSnapshot(storedPayout) : undefined,
           addressLine1: text.address as string,
           city: text.city as string,
           state: text.state as string,
@@ -4844,19 +4869,49 @@ export class KycService {
     // KYC? (RAW live routing columns, overlaid with the effective proposal — non-empty staged values + explicit-null
     // clears — exactly what approval writes.) → the reviewer sees a loud "no payment details" warning. Flag only; the
     // key is present (true) only then, so every other detail JSON is unchanged.
+    // Audit #2/#3 (owner 2027-01-01): computed ONLY for a submission AWAITING REVIEW (in flight) and never for the
+    // submitting rep's own view; "usable" respects the outlet mandate + tenant UPI gate (a stored method the outlet may
+    // not be paid on counts as missing — the same reading as create()).
+    const livePartnerRaw = (submission.partner ?? null) as Record<string, unknown> | null;
+    const wantsMissingCheck = !!livePartnerRaw && isKycInFlight(submission.status) && submission.userId !== user.sub;
+    const wantsNotOnFileBanner =
+      !!livePartnerRaw && hasReKycFlags(reKycFlags as ReKycFlags) && !isPayoutGroupOpen(reKycFlags as ReKycFlags);
+    let railAllowed: ((r: PayoutRail) => boolean) | undefined;
+    if (wantsMissingCheck || wantsNotOnFileBanner) {
+      const requiredType = detailOutlets[0]?.requiredPaymentType;
+      try {
+        const upiOn = (await this.tenantSettings.getEffectiveSettings(String(livePartnerRaw!.clientId ?? user.clientId)))
+          .salesApp.upiEnabled;
+        if (requiredType) railAllowed = (r) => isPaymentModeAllowed(requiredType, r, upiOn);
+      } catch {
+        railAllowed = undefined; // never fail the detail; the raw (any-rail) reading applies
+      }
+    }
     const payoutMissingAfterApproval = (() => {
-      const live = (submission.partner ?? null) as Record<string, unknown> | null;
-      if (!live) return false;
+      if (!wantsMissingCheck) return false;
+      const live = livePartnerRaw!;
       const prop = (proposedEffective ?? {}) as Record<string, unknown>;
       const after = (k: string): unknown =>
         k in prop && (prop[k] === null || (typeof prop[k] === 'string' && (prop[k] as string).trim() !== ''))
           ? prop[k]
           : live[k];
-      return (
-        livePayoutRail({ upiId: after('upiId'), accountNumber: after('bankAccountNumber'), ifscCode: after('ifscCode') }) ===
-        null
+      return isPayoutMissingOnFile(
+        { upiId: after('upiId'), accountNumber: after('bankAccountNumber'), ifscCode: after('ifscCode') },
+        railAllowed,
       );
     })();
+    // Audit #6: the outlet's field-flagged re-KYC will OPEN payment because nothing (usable) is on file → the sales detail
+    // "Re-KYC requested" banner says so up front. Same verdict as create() / the sales outlets list.
+    const payoutNotOnFile =
+      wantsNotOnFileBanner &&
+      isPayoutMissingOnFile(
+        {
+          upiId: livePartnerRaw!.upiId,
+          accountNumber: livePartnerRaw!.bankAccountNumber,
+          ifscCode: livePartnerRaw!.ifscCode,
+        },
+        railAllowed,
+      );
     const proposedMasked = proposedEffective
       ? this.maskPartnerSensitiveFields(proposedEffective, masked)
       : null;
@@ -5148,6 +5203,8 @@ export class KycService {
         ...reKycNotOnFileFromHistory(submission.statusHistory),
         // Reviewer warning: approving leaves the outlet with NO payout method (bank or UPI). Key absent otherwise.
         ...(payoutMissingAfterApproval ? { payoutMissingAfterApproval: true } : {}),
+        // The outlet's re-KYC opens payment because nothing (usable) is on file. Key absent otherwise.
+        ...(payoutNotOnFile ? { payoutNotOnFile: true } : {}),
         // UI audit A (flag ON only): the exact GST Registration Types gstDetails / approval accept now + whether a
         // group GSTIN exists. Present for grouped AND ungrouped outlets (classificationLock is null when unlocked).
         ...(govRegOn && classification?.signals ? { govRegClassification: classification.signals } : {}),
@@ -8203,6 +8260,11 @@ export class KycService {
         // new IFSC would route money to a beneficiary nobody reviewed → refuse the WHOLE approval (409,
         // tx rolls back). Legacy drafts without payoutCarried → no check (unchanged behaviour).
         if (payoutCarriedChanged(rawProposed, lockedPayout)) {
+          throw new ConflictException(PAYOUT_CHANGED_AFTER_SUBMIT_MESSAGE);
+        }
+        // Approval race (owner 2027-01-01): this re-KYC captured payment because NOTHING (usable) was on file; a payout
+        // saved on the partner since then (e.g. a redemption self-capture) must never be silently overwritten → refuse.
+        if (payoutOnFileChangedSinceSubmit(rawProposed, lockedPayout)) {
           throw new ConflictException(PAYOUT_CHANGED_AFTER_SUBMIT_MESSAGE);
         }
         const payout = effectiveProposedPayout(rawProposed, submission.partner.outlets[0]?.reKycFlags, {

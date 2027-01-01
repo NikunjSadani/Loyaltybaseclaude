@@ -402,7 +402,14 @@ Detailed runbooks: [`runbooks/PROD-CUTOVER-RECORD.md`](runbooks/PROD-CUTOVER-REC
   that could set a payout but leaves none (`resolveReKycPayout` rule e); reviewers see getOne
   `payoutMissingAfterApproval` as a red warning. Stale page: the wizard declares `paymentDetails` in
   `reKycOpenedFields`; if a payout was saved meanwhile (payment locked again) the server refuses ("Payment details were
-  added for this outlet while you had this form open — reload…; nothing was saved.") — never a silent drop. Re-KYC Excel: ONE "Payment details (Bank or UPI)" column (Yes = the
+  added for this outlet while you had this form open — nothing was saved. Go back to the KYC list, reopen the outlet and
+  submit again.") — never a silent drop; an old cached page gets the same reload wording. Owner 2027-01-01 (audit):
+  "nothing on file" respects the allowed rails (a stored UPI with UPI off / a BANK mandate, or a bank under a UPI-only
+  mandate, counts as MISSING) in create, the outlets list and getOne; payment is required for every client incl. Bajaj
+  (captureBankAtRedemption does not exempt); approval refuses (409) if a payout was saved after submission (proposal
+  snapshot `payoutOnFileAtSubmit`, stripped from every surface); the reviewer warning is computed only for KYCs awaiting
+  review, never for the submitting rep, and shown only beside Approve. ONE payment column only (cheque-only requests
+  accepted as lost; an old "Cancelled Cheque = Yes" row is shown as "Payment details = Yes" with a warning). Re-KYC Excel: ONE "Payment details (Bank or UPI)" column (Yes = the
   five payout text flags → whole group); old files with the six per-field payment columns are still accepted (OR'd).
 - ⚠️ **Known issue, OPEN (not fixed) — re-KYC for a multi-outlet partner:** the on-file docs are computed per
   PARTNER, not per outlet; and approval writes the staged address to the

@@ -53,6 +53,9 @@ import {
   reKycPaymentCell,
   getReKYCFlagTemplateData,
   generateOutletGuideHtml,
+  buildReKYCErrorReport,
+  REKYC_OLD_TEMPLATE_NOTICE,
+  REKYC_CHEQUE_MERGED_WARNING,
 } from '../outlet-upload';
 import type { OutletTypeOption } from '../outlet-upload';
 import type {
@@ -663,19 +666,68 @@ describe('re-KYC template — single Payment details column + old-template compa
   });
 
   it('Dos & Don\'ts explain: Yes opens bank OR UPI (rep picks), new bank → new cheque, nothing on file always opens', () => {
+    gifsyMock.upiEnabled = true;
     const text = getReKYCFlagTemplateData().dosAndDonts.map(r => r.join(' ')).join('\n');
     expect(text).toMatch(/Bank OR UPI/);
     expect(text).toMatch(/new cancelled cheque/);
-    expect(text).toMatch(/no bank account or UPI ID on file/);
+    expect(text).toMatch(/no usable bank account or UPI ID on file/);
+    expect(text).toMatch(/captured at redemption and not yet verified counts as on file/);
+    expect(text).toMatch(/Bank Name \/ Account Holder Name \/ Account Number/);
     expect(text).toMatch(/older template/i);
+    expect(text).toMatch(/except payment details when none are on file/); // no contradiction with AUTOMATIC
+    expect(text).not.toMatch(/unflagged fields retain their current values/);
+  });
+
+  it('wording follows the allowed rails: UPI OFF → "enter the bank details", never "Bank OR UPI"', () => {
+    gifsyMock.upiEnabled = false;
+    const text = getReKYCFlagTemplateData().dosAndDonts.map(r => r.join(' ')).join('\n');
+    expect(text).toMatch(/enters the bank details \(UPI is not enabled for this programme\)/);
+    expect(text).not.toMatch(/Bank OR UPI/);
+    expect(generateOutletGuideHtml()).toMatch(/enters the <strong>bank details<\/strong>/);
   });
 
   it('in-app guide explains the payment column the same way', () => {
+    gifsyMock.upiEnabled = true;
     const html = generateOutletGuideHtml();
     expect(html).toContain('Payment details (Bank or UPI)');
     expect(html).toMatch(/picks <strong>Bank<\/strong> or <strong>UPI<\/strong>/);
     expect(html).toMatch(/new cancelled cheque/);
-    expect(html).toMatch(/no bank account or UPI ID on file/);
+    expect(html).toMatch(/no usable bank account or UPI ID on file/);
+    expect(html).toMatch(/not yet verified<\/strong> counts as on file/);
+    expect(html).toMatch(/Only the exact word <code>Yes<\/code>/);
+  });
+
+  it('upload result: OLD template → a visible notice; cheque-only old row → explicit "Payment details = Yes" warning (+ error report)', () => {
+    const rows = parseReKYCFlagRows([
+      { 'Outlet ID': 'OUT-1', 'Cancelled Cheque (Document)': 'Yes' },
+      { 'Outlet ID': 'OUT-2', 'UPI ID': 'Yes' },
+    ]);
+    const existing = [{ outletId: 'OUT-1', kycStatus: KYCStatus.APPROVED }, { outletId: 'OUT-2', kycStatus: KYCStatus.APPROVED }];
+    const res = validateReKYCFlagUpload(rows, existing, OLD_HEADERS);
+    expect(res.notices).toEqual([REKYC_OLD_TEMPLATE_NOTICE]);
+    expect(res.notices?.[0]).toMatch(/older template — download the new one/);
+    expect(res.rows[0].warnings).toEqual([REKYC_CHEQUE_MERGED_WARNING]);
+    expect(res.rows[1].warnings).toBeUndefined();
+    const report = buildReKYCErrorReport(res, rows);
+    expect(report.rows[0]['Payment details (Bank or UPI)']).toBe('Yes');
+    expect(report.rows[0].__errors).toEqual([`Warning: ${REKYC_CHEQUE_MERGED_WARNING}`]);
+    // NEW template → no notice
+    expect(validateReKYCFlagUpload(rows, existing, REKYC_FLAG_HEADERS).notices).toBeUndefined();
+  });
+
+  it('non-"Yes" values (Y / TRUE / 1) → a visible per-row warning, never silently ignored', () => {
+    const rows = parseReKYCFlagRows([
+      { 'Outlet ID': 'OUT-1', 'Mobile Number': 'Yes', 'Owner / Contact Name': 'Y', 'Payment details (Bank or UPI)': 'TRUE', 'City': '1' },
+    ]);
+    const res = validateReKYCFlagUpload(rows, [{ outletId: 'OUT-1', kycStatus: KYCStatus.APPROVED }], REKYC_FLAG_HEADERS);
+    expect(res.rows[0].status).toBe('OK');
+    const w = res.rows[0].warnings ?? [];
+    expect(w).toEqual(expect.arrayContaining([
+      '"Owner / Contact Name" has "Y" — only "Yes" flags a field, so it was ignored',
+      '"Payment details (Bank or UPI)" has "TRUE" — only "Yes" flags a field, so it was ignored',
+      '"City" has "1" — only "Yes" flags a field, so it was ignored',
+    ]));
+    expect(w).toHaveLength(3);
   });
 
   it('headers: NEW file passes; OLD file (six payment columns, no new one) still passes; neither → missing Payment column', () => {

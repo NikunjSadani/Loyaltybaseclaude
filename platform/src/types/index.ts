@@ -951,6 +951,8 @@ export interface ReKYCFlagRow {
   storeBoardPhoto:  string;
   cancelledCheque:  string;
   selfDeclaration:  string;
+  /** Raw "Payment details (Bank or UPI)" cell (new template; '' when absent). "Yes" opens the whole payment group. */
+  paymentDetails?:  string;
   remarks:          string;
 }
 
@@ -960,12 +962,16 @@ export interface ReKYCFlagRowResult {
   outletId:  string;
   status:    'OK' | 'ERROR';
   errors:    string[];
+  /** Non-blocking, VISIBLE notes (e.g. a non-"Yes" flag value that is ignored, a merged old column). */
+  warnings?: string[];
   flagCount: number;   // how many fields are marked "yes"
 }
 
 /** Full result of validating a Re-KYC flag upload file */
 export interface ReKYCFlagValidationResult {
   headerError: string | null;
+  /** File-level notices shown above the rows (e.g. "This file uses the older template"). */
+  notices?:    string[];
   rows:        ReKYCFlagRowResult[];
   hasErrors:   boolean;
   canProceed:  boolean;

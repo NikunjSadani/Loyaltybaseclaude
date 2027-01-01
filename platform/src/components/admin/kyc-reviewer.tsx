@@ -50,6 +50,9 @@ interface KYCReviewerProps {
   approveDisabled?: boolean;
   /** Helper text shown beneath the disabled Approve button explaining why. Optional. */
   approveDisabledReason?: string;
+  /** A loud warning shown right ABOVE the Approve button (Approve stays enabled) — e.g. the server's
+   *  payoutMissingAfterApproval ("Approving leaves this outlet unable to receive payouts…"). Optional. */
+  approveWarning?: string;
 }
 
 /** A document is a PDF (GST cert, shop-establishment, cancelled cheque, …) when its
@@ -96,6 +99,7 @@ export function KYCReviewer({
   newlyCapturedFieldLabels,
   approveDisabled = false,
   approveDisabledReason,
+  approveWarning,
 }: KYCReviewerProps) {
   // doc.type is the lower-cased Prisma documentType (see admin/kyc/[id] mapping); the
   // flagged list carries Prisma types (e.g. STORE_BOARD_PHOTO) — compare case-insensitively.
@@ -330,10 +334,19 @@ export function KYCReviewer({
             Decision
           </h3>
           <div className="space-y-2">
+            {approveWarning && (
+              <p id="approve-warning" role="alert" data-testid="approve-warning"
+                className="text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg p-2 flex items-start gap-1">
+                <AlertTriangle className="w-3 h-3 mt-0.5 flex-shrink-0" aria-hidden="true" />
+                {approveWarning}
+              </p>
+            )}
             <button
               onClick={handleApprove}
               disabled={approveDisabled}
-              aria-describedby={approveDisabled && approveDisabledReason ? 'approve-disabled-reason' : undefined}
+              aria-describedby={
+                approveDisabled && approveDisabledReason ? 'approve-disabled-reason' : approveWarning ? 'approve-warning' : undefined
+              }
               data-testid="approve-kyc-btn"
               className={`w-full flex items-center justify-center gap-2 py-2.5 rounded-lg text-sm font-medium transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
                 approveConfirm
