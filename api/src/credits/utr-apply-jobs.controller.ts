@@ -29,8 +29,8 @@ import {
  * credits:mark_paid); every lookup is scoped by the caller's clientId (cross-tenant id → 404).
  *   POST admin/credits/payout-downloads/:id/utr-apply-jobs        (multipart `file` + `requestId`) → 202 UtrApplyStarted;
  *                                                                  503 (nothing recorded) when no worker can be started
- *   GET  admin/credits/payout-downloads/:id/utr-apply-jobs/latest → { job | null } (resume / the last result)
- *   GET  admin/credits/utr-apply-jobs?requestId=…                 → { job | null } (a lost start answer)
+ *   GET  admin/credits/payout-downloads/:id/utr-apply-jobs/latest → { job | null, recentDone | null } (resume / last results)
+ *   GET  admin/credits/utr-apply-jobs?requestId=…&downloadId=…    → { job | null } (a lost start answer — my click only)
  *   GET  admin/credits/utr-apply-jobs/:jobId                      → UtrApplyJobDto (progress / result / error)
  *   GET  admin/credits/utr-apply-jobs/:jobId/notifications        → the job's payout-credited messages (outbox counts)
  *   POST admin/credits/utr-apply-jobs/:jobId/notifications/resend → re-queue ONLY the certainly-not-sent ones (audited)
@@ -55,6 +55,9 @@ export class UtrApplyJobsController {
     @UploadedFile() file: Express.Multer.File,
     @Body() body: { requestId?: string } = {},
   ): Promise<UtrApplyStarted> {
+    // A resent start of the same click finds its own job FIRST — even when the worker is unavailable now.
+    const resent = await this.jobs.findResent(user, id, file, body?.requestId);
+    if (resent) return resent;
     // No worker could ever start here → refuse BEFORE anything is recorded (never a silent "queued forever").
     if (!this.runner.isConfigured()) {
       this.log.error('UTR apply refused: SALES_IMPORT_RUNNER is not configured (inline | job) — no background worker');
@@ -66,7 +69,7 @@ export class UtrApplyJobsController {
     const kicked = await this.runner.kick();
     if (kicked === 'none' && !out.alreadyRunning) {
       // This start's own job: cancel it (still unclaimed) and say so — nothing was applied.
-      if (await this.jobs.abandonUnstarted(user.clientId, out.job.id)) {
+      if (await this.jobs.abandonUnstarted(user, out.job.id)) {
         this.log.error(`UTR apply ${out.job.id} refused: the background worker could not be started`);
         throw new ServiceUnavailableException(UTR_WORKER_UNAVAILABLE_MESSAGE);
       }
@@ -77,14 +80,19 @@ export class UtrApplyJobsController {
   }
 
   @Get('payout-downloads/:id/utr-apply-jobs/latest')
-  async latest(@CurrentUser() user: JwtPayload, @Param('id') id: string): Promise<{ job: UtrApplyJobDto | null }> {
-    return { job: await this.jobs.latestForDownload(user.clientId, id) };
+  latest(@CurrentUser() user: JwtPayload, @Param('id') id: string): Promise<{ job: UtrApplyJobDto | null; recentDone: UtrApplyJobDto | null }> {
+    return this.jobs.latestForDownload(user.clientId, id);
   }
 
   @Get('utr-apply-jobs')
-  async byRequest(@CurrentUser() user: JwtPayload, @Query('requestId') requestId?: string): Promise<{ job: UtrApplyJobDto | null }> {
+  async byRequest(
+    @CurrentUser() user: JwtPayload,
+    @Query('requestId') requestId?: string,
+    @Query('downloadId') downloadId?: string,
+  ): Promise<{ job: UtrApplyJobDto | null }> {
     const rid = cleanRequestId(requestId);
-    return { job: rid ? await this.jobs.findByRequestId(user.clientId, rid) : null };
+    // Only MY click for THIS payout file.
+    return { job: rid && downloadId ? await this.jobs.findByRequestId(user.clientId, rid, user.sub, downloadId) : null };
   }
 
   @Get('utr-apply-jobs/:jobId')

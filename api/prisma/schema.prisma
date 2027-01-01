@@ -4032,6 +4032,7 @@ model PayoutUtrApplyJob {
 
   @@unique([clientId, requestId])
   @@index([status, createdAt])
+  @@index([status, queuedAt])
   @@index([clientId, downloadId, createdAt])
   @@map("payout_utr_apply_jobs")
 }

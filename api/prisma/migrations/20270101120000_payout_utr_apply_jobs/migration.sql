@@ -37,6 +37,8 @@ CREATE TABLE "payout_utr_apply_jobs" (
     CONSTRAINT "payout_utr_apply_jobs_pkey" PRIMARY KEY ("id")
 );
 CREATE INDEX "payout_utr_apply_jobs_status_createdAt_idx" ON "payout_utr_apply_jobs"("status", "createdAt");
+-- The expiry sweep / claim predicate: "status" = 'QUEUED' AND "queuedAt" <= / > now - 30 min.
+CREATE INDEX "payout_utr_apply_jobs_status_queuedAt_idx" ON "payout_utr_apply_jobs"("status", "queuedAt");
 CREATE INDEX "payout_utr_apply_jobs_clientId_downloadId_createdAt_idx" ON "payout_utr_apply_jobs"("clientId", "downloadId", "createdAt");
 -- A resent start (same page click) maps to the same job.
 CREATE UNIQUE INDEX "payout_utr_apply_jobs_clientId_requestId_key" ON "payout_utr_apply_jobs"("clientId", "requestId");

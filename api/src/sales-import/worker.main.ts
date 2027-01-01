@@ -64,6 +64,16 @@ async function main(): Promise<void> {
   const drained = await drainImports(proc, stop);
   const utrAppliedAfter = stop.requested ? none : await utrJobs.drain(stop, utrHandedBack);
   const appliedAfter = stop.requested ? none : await jobs.drain(stop, handedBack);
+  // A UTR apply handed back this run (temporary DB error / the payout file's lock was busy) gets ONE more try after a
+  // pause — the "kick after a hand-back" (UTR_APPLY_MAX_ATTEMPTS still bounds it; the 10-min drain is the backstop).
+  let utrRetried = none;
+  if (!stop.requested && utrApplied.released + utrAppliedAfter.released > 0) {
+    const { UTR_APPLY_RETRY_PAUSE_MS } = await import('../credits/utr-apply-job.contract');
+    for (let waited = 0; waited < UTR_APPLY_RETRY_PAUSE_MS && !stop.requested; waited += 1000) {
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    if (!stop.requested) utrRetried = await utrJobs.drain(stop, []);
+  }
   // S5: every drain also runs a bounded retention sweep across tenants (expired files, abandoned uploads). Skipped when
   // stopping (the next drain runs it).
   const retention = stop.requested ? null : await app.get(SalesImportRetentionService).sweep({ limit: 50 });
@@ -71,7 +81,11 @@ async function main(): Promise<void> {
   console.log(JSON.stringify({
     msg: 'sales-import worker done', ...drained,
     applyJobs: { finished: applied.finished + appliedAfter.finished, released: applied.released + appliedAfter.released },
-    utrApplyJobs: { finished: utrApplied.finished + utrAppliedAfter.finished, released: utrApplied.released + utrAppliedAfter.released },
+    utrApplyJobs: {
+      finished: utrApplied.finished + utrAppliedAfter.finished + utrRetried.finished,
+      released: utrApplied.released + utrAppliedAfter.released,
+      retryPass: utrRetried,
+    },
     retention, stoppedBy: stop.reason,
   }));
   // Audit L1: a stopped worker exits non-zero so Cloud Run's task retry picks the handed-back import up promptly.

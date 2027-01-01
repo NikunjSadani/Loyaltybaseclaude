@@ -5,6 +5,7 @@ import { SalesImportRunnerService } from '../sales-import/ingest/sales-import-ru
 import { CreditsModule } from './credits.module';
 import { UtrApplyJobsController } from './utr-apply-jobs.controller';
 import { UtrApplyJobsService } from './utr-apply-jobs.service';
+import { UTR_APPLY_RETRY_PAUSE_MS } from './utr-apply-job.contract';
 
 /**
  * API side of the background UTR apply (owner 2027-01-01): the start / progress routes, and the hooks that let the
@@ -24,7 +25,15 @@ export class UtrApplyJobsModule implements OnModuleInit {
   ) {}
 
   onModuleInit(): void {
-    this.runner.registerDrain(() => this.jobs.drain());
+    this.runner.registerDrain(async () => {
+      const r = await this.jobs.drain();
+      // A job handed back (temporary error / busy lock) is kicked again after a pause — not left for the 10-min drain.
+      if (r.released > 0) {
+        const t = setTimeout(() => { void this.runner.kick(); }, UTR_APPLY_RETRY_PAUSE_MS);
+        (t as { unref?: () => void }).unref?.();
+      }
+      return r;
+    });
     this.runner.registerClaimable(() => this.jobs.hasClaimable());
   }
 }

@@ -759,6 +759,8 @@ function PayoutPageInner() {
     const file = e.target.files?.[0];
     if (!file || !utrDownloadId) return;
     if (isActiveJob(utrJob)) return; // an apply of this payout file is running — wait for it
+    utrSelectSeqRef.current++; // a late "latest apply" answer for the selection must not replace this preview
+    setUtrLaterFailure(null);
     setUtrFile(file);
     setUtrParsing(true);
     setUtrResult(null);
@@ -986,20 +988,24 @@ function PayoutPageInner() {
       const json = await readJsonSafe(res);
       if (!json?.success) return isMissingRoute(res.status, json) || res.status === 404 ? { kind: 'none' } : { kind: 'unknown' };
       const job = readUtrJob(json.data?.job);
-      return job ? { kind: 'found', job } : json.data?.job == null ? { kind: 'none' } : { kind: 'unknown' };
+      return job
+        ? { kind: 'found', job, recentDone: readUtrJob(json.data?.recentDone) }
+        : json.data?.job == null ? { kind: 'none' } : { kind: 'unknown' };
     } catch {
       return { kind: 'unknown' };
     }
   }
 
   /** B3: the job THIS click started (by its requestId) — found / none / could not tell. */
-  async function lookupJobByRequest(requestId: string): Promise<JobLookup> {
+  async function lookupJobByRequest(requestId: string, downloadId: string): Promise<JobLookup> {
     try {
-      const res = await fetch(`/api/admin/credits/utr-apply-jobs?requestId=${encodeURIComponent(requestId)}`);
+      // The server also matches the requester and the payout file (someone else's click never matches).
+      const q = new URLSearchParams({ requestId, downloadId });
+      const res = await fetch(`/api/admin/credits/utr-apply-jobs?${q.toString()}`);
       const json = await readJsonSafe(res);
       if (!json?.success) return { kind: 'unknown' };
       const job = readUtrJob(json.data?.job);
-      return job && job.requestId === requestId ? { kind: 'found', job } : { kind: 'none' };
+      return job && job.requestId === requestId && job.downloadId === downloadId ? { kind: 'found', job } : { kind: 'none' };
     } catch {
       return { kind: 'unknown' };
     }
@@ -1011,14 +1017,31 @@ function PayoutPageInner() {
    */
   async function resumeForDownload(downloadId: string) {
     if (!downloadId) return;
+    // Item 1: this selection's token — a late answer is dropped if the operator has since changed the selection,
+    // picked a file (preview) or started an apply.
+    const seq = ++utrSelectSeqRef.current;
     const found = await lookupLatestJob(downloadId);
-    if (utrDownloadIdRef.current !== downloadId) return;
+    if (seq !== utrSelectSeqRef.current || utrDownloadIdRef.current !== downloadId) return;
     if (found.kind === 'unknown') { setUtrLookupNote(UTR_LOOKUP_UNKNOWN_MESSAGE); return; }
     if (found.kind === 'none') return;
     const job = found.job;
-    const recent = job.secondsSinceFinished != null && job.secondsSinceFinished < UTR_JOB_RESULT_SHOWN_SECONDS;
-    if (isActiveJob(job) || recent) followJob(job, { resumed: true });
+    const within24h = (j: UtrApplyJob | null | undefined) =>
+      !!j && j.secondsSinceFinished != null && j.secondsSinceFinished < UTR_JOB_RESULT_SHOWN_SECONDS;
+    if (isActiveJob(job)) { followJob(job, { resumed: true }); return; }
+    // Item 3: a successful apply is never hidden behind a later cancelled / refused one — the success is shown, and the
+    // later failure is labelled on top of it.
+    const done = job.status === 'DONE' ? job : found.recentDone ?? null;
+    if (within24h(done)) {
+      followJob(done!, { resumed: true });
+      if (job.status === 'FAILED' && job.id !== done!.id && within24h(job)) setUtrLaterFailure(job);
+      return;
+    }
+    if (within24h(job)) followJob(job, { resumed: true });
   }
+  /** Item 1: bumped by every selection, preview and apply start — a late /latest answer for an older one is dropped. */
+  const utrSelectSeqRef = useRef(0);
+  /** Item 3: a failed apply NEWER than the successful one being shown (labelled, never hiding the success). */
+  const [utrLaterFailure, setUtrLaterFailure] = useState<UtrApplyJob | null>(null);
 
   const utrDownloadIdRef = useRef('');
   useEffect(() => { utrDownloadIdRef.current = utrDownloadId; }, [utrDownloadId]);
@@ -1055,9 +1078,11 @@ function PayoutPageInner() {
 
   async function handleApplyUtr() {
     if (!utrResult?.canProceed || !utrDownloadId || !utrFile || utrApplyUnconfirmed || isActiveJob(utrJob)) return;
+    utrSelectSeqRef.current++; // a late "latest apply" answer must not replace the apply being started
     setUtrApplying(true);
     setUtrMsg('');
     setUtrJob(null);
+    setUtrLaterFailure(null);
     setUtrJobPollTrouble(false);
     setUtrJobStopMsg('');
     setUtrForeignNotice('');
@@ -1069,7 +1094,7 @@ function PayoutPageInner() {
 
     /** The start's answer was lost / unreadable: accept ONLY the job this click created (its requestId). */
     const confirmByRequest = async () => {
-      const found = await lookupJobByRequest(requestId);
+      const found = await lookupJobByRequest(requestId, downloadId);
       setUtrApplying(false);
       if (found.kind === 'found') followJob(found.job);
       else setUtrMsg(UTR_START_UNCONFIRMED_MESSAGE);
@@ -1153,6 +1178,7 @@ function PayoutPageInner() {
   function resetUtrForm(opts?: { keepRemembered?: boolean } | React.SyntheticEvent) {
     const keepRemembered = !!opts && 'keepRemembered' in opts && opts.keepRemembered === true;
     setUtrJob(null);
+    setUtrLaterFailure(null);
     setUtrJobPollTrouble(false);
     setUtrJobResumed(false);
     setUtrForeignNotice('');
@@ -1161,6 +1187,7 @@ function PayoutPageInner() {
     setUtrNotify(null);
     setUtrNotifyMsg('');
     utrForeignRef.current = false;
+    utrSelectSeqRef.current++;
     // Switching payout files keeps the remembered apply (it is resumed when that file is selected again).
     if (!keepRemembered) storeUtrJob(null);
     setUtrDownloadId('');
@@ -1599,8 +1626,23 @@ function PayoutPageInner() {
                   <p className="text-xs text-red-700">{UTR_JOB_REAPPLY_SAFE_NOTE}</p>
                 )}
                 <p className="text-xs text-gray-600">
-                  {utrResult?.canProceed ? 'You can press Apply again, or ' : ''}upload the file again to re-check it.
+                  {/* Item 5: only when the Apply button below is actually enabled. */}
+                  {utrResult?.canProceed && !utrApplied && !utrApplyUnconfirmed && !utrApplying
+                    ? 'You can press Apply again, or upload the file again to re-check it.'
+                    : 'Upload the file again to re-check it, then apply.'}
                 </p>
+              </div>
+            )}
+
+            {/* Item 3: a later apply of this file failed — labelled, never hiding the successful one shown below. */}
+            {utrLaterFailure && (
+              <div role="alert" data-testid="utr-later-failure" className="rounded-xl p-3 border bg-amber-50 border-amber-200 text-xs text-amber-900 space-y-0.5">
+                <p className="font-semibold">
+                  A later apply of this payout file{utrLaterFailure.requestedBy ? ` by ${utrLaterFailure.requestedBy}` : ''} was NOT applied
+                  {utrLaterFailure.finishedAt ? ` (${new Date(utrLaterFailure.finishedAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })})` : ''}:
+                </p>
+                <p>{utrLaterFailure.error ?? 'No reason was recorded.'}</p>
+                <p>The result below is the last apply that went through.</p>
               </div>
             )}
 

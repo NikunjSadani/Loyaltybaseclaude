@@ -37,14 +37,21 @@ export const UTR_APPLY_PERMISSION = 'credits:mark_paid';
 export const UTR_REAPPLY_SAFE_NOTE =
   'Nothing of this attempt was applied. Re-applying the same file is safe: rows already applied are skipped and no one is notified twice.';
 
-/** FAILED text of a job that stayed QUEUED past UTR_APPLY_QUEUED_EXPIRY_MINUTES (never claimed afterwards). */
+/** FAILED text of a job that stayed QUEUED past UTR_APPLY_QUEUED_EXPIRY_MINUTES and was NEVER claimed (attempts = 0). */
 export const UTR_QUEUED_EXPIRED_MESSAGE =
   `This apply never started — the background worker did not pick it up within ${UTR_APPLY_QUEUED_EXPIRY_MINUTES} minutes, so it was ` +
   'cancelled and nothing was applied. Contact Gifsy tech, then upload the file again.';
 
-/** The last error kept when the per-download lock could not be taken (another apply of this file was still running). */
-export const UTR_LOCK_BUSY_TEXT =
-  `another apply of this payout file was still running (waited ${UTR_APPLY_LOCK_TIMEOUT} for it) — nothing was applied by this attempt`;
+/**
+ * FAILED text of a job that WAS run before (attempts ≥ 1), was handed back for a retry, and then sat QUEUED past the
+ * expiry — it did start, so never "never started"; its unfinished attempts wrote nothing (all-or-nothing).
+ */
+export const UTR_QUEUED_EXPIRED_RETRY_MESSAGE =
+  `This apply was handed back for an automatic retry, but the background worker did not pick it up again within ${UTR_APPLY_QUEUED_EXPIRY_MINUTES} ` +
+  'minutes, so it was cancelled. Nothing of its unfinished attempts was applied. Contact Gifsy tech, then upload the file again — re-applying is safe.';
+
+/** The last error kept when the per-download lock could not be taken (another apply of this file held it). */
+export const UTR_LOCK_BUSY_TEXT = `a lock was busy — nothing was applied by this attempt (waited ${UTR_APPLY_LOCK_TIMEOUT} for another apply of this payout file)`;
 
 /** A lost claim (another run took the job, or a stop handed it back) — the apply rolls back; never a business failure. */
 export class UtrClaimLostError extends Error {}
@@ -78,9 +85,18 @@ export interface UtrJobRow {
   /** Read paths only (computed on the server clock). */
   secondsSinceUpdate?: number | null;
   secondsSinceFinished?: number | null;
+  /** Read paths only: QUEUED past its expiry (shown as FAILED; the row itself is expired by start / drain). */
+  expired?: boolean | null;
 }
 
-/** The read columns (polled every ~2 s) — never the file bytes; ages computed on the DB clock. */
+/** A QUEUED job past its expiry. */
+const QUEUED_EXPIRED = Prisma.sql`("status" = 'QUEUED'
+  AND "queuedAt" <= ${SQL_NOW_UTC} - make_interval(mins => ${UTR_APPLY_QUEUED_EXPIRY_MINUTES}::int))`;
+
+/**
+ * The read columns (polled every ~2 s) — never the file bytes; ages and the expired state computed on the DB clock, so a
+ * poll never writes (the rows themselves are expired by start / hasClaimable / drain).
+ */
 const JOB_COLUMNS = Prisma.sql`"id","clientId","downloadId","downloadCode","requestId","fileName","fileSha256","requestedById",
   "requestedByName","requestedByRole","status","stage","processed","total","claimToken","heartbeatAt","attempts","result","error",
   "lastError","createdAt","startedAt","finishedAt",
@@ -88,11 +104,8 @@ const JOB_COLUMNS = Prisma.sql`"id","clientId","downloadId","downloadCode","requ
     WHEN "status" = 'QUEUED' THEN "queuedAt"
     WHEN "status" = 'RUNNING' THEN COALESCE("heartbeatAt", "startedAt", "queuedAt")
     ELSE COALESCE("finishedAt", "createdAt") END)))::int AS "secondsSinceUpdate",
-  CASE WHEN "finishedAt" IS NULL THEN NULL ELSE GREATEST(0, EXTRACT(EPOCH FROM (${SQL_NOW_UTC} - "finishedAt")))::int END AS "secondsSinceFinished"`;
-
-/** A QUEUED job past its expiry (never started). */
-const QUEUED_EXPIRED = Prisma.sql`("status" = 'QUEUED'
-  AND "queuedAt" <= ${SQL_NOW_UTC} - make_interval(mins => ${UTR_APPLY_QUEUED_EXPIRY_MINUTES}::int))`;
+  CASE WHEN "finishedAt" IS NULL THEN NULL ELSE GREATEST(0, EXTRACT(EPOCH FROM (${SQL_NOW_UTC} - "finishedAt")))::int END AS "secondsSinceFinished",
+  ${QUEUED_EXPIRED} AS "expired"`;
 
 /** QUEUED (not expired), or RUNNING with a heartbeat older than UTR_APPLY_STALE_HEARTBEAT_MINUTES (its worker died). */
 const CLAIMABLE = Prisma.sql`(("status" = 'QUEUED'
@@ -154,14 +167,25 @@ export class UtrApplyJobsService {
 
   // ─── API side ──────────────────────────────────────────────────────────────────────────────
 
+  /**
+   * A resent start of the same click (same requestId, same user, same payout file) → its own job, or null. Checked by
+   * the controller BEFORE the worker-availability 503 (a resend must find its job even then) and again by start().
+   */
+  async findResent(user: JwtPayload, downloadId: string, file: Express.Multer.File | undefined, rawRequestId: unknown): Promise<UtrApplyStarted | null> {
+    const requestId = cleanRequestId(rawRequestId);
+    if (!requestId) return null;
+    const again = await this.findByRequestId(user.clientId, requestId, user.sub, downloadId);
+    if (!again) return null;
+    const sha = file?.buffer ? sha256Hex(file.buffer) : null;
+    return { job: again, alreadyRunning: false, sameFile: again.fileSha256 === sha };
+  }
+
   async start(user: JwtPayload, downloadId: string, file: Express.Multer.File | undefined, rawRequestId?: unknown): Promise<UtrApplyStarted> {
     const requestId = cleanRequestId(rawRequestId);
     const sha = file?.buffer ? sha256Hex(file.buffer) : null;
     // A resent start of the same click → its own job (never a second one).
-    if (requestId) {
-      const again = await this.findByRequestId(user.clientId, requestId);
-      if (again) return { job: again, alreadyRunning: false, sameFile: again.fileSha256 === sha };
-    }
+    const resent = await this.findResent(user, downloadId, file, requestId);
+    if (resent) return resent;
     await this.expireQueued(user.clientId);
     // Already one queued / running for this download → that job (the page follows it), nothing re-checked or written.
     const active = await this.findActive(user.clientId, downloadId);
@@ -186,7 +210,8 @@ export class UtrApplyJobsService {
         if (other) return { job: other, alreadyRunning: true, sameFile: other.fileSha256 === sha };
       }
       if (requestId && isUniqueViolation(e, UTR_REQUEST_ID_INDEX)) {
-        const mine = await this.findByRequestId(user.clientId, requestId);
+        // Only MY click for THIS payout file maps to the job; anything else is a reused id → refused as an error.
+        const mine = await this.findByRequestId(user.clientId, requestId, user.sub, downloadId);
         if (mine) return { job: mine, alreadyRunning: false, sameFile: mine.fileSha256 === sha };
       }
       throw e;
@@ -198,48 +223,67 @@ export class UtrApplyJobsService {
    * The worker could not be started for a job this start just recorded: FAILED at once (file dropped) so nothing sits
    * QUEUED — only while it is still QUEUED and unclaimed. Returns whether it was cancelled.
    */
-  async abandonUnstarted(clientId: string, jobId: string): Promise<boolean> {
+  async abandonUnstarted(user: JwtPayload, jobId: string): Promise<boolean> {
+    // Only MY own job (this start just recorded it) — never someone else's queued apply.
     const n = await this.prisma.$executeRaw(Prisma.sql`
       UPDATE "payout_utr_apply_jobs"
          SET "status" = 'FAILED', "error" = ${UTR_WORKER_UNAVAILABLE_MESSAGE}, "finishedAt" = ${SQL_NOW_UTC}, "fileBytes" = NULL
-       WHERE "id" = ${jobId} AND "clientId" = ${clientId} AND "status" = 'QUEUED' AND "claimToken" IS NULL`);
+       WHERE "id" = ${jobId} AND "clientId" = ${user.clientId} AND "requestedById" = ${user.sub}
+         AND "status" = 'QUEUED' AND "claimToken" IS NULL`);
     return Number(n) === 1;
   }
 
-  /** QUEUED jobs past their expiry → FAILED (plain reason, file dropped). `clientId` null = every tenant (the worker). */
+  /**
+   * QUEUED jobs past their expiry → FAILED (file dropped), the reason chosen by whether they ever ran (attempts ≥ 1 →
+   * "handed back for a retry…", never "never started"). `clientId` null = every tenant. Called by start / hasClaimable /
+   * drain only — reads compute the same state without writing (toDto).
+   */
   async expireQueued(clientId: string | null): Promise<number> {
     const n = await this.prisma.$executeRaw(Prisma.sql`
       UPDATE "payout_utr_apply_jobs"
-         SET "status" = 'FAILED', "error" = ${UTR_QUEUED_EXPIRED_MESSAGE}, "finishedAt" = ${SQL_NOW_UTC},
-             "fileBytes" = NULL, "claimToken" = NULL, "heartbeatAt" = NULL
+         SET "status" = 'FAILED',
+             "error" = CASE WHEN "attempts" > 0 THEN ${UTR_QUEUED_EXPIRED_RETRY_MESSAGE} ELSE ${UTR_QUEUED_EXPIRED_MESSAGE} END,
+             "finishedAt" = ${SQL_NOW_UTC}, "fileBytes" = NULL, "claimToken" = NULL, "heartbeatAt" = NULL
        WHERE ${QUEUED_EXPIRED} ${clientId ? Prisma.sql`AND "clientId" = ${clientId}` : Prisma.empty}`);
     const count = Number(n) || 0;
-    if (count > 0) this.log.error(`UTR apply: ${count} job(s) never started within ${UTR_APPLY_QUEUED_EXPIRY_MINUTES} min — marked FAILED (is the sales-import worker running?)`);
+    if (count > 0) this.log.error(`UTR apply: ${count} job(s) not picked up within ${UTR_APPLY_QUEUED_EXPIRY_MINUTES} min — marked FAILED (is the sales-import worker running?)`);
     return count;
   }
 
-  /** One job, tenant-scoped (cross-tenant id → 404). An expired QUEUED job is reported FAILED. */
+  /** One job, tenant-scoped (cross-tenant id → 404). An expired QUEUED job is reported FAILED (computed, no write). */
   async getJob(clientId: string, jobId: string): Promise<UtrApplyJobDto> {
-    await this.expireQueued(clientId);
     const rows = await this.prisma.$queryRaw<UtrJobRow[]>(Prisma.sql`
       SELECT ${JOB_COLUMNS} FROM "payout_utr_apply_jobs" WHERE "id" = ${jobId} AND "clientId" = ${clientId}`);
     if (!rows[0]) throw new NotFoundException('This UTR apply was not found.');
     return toDto(rows[0]);
   }
 
-  /** The newest job of a download (the page resumes / shows its result), or null — tenant-scoped. */
-  async latestForDownload(clientId: string, downloadId: string): Promise<UtrApplyJobDto | null> {
-    await this.expireQueued(clientId);
+  /**
+   * The newest job of a download, plus the newest DONE one finished in the last 24 h when that is not the newest — so a
+   * successful apply is never hidden behind a later cancelled / refused one. Tenant-scoped.
+   */
+  async latestForDownload(clientId: string, downloadId: string): Promise<{ job: UtrApplyJobDto | null; recentDone: UtrApplyJobDto | null }> {
     const rows = await this.prisma.$queryRaw<UtrJobRow[]>(Prisma.sql`
       SELECT ${JOB_COLUMNS} FROM "payout_utr_apply_jobs" WHERE "clientId" = ${clientId} AND "downloadId" = ${downloadId}
        ORDER BY "createdAt" DESC LIMIT 1`);
-    return rows[0] ? toDto(rows[0]) : null;
+    const job = rows[0] ? toDto(rows[0]) : null;
+    if (!job || job.status === 'DONE') return { job, recentDone: null };
+    const done = await this.prisma.$queryRaw<UtrJobRow[]>(Prisma.sql`
+      SELECT ${JOB_COLUMNS} FROM "payout_utr_apply_jobs"
+       WHERE "clientId" = ${clientId} AND "downloadId" = ${downloadId} AND "status" = 'DONE'
+         AND "finishedAt" > ${SQL_NOW_UTC} - make_interval(hours => 24)
+       ORDER BY "finishedAt" DESC LIMIT 1`);
+    return { job, recentDone: done[0] ? toDto(done[0]) : null };
   }
 
-  /** The job a page click started (its requestId), or null — tenant-scoped (the lost-start-answer lookup). */
-  async findByRequestId(clientId: string, requestId: string): Promise<UtrApplyJobDto | null> {
+  /**
+   * The job a page click started — tenant-scoped AND the same requester AND the same payout file (the lost-start-answer
+   * lookup: someone else's click, or another file's, never matches).
+   */
+  async findByRequestId(clientId: string, requestId: string, userId: string, downloadId: string): Promise<UtrApplyJobDto | null> {
     const rows = await this.prisma.$queryRaw<UtrJobRow[]>(Prisma.sql`
-      SELECT ${JOB_COLUMNS} FROM "payout_utr_apply_jobs" WHERE "clientId" = ${clientId} AND "requestId" = ${requestId}`);
+      SELECT ${JOB_COLUMNS} FROM "payout_utr_apply_jobs"
+       WHERE "clientId" = ${clientId} AND "requestId" = ${requestId} AND "requestedById" = ${userId} AND "downloadId" = ${downloadId}`);
     return rows[0] ? toDto(rows[0]) : null;
   }
 
@@ -350,7 +394,7 @@ export class UtrApplyJobsService {
           `Stopped after ${UTR_APPLY_MAX_ATTEMPTS} attempts without finishing${job.lastError ? ` (last error: ${job.lastError})` : ''}. ${UTR_REAPPLY_SAFE_NOTE}`);
         return 'finished';
       }
-      const refusal = await this.requesterRefusal(job);
+      const { refusal, role } = await this.requesterCheck(job);
       if (refusal) {
         await this.fail(job, token, `${refusal} ${UTR_REAPPLY_SAFE_NOTE}`);
         return 'finished';
@@ -364,8 +408,9 @@ export class UtrApplyJobsService {
         await this.fail(job, token, `The uploaded file is no longer stored. Upload it again. ${UTR_REAPPLY_SAFE_NOTE}`);
         return 'finished';
       }
+      // The requester's CURRENT role (just re-checked), not the one recorded at start.
       const user: JwtPayload = {
-        sub: job.requestedById, role: job.requestedByRole, clientId: job.clientId, phone: '', name: job.requestedByName, assumed: true,
+        sub: job.requestedById, role, clientId: job.clientId, phone: '', name: job.requestedByName, assumed: true,
       };
       try {
         await this.credits.runUtrApplyJob(user, job.downloadId, bytes, {
@@ -433,18 +478,18 @@ export class UtrApplyJobsService {
    * The worker runs as the requester, so re-check what the API checked at start (A-L4 of the sales jobs): the requester
    * is still ACTIVE and still allowed to mark payouts paid in this tenant. A reason (never silent) when not.
    */
-  private async requesterRefusal(job: UtrJobRow): Promise<string | null> {
+  private async requesterCheck(job: UtrJobRow): Promise<{ refusal: string | null; role: string }> {
     const u = await this.prisma.user.findUnique({
       where: { id: job.requestedById },
       select: { status: true, deletedAt: true, role: true, gifsyRoleId: true },
     });
     if (!u || u.deletedAt || u.status !== 'ACTIVE') {
-      return `${job.requestedByName}'s account is no longer active, so this UTR apply was not run — someone with access can apply the file again.`;
+      return { role: job.requestedByRole, refusal: `${job.requestedByName}'s account is no longer active, so this UTR apply was not run — someone with access can apply the file again.` };
     }
     if (!(await this.mayApply(job.requestedById, u.role, u.gifsyRoleId ?? null, job.clientId))) {
-      return `${job.requestedByName} is no longer allowed to apply UTR results for this client, so this UTR apply was not run — someone with access can apply the file again.`;
+      return { role: u.role, refusal: `${job.requestedByName} is no longer allowed to apply UTR results for this client, so this UTR apply was not run — someone with access can apply the file again.` };
     }
-    return null;
+    return { role: u.role, refusal: null };
   }
 
   /**
@@ -496,12 +541,17 @@ function cleanFileName(v: unknown): string | null {
 const int = (v: unknown) => (v == null ? null : Math.max(0, Math.round(Number(v)) || 0));
 
 export function toDto(j: UtrJobRow): UtrApplyJobDto {
+  // A QUEUED job past its expiry is reported exactly as the expiry would record it (no write on a poll).
+  const expired = j.status === 'QUEUED' && j.expired === true;
+  const status: UtrApplyJobStatus = expired ? 'FAILED' : j.status;
+  const attempts = Number(j.attempts ?? 0);
+  const error = expired ? (attempts > 0 ? UTR_QUEUED_EXPIRED_RETRY_MESSAGE : UTR_QUEUED_EXPIRED_MESSAGE) : j.error;
   return {
     id: j.id,
     downloadId: j.downloadId,
     downloadCode: j.downloadCode,
     requestId: j.requestId ?? null,
-    status: j.status,
+    status,
     stage: j.stage,
     processed: Number(j.processed ?? 0),
     total: Number(j.total ?? 0),
@@ -514,8 +564,11 @@ export function toDto(j: UtrJobRow): UtrApplyJobDto {
     heartbeatAt: iso(j.heartbeatAt),
     secondsSinceUpdate: int(j.secondsSinceUpdate) ?? 0,
     secondsSinceFinished: j.finishedAt ? int(j.secondsSinceFinished) : null,
-    attempts: Number(j.attempts ?? 0),
-    result: j.status === 'DONE' ? ((j.result as UtrApplyResult | null) ?? null) : null,
-    error: j.status === 'FAILED' ? (j.error ?? 'The UTR apply failed. No reason was recorded.') : null,
+    attempts,
+    maxAttempts: UTR_APPLY_MAX_ATTEMPTS,
+    // Handed back after an attempt (transient error / busy lock / stop) and waiting for the next one.
+    retrying: status === 'QUEUED' && attempts > 0,
+    result: status === 'DONE' ? ((j.result as UtrApplyResult | null) ?? null) : null,
+    error: status === 'FAILED' ? (error ?? 'The UTR apply failed. No reason was recorded.') : null,
   };
 }
