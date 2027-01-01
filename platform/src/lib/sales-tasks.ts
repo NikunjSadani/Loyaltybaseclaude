@@ -1,6 +1,8 @@
 import { KYCStatus } from '@/types';
 import {
   isChangesRequested,
+  salesRowCampaignId,
+  salesRowKey,
   visibilityFlaggedPhotos,
   visibilityFlaggedPhotosSummary,
   visibilityRejectionText,
@@ -158,11 +160,18 @@ export function buildPhotoCaptureTaskItems(
               : `${VISIBILITY_STATUS_WORDS.NOT_CAPTURED} — capture visibility this period`;
       const sentBack = isChangesRequested(o) || o.status === 'REJECTED';
       const photos = sentBack && Array.isArray(o.rejectionPhotos) ? o.rejectionPhotos : [];
+      // Visibility campaigns tenants: one row PER CAPTURE STREAM (a standing outlet also in a live campaign is listed
+      // twice) → the item id + deep link carry the stream, and a campaign task names its campaign. Every other tenant
+      // (Bajaj): no stream keys → `vis-<outletId>`, the plain title and link of before.
+      const campaignId = salesRowCampaignId(o);
+      const campaignName = campaignId ? (o as { campaign?: { name?: string } | null }).campaign?.name : undefined;
       return {
-        id:       `vis-${o.outletId}`,
-        title:    o.outletName,
+        id:       `vis-${salesRowKey(o)}`,
+        title:    campaignName ? `${o.outletName} · ${campaignName}` : o.outletName,
         subtitle,
-        href:     `/sales/visibility?outletId=${encodeURIComponent(o.outletId)}`,
+        href:     `/sales/visibility?outletId=${encodeURIComponent(o.outletId)}${
+          campaignId ? `&campaignId=${encodeURIComponent(campaignId)}` : ''
+        }`,
         priority: 'high' as const,
         ...(photos.length > 0
           ? {

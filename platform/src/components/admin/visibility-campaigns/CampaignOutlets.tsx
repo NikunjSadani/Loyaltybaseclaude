@@ -39,7 +39,7 @@ const PREVIEW_COUNT_LABEL: Record<OutletPreviewStatus, string> = {
   CLASH: 'In another campaign',
   ALREADY_IN: 'Already in',
   UNKNOWN_CODE: 'Unknown code',
-  NOT_APPLICABLE: 'Outside visibility scope',
+  NOT_APPLICABLE: 'Cannot be added',
   DUPLICATE_IN_FILE: 'Duplicate row',
 };
 
@@ -49,7 +49,9 @@ function splitList(s: string): string[] {
 
 /** The server's "this filter matches nothing" refusal (400) — not an error, an empty result. */
 export function isFilterNoMatch(r: { status?: number; error?: string }): boolean {
-  return r.status === 400 && /no outlets in visibility scope match/i.test(r.error ?? '');
+  // Server: CAMPAIGN_FILTER_NO_MATCH_MESSAGE ("No active outlets of this client match this filter…"; the older wording
+  // "No outlets in visibility scope match…" is still recognised).
+  return r.status === 400 && /no (active )?outlets (of this client|in visibility scope) match/i.test(r.error ?? '');
 }
 
 export function CampaignOutlets({ campaign, onCampaignChange }: { campaign: CampaignDto; onCampaignChange: (c: CampaignDto) => void }) {
@@ -348,7 +350,7 @@ export function CampaignOutlets({ campaign, onCampaignChange }: { campaign: Camp
                     <button type="button" onClick={scopeOpts.retry} className="underline">Retry</button>
                   </p>
                 )}
-                <p className="text-[11px] text-gray-500 sm:col-span-2">Leave a box empty to not narrow on it. Only outlets in visibility scope are offered.</p>
+                <p className="text-[11px] text-gray-500 sm:col-span-2">Leave a box empty to not narrow on it. Any active outlet of this client can be added — a campaign adds outlets to visibility for its months.</p>
               </div>
             )}
 
@@ -366,7 +368,7 @@ export function CampaignOutlets({ campaign, onCampaignChange }: { campaign: Camp
                 className="bg-gray-50 border border-dashed border-gray-300 rounded-lg px-3 py-4 text-center">
                 <p className="text-sm font-medium text-gray-700">No outlets match these filters</p>
                 <p className="text-[11px] text-gray-500 mt-0.5">
-                  No outlet in visibility scope has all of these. Change or clear a filter above and preview again — nothing was added.
+                  No active outlet of this client has all of these. Change or clear a filter above and preview again — nothing was added.
                 </p>
               </div>
             )}

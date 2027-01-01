@@ -1012,7 +1012,14 @@ function CaptureReview({
     hasRejectedPhoto(detail?.photoReviews) ||
     (detail?.media ?? []).some((m) => m.review?.status === 'REJECTED');
   const multiPhoto = (detail?.media?.length ?? 0) > 1;
-  const reviewable = detail != null && detail.status !== 'APPROVED';
+  // Visibility campaigns tenants (owner 2027-01-01): Gifsy is VIEW-ONLY on that tenant's photos — the detail carries
+  // `reviewReadOnlyReason` (the client's own reviewers decide). Present → no approve / reject / per-photo controls, the
+  // reason shows in the footer instead. Absent (Bajaj, every other tenant) → the review screen of before.
+  const reviewReadOnlyReason =
+    typeof detail?.reviewReadOnlyReason === 'string' && detail.reviewReadOnlyReason.trim() !== ''
+      ? detail.reviewReadOnlyReason
+      : null;
+  const reviewable = detail != null && detail.status !== 'APPROVED' && reviewReadOnlyReason == null;
   // Approve-override: offered ONLY when the tenant switch is ON (the detail carries allowApproveOverride) and the
   // capture has a rejected photo on a Needs re-take / Rejected version. Absent switch → nothing renders (unchanged UI).
   const canOverride =
@@ -1401,14 +1408,21 @@ function CaptureReview({
           Approve / Reject are always on screen and never end up mid-dialog. Desktop: notes
           on the left, actions right-aligned (Approve = primary, rightmost; Reject beside it).
           Phone: full-width, Approve on top. ── */}
-      {(detail.status !== 'APPROVED' || decided || actionError) && (
+      {(detail.status !== 'APPROVED' || decided || actionError || reviewReadOnlyReason) && (
         <footer
           className="shrink-0 max-h-[50%] overflow-y-auto bg-white border-t border-gray-200 px-4 sm:px-6 py-3 space-y-3 shadow-[0_-6px_12px_-8px_rgba(0,0,0,0.2)]"
           data-testid="capture-review-decision"
         >
           {actionError && <p className="text-xs text-red-600 flex items-center gap-1" role="alert"><AlertCircle className="w-3 h-3" />{actionError}</p>}
 
-          {detail.status !== 'APPROVED' && (
+          {reviewReadOnlyReason ? (
+            // View-only (campaigns tenant): the reason replaces every decision control.
+            <p role="status" data-testid="capture-review-readonly"
+              className="text-xs text-gray-700 bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 flex items-start gap-1.5">
+              <AlertCircle className="w-3.5 h-3.5 text-gray-500 shrink-0 mt-0.5" aria-hidden />
+              <span>{reviewReadOnlyReason}</span>
+            </p>
+          ) : detail.status !== 'APPROVED' && (
             rejectOpen ? (
               <div className="space-y-2 w-full sm:max-w-xl sm:ml-auto"
                 // Escape inside the reject form closes only the form (the note is kept).

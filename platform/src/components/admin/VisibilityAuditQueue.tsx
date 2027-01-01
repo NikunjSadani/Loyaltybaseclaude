@@ -2,8 +2,9 @@
 
 /**
  * VisibilityAuditQueue — the client Visibility Audit queue (/admin/visibility-audit; Visibility campaigns,
- * VISIBILITY-CAMPAIGNS-DESIGN.md "Review" + "Screens"). Lists campaign captures only (GET /api/visibility/audit/captures)
- * with filters month / campaign / state / zone / outlet and a status tab row with the server's counts (Waiting for
+ * VISIBILITY-CAMPAIGNS-DESIGN.md "Review" + "Screens"). Lists ALL the tenant's visibility captures — standing (no
+ * campaign, shown as 'Standing') and campaign ones (GET /api/visibility/audit/captures) — with filters month / campaign
+ * (incl. "Standing (no campaign)" = campaignId=STANDING) / state / zone / outlet and a status tab row with the server's counts (Waiting for
  * review, On hold, Approved, Needs re-take, Rejected, All). Head office sees a loud "N on hold — waiting for you" badge.
  *
  * Who: MIS_USER with a live Visibility Auditor grant, CLIENT_ADMIN (head office), assumed GIFSY_ADMIN. The server is the
@@ -28,6 +29,8 @@ import {
   AUDIT_STATE_LABEL,
   AUDIT_STATES,
   monthLabel,
+  STANDING_CAMPAIGN_FILTER,
+  STANDING_CAMPAIGN_OPTION_LABEL,
   visibilityAuditApi,
   VISIBILITY_AUDITOR_ACCESS_ROUTE,
   type AuditQueueResponse,
@@ -127,7 +130,8 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
       setRefreshing(false);
       if (r.ok) {
         setRefreshError(null);
-        const fresh = r.data.captures.filter((c) => c.campaignId);
+        // Standing captures (campaignId null) have their own fixed filter option — only campaign rows are "seen".
+        const fresh = r.data.captures.filter((c): c is typeof c & { campaignId: string } => !!c.campaignId);
         if (fresh.length) {
           setSeenCampaigns((prev) => {
             const next = { ...prev };
@@ -307,7 +311,9 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
             }}
             className={inputCls}
           >
-            <option value="">All campaigns</option>
+            {/* '' = every capture, standing and campaign; STANDING = the standing captures only (no campaign). */}
+            <option value="">All captures</option>
+            <option value={STANDING_CAMPAIGN_FILTER}>{STANDING_CAMPAIGN_OPTION_LABEL}</option>
             {options.map((c) => (
               <option key={c.id} value={c.id}>
                 {c.name}
@@ -418,7 +424,7 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
               <p className="text-sm font-semibold text-gray-700">
                 {tab === 'ALL' ? 'No captures yet.' : `No captures in “${AUDIT_STATE_LABEL[tab]}”.`}
               </p>
-              <p className="mt-1 text-xs text-gray-500">Campaign captures appear here as reps send them.</p>
+              <p className="mt-1 text-xs text-gray-500">Visibility captures — standing and campaign — appear here as reps send them.</p>
             </>
           )}
         </div>

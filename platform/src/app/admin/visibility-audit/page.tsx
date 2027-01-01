@@ -2,7 +2,7 @@
 
 /**
  * /admin/visibility-audit — the client Visibility Audit (Visibility campaigns, VISIBILITY-CAMPAIGNS-DESIGN.md "Screens"):
- * the campaign-capture queue + review drawer for a Visibility Auditor (MIS user with a grant), head office
+ * the visibility-capture queue (standing + campaign captures) + review drawer for a Visibility Auditor (MIS user with a grant), head office
  * (CLIENT_ADMIN) and an assumed Gifsy admin. Everyone else gets a plain note and no API call. Whether the tenant has
  * campaigns on, whether the MIS user holds a grant and whether a Gifsy admin is working inside the client are all
  * decided by the server — its refusal is shown as-is (a tenant without campaigns, e.g. Bajaj, sees only that).
@@ -29,10 +29,12 @@ export default function VisibilityAuditPage() {
 
   const subtitle =
     role === 'MIS_USER'
-      ? 'Check each campaign capture: approve it, reject it (the rep can take it again this month) or put it on hold for head office.'
+      ? 'Check each visibility capture — standing and campaign: approve it, reject it (the rep can take it again this month) or put it on hold for head office.'
       : role === 'GIFSY_ADMIN'
-        ? `You are reviewing as a Gifsy admin for ${assumedBrand?.trim() || 'this client'}. Captures put on hold by the client’s Visibility Auditors wait here for a head-office decision; you can decide waiting ones too.`
-        : 'Check campaign captures. Captures put on hold by your Visibility Auditors wait here for your decision; you can decide waiting ones too.';
+        // Owner 2027-01-01 (Q4): Gifsy is VIEW-ONLY on a campaigns tenant's visibility photos — the server sends
+        // canApprove/canReject/canHold=false + readOnlyReason on every capture; the subtitle says so up front.
+        ? `You are viewing as a Gifsy admin for ${assumedBrand?.trim() || 'this client'}. You can view every visibility capture here — standing and campaign — but decisions belong to the client’s Visibility Auditors and head office.`
+        : 'Check visibility captures — standing and campaign. Captures put on hold by your Visibility Auditors wait here for your decision; you can decide waiting ones too.';
 
   return (
     <div className="space-y-5 fade-in">

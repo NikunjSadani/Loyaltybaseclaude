@@ -35,6 +35,8 @@ import {
   isResubmitCapture,
   isChangesRequested,
   rejectedPhotoFieldIds,
+  salesRowCampaignId,
+  salesRowKey,
   visibilityRejectionText,
   VISIBILITY_NO_REASON,
   type CaptureUiState,
@@ -237,18 +239,26 @@ export function VisibilityCaptureSheet({
 }: {
   /** On a visibility campaigns tenant the row also carries its live `campaign` (see lib/visibility-campaign-capture). */
   outlet: SalesEligibleOutlet | CampaignAwareOutlet;
-  /** Called after a successful submit so the list can reflect the new window state. */
-  onCaptured: (outletId: string, state: CaptureUiState) => void;
+  /**
+   * Called after a successful submit so the list can reflect the new window state. The key is the row's stream key
+   * (`salesRowKey` — the outletId for Bajaj / standing rows, `${outletId}:${campaignId}` for a campaign row).
+   */
+  onCaptured: (rowKey: string, state: CaptureUiState) => void;
   onClose: () => void;
 }) {
   const [view, setView] = useState<View>('form');
   // VISIBILITY CAMPAIGNS (switch on only): each campaign has its own photo form, so the form is asked for THIS outlet
-  // (the server answers with the outlet's live campaign form — the one submit validates against). The row carries the
+  // (the server answers with the outlet's live campaign form when it is in one, else the tenant form for a standing
+  // outlet — the one submit validates against). The row carries the
   // `campaign` key only on a campaigns tenant; the settings switch covers a row loaded just before it was turned on.
   // Every other tenant (Bajaj): campaignMode false → exactly the form request and screens of before.
   const campaignsSwitch = isCampaignsOnFor(useGifsySettings());
   const campaignMode = hasCampaignKey(outlet) || campaignsSwitch;
   const campaign = (outlet as CampaignAwareOutlet).campaign ?? null;
+  // TWO CAPTURE STREAMS (owner 2027-01-01): a campaign row carries its `campaignId` — the form read + the fresh submit
+  // name that campaign's stream. Standing rows / Bajaj: undefined → no campaignId is ever sent (the requests of before).
+  const streamCampaignId = salesRowCampaignId(outlet);
+  const rowKey = salesRowKey(outlet);
   // Geo-fence tenants (Bajaj, features.outletMasterGeo) use the timed high-accuracy acquire for
   // each photo's GPS fix; every other tenant (Deoleo) keeps the single getCurrentPosition call.
   const { features, loading: featuresLoading, error: featuresError, serverSkewMs, refetchClock } = useTenantFeatures('/api/sales/me', { clock: true });
@@ -347,7 +357,9 @@ export function VisibilityCaptureSheet({
     const reqId = ++reqIdRef.current;
     setSchema(undefined);
     setLoadError(null);
-    (campaignMode ? visibilityApi.getSalesForm(outletId) : visibilityApi.getSalesForm())
+    (campaignMode
+      ? (streamCampaignId ? visibilityApi.getSalesForm(outletId, streamCampaignId) : visibilityApi.getSalesForm(outletId))
+      : visibilityApi.getSalesForm())
       .then((r) => {
         if (reqId !== reqIdRef.current) return;
         if (r.success) {
@@ -362,7 +374,7 @@ export function VisibilityCaptureSheet({
         if (reqId !== reqIdRef.current) return;
         setLoadError('Could not load the capture form.');
       });
-  }, [campaignMode, outletId]);
+  }, [campaignMode, outletId, streamCampaignId]);
 
   useEffect(() => {
     loadForm();
@@ -397,14 +409,21 @@ export function VisibilityCaptureSheet({
       const geoPart = captureGeo ? { captureGeo, clientNow: new Date().toISOString() } : {};
       const res = isResubmit
         ? await visibilityApi.resubmitCapture(outlet.captureId as string, { formValues, ...geoPart })
-        : await visibilityApi.submitCapture({ outletId: outlet.outletId, formValues, ...geoPart });
+        : await visibilityApi.submitCapture({
+            outletId: outlet.outletId,
+            // Campaign stream rows only (never a standing / Bajaj row).
+            ...(streamCampaignId ? { campaignId: streamCampaignId } : {}),
+            formValues,
+            ...geoPart,
+          });
       if (!res.success) {
         // Surface the server message verbatim (geo-fence BLOCK, duplicate window,
         // scope/level 403, etc.) — the backend owns the exact wording.
         throw new Error(res.error);
       }
       setResult(res.data);
-      onCaptured(outlet.outletId, 'awaiting');
+      // The list marks THIS stream's row (rowKey — the outletId on Bajaj / standing rows).
+      onCaptured(rowKey, 'awaiting');
       setView('success');
     } finally {
       setSubmitting(false);

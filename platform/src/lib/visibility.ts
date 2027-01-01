@@ -114,6 +114,11 @@ export interface ScopeOutletsQuery {
 /** POST /capture — a rep submits a capture for one in-scope outlet. */
 export interface SubmitCaptureInput {
   outletId: string;
+  /**
+   * Visibility campaigns tenants, a CAMPAIGN stream row ONLY: the campaign this capture is for. Never sent for a
+   * standing row or on any other tenant (Bajaj) — the body of before.
+   */
+  campaignId?: string;
   formValues?: Record<string, unknown>;
   /** Location gate (requireLocation tenants): the phone's submit-time fix — this request's fresh location. */
   captureGeo?: { lat: number; lng: number; accuracy?: number; capturedAt?: string };
@@ -266,17 +271,25 @@ export const visibilityApi = {
   },
   /**
    * Sales-safe read of the ACTIVE capture form schema (GIFSY owns authoring). `outletId` — visibility campaigns tenants
-   * ONLY (required there: each campaign has its own form, the response is the outlet's live campaign form + its
-   * `campaignId`). Every other tenant calls it without an outlet — exactly the request of before.
+   * ONLY (each campaign has its own form: the response is the outlet's live campaign form + its `campaignId` when the
+   * outlet is in a live campaign, else the tenant form for a standing outlet). Every other tenant calls it without an
+   * outlet — exactly the request of before.
    */
-  getSalesForm(outletId?: string) {
+  getSalesForm(outletId?: string, campaignId?: string) {
+    // `campaignId` (campaigns tenants, a CAMPAIGN stream row only): that campaign's form. Absent = the STANDING stream
+    // (tenant form) — never sent for a standing / Bajaj row.
     return api.get<(VisibilityFormRecord & { campaignId?: string }) | null>(
-      `${BASE}/sales/form${outletId ? `?outletId=${encodeURIComponent(outletId)}` : ''}`,
+      `${BASE}/sales/form${qs({ outletId: outletId || undefined, campaignId: campaignId || undefined })}`,
     );
   },
-  /** One outlet: all windows of the current month, each with its capture status (D13). */
-  getOutletStatus(outletId: string) {
-    return api.get<OutletStatusResponse>(`${BASE}/outlet/${outletId}/status`);
+  /**
+   * One outlet: all windows of the current month, each with its capture status (D13). `campaignId` (campaigns tenants
+   * only, opened from a CAMPAIGN row): that campaign stream's status; absent = the standing stream / every other tenant.
+   */
+  getOutletStatus(outletId: string, campaignId?: string) {
+    return api.get<OutletStatusResponse>(
+      `${BASE}/outlet/${outletId}/status${qs({ campaignId: campaignId || undefined })}`,
+    );
   },
   /** One capture's CURRENT photos (sales photo view — only when the tenant lets the caller's level see photos). */
   getSalesCapturePhotos(captureId: string) {

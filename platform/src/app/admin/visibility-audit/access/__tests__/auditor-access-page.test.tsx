@@ -87,7 +87,7 @@ describe('/admin/visibility-audit/access', () => {
     fireEvent.click(give);
     const dialog = await screen.findByRole('dialog');
     expect(dialog).toHaveTextContent('Make Neha a Visibility Auditor?');
-    expect(dialog).toHaveTextContent('see every campaign capture');
+    expect(dialog).toHaveTextContent('see every visibility capture of this client — standing and campaign');
     const confirm = within(dialog).getByRole('button', { name: 'Give access' });
     fireEvent.click(confirm);
     fireEvent.click(confirm);
@@ -107,7 +107,7 @@ describe('/admin/visibility-audit/access', () => {
     render(<Page />);
     fireEvent.click(await screen.findByRole('button', { name: 'Turn off access: Meera' }));
     const dialog = await screen.findByRole('dialog');
-    expect(dialog).toHaveTextContent('can no longer see or decide campaign captures');
+    expect(dialog).toHaveTextContent('can no longer see or decide visibility captures');
     fireEvent.change(within(dialog).getByLabelText(/Why \(optional/), { target: { value: 'Moved team' } });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Turn off access' }));
     expect(await screen.findByTestId('access-outcome')).toHaveTextContent('Meera is no longer a Visibility Auditor.');

@@ -5,7 +5,8 @@
  * VRC1: campaigns on → the campaign list loads; picking one narrows the report + the outlet list and BOTH Excel
  *       downloads carry it
  * VRC2: switch off (Bajaj) → no campaign request, no filter, the report/export calls of before
- * VRC3: the campaign list fails → a plain error with Retry (the report still shows every campaign, said so)
+ * VRC3: the campaign list fails → a plain error with Retry (the report still shows every outlet, said so)
+ * VRC4: "Standing (no campaign)" (value STANDING) narrows to the standing outlets (campaigns are additive, 2027-01-01)
  */
 
 import React from 'react';
@@ -83,7 +84,8 @@ describe('VRC — report campaign filter', () => {
     await waitFor(() => expect(select).not.toBeDisabled());
     const labels = Array.from((select as HTMLSelectElement).options).map((o) => o.textContent);
     expect(labels).toEqual([
-      'All campaigns',
+      'All outlets',
+      'Standing (no campaign)',
       'Alpha · November 2026 – December 2026 (Ended)',
       'Zeta · January 2027 – March 2027 (Live)',
     ]);
@@ -101,6 +103,22 @@ describe('VRC — report campaign filter', () => {
     await waitFor(() => expect(getOutlets).toHaveBeenCalledWith('tenant', expect.objectContaining({ campaignId: 'cz' })));
   });
 
+  it('VRC4: "Standing (no campaign)" sends campaignId=STANDING to the report, the outlet list and both downloads', async () => {
+    render(<VisibilityReportView variant="tenant" />);
+    const select = await screen.findByRole('combobox', { name: 'Report campaign' });
+    await waitFor(() => expect(select).not.toBeDisabled());
+    fireEvent.change(select, { target: { value: 'STANDING' } });
+    await waitFor(() => expect(getReport).toHaveBeenLastCalledWith('tenant', { month: '2027-01', windowKey: undefined, campaignId: 'STANDING' }));
+    expect(await screen.findByText(/Coverage — Jan 2027 · Standing \(no campaign\)/)).toBeInTheDocument();
+    expect(screen.getByTestId('report-export-campaign-note').textContent).toBe('Both files include only the standing outlets (no campaign).');
+    fireEvent.click(screen.getByRole('button', { name: /^Export Excel/ }));
+    await waitFor(() => expect(downloadExport).toHaveBeenCalledWith('2027-01-P1', undefined, 'STANDING'));
+    fireEvent.click(screen.getByRole('button', { name: /^Export Jan 2027/ }));
+    await waitFor(() => expect(downloadExport).toHaveBeenCalledWith(undefined, '2027-01', 'STANDING'));
+    fireEvent.click(screen.getByRole('button', { name: /^In scope: 4/ }));
+    await waitFor(() => expect(getOutlets).toHaveBeenCalledWith('tenant', expect.objectContaining({ campaignId: 'STANDING' })));
+  });
+
   it('VRC2: switch off → no campaign request, no filter, calls of before', async () => {
     settings.current = { visibilityEnabled: true, visibilityCaptureMode: 'PHOTO_APPROVAL', visibilityConfig: { outletScope: [] } };
     render(<VisibilityReportView variant="tenant" />);
@@ -116,11 +134,43 @@ describe('VRC — report campaign filter', () => {
     expect(getOutlets.mock.calls[0][1]).not.toHaveProperty('campaignId');
   });
 
+  it('VRC5: TWO STREAMS — one outlet with a standing AND a campaign row → two rows, a Campaign column tells them apart', async () => {
+    const base = {
+      outletId: 'o1', outletCode: 'D1', outletName: 'Dual Store', programme: null, subProgramme: null, windowKey: '2027-01-P1',
+      status: 'WAITING', captureId: null, rep: null, manager: null, capturedBy: null, capturedOn: null, reviewedBy: null,
+      reviewedOn: null, imported: false,
+    };
+    getOutlets.mockResolvedValue({ success: true, data: { ...OUTLETS, rows: [
+      { ...base, captureId: 'cap-s', campaignId: null, campaignName: null },
+      { ...base, captureId: 'cap-c', campaignId: 'cz', campaignName: 'Zeta' },
+    ], pagination: { page: 1, pageSize: 50, total: 2, pages: 1 } } });
+    render(<VisibilityReportView variant="tenant" />);
+    fireEvent.click(await screen.findByRole('button', { name: /^In scope: 4/ }));
+    const standing = await screen.findByTestId('report-outlet-row-o1|2027-01-P1|');
+    const campaign = screen.getByTestId('report-outlet-row-o1|2027-01-P1|cz');
+    expect(screen.getByRole('columnheader', { name: 'Campaign' })).toBeInTheDocument();
+    expect(standing.textContent).toContain('Standing');
+    expect(campaign.textContent).toContain('Zeta');
+  });
+
+  it('VRC6: Bajaj rows (no campaignId key) → no Campaign column', async () => {
+    settings.current = { visibilityEnabled: true, visibilityCaptureMode: 'PHOTO_APPROVAL', visibilityConfig: { outletScope: [] } };
+    getOutlets.mockResolvedValue({ success: true, data: { ...OUTLETS, rows: [{
+      outletId: 'o1', outletCode: 'P1', outletName: 'Plain Store', programme: null, subProgramme: null, windowKey: '2027-01-P1',
+      status: 'WAITING', captureId: null, rep: null, manager: null, capturedBy: null, capturedOn: null, reviewedBy: null,
+      reviewedOn: null, imported: false,
+    }], pagination: { page: 1, pageSize: 50, total: 1, pages: 1 } } });
+    render(<VisibilityReportView variant="tenant" />);
+    fireEvent.click(await screen.findByRole('button', { name: /^In scope: 4/ }));
+    expect(await screen.findByText('Plain Store')).toBeInTheDocument();
+    expect(screen.queryByRole('columnheader', { name: 'Campaign' })).toBeNull();
+  });
+
   it('VRC3: a failed campaign list says so and can be retried', async () => {
     listCampaignOptions.mockResolvedValueOnce({ success: false, error: 'Server error' });
     render(<VisibilityReportView variant="tenant" />);
     const alert = await screen.findByTestId('report-campaign-filter-error');
-    expect(alert.textContent).toContain("Couldn't load the campaign list — Server error. The report shows every campaign.");
+    expect(alert.textContent).toContain("Couldn't load the campaign list — Server error. The report shows every outlet (standing and campaign).");
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(await screen.findByRole('combobox', { name: 'Report campaign' })).toBeInTheDocument();
     expect(listCampaignOptions).toHaveBeenCalledTimes(2);

@@ -3,7 +3,8 @@
  * /admin/visibility-audit — client Visibility Audit (Visibility campaigns). Role matrix (auditor vs head office vs
  * plain MIS / no grant vs switch-off tenant vs other roles), On hold badge + who held it, the review drawer (photos,
  * campaign form answers, history), reject reason required + re-take note, hold flow (reason required), conflict
- * ("someone else already decided") re-read, one decision per click, and error states.
+ * ("someone else already decided") re-read, one decision per click, and error states. Standing captures (campaignId
+ * null — campaigns are additive, owner 2027-01-01) are listed too, with a "Standing (no campaign)" filter option.
  * Run: npx vitest run src/app/admin/visibility-audit
  */
 import React from 'react';
@@ -427,6 +428,65 @@ describe('/admin/visibility-audit — review drawer', () => {
   });
 });
 
+describe('/admin/visibility-audit — standing captures (campaigns are additive)', () => {
+  const standingRow = (over: Partial<AuditQueueRow> = {}) =>
+    row({ id: 's1', outletName: 'Gupta Kirana', campaignId: null, campaignName: 'Standing', ...over });
+
+  it('the queue lists standing and campaign captures; the Campaign filter has "Standing (no campaign)" → campaignId=STANDING', async () => {
+    route((u) => (isList(u) ? ok(queue([row(), standingRow()], { PENDING: 2 })) : fail('x', 500)));
+    render(<Page />);
+    expect(await screen.findByTestId('audit-row-s1')).toHaveTextContent('Standing');
+    expect(screen.getByTestId('audit-row-c1')).toHaveTextContent('Olive Jan push');
+    const select = screen.getByLabelText('Campaign') as HTMLSelectElement;
+    expect(within(select).getByRole('option', { name: 'All captures' })).toHaveValue('');
+    expect(within(select).getByRole('option', { name: 'Standing (no campaign)' })).toHaveValue('STANDING');
+    // a standing row never becomes a "seen campaign" option
+    expect(within(select).getAllByRole('option').map((o) => o.textContent)).not.toContain('Standing');
+    fireEvent.change(select, { target: { value: 'STANDING' } });
+    await waitFor(() => expect(calls((u) => u.includes('campaignId=STANDING')).length).toBe(1));
+    expect(calls((u) => u.includes('campaignId=STANDING'))[0][0]).toContain('page=1');
+  });
+
+  it('standing capture detail (campaign null): no campaign brief, no crash, "Standing (no campaign)" in the header', async () => {
+    route((u) => {
+      if (isList(u)) return ok(queue([standingRow()], { PENDING: 1 }));
+      if (u === '/api/visibility/audit/captures/s1')
+        return ok({ capture: detail({ ...standingRow(), campaign: null }) });
+      return fail('x', 500);
+    });
+    render(<Page />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Review Gupta Kirana' }));
+    const drawer = await screen.findByTestId('audit-drawer');
+    await within(drawer).findByRole('button', { name: 'Approve' });
+    expect(within(drawer).getByTestId('drawer-campaign')).toHaveTextContent('Standing (no campaign)');
+    expect(within(drawer).queryByTestId('drawer-campaign-brief')).not.toBeInTheDocument();
+    expect(drawer).not.toHaveTextContent('What the rep was asked to photograph');
+    expect(drawer).toHaveTextContent('(form v2)');
+    expect(drawer).not.toHaveTextContent('campaign form v2');
+  });
+
+  it('campaign capture detail keeps its campaign name + brief', async () => {
+    route((u) => {
+      if (isList(u)) return ok(queue([row()], { PENDING: 1 }));
+      if (u === '/api/visibility/audit/captures/c1') return ok({ capture: detail() });
+      return fail('x', 500);
+    });
+    render(<Page />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Review Sharma Stores' }));
+    const drawer = await screen.findByTestId('audit-drawer');
+    await within(drawer).findByRole('button', { name: 'Approve' });
+    expect(within(drawer).getByTestId('drawer-campaign')).toHaveTextContent('Campaign Olive Jan push');
+    expect(within(drawer).getByTestId('drawer-campaign-brief')).toHaveTextContent('Shoot the end cap.');
+  });
+
+  it('subtitles say the queue holds standing and campaign captures', async () => {
+    route((u) => (isList(u) ? ok(queue([])) : fail('x', 500)));
+    render(<Page />);
+    expect(await screen.findByTestId('audit-subtitle')).toHaveTextContent('standing and campaign');
+    expect(await screen.findByTestId('audit-empty')).toHaveTextContent('standing and campaign');
+  });
+});
+
 describe('/admin/visibility-audit — list states', () => {
   it('load error: says so with Retry, and Retry re-reads', async () => {
     let n = 0;
@@ -545,13 +605,17 @@ describe('/admin/visibility-audit — list states', () => {
 describe('/admin/visibility-audit — subtitle per role', () => {
   afterEach(() => localStorage.removeItem('assumedBrand'));
 
-  it('assumed Gifsy admin: says they review as Gifsy admin for the client', async () => {
+  it('assumed Gifsy admin: says they can VIEW for the client; decisions belong to its auditors + head office', async () => {
     asRole('GIFSY_ADMIN');
     localStorage.setItem('assumedBrand', 'Deoleo');
     route((u) => (isList(u) ? ok(queue([])) : fail('x', 500)));
     render(<Page />);
-    expect(await screen.findByTestId('audit-subtitle')).toHaveTextContent('reviewing as a Gifsy admin for Deoleo');
-    expect(screen.getByTestId('audit-subtitle')).not.toHaveTextContent('your Visibility Auditors');
+    const sub = await screen.findByTestId('audit-subtitle');
+    expect(sub).toHaveTextContent('viewing as a Gifsy admin for Deoleo');
+    expect(sub).toHaveTextContent('You can view every visibility capture');
+    expect(sub).toHaveTextContent('decisions belong to the client’s Visibility Auditors and head office');
+    expect(sub).not.toHaveTextContent('you can decide');
+    expect(sub).not.toHaveTextContent('your Visibility Auditors');
   });
 
   it('head office keeps its own wording', async () => {

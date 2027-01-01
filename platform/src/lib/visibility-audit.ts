@@ -1,5 +1,7 @@
 /**
- * Visibility campaigns — the client VISIBILITY AUDIT (queue + review drawer) and the "Auditor access" screen.
+ * Visibility campaigns — the client VISIBILITY AUDIT (queue + review drawer) and the "Auditor access" screen. The queue
+ * lists ALL the tenant's visibility captures: STANDING ones (campaignId null, campaignName 'Standing') and campaign ones
+ * (campaigns are additive, owner 2027-01-01).
  * Typed fetch helpers for /api/visibility/audit/* → backend /v1/visibility/audit/* (api/src/visibility/campaigns/
  * audit.controller.ts). Shapes mirror api/src/visibility/campaigns/campaigns.contract.ts (AuditQueueRow,
  * AuditCaptureDetail, AuditorGrantRow …) — keep the two in step. Every user-facing refusal comes from the SERVER
@@ -50,7 +52,9 @@ export interface AuditQueueRow {
   zone: string | null;
   windowKey: string;
   month: string;
-  campaignId: string;
+  /** null = a STANDING capture (the tenant's normal visibility scope, no campaign) — the queue lists both. */
+  campaignId: string | null;
+  /** Server-provided label: the campaign's name, or 'Standing' for a standing capture. */
   campaignName: string;
   status: string;
   reviewState: AuditReviewState;
@@ -67,14 +71,18 @@ export interface AuditQueueResponse {
   counts: Record<AuditReviewState, number>;
   pagination: { page: number; limit: number; total: number; pages: number };
   /**
-   * Every held campaign capture of the tenant, REGARDLESS of the filters / month — head office's "N on hold — waiting
+   * Every held visibility capture of the tenant (standing + campaign), REGARDLESS of the filters / month — head office's "N on hold — waiting
    * for you" badge. Optional only so an older reply still renders (the screen then falls back to counts.ON_HOLD).
    */
   heldTotal?: number;
 }
 
+/** Campaign-filter value for the STANDING captures (no campaign) — sent as `campaignId=STANDING` (one shared copy). */
+export { STANDING_CAMPAIGN_FILTER, STANDING_CAMPAIGN_OPTION_LABEL } from '@/lib/visibility-campaigns-shared';
+
 export interface AuditQueueQuery {
   month?: string;
+  /** A campaign id, or STANDING_CAMPAIGN_FILTER for the standing captures; omitted = all. */
   campaignId?: string;
   state?: string;
   zone?: string;
@@ -115,7 +123,8 @@ export interface AuditCaptureDetail extends AuditQueueRow {
   media: AuditMedia[];
   photoReviews: Record<string, unknown>;
   reviewHistory: AuditHistoryEvent[];
-  campaign: { id: string; name: string; instructions: string | null; sampleImageUrls: string[] };
+  /** null for a STANDING capture (no campaign) → the drawer shows no campaign instructions / reference block. */
+  campaign: { id: string; name: string; instructions: string | null; sampleImageUrls: string[] } | null;
   canApprove: boolean;
   canReject: boolean;
   canHold: boolean;

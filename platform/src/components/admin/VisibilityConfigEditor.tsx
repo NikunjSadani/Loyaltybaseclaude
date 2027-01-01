@@ -85,11 +85,14 @@ export function campaignsSwitchQuestion(turningOn: boolean, summary: CampaignSwi
     const live = !summary
       ? noNumbers
       : summary.liveCampaigns === 0
-        ? 'There are no live campaigns yet — reps will see no outlets until you add one.'
+        ? 'There are no live campaigns yet — reps keep seeing their standing outlets; campaign outlets appear once you add them.'
         : `Right now ${summary.liveCampaigns === 1 ? '1 live campaign has' : `${n(summary.liveCampaigns)} live campaigns have`} ${summary.liveOutlets === 1 ? '1 outlet' : `${n(summary.liveOutlets)} outlets`}.`;
+    // Campaigns are ADDITIVE (owner 2027-01-01): standing outlets always stay; a campaign adds its outlets for its months.
     return [
       'Turn ON visibility campaigns for this client?',
-      'From this month on, reps will only see outlets that are in a live campaign.',
+      'Reps keep seeing their standing outlets. From this month on, the outlets in each live campaign are added to reps’ visibility lists for that campaign’s months.',
+      // TWO CAPTURE STREAMS (owner 2027-01-01).
+      'An outlet that is already a standing outlet and is added to a campaign is captured twice that month: once for standing and once for the campaign.',
       live,
       'This month is recorded as a campaign month; months before it stay exactly as they were in reports, Excel and points.',
     ].join('\n\n');
@@ -104,8 +107,10 @@ export function campaignsSwitchQuestion(turningOn: boolean, summary: CampaignSwi
     'The campaign screens and the visibility audit queue will be hidden.',
     held,
     // Owner decision 2027-01-01 (server: campaignPeriods + campaignRuleApplies): switching off closes the campaign period
-    // at LAST month — this month and later use the normal scope; months that ran under campaigns are never rewritten.
-    'From this month on, reps see every outlet in the visibility scope again. Months that ran under campaigns (up to last month) stay campaign months in reports, Excel and points.',
+    // at LAST month — from this month no campaign outlets are added (standing outlets never change); months that ran
+    // under campaigns are never rewritten.
+    'Campaign outlets stop being added from this month; standing outlets are unchanged; past campaign months keep their campaign outlets in reports, Excel and points.',
+    'Captures already taken stay recorded.',
   ].join('\n\n');
 }
 
@@ -516,10 +521,11 @@ export function VisibilityConfigEditor() {
             <div className={`w-4 h-4 bg-white rounded-full absolute top-0.5 shadow transition-all ${config.campaigns ? 'left-4' : 'left-0.5'}`} />
           </button>
           <div>
-            <p className="text-xs font-medium text-gray-800">Only outlets in a live campaign are captured</p>
+            <p className="text-xs font-medium text-gray-800">Live campaigns add outlets to reps’ visibility lists</p>
             <p className="text-[11px] text-gray-500">
-              When on, reps capture only outlets that are in a live visibility campaign for the month (one capture a
-              month), each campaign has its own photo form, and the client&apos;s head office can create and manage
+              When on, reps keep capturing their standing outlets, and the outlets in each live visibility campaign are
+              added to their lists for the campaign&apos;s months (one capture a month; an outlet in both is captured
+              once, with the campaign&apos;s own photo form). The client&apos;s head office can create and manage
               campaigns. When off, nothing about visibility changes.
             </p>
             {!isOwner && (

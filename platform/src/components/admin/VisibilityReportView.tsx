@@ -37,6 +37,7 @@ import {
   currentIstMonth,
   monthLabel,
   monthOptions,
+  reportOutletRowKey,
   visibilityReportApi,
   windowShortLabel,
 } from '@/lib/visibility-report';
@@ -49,7 +50,11 @@ import {
   type CampaignOption,
 } from '@/lib/visibility-campaigns-access';
 import { isCampaignsOnFor } from '@/lib/visibility-campaigns-gate';
-import { formatCampaignMonthRange } from '@/lib/visibility-campaigns-shared';
+import {
+  formatCampaignMonthRange,
+  STANDING_CAMPAIGN_FILTER,
+  STANDING_CAMPAIGN_OPTION_LABEL,
+} from '@/lib/visibility-campaigns-shared';
 
 type CampaignOptionsState =
   | { status: 'idle' | 'loading' }
@@ -170,8 +175,10 @@ export function VisibilityReportView({ variant }: { variant: Variant }) {
   const campaignOptions = useCampaignOptions(campaignsOn);
   const [pickedCampaignId, setPickedCampaignId] = useState('');
   const campaignId = campaignsOn ? pickedCampaignId : '';
+  // STANDING = the standing outlets only (no campaign) — campaigns are additive (owner 2027-01-01).
+  const pickedStanding = campaignId === STANDING_CAMPAIGN_FILTER;
   const pickedCampaign =
-    campaignId && campaignOptions.state.status === 'ready'
+    campaignId && !pickedStanding && campaignOptions.state.status === 'ready'
       ? campaignOptions.state.options.find((c) => c.id === campaignId) ?? null
       : null;
 
@@ -325,7 +332,9 @@ export function VisibilityReportView({ variant }: { variant: Variant }) {
             <DownloadActionStatus action={monthAction} className="mt-1 max-w-sm" />
             {campaignId && (
               <p data-testid="report-export-campaign-note" className="text-[11px] text-gray-500 max-w-xs text-right">
-                Both files include only the campaign {pickedCampaign ? `“${pickedCampaign.name}”` : 'you picked'}.
+                {pickedStanding
+                  ? 'Both files include only the standing outlets (no campaign).'
+                  : `Both files include only the campaign ${pickedCampaign ? `“${pickedCampaign.name}”` : 'you picked'}.`}
               </p>
             )}
           </div>
@@ -415,7 +424,7 @@ export function VisibilityReportView({ variant }: { variant: Variant }) {
               <BarChart3 className="w-4 h-4 text-[var(--brand-primary)]" aria-hidden="true" />
               <p className="text-xs font-semibold text-gray-700">
                 Coverage — {monthLabel(report.month)}{windowKey ? ` · ${windowShortLabel(windowKey)}` : ''}
-                {pickedCampaign ? ` · Campaign: ${pickedCampaign.name}` : ''}
+                {pickedStanding ? ` · ${STANDING_CAMPAIGN_OPTION_LABEL}` : pickedCampaign ? ` · Campaign: ${pickedCampaign.name}` : ''}
               </p>
             </div>
             {imported ? (
@@ -513,7 +522,7 @@ function CampaignFilter({ state, onRetry, value, onChange }: {
   if (state.status === 'error') {
     return (
       <div role="alert" data-testid="report-campaign-filter-error" className="flex items-center gap-2 mb-1 text-xs text-red-600">
-        <span>Couldn&apos;t load the campaign list — {state.error}. The report shows every campaign.</span>
+        <span>Couldn&apos;t load the campaign list — {state.error}. The report shows every outlet (standing and campaign).</span>
         <button type="button" onClick={onRetry} className="text-[var(--brand-primary)] font-medium hover:underline">Retry</button>
       </div>
     );
@@ -531,7 +540,9 @@ function CampaignFilter({ state, onRetry, value, onChange }: {
         aria-busy={state.status === 'loading' || undefined}
         className="border border-gray-300 rounded-lg px-3 py-1.5 text-sm bg-white max-w-[280px] focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary)] disabled:opacity-60"
       >
-        <option value="">{state.status === 'ready' ? 'All campaigns' : 'Loading campaigns…'}</option>
+        {/* '' = every outlet (standing + campaign); STANDING = the standing outlets only (no campaign). */}
+        <option value="">{state.status === 'ready' ? 'All outlets' : 'Loading campaigns…'}</option>
+        {state.status === 'ready' && <option value={STANDING_CAMPAIGN_FILTER}>{STANDING_CAMPAIGN_OPTION_LABEL}</option>}
         {options.map((c) => (
           <option key={c.id} value={c.id}>
             {c.name} · {formatCampaignMonthRange(c.startMonth, c.endMonth)} ({c.statusLabel})
@@ -692,6 +703,9 @@ function OutletList({ variant, month, windowKey, campaignId, filter, showWindow,
   }, [variant, month, windowKey, campaignId, filter, page]);
 
   const pg = data?.pagination;
+  // Campaigns tenants only: the server sends `campaignId` on each row (two streams per outlet) → a Campaign column
+  // ("Standing" / the campaign's name) tells the two rows of one outlet apart. No key (Bajaj) → no column, as before.
+  const showCampaign = (data?.rows ?? []).some((r) => Object.prototype.hasOwnProperty.call(r, 'campaignId'));
 
   return (
     <section className="bg-white border border-gray-200 rounded-xl" aria-label="Outlet list" data-testid="report-outlet-list">
@@ -720,6 +734,7 @@ function OutletList({ variant, month, windowKey, campaignId, filter, showWindow,
               <tr className="text-left text-gray-500">
                 <th className="px-3 py-2 font-medium">Outlet</th>
                 <th className="px-3 py-2 font-medium">Programme</th>
+                {showCampaign && <th className="px-3 py-2 font-medium">Campaign</th>}
                 {showWindow && <th className="px-3 py-2 font-medium">Window</th>}
                 <th className="px-3 py-2 font-medium">Status</th>
                 <th className="px-3 py-2 font-medium">Rep</th>
@@ -729,7 +744,9 @@ function OutletList({ variant, month, windowKey, campaignId, filter, showWindow,
             </thead>
             <tbody>
               {data.rows.map((r) => (
-                <tr key={`${r.outletId}|${r.windowKey}`} className="border-t border-gray-100 align-top">
+                // Keyed by (outlet, window, capture stream): on a campaigns tenant one outlet can have a standing row AND a
+                // campaign row for the month. Bajaj (no campaignId key) → the key of before plus an empty suffix.
+                <tr key={reportOutletRowKey(r)} className="border-t border-gray-100 align-top" data-testid={`report-outlet-row-${reportOutletRowKey(r)}`}>
                   <td className="px-3 py-2">
                     <p className="font-medium text-gray-800">{r.outletName}</p>
                     <p className="text-gray-500">{r.outletCode}</p>
@@ -737,6 +754,9 @@ function OutletList({ variant, month, windowKey, campaignId, filter, showWindow,
                   <td className="px-3 py-2 text-gray-700">
                     {r.programme ?? '—'}{r.subProgramme ? ` / ${r.subProgramme}` : ''}
                   </td>
+                  {showCampaign && (
+                    <td className="px-3 py-2 text-gray-700">{r.campaign || (r.campaignId ? (r.campaignName || 'Campaign') : 'Standing')}</td>
+                  )}
                   {showWindow && <td className="px-3 py-2 text-gray-700">{windowShortLabel(r.windowKey)}</td>}
                   <td className="px-3 py-2">
                     <span className={`inline-block whitespace-nowrap px-2 py-0.5 rounded-full border text-[11px] ${BADGE_TONE[r.status]}`}>

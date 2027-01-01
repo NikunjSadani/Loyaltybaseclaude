@@ -1,14 +1,14 @@
 /// <reference types="vitest/globals" />
 /**
- * SCC (U9) — the rep-facing campaign counts use en-IN digit grouping: the group header's outlet count and the
- * "N outlets in your team are not in a campaign" banner.
+ * SCC (U9) — the rep-facing campaign counts use en-IN digit grouping: the group header's outlet count.
+ * (The "N outlets in your team are not in a campaign" banner is gone — campaigns are additive, owner 2027-01-01.)
  */
 
 import React from 'react';
 import { render, screen } from '@testing-library/react';
 import { describe, it, expect } from 'vitest';
 import { SalesCampaignCard } from '../SalesCampaignCard';
-import { notInCampaignBanner } from '@/lib/visibility-campaign-capture';
+import * as capture from '@/lib/visibility-campaign-capture';
 
 const card = { id: 'c1', name: 'Summer Cooler', startMonth: '2027-01', endMonth: '2027-03', instructions: null, sampleImages: [] };
 
@@ -21,9 +21,11 @@ describe('SCC — sales campaign counts', () => {
     expect(screen.getByText(/· 1 outlet$/)).toBeInTheDocument();
   });
 
-  it('not-in-campaign banner groups the count', () => {
-    expect(notInCampaignBanner(1)).toBe('1 outlet in your team is not in a campaign this month.');
-    expect(notInCampaignBanner(12)).toBe('12 outlets in your team are not in a campaign this month.');
-    expect(notInCampaignBanner(123456)).toBe('1,23,456 outlets in your team are not in a campaign this month.');
+  it('the not-in-campaign banner helper no longer exists; campaign grouping keys off campaign rows only', () => {
+    expect('notInCampaignBanner' in capture).toBe(false);
+    expect(capture.hasCampaignRows({ outlets: [{ campaign: null }] })).toBe(false);
+    expect(capture.hasCampaignRows({ outlets: [{}] })).toBe(false);
+    expect(capture.hasCampaignRows({ outlets: [{ campaign: null }, { campaign: card }] })).toBe(true);
+    expect(capture.hasCampaignRows(null)).toBe(false);
   });
 });

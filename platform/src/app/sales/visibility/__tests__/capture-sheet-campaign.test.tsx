@@ -5,9 +5,12 @@
  * VCC1: a campaign outlet asks for ITS form (getSalesForm(outletId)) and renders the CAMPAIGN form + the campaign card
  * VCC2: switch off, no campaign key (Bajaj) → the tenant form request of before (no outlet), no card, Gifsy copy
  * VCC3: a REJECTED campaign capture shows the reason and re-takes through resubmit (never a fresh submit)
- * VCC4: a server refusal on submit ("not in a live campaign") is shown, not swallowed
+ * VCC4: a server refusal on submit (the server's own words) is shown, not swallowed
  * VCC5: the campaign form refused at load (not published) → the error state with the server's words + Retry
  * VCC6: the settings switch alone (row loaded before it went on) still asks for the outlet's form
+ * VCC7: a STANDING outlet (campaign null) still passes outletId; the server answers with the tenant form; no card
+ * VCC8–10: TWO CAPTURE STREAMS (owner 2027-01-01) — a campaign stream row passes its campaignId to the form + submit and
+ *          reports its rowKey; the standing stream row of the same outlet sends none; a re-take resubmits by captureId
  */
 
 import React, { useState } from 'react';
@@ -138,6 +141,9 @@ describe('VCC — capture sheet on a campaigns tenant', () => {
     submitCapture.mockResolvedValue(OK_SUBMIT);
     fireEvent.click(screen.getByText('mock-submit'));
     expect(await screen.findByText(/awaiting Gifsy approval for this window/)).toBeInTheDocument();
+    // Bajaj body unchanged: never a campaignId key.
+    expect(submitCapture).toHaveBeenCalledWith({ outletId: 'o1', formValues: { photo: 'k1' } });
+    expect(submitCapture.mock.calls[0][0]).not.toHaveProperty('campaignId');
   });
 
   it('VCC3: a rejected campaign capture shows the reason and re-takes via resubmit', async () => {
@@ -159,10 +165,10 @@ describe('VCC — capture sheet on a campaigns tenant', () => {
 
   it('VCC4: a refusal on submit is shown in words', async () => {
     getSalesForm.mockResolvedValue(formOf('End-cap (campaign)', 'camp-1'));
-    submitCapture.mockResolvedValue({ success: false, error: 'This outlet is not in a live visibility campaign for January 2027.' });
+    submitCapture.mockResolvedValue({ success: false, error: 'This outlet is no longer in your visibility list for January 2027.' });
     render(<VisibilityCaptureSheet outlet={campaignOutlet} onCaptured={vi.fn()} onClose={vi.fn()} />);
     fireEvent.click(await screen.findByText('mock-submit'));
-    expect((await screen.findByRole('alert')).textContent).toBe('This outlet is not in a live visibility campaign for January 2027.');
+    expect((await screen.findByRole('alert')).textContent).toBe('This outlet is no longer in your visibility list for January 2027.');
     expect(screen.queryByText(/capture submitted/i)).toBeNull();
   });
 
@@ -178,6 +184,65 @@ describe('VCC — capture sheet on a campaigns tenant', () => {
     fireEvent.click(screen.getByRole('button', { name: /retry/i }));
     expect(await screen.findByText('End-cap (campaign)')).toBeInTheDocument();
     expect(getSalesForm).toHaveBeenLastCalledWith('o1');
+  });
+
+  it('VCC7: a STANDING outlet on a campaigns tenant (campaign null) → outlet form request, tenant form, no card', async () => {
+    getSalesForm.mockResolvedValue(formOf('Shelf photo (tenant)'));
+    render(<VisibilityCaptureSheet outlet={{ ...base, campaign: null }} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    expect(await screen.findByText('Shelf photo (tenant)')).toBeInTheDocument();
+    expect(getSalesForm).toHaveBeenCalledWith('o1');
+    expect(screen.queryByTestId('sheet-campaign-card')).toBeNull();
+    expect(screen.queryByTestId('sheet-campaign-name')).toBeNull();
+    submitCapture.mockResolvedValue(OK_SUBMIT);
+    fireEvent.click(screen.getByText('mock-submit'));
+    expect(await screen.findByText(/capture submitted/i)).toBeInTheDocument();
+    expect(screen.getByText(/waiting for review for this month\.$/)).toBeInTheDocument();
+  });
+
+  it('VCC8: TWO STREAMS — a CAMPAIGN stream row asks for that campaign\'s form and submits with its campaignId', async () => {
+    getSalesForm.mockResolvedValue(formOf('End-cap (campaign)', 'camp-1'));
+    submitCapture.mockResolvedValue(OK_SUBMIT);
+    const onCaptured = vi.fn();
+    const row: CampaignAwareOutlet = { ...campaignOutlet, campaignId: 'camp-1', rowKey: 'o1:camp-1' };
+    render(<VisibilityCaptureSheet outlet={row} onCaptured={onCaptured} onClose={vi.fn()} />);
+    expect(await screen.findByText('End-cap (campaign)')).toBeInTheDocument();
+    expect(getSalesForm.mock.calls[0]).toEqual(['o1', 'camp-1']);
+    fireEvent.click(screen.getByText('mock-submit'));
+    expect(await screen.findByText(/capture submitted/i)).toBeInTheDocument();
+    expect(submitCapture).toHaveBeenCalledWith({ outletId: 'o1', campaignId: 'camp-1', formValues: { photo: 'k1' } });
+    // The list marks THIS stream's row, never the outlet's standing row.
+    expect(onCaptured).toHaveBeenCalledWith('o1:camp-1', 'awaiting');
+  });
+
+  it('VCC9: TWO STREAMS — the STANDING stream row of the same outlet sends no campaignId anywhere', async () => {
+    getSalesForm.mockResolvedValue(formOf('Shelf photo (tenant)'));
+    submitCapture.mockResolvedValue(OK_SUBMIT);
+    const onCaptured = vi.fn();
+    const row: CampaignAwareOutlet = { ...base, campaign: null, campaignId: null, rowKey: 'o1' };
+    render(<VisibilityCaptureSheet outlet={row} onCaptured={onCaptured} onClose={vi.fn()} />);
+    expect(await screen.findByText('Shelf photo (tenant)')).toBeInTheDocument();
+    expect(getSalesForm.mock.calls[0]).toEqual(['o1']);
+    fireEvent.click(screen.getByText('mock-submit'));
+    expect(await screen.findByText(/capture submitted/i)).toBeInTheDocument();
+    expect(submitCapture.mock.calls[0][0]).toEqual({ outletId: 'o1', formValues: { photo: 'k1' } });
+    expect(submitCapture.mock.calls[0][0]).not.toHaveProperty('campaignId');
+    expect(onCaptured).toHaveBeenCalledWith('o1', 'awaiting');
+  });
+
+  it('VCC10: a re-take of a campaign stream capture still resubmits by captureId (no campaignId in the body)', async () => {
+    getSalesForm.mockResolvedValue(formOf('End-cap (campaign)', 'camp-1'));
+    resubmitCapture.mockResolvedValue(OK_SUBMIT);
+    const onCaptured = vi.fn();
+    const row: CampaignAwareOutlet = {
+      ...campaignOutlet, campaignId: 'camp-1', rowKey: 'o1:camp-1',
+      windowState: 'rejected', status: 'REJECTED', captureId: 'cap-c', rejectionReason: 'Blurry',
+    };
+    render(<VisibilityCaptureSheet outlet={row} onCaptured={onCaptured} onClose={vi.fn()} />);
+    fireEvent.click(await screen.findByText('mock-submit'));
+    expect(await screen.findByText(/capture submitted/i)).toBeInTheDocument();
+    expect(resubmitCapture).toHaveBeenCalledWith('cap-c', { formValues: { photo: 'k1' } });
+    expect(submitCapture).not.toHaveBeenCalled();
+    expect(onCaptured).toHaveBeenCalledWith('o1:camp-1', 'awaiting');
   });
 
   it('VCC6: switch on but the row has no campaign key → still asks for the outlet form', async () => {

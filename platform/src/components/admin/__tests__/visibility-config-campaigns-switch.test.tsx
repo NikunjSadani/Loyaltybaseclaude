@@ -124,25 +124,35 @@ describe('VCS — confirm before the switch changes (U7)', () => {
     await waitFor(() => expect(confirmSpy).toHaveBeenCalledTimes(1));
     const q = confirmSpy.mock.calls[0][0] as string;
     expect(q).toContain('Turn ON visibility campaigns');
-    expect(q).toContain('reps will only see outlets that are in a live campaign');
+    // Campaigns are ADDITIVE (owner 2027-01-01): never "reps only see campaign outlets".
+    expect(q).toContain('Reps keep seeing their standing outlets.');
+    expect(q).toContain('the outlets in each live campaign are added to reps’ visibility lists for that campaign’s months');
+    expect(q).not.toMatch(/only see/i);
     expect(q).toContain('3 live campaigns have 12,345 outlets');
+    // TWO CAPTURE STREAMS (owner 2027-01-01): standing + campaign = captured twice that month.
+    expect(q).toContain(
+      'An outlet that is already a standing outlet and is added to a campaign is captured twice that month: once for standing and once for the campaign.',
+    );
     expect(q).toContain('months before it stay exactly as they were');
     await waitFor(() => expect(screen.getByRole('button', { name: /save configuration/i })).toBeEnabled());
     expect(v.setConfig).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: 'Turn on visibility campaigns' })).toHaveAttribute('aria-pressed', 'true');
   });
 
-  it('VCS6: turning ON with no live campaign → "reps will see no outlets until you add one"', async () => {
+  it('VCS6: turning ON with no live campaign → reps keep their standing outlets; campaign outlets come once added', async () => {
     summary({ campaignsOn: false, liveCampaigns: 0, liveOutlets: 0, heldCaptures: 0 });
     const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
     fireEvent.click(await toggle());
     save();
     await screen.findByText('Visibility configuration saved.');
-    expect(confirmSpy.mock.calls[0][0]).toContain('There are no live campaigns yet — reps will see no outlets until you add one.');
+    expect(confirmSpy.mock.calls[0][0]).toContain(
+      'There are no live campaigns yet — reps keep seeing their standing outlets; campaign outlets appear once you add them.',
+    );
+    expect(confirmSpy.mock.calls[0][0]).not.toMatch(/see no outlets/);
     expect(v.setConfig.mock.calls[0][0].campaigns).toBe(true);
   });
 
-  it('VCS7: turning OFF → campaign screens, audit queue and N held captures hidden; reports keep the rule', async () => {
+  it('VCS7: turning OFF → campaign screens, audit queue and N held captures hidden; standing unchanged; past months kept', async () => {
     v.getConfig.mockResolvedValue({ success: true, data: { ...BASE, campaigns: true } });
     summary({ campaignsOn: true, liveCampaigns: 2, liveOutlets: 40, heldCaptures: 1500 });
     const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
@@ -153,7 +163,12 @@ describe('VCS — confirm before the switch changes (U7)', () => {
     expect(q).toContain('Turn OFF visibility campaigns');
     expect(q).toContain('The campaign screens and the visibility audit queue will be hidden.');
     expect(q).toContain('1,500 captures on hold will be hidden too.');
-    expect(q).toContain('stay campaign months in reports, Excel and points');
+    expect(q).toContain(
+      'Campaign outlets stop being added from this month; standing outlets are unchanged; past campaign months keep their campaign outlets in reports, Excel and points.',
+    );
+    expect(q).toContain('Captures already taken stay recorded.');
+    expect(q).not.toMatch(/captured twice/);
+    expect(q).not.toMatch(/see every outlet/);
     expect(v.setConfig.mock.calls[0][0].campaigns).toBe(false);
   });
 

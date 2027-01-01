@@ -132,6 +132,20 @@ describe('ST — buildPhotoCaptureTaskItems (PHOTO_APPROVAL mode)', () => {
     ]);
   });
 
+  it('ST10: TWO CAPTURE STREAMS — a standing + campaign row of one outlet are two tasks with their own id + link', () => {
+    const items = buildPhotoCaptureTaskItems(resp([
+      outlet({ outletId: 'o1', outletName: 'Dual Store', campaignId: null, rowKey: 'o1' }),
+      { ...outlet({ outletId: 'o1', outletName: 'Dual Store', campaignId: 'ca', rowKey: 'o1:ca' }),
+        campaign: { id: 'ca', name: 'Alpha', startMonth: '2027-01', endMonth: '2027-01', instructions: null, sampleImages: [] } },
+    ] as SalesEligibleResponse['outlets']));
+    expect(items.map((i) => i.id)).toEqual(['vis-o1', 'vis-o1:ca']);
+    expect(items.map((i) => i.href)).toEqual([
+      '/sales/visibility?outletId=o1',
+      '/sales/visibility?outletId=o1&campaignId=ca',
+    ]);
+    expect(items.map((i) => i.title)).toEqual(['Dual Store', 'Dual Store · Alpha']);
+  });
+
   it('ST7: null / empty response → no items', () => {
     expect(buildPhotoCaptureTaskItems(null)).toEqual([]);
     expect(buildPhotoCaptureTaskItems(undefined)).toEqual([]);

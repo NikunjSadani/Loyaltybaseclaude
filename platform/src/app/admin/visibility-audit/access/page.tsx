@@ -130,7 +130,7 @@ function AuditorAccess({ gifsy }: { gifsy: boolean }) {
       <div className="space-y-1 text-sm text-gray-600">
         <p>
           {gifsy ? 'Choose which of this client’s MIS users are Visibility Auditors.' : 'Choose which of your MIS users are Visibility Auditors.'} A
-          Visibility Auditor sees every campaign capture of the client and can approve it, reject it (the rep can take it again
+          Visibility Auditor sees every visibility capture of the client (standing and campaign) and can approve it, reject it (the rep can take it again
           that month) or put it on hold for head office. Their decisions are recorded under their own name. Everything else
           stays as it is for them.
         </p>
@@ -354,8 +354,8 @@ function ConfirmDialog({
       <div className="space-y-3">
         <p className="text-sm text-gray-700">
           {isGrant
-            ? 'They will see every campaign capture of this client (photos, answers and locations) and can approve it, reject it or put it on hold for head office. Approved captures count for the visibility payout.'
-            : 'From the moment you confirm they can no longer see or decide campaign captures (a decision already being saved finishes first). Decisions they already made stay as they are.'}
+            ? 'They will see every visibility capture of this client — standing and campaign (photos, answers and locations) — and can approve it, reject it or put it on hold for head office. Approved captures count for the visibility payout.'
+            : 'From the moment you confirm they can no longer see or decide visibility captures (a decision already being saved finishes first). Decisions they already made stay as they are.'}
         </p>
         {!isGrant && (
           <div>

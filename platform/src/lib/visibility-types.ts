@@ -256,8 +256,8 @@ export interface VisibilityConfig {
    */
   allowApproveOverride?: boolean;
   /**
-   * Visibility campaigns (VISIBILITY-CAMPAIGNS-DESIGN.md): only outlets in a live campaign can be captured; the client
-   * Visibility Auditor reviews. Present (true) only when ON; absent = OFF. Gifsy Admin only; needs frequencyPerMonth 1.
+   * Visibility campaigns (VISIBILITY-CAMPAIGNS-DESIGN.md): ADDITIVE (owner 2027-01-01) — the standing outlets stay, and
+   * each live campaign adds its outlets for its months; the client Visibility Auditor reviews (standing + campaign). Present (true) only when ON; absent = OFF. Gifsy Admin only; needs frequencyPerMonth 1.
    */
   campaigns?: boolean;
 }
@@ -681,6 +681,30 @@ export interface SalesEligibleOutlet {
    * submitted this capture — they may still see their own capture's photos.
    */
   ownCapture?: true;
+  /**
+   * Visibility campaigns tenants ONLY (owner 2027-01-01 — TWO CAPTURE STREAMS): the list returns one row PER STREAM, so
+   * a standing outlet that is also in a live campaign appears TWICE (same outletId). `campaignId` null = the STANDING
+   * stream (tenant form); a string = that campaign's stream (campaign form). Absent (Bajaj, switch off) → one row per
+   * outlet, exactly as before.
+   */
+  campaignId?: string | null;
+  /** Stream key: `${outletId}` (standing) or `${outletId}:${campaignId}` (campaign). Campaigns tenants only. */
+  rowKey?: string;
+}
+
+/**
+ * The unique key of one sales list row: the server `rowKey` (campaigns tenants — one row per capture stream), else
+ * `${outletId}:${campaignId}` / `${outletId}` when only `campaignId` came, else the outletId (Bajaj and every other
+ * tenant — one row per outlet, the key of before).
+ */
+export function salesRowKey(o: Pick<SalesEligibleOutlet, 'outletId' | 'campaignId' | 'rowKey'>): string {
+  if (typeof o.rowKey === 'string' && o.rowKey) return o.rowKey;
+  return o.campaignId ? `${o.outletId}:${o.campaignId}` : o.outletId;
+}
+
+/** The campaign stream of a row (a string only for a CAMPAIGN row; undefined for standing / Bajaj rows). */
+export function salesRowCampaignId(o: Pick<SalesEligibleOutlet, 'campaignId'>): string | undefined {
+  return typeof o.campaignId === 'string' && o.campaignId ? o.campaignId : undefined;
 }
 
 /**
@@ -1163,6 +1187,12 @@ export interface VisibilityCaptureDetail extends VisibilityCapture {
    * offers "Approve anyway". Absent for every other tenant (the dialog is unchanged).
    */
   allowApproveOverride?: boolean;
+  /**
+   * Visibility campaigns tenants ONLY (owner 2027-01-01): Gifsy is VIEW-ONLY on that tenant's visibility photos — the
+   * client's own Visibility Auditor + head office decide. Present → the Gifsy review screen hides every approve / reject
+   * / per-photo control and shows this text. Absent (Bajaj, every other tenant) → the review screen of before.
+   */
+  reviewReadOnlyReason?: string;
   /** Permanent review timeline, newest first (absent on an older API). */
   reviewHistory?: VisibilityReviewEvent[];
   /** Per photo field, every photo it held this window (oldest → newest) + decision / reason / reviewer. */

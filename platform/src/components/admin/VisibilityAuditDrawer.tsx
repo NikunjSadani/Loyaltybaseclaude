@@ -10,8 +10,8 @@
  *   - Head office (CLIENT_ADMIN) / assumed Gifsy: decide pending AND held captures (a decision clears the hold).
  *
  * Shows: photos (auth-gated audit media), each photo's own geotag + fence verdict, the capture's geo-fence verdict,
- * the campaign form answers (labels from the capture's campaign form version — API fieldLabels), the campaign's rep
- * instructions + reference images, the hold (who / when / why) and the review history (who decided, in what role, when).
+ * the form answers (labels from the capture's form version — API fieldLabels), for a CAMPAIGN capture the campaign's
+ * rep instructions + reference images (a STANDING capture — `campaign` null — has no such block), the hold (who / when / why) and the review history (who decided, in what role, when).
  *
  * Races: one decision at a time (buttons disabled + a ref guard against a double click). A decision refused because
  * someone else already decided / held it (409, "already been reviewed", "already on hold", held-for-auditor) re-reads
@@ -312,9 +312,16 @@ export function VisibilityAuditDrawer({
                     <span className={`rounded-full px-2 py-0.5 font-medium ${STATE_STYLE[detail.reviewState]}`} data-testid="drawer-state">
                       {detail.reviewLabel}
                     </span>
-                    <span>
-                      Campaign <strong className="text-gray-800">{detail.campaignName}</strong>
-                    </span>
+                    {detail.campaignId ? (
+                      <span data-testid="drawer-campaign">
+                        Campaign <strong className="text-gray-800">{detail.campaignName}</strong>
+                      </span>
+                    ) : (
+                      // A STANDING capture (the tenant's normal visibility scope) — server label, e.g. 'Standing'.
+                      <span data-testid="drawer-campaign">
+                        <strong className="text-gray-800">{detail.campaignName || 'Standing'}</strong> (no campaign)
+                      </span>
+                    )}
                     <span>{monthLabel(detail.month)}</span>
                     <span>
                       {detail.state || '—'} / {detail.zone || '—'}
@@ -465,7 +472,7 @@ export function VisibilityAuditDrawer({
 
                 <section aria-labelledby="audit-answers">
                   <h3 id="audit-answers" className="mb-2 text-xs font-semibold text-gray-700">
-                    Form answers <span className="font-normal text-gray-500">(campaign form v{detail.formVersion})</span>
+                    Form answers <span className="font-normal text-gray-500">({detail.campaign ? 'campaign form' : 'form'} v{detail.formVersion})</span>
                   </h3>
                   {answers.length === 0 ? (
                     <p className="text-xs text-gray-600">No answers other than photos.</p>
@@ -487,13 +494,14 @@ export function VisibilityAuditDrawer({
                   )}
                 </section>
 
-                {(detail.campaign.instructions || detail.campaign.sampleImageUrls.length > 0) && (
-                  <section aria-labelledby="audit-campaign">
+                {/* Campaign instructions + reference images — campaign captures only (a standing capture has none). */}
+                {detail.campaign && (detail.campaign.instructions || (detail.campaign.sampleImageUrls?.length ?? 0) > 0) && (
+                  <section aria-labelledby="audit-campaign" data-testid="drawer-campaign-brief">
                     <h3 id="audit-campaign" className="mb-2 text-xs font-semibold text-gray-700">
                       What the rep was asked to photograph
                     </h3>
                     {detail.campaign.instructions && <p className="whitespace-pre-wrap text-xs text-gray-700">{detail.campaign.instructions}</p>}
-                    {detail.campaign.sampleImageUrls.length > 0 && (
+                    {(detail.campaign.sampleImageUrls?.length ?? 0) > 0 && (
                       <ul className="mt-2 flex flex-wrap gap-2" aria-label="Reference images">
                         {detail.campaign.sampleImageUrls.map((u, i) => (
                           <li key={u}>

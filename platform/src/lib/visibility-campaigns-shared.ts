@@ -63,6 +63,14 @@ export interface ActorRef {
   role: string | null;
 }
 
+/**
+ * Campaign-filter value for the STANDING outlets / captures (the tenant's normal visibility scope, no campaign) —
+ * sent as `campaignId=STANDING` by the report and the audit queue. Campaigns are ADDITIVE (owner 2027-01-01).
+ */
+export const STANDING_CAMPAIGN_FILTER = 'STANDING';
+/** Its option label in both Campaign filters. */
+export const STANDING_CAMPAIGN_OPTION_LABEL = 'Standing (no campaign)';
+
 /** One campaign as a filter lists it (report filter, audit queue filter). */
 export interface CampaignOption {
   id: string;
