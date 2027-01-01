@@ -23,7 +23,7 @@ import {
   VisibilityProgramScopeLike,
   withoutCampaignScope,
 } from './visibility-scope.helper';
-import { campaignRuleApplies, hasCampaignScopeConfig } from './campaigns/campaigns.contract';
+import { campaignRuleApplies, hasCampaignScopeConfig, STANDING_CAMPAIGN_LABEL } from './campaigns/campaigns.contract';
 import { campaignFormKey, loadCampaignFormSchemas } from './campaigns/campaign-form.helper';
 import {
   MEDIA_FIELD_TYPES,
@@ -144,6 +144,7 @@ type MetricsPrisma = Pick<
   | 'visibilityForm'
   | 'visibilityCampaignFormVersion'
   | 'visibilityCampaignOutlet'
+  | 'visibilityCampaign'
   | 'outlet'
   | 'kycSubmission'
   | 'client'
@@ -475,7 +476,13 @@ export interface FlaggedCapture {
   status: PlainStatus;
   reasons: FlagReason[];
   /** Other captures sharing a photo with this one (outlet code + window) — at most DUPLICATE_LIST_CAP listed. */
-  duplicateOf: Array<{ outletCode: string; windowKey: string }>;
+  duplicateOf: Array<{
+    outletCode: string;
+    windowKey: string;
+    /** Campaign tenants only: the other capture's stream (null = standing) + its label ("Standing" / campaign name). */
+    campaignId?: string | null;
+    stream?: string;
+  }>;
   /** How many other captures share a photo with this one (the full figure; duplicateOf may list fewer). */
   duplicateCount: number;
   /** Photo labels found outside the fence. */
@@ -580,21 +587,48 @@ export async function loadFraudFlags(
   }
   const hashList = [...new Set(ownHashes.map((h) => h.hash).filter((h) => typeof h === 'string' && h.length > 0))];
   // hash → the DISTINCT captures holding it (a capture with the same photo in two fields counts once).
-  const holders = new Map<string, Map<string, { outletCode: string; windowKey: string }>>();
+  // Campaign tenants (owner sign-off 2027-01-01): each match also says WHICH stream it was — campaignId (null =
+  // standing) + stream label ("Standing" / campaign name). Bajaj → exactly the old select + shape.
+  type DupInfo = { outletCode: string; windowKey: string; campaignId?: string | null; stream?: string };
+  const holders = new Map<string, Map<string, DupInfo>>();
+  const holderCampaignIds = new Set<string>();
   for (const part of chunks(hashList)) {
     const rows = await prisma.visibilityImageHash.findMany({
       where: { clientId, hash: { in: part } },
-      select: { hash: true, captureId: true, capture: { select: { outletCode: true, windowKey: true } } },
+      select: {
+        hash: true,
+        captureId: true,
+        capture: { select: streamed ? { outletCode: true, windowKey: true, campaignId: true } : { outletCode: true, windowKey: true } },
+      },
     });
     for (const r of rows) {
-      const m = holders.get(r.hash) ?? new Map<string, { outletCode: string; windowKey: string }>();
-      m.set(r.captureId, { outletCode: r.capture?.outletCode ?? '', windowKey: r.capture?.windowKey ?? '' });
+      const m = holders.get(r.hash) ?? new Map<string, DupInfo>();
+      const info: DupInfo = { outletCode: r.capture?.outletCode ?? '', windowKey: r.capture?.windowKey ?? '' };
+      if (streamed) {
+        const cid = (r.capture as { campaignId?: string | null } | null)?.campaignId ?? null;
+        info.campaignId = cid;
+        if (cid) holderCampaignIds.add(cid);
+      }
+      m.set(r.captureId, info);
       holders.set(r.hash, m);
+    }
+  }
+  if (streamed) {
+    const names = new Map(
+      (holderCampaignIds.size
+        ? await prisma.visibilityCampaign.findMany({ where: { clientId, id: { in: [...holderCampaignIds] } }, select: { id: true, name: true } })
+        : []
+      ).map((c) => [c.id, c.name]),
+    );
+    for (const m of holders.values()) {
+      for (const info of m.values()) {
+        info.stream = info.campaignId ? (names.get(info.campaignId) ?? 'Unknown campaign') : STANDING_CAMPAIGN_LABEL;
+      }
     }
   }
   // Linear in the number of hash rows: each capture lists at most DUPLICATE_LIST_CAP of the others sharing a photo
   // (a hash shared by N captures would otherwise build N×N entries), and `duplicateCount` keeps the full figure.
-  const dupOf = new Map<string, Map<string, { outletCode: string; windowKey: string }>>();
+  const dupOf = new Map<string, Map<string, DupInfo>>();
   const dupCount = new Map<string, number>();
   for (const h of ownHashes) {
     const list = holders.get(h.hash);
@@ -602,7 +636,7 @@ export async function loadFraudFlags(
     const others = list.size - (list.has(h.captureId) ? 1 : 0);
     if (others <= 0) continue;
     dupCount.set(h.captureId, Math.max(dupCount.get(h.captureId) ?? 0, others));
-    const m = dupOf.get(h.captureId) ?? new Map<string, { outletCode: string; windowKey: string }>();
+    const m = dupOf.get(h.captureId) ?? new Map<string, DupInfo>();
     for (const [otherId, other] of list) {
       if (m.size >= DUPLICATE_LIST_CAP) break;
       if (otherId === h.captureId) continue;

@@ -17,6 +17,7 @@ import { TenantSettingsService } from '../../tenant/tenant-settings.service';
 import { clearVisibilityGoLiveCache } from '../visibility-portal-go-live';
 import {
   NO_CAMPAIGN_CELL,
+  duplicateCellWithSources,
   VISIBILITY_CAPTURES_KIND,
   VISIBILITY_NOT_CAPTURED_HEADERS,
   VISIBILITY_ON_HOLD_STATUS,
@@ -207,6 +208,25 @@ describe('visibility campaigns — Excel, campaign periods (owner 2027-01-01)', 
     expect(nc.slice(1).map((r) => [r[0], r[ci]])).toEqual(
       ['A001', 'A002', 'A003', 'A005', 'A006'].map((c) => [c, NO_CAMPAIGN_CELL]),
     );
+  });
+});
+
+describe('visibility campaigns — Excel About: On hold wording (owner sign-off 2027-01-01)', () => {
+  it('campaign tenant: only head office decides a held visit — Gifsy is view-only (no "or Gifsy")', async () => {
+    const { about } = await run(true);
+    const text = String(about.get(VISIBILITY_ON_HOLD_STATUS));
+    expect(text).toContain('only head office (a Client Admin) can approve or reject it now (Gifsy is view-only for this client)');
+    expect(text).not.toContain('or Gifsy');
+  });
+  it('Duplicate photo cell (campaign tenants) names where the photo was used before; first 3 + "+N more"', () => {
+    expect(duplicateCellWithSources(undefined)).toBe('No');
+    expect(duplicateCellWithSources(['A1 · Standing · 2027-01-P1'])).toBe('Yes — same photo as A1 · Standing · 2027-01-P1');
+    expect(duplicateCellWithSources(['a', 'b', 'c', 'd', 'e'])).toBe('Yes — same photo as a; b; c +2 more');
+  });
+
+  it('non-campaign tenant (Bajaj-shaped): no On hold row at all (unchanged)', async () => {
+    const { about } = await run(undefined);
+    expect(about.has(VISIBILITY_ON_HOLD_STATUS)).toBe(false);
   });
 });
 

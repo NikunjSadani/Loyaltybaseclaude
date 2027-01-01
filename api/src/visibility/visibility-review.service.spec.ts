@@ -1429,6 +1429,22 @@ describe('VisibilityReviewService', () => {
       );
     });
 
+    it('duplicate matches say where the photo was used before: outlet code + stream + window (campaign history only)', async () => {
+      cfgIs(OFF_WITH_PERIODS);
+      mockPrisma.visibilityCampaign.findFirst.mockResolvedValue({ id: 'camp1', name: 'Diwali' });
+      mockPrisma.visibilityCampaign.findMany = jest.fn().mockResolvedValue([{ id: 'camp1', name: 'Diwali' }]);
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue({ ...detailRow({ id: 'std', campaignId: null }), imageHashes: [{ hash: 'h1' }] });
+      mockPrisma.visibilityImageHash.findMany.mockResolvedValue([
+        { hash: 'h1', captureId: 'cmp', capture: { outletCode: 'OC1', windowKey: '2027-01-P1', campaignId: 'camp1' } },
+        { hash: 'h1', captureId: 'x9', capture: { outletCode: 'OC9', windowKey: '2026-12-P1', campaignId: null } },
+      ]);
+      const res = (await service.adminGetCapture(gifsy, 'std')) as unknown as { capture: { duplicateMatches: unknown[] } };
+      expect(res.capture.duplicateMatches).toEqual([
+        { hash: 'h1', captureId: 'cmp', outletCode: 'OC1', windowKey: '2027-01-P1', campaignId: 'camp1', stream: 'Diwali' },
+        { hash: 'h1', captureId: 'x9', outletCode: 'OC9', windowKey: '2026-12-P1', campaignId: null, stream: 'Standing' },
+      ]);
+    });
+
     it('Bajaj: the Gifsy detail carries NO campaign key (campaignId / campaign / hold / hold columns)', async () => {
       cfgIs(BAJAJ_CFG);
       mockPrisma.visibilityCapture.findFirst.mockResolvedValue(detailRow());

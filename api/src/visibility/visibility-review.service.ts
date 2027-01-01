@@ -1064,6 +1064,7 @@ export class VisibilityReviewService {
       capture.clientId,
       capture.id,
       capture.imageHashes.map((h) => h.hash),
+      campaignDisplay,
     );
     // An imported old-app capture (photos under /vendor-import/): its approvedBy is only the admin who ran
     // the import — the review is shown as the old app's approval, never as that admin's (B1).
@@ -1324,12 +1325,20 @@ export class VisibilityReviewService {
     return { reviewHistory, lastReview };
   }
 
-  /** Other captures (this tenant) sharing any of the given image hashes (dup flag). */
+  /**
+   * Other captures (this tenant) sharing any of the given image hashes (dup flag). Campaign tenants (`withStream`:
+   * switch on / recorded periods — owner sign-off 2027-01-01) also carry WHERE the photo was used before: the other
+   * capture's stream — `campaignId` (null = standing) + `stream` ("Standing" or the campaign name) — next to its outlet
+   * code and window. Bajaj (no campaign history) → exactly the old select + shape.
+   */
   private async findDuplicateMatches(
     clientId: string,
     captureId: string,
     hashes: string[],
-  ): Promise<Array<{ hash: string; captureId: string; outletCode: string; windowKey: string }>> {
+    withStream = false,
+  ): Promise<
+    Array<{ hash: string; captureId: string; outletCode: string; windowKey: string; campaignId?: string | null; stream?: string }>
+  > {
     const unique = [...new Set(hashes.filter((h) => typeof h === 'string' && h.length > 0))];
     if (unique.length === 0) return [];
 
@@ -1338,15 +1347,41 @@ export class VisibilityReviewService {
       select: {
         hash: true,
         captureId: true,
-        capture: { select: { outletCode: true, windowKey: true } },
+        capture: {
+          select: withStream ? { outletCode: true, windowKey: true, campaignId: true } : { outletCode: true, windowKey: true },
+        },
       },
     });
-    return matches.map((m) => ({
-      hash: m.hash,
-      captureId: m.captureId,
-      outletCode: m.capture.outletCode,
-      windowKey: m.capture.windowKey,
-    }));
+    if (!withStream) {
+      return matches.map((m) => ({
+        hash: m.hash,
+        captureId: m.captureId,
+        outletCode: m.capture.outletCode,
+        windowKey: m.capture.windowKey,
+      }));
+    }
+    const ids = [
+      ...new Set(
+        matches.map((m) => (m.capture as { campaignId?: string | null }).campaignId).filter((x): x is string => !!x),
+      ),
+    ];
+    const names = new Map(
+      (ids.length
+        ? await this.prisma.visibilityCampaign.findMany({ where: { clientId, id: { in: ids } }, select: { id: true, name: true } })
+        : []
+      ).map((c) => [c.id, c.name]),
+    );
+    return matches.map((m) => {
+      const cid = (m.capture as { campaignId?: string | null }).campaignId ?? null;
+      return {
+        hash: m.hash,
+        captureId: m.captureId,
+        outletCode: m.capture.outletCode,
+        windowKey: m.capture.windowKey,
+        campaignId: cid,
+        stream: cid ? (names.get(cid) ?? 'Unknown campaign') : STANDING_CAMPAIGN_LABEL,
+      };
+    });
   }
 
   // ── Form-snapshot + value extraction (mirror scheme extractMedia/extractGeo) ────

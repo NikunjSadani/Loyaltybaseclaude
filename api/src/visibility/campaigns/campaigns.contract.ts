@@ -226,7 +226,8 @@ export function outletNotInCampaignMessage(campaignName: string): string {
 }
 /** 400 — a STANDING capture for an outlet that is only in the visibility programme through a campaign this month. */
 export function campaignOnlyOutletMessage(campaignName: string): string {
-  return `This outlet has no standing visibility capture — it is only in the campaign "${campaignName}" this month. Capture it under that campaign.`;
+  // Owner sign-off 2027-01-01 (exact wording).
+  return `Capture this outlet under the campaign "${campaignName}".`;
 }
 /** 400 — the campaign-stream sales form was asked for without the outlet it is for. */
 export const CAMPAIGN_STREAM_NEEDS_OUTLET_MESSAGE = 'Choose the outlet to load this campaign’s photo form.';
@@ -650,6 +651,15 @@ export interface AuditCaptureDetail extends AuditQueueRow {
   fieldLabels: Record<string, string>;
   media: Array<{ fieldId: string; key: string; url: string }>;
   photoReviews: Record<string, unknown>;
+  /** Duplicate-photo flag: other captures holding the same photo — outlet code, stream and window (owner 2027-01-01). */
+  duplicateMatches: Array<{
+    hash: string;
+    captureId: string;
+    outletCode: string;
+    windowKey: string;
+    campaignId: string | null;
+    stream: string;
+  }>;
   reviewHistory: Array<{
     id: string;
     action: string;

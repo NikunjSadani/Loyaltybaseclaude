@@ -270,6 +270,56 @@ export function planPhotoColumns(current: Schema, usedNewestFirst: Schema[]): Ph
   });
 }
 
+/** How many "used before" captures the Duplicate photo cell names (the rest → "+N more"). */
+export const DUPLICATE_CELL_LIST_CAP = 3;
+
+/**
+ * Campaign tenants (owner sign-off 2027-01-01): the Duplicate photo cell says WHERE the photo was used before — per page
+ * capture, the OTHER captures sharing a photo hash as "<outlet code> · <Standing | campaign name> · <window>". Only
+ * called for tenants with campaign history; Bajaj keeps duplicateCaptureIds ("Yes"/"No"), unchanged.
+ */
+async function duplicateSourcesByCapture(
+  ctx: ExportRunContext,
+  captureIds: string[],
+  campaignLabel: (id: string | null) => string,
+): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>();
+  if (captureIds.length === 0) return out;
+  const own = await ctx.prisma.visibilityImageHash.findMany({
+    where: { clientId: ctx.clientId, captureId: { in: captureIds } },
+    select: { hash: true, captureId: true },
+  });
+  const hashes = [...new Set(own.map((h) => h.hash))];
+  if (hashes.length === 0) return out;
+  const sharing = await ctx.prisma.visibilityImageHash.findMany({
+    where: { clientId: ctx.clientId, hash: { in: hashes } },
+    select: { hash: true, captureId: true, capture: { select: { outletCode: true, windowKey: true, campaignId: true } } },
+  });
+  const byHash = new Map<string, Map<string, string>>();
+  for (const h of sharing) {
+    const m = byHash.get(h.hash) ?? new Map<string, string>();
+    const c = h.capture as { outletCode?: string; windowKey?: string; campaignId?: string | null } | null;
+    m.set(h.captureId, `${c?.outletCode ?? ''} · ${campaignLabel(c?.campaignId ?? null)} · ${c?.windowKey ?? ''}`);
+    byHash.set(h.hash, m);
+  }
+  for (const o of own) {
+    const holders = byHash.get(o.hash);
+    if (!holders) continue;
+    const list = out.get(o.captureId) ?? [];
+    for (const [id, label] of holders) if (id !== o.captureId && !list.includes(label)) list.push(label);
+    if (list.length) out.set(o.captureId, list);
+  }
+  return out;
+}
+
+/** The Duplicate photo cell for a campaign tenant: "No", or "Yes — same photo as A · Standing · 2026-11-P1; …". */
+export function duplicateCellWithSources(sources: string[] | undefined): string {
+  if (!sources || sources.length === 0) return 'No';
+  const shown = sources.slice(0, DUPLICATE_CELL_LIST_CAP).join('; ');
+  const more = sources.length > DUPLICATE_CELL_LIST_CAP ? ` +${sources.length - DUPLICATE_CELL_LIST_CAP} more` : '';
+  return `Yes — same photo as ${shown}${more}`;
+}
+
 /** Ids (of the given page) whose photo hash also appears on a DIFFERENT capture of the tenant. */
 async function duplicateCaptureIds(ctx: ExportRunContext, captureIds: string[]): Promise<Set<string>> {
   const dup = new Set<string>();
@@ -738,7 +788,11 @@ async function runVisibilityCaptures(
     } else {
       await loadVersions(captures.map((c) => c.formVersion));
     }
-    const dup = await duplicateCaptureIds(ctx, captures.map((c) => c.id));
+    // Campaign tenants: the duplicate cell names where the photo was used before (outlet · stream · window).
+    const dupSources = streamed
+      ? await duplicateSourcesByCapture(ctx, captures.map((c) => c.id), (id) => campaignCell(id))
+      : null;
+    const dup = dupSources ? new Set(dupSources.keys()) : await duplicateCaptureIds(ctx, captures.map((c) => c.id));
     const refByPartner = outletMasterGeo
       ? new Map<string, { lat: number; lng: number }>()
       : await referenceGeoByPartnerId(ctx, captures.map((c) => c.outlet?.partnerId ?? ''));
@@ -931,7 +985,7 @@ async function runVisibilityCaptures(
         istHumanDateTime(c.receivedAt),
         Math.max((c.currentVersion ?? 1) - 1, 0),
         location,
-        dup.has(c.id) ? 'Yes' : 'No',
+        dupSources ? duplicateCellWithSources(dupSources.get(c.id)) : dup.has(c.id) ? 'Yes' : 'No',
         reviewedBy,
         reviewedOn,
         remark,
@@ -1348,7 +1402,7 @@ async function runVisibilityCaptures(
     ['Waiting for review', 'The rep has submitted the photos; nobody has decided on every photo yet.'],
     ...campaignAboutRows([[
       VISIBILITY_ON_HOLD_STATUS,
-      'A Visibility Auditor put this visit on hold for head office with a reason (see "Held by", "Held on" and "Hold reason"). It is still waiting for review — only head office (a Client Admin) or Gifsy can approve or reject it now. It is not counted as "Waiting for review" above.',
+      'A Visibility Auditor put this visit on hold for head office with a reason (see "Held by", "Held on" and "Hold reason"). It is still waiting for review — only head office (a Client Admin) can approve or reject it now (Gifsy is view-only for this client). It is not counted as "Waiting for review" above.',
     ]]),
     ['Approved', 'Every required photo was approved. The visit counts as done for that window.'],
     ['Needs re-take', 'At least one photo was rejected and the window is still open. The rep must re-take it; the reason is in "Overall remark" and in the photo\'s own Reason column.'],
@@ -1368,7 +1422,12 @@ async function runVisibilityCaptures(
     ['Captured on / Submitted on', 'When the photo was taken on the phone / when it reached the server (India time). "Not recorded" = the phone sent no capture time ("Not recorded (old app)" for imported history).'],
     ['Re-takes', 'How many times the rep re-submitted this visit after a rejection.'],
     ['Location check', 'Whether the phone was inside the outlet\'s geo-fence: Inside fence / Outside fence / Unverifiable (no usable location), with the distance from the outlet and the phone\'s GPS accuracy.'],
-    ['Duplicate photo', '"Yes" when the same photo was also used on another visit.'],
+    [
+      'Duplicate photo',
+      streamed
+        ? '"Yes" when the same photo was also used on another visit — followed by where: the other visit\'s outlet code, its stream ("Standing" or the campaign name) and its window (first 3; "+N more").'
+        : '"Yes" when the same photo was also used on another visit.',
+    ],
     ['Reviewed by / Reviewed on', 'The person who made the latest review decision on the CURRENT version of this visit, and when (blank while the latest submission is still waiting for review).'],
     ...campaignAboutRows([[
       VISIBILITY_REVIEWED_ROLE_HEADER,

@@ -223,7 +223,16 @@ describe('fraud flags (loadFraudFlags)', () => {
           return Promise.resolve(
             hashes
               .filter((h) => where.hash.in.includes(h.hash))
-              .map((h) => ({ hash: h.hash, captureId: h.captureId, capture: { outletCode: h.outletCode ?? h.captureId.toUpperCase(), windowKey: h.windowKey ?? '2026-10-P1' } })),
+              .map((h) => ({
+                hash: h.hash,
+                captureId: h.captureId,
+                capture: {
+                  outletCode: h.outletCode ?? h.captureId.toUpperCase(),
+                  windowKey: h.windowKey ?? '2026-10-P1',
+                  // Campaign-history tenants select the other capture's stream too.
+                  ...('campaignId' in h ? { campaignId: (h as { campaignId?: string | null }).campaignId } : {}),
+                },
+              })),
           );
         }),
       },
@@ -265,6 +274,26 @@ describe('fraud flags (loadFraudFlags)', () => {
     expect(byCode.E.reasons).toEqual(['DUPLICATE_PHOTO', 'OUTSIDE_FENCE']);
     expect(byCode.IMP).toBeUndefined();
     expect(byCode.A).toBeUndefined();
+  });
+
+  it('campaign-history tenant: each duplicate match names the other capture\'s stream ("Standing" / campaign name) — owner 2027-01-01', async () => {
+    const captures = [cap('b')];
+    const hashes = [
+      { captureId: 'b', hash: 'h-dup' },
+      { captureId: 'z', hash: 'h-dup', outletCode: 'Z9', windowKey: '2026-08-P1', campaignId: 'camp1' },
+      { captureId: 'y', hash: 'h-dup', outletCode: 'Y1', windowKey: '2026-09-P1', campaignId: null },
+    ];
+    const prisma = prismaWith(captures, hashes);
+    prisma.visibilityCampaign = { findMany: jest.fn().mockResolvedValue([{ id: 'camp1', name: 'Diwali' }]) };
+    // Switched off after campaign months (recorded periods outside the flagged month → no membership reads).
+    const histCfg = { ...cfg, campaignPeriods: [{ fromMonth: '2026-01', toMonth: '2026-02' }] };
+    const res = await loadFraudFlags(prisma, 't1', histCfg, '2026-10', NOW, 1);
+    expect(res.rows[0].duplicateOf).toEqual(
+      expect.arrayContaining([
+        { outletCode: 'Z9', windowKey: '2026-08-P1', campaignId: 'camp1', stream: 'Diwali' },
+        { outletCode: 'Y1', windowKey: '2026-09-P1', campaignId: null, stream: 'Standing' },
+      ]),
+    );
   });
 
   it('one photo shared by many captures: lists at most DUPLICATE_LIST_CAP others but keeps the full count', async () => {

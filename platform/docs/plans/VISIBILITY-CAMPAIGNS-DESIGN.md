@@ -47,6 +47,16 @@ nothing goes to staging without the owner's OK.
    rewritten (reports / Excel keep their campaign outlets).
 6. **Q6 Points.** The points engine uses ONLY the standing capture over the standing universe, exactly as today;
    campaign captures feed reports and Excel only.
+7. **Team-view score (owner confirmed).** In the sales team view an outlet counts as done only when EVERY stream due
+   that window (standing and/or campaign) has an approved capture; the denominator stays distinct outlets.
+8. **Wording (owner sign-off).** Campaign-only outlet on the standing stream: `Capture this outlet under the campaign
+   "X".` · not a member: `This outlet is not in the campaign "X" this month.` · Gifsy view-only message as written
+   (`GIFSY_VIEW_ONLY_MESSAGE`). Excel About "On hold": only head office decides (Gifsy is view-only).
+9. **Duplicate photo.** Kept across streams (and outlets); every flag shown to reviewers names where the photo was used
+   before — the other capture's outlet code, stream ("Standing" / campaign name) and window: Gifsy review detail
+   (`duplicateMatches[].stream`), the client audit drawer (`duplicateMatches`), the ops-dashboard fraud list
+   (`duplicateOf[].stream`) and the Excel "Duplicate photo" cell ("Yes — same photo as …", first 3 + "+N more").
+   Campaign-history tenants only; Bajaj keeps today's shapes and "Yes"/"No".
 
 ## Current state (verified)
 - Review is Gifsy-only today: `api/src/visibility/visibility-review.controller.ts:25` `@Roles('GIFSY_ADMIN')`.

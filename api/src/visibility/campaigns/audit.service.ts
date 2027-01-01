@@ -209,6 +209,14 @@ export class VisibilityAuditService {
       formValues: Record<string, unknown> | null;
       fieldLabels: Record<string, string>;
       photoReviews: Record<string, unknown>;
+      duplicateMatches?: Array<{
+        hash: string;
+        captureId: string;
+        outletCode: string;
+        windowKey: string;
+        campaignId?: string | null;
+        stream?: string;
+      }>;
       media: Array<{ fieldId: string; key: string; label?: string; type?: string; review?: unknown; fenceStatus?: string }>;
       reviewHistory: Array<{
         id: string;
@@ -241,6 +249,16 @@ export class VisibilityAuditService {
         // Additive extras (label / review / fenceStatus) ride along; `url` = the audit media path (MIS can open it).
         media: (detail.media ?? []).map((m) => ({ ...m, url: auditMediaUrl(m.key) })),
         photoReviews: detail.photoReviews ?? {},
+        // Owner sign-off 2027-01-01: the duplicate-photo flag says where the photo was used before — the other capture's
+        // outlet code, stream ("Standing" / campaign name) and window (same matches the Gifsy review shows).
+        duplicateMatches: (detail.duplicateMatches ?? []).map((d) => ({
+          hash: d.hash,
+          captureId: d.captureId,
+          outletCode: d.outletCode,
+          windowKey: d.windowKey,
+          campaignId: d.campaignId ?? null,
+          stream: d.stream ?? STANDING_CAMPAIGN_LABEL,
+        })),
         reviewHistory: (detail.reviewHistory ?? []).map((e) => ({
           id: e.id,
           action: e.action,

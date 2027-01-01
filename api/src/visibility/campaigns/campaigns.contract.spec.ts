@@ -80,7 +80,7 @@ describe('campaigns.contract', () => {
   it('two capture streams + Gifsy view-only (owner 2027-01-01): the exact words', () => {
     expect(outletNotInCampaignMessage('Diwali endcaps')).toBe('This outlet is not in the campaign "Diwali endcaps" this month.');
     expect(campaignOnlyOutletMessage('Diwali endcaps')).toBe(
-      'This outlet has no standing visibility capture — it is only in the campaign "Diwali endcaps" this month. Capture it under that campaign.',
+      'Capture this outlet under the campaign "Diwali endcaps".',
     );
     expect(CAMPAIGN_STREAM_NEEDS_OUTLET_MESSAGE).toBe('Choose the outlet to load this campaign’s photo form.');
     expect(GIFSY_VIEW_ONLY_MESSAGE).toBe(

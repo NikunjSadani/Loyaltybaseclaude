@@ -761,6 +761,19 @@ describe('VisibilityAuditService (client Visibility Auditor)', () => {
   });
 
   // ── Audit fix round 2027-01-01 ──────────────────────────────────────────────────────────────────────────────────
+  describe('duplicate photo (owner sign-off 2027-01-01)', () => {
+    it('the audit detail lists where the photo was used before: outlet code + stream + window', async () => {
+      setRow(baseCapture({ imageHashes: [{ hash: 'h1' }] }));
+      mockPrisma.visibilityImageHash.findMany.mockResolvedValue([
+        { hash: 'h1', captureId: 'std9', capture: { outletCode: 'OC9', windowKey: thisWindow, campaignId: null } },
+      ]);
+      const { capture } = await audit.getCapture(ho, 'cap1');
+      expect(capture.duplicateMatches).toEqual([
+        { hash: 'h1', captureId: 'std9', outletCode: 'OC9', windowKey: thisWindow, campaignId: null, stream: 'Standing' },
+      ]);
+    });
+  });
+
   describe('audit fixes (S5 / S6 / S7 / S11 / U14)', () => {
     const CAMPAIGN_KEYS = ['campaignId', 'holdAt', 'holdByUserId', 'holdReason'];
 
