@@ -13,7 +13,43 @@ import {
   notOnFileScope,
   reKycTextIssues,
   textIssueOnFile,
+  withPayoutNotOnFile,
 } from './rekyc-fields';
+import { isPayoutFieldEditable } from './payout-rail.helper';
+
+describe('withPayoutNotOnFile — nothing on file ⇒ payment opens (owner 2027-01-01)', () => {
+  const mobileOnly = { mobileNumber: true, remarks: 'r' };
+
+  it('mobile-only flags + NO payout on file → payment group open: every payout field editable, cheque slot allowed', () => {
+    const eff = withPayoutNotOnFile(mobileOnly, true);
+    expect(isPayoutGroupOpen(eff)).toBe(true);
+    for (const f of ['upiId', 'accountNumber', 'ifscCode', 'bankName', 'accountHolderName'] as const) {
+      expect(isPayoutFieldEditable(f, false, eff)).toBe(true);
+    }
+    expect(isReKycFlagSet(eff, 'cancelledCheque')).toBe(true); // via the group
+    expect((eff as Record<string, unknown>).cancelledCheque).toBeUndefined(); // not flagged itself → prior cheque kept
+    expect(allowedDocTypes(eff, [])?.has('CANCELLED_CHEQUE')).toBe(true);
+    expect(isReKycFlagSet(eff, 'mobileNumber')).toBe(true);
+    expect((eff as Record<string, unknown>).remarks).toBe('r');
+    expect(mobileOnly).toEqual({ mobileNumber: true, remarks: 'r' }); // input never mutated
+  });
+
+  it('payout ON FILE → unchanged (payment stays locked on a mobile-only re-KYC)', () => {
+    const eff = withPayoutNotOnFile(mobileOnly, false);
+    expect(eff).toBe(mobileOnly);
+    expect(isPayoutFieldEditable('accountNumber', false, eff)).toBe(false);
+    expect(isPayoutFieldEditable('upiId', false, eff)).toBe(false);
+    expect(allowedDocTypes(eff, ['CANCELLED_CHEQUE'])?.has('CANCELLED_CHEQUE')).toBe(false);
+  });
+
+  it('blanket re-KYC (no field flags) / null / group already open → returned as-is', () => {
+    expect(withPayoutNotOnFile(null, true)).toBeNull();
+    const blanket = { remarks: 'x' };
+    expect(withPayoutNotOnFile(blanket, true)).toBe(blanket);
+    const grp = { upiId: true };
+    expect(withPayoutNotOnFile(grp, true)).toBe(grp);
+  });
+});
 
 describe('hasReKycFlags', () => {
   it('true when at least one field boolean is set', () => {

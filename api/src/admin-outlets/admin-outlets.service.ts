@@ -299,12 +299,27 @@ function isYes(val: string | undefined): boolean {
   return (val ?? '').trim().toLowerCase() === 'yes';
 }
 
+/** The flags the single "Payment details (Bank or UPI)" column sets. */
+const PAYMENT_DETAILS_FLAG_PROPS: (keyof Omit<ReKycFlags, 'remarks'>)[] = [
+  'bankName',
+  'accountHolderName',
+  'accountNumber',
+  'ifscCode',
+  'upiId',
+];
+
 /** Build the persisted ReKycFlags object from a parsed Re-KYC flag row. */
 function buildReKycFlags(row: ReKycFlagRowDto): ReKycFlags {
   const flags = { remarks: row.remarks ?? '' } as ReKycFlags;
   const rowAsRecord = row as unknown as Record<string, string>;
   for (const flagProp of REKYC_FLAG_PROPS) {
     flags[flagProp] = isYes(rowAsRecord[flagProp]);
+  }
+  // Single "Payment details (Bank or UPI)" column (owner 2027-01-01): "Yes" opens the whole payment group — the five
+  // payout TEXT flags (the cheque slot then opens through the group; the cheque flag itself is left as sent, so a cheque
+  // on file is kept unless the bank account changes). OR'd with the old per-field columns. Flags still REPLACE.
+  if (isYes(row.paymentDetails)) {
+    for (const k of PAYMENT_DETAILS_FLAG_PROPS) flags[k] = true;
   }
   return flags;
 }

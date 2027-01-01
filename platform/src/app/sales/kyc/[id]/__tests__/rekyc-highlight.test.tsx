@@ -26,6 +26,7 @@ vi.mock('next/link', () => ({
 
 import SalesKYCDetailPage from '../page';
 import { KYCReviewer } from '@/components/admin/kyc-reviewer';
+import { PAYOUT_MISSING_REVIEW_WARNING } from '@/lib/rekyc-fields';
 
 /** APPROVED submission with an admin re-KYC flag set on the store-board photo + a remark. */
 const REKYC_SUBMISSION = {
@@ -172,6 +173,32 @@ describe('REKYC-SALES — sales KYC detail re-KYC banner + re-entry', () => {
     expect(banner).toHaveTextContent('Pincode, Address proof');
     fireEvent.click(screen.getByText(/store information/i));
     expect(await screen.findByTestId('newly-captured-tag')).toHaveTextContent('Newly captured — nothing was on file');
+  });
+
+  it('no silent pass-through (2027-01-01): server payoutMissingAfterApproval → a loud "No payment details" warning; absent → none', async () => {
+    const render1 = async (extra: Record<string, unknown>) => {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+        ok: true,
+        json: () => Promise.resolve({ success: true, data: { submission: { ...REKYC_SUBMISSION, status: 'PENDING_ASM_APPROVAL', ...extra } } }),
+      }));
+      const params = Promise.resolve({ id: 'kyc-1' });
+      let utils: ReturnType<typeof render> | undefined;
+      await act(async () => {
+        utils = render(
+          <Suspense fallback={<div>Loading…</div>}>
+            <SalesKYCDetailPage params={params} />
+          </Suspense>,
+        );
+        await params;
+      });
+      return utils!;
+    };
+    const a = await render1({ payoutMissingAfterApproval: true });
+    expect(await screen.findByTestId('payout-missing-warning')).toHaveTextContent(PAYOUT_MISSING_REVIEW_WARNING);
+    a.unmount();
+    await render1({});
+    expect((await screen.findAllByText('Verma Traders')).length).toBeGreaterThan(0); // the detail rendered
+    expect(screen.queryByTestId('payout-missing-warning')).toBeNull();
   });
 });
 

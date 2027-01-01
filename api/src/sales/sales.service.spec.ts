@@ -1164,6 +1164,26 @@ describe('SalesService', () => {
         ]);
       };
 
+      it('NOTHING ON FILE (2027-01-01): field-flagged re-KYC + no payout on file → existingKyc.payoutNotOnFile; else absent', async () => {
+        const flagged = async (p: Record<string, unknown>, flags: Record<string, unknown> | null) => {
+          primeReentryPartner(p);
+          const assign = await mockPrisma.salesUserAssignment.findMany();
+          assign[0].outlet.reKycFlags = flags;
+          mockPrisma.salesUserAssignment.findMany.mockResolvedValue(assign);
+          const res = await service.getMyOutlets(caller);
+          return res.outlets[0].existingKyc as Record<string, unknown> | null;
+        };
+        expect((await flagged({}, { mobileNumber: true }))?.payoutNotOnFile).toBe(true);
+        expect((await flagged({ bankAccountNumber: '1' }, { mobileNumber: true }))?.payoutNotOnFile).toBe(true); // half rail
+        expect((await flagged({ upiId: 'a@upi' }, { mobileNumber: true }))?.payoutNotOnFile).toBeUndefined();
+        expect((await flagged({ bankAccountNumber: '1', ifscCode: 'I' }, { mobileNumber: true }))?.payoutNotOnFile).toBeUndefined();
+        // hidden (unverified self-captured) rail is still ON FILE
+        expect((await flagged({ upiId: 'a@upi', paymentDetailsStatus: 'UNVERIFIED' }, { mobileNumber: true }))?.payoutNotOnFile)
+          .toBeUndefined();
+        // not a field-flagged re-KYC → never sent
+        expect((await flagged({}, null))?.payoutNotOnFile).toBeUndefined();
+      });
+
       it("a visible UPI → 'upi' (UPI-first, even when a bank account is also on file)", async () => {
         primeReentryPartner({ upiId: 'shop@upi', bankAccountNumber: '123', ifscCode: 'HDFC0001' });
         const res = await service.getMyOutlets(caller);

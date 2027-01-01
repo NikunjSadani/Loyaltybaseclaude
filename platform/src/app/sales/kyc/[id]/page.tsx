@@ -27,7 +27,7 @@ import { SalesPhotoThumbStrip, SalesPhotoLightbox } from '@/components/visibilit
 import { VisibilityRejectionNote } from '@/components/visibility/VisibilityRejectionNote';
 import {
   hasReKycFlags, isReKycActionable, reKycRemarks, flaggedLabels, flaggedDocTypes, type ReKycFlags,
-  NEWLY_CAPTURED_TAG, NOT_ON_FILE_FIELD_LABELS, NOT_ON_FILE_DOC_LABELS,
+  NEWLY_CAPTURED_TAG, NOT_ON_FILE_FIELD_LABELS, NOT_ON_FILE_DOC_LABELS, PAYOUT_MISSING_REVIEW_WARNING,
 } from '@/lib/rekyc-fields';
 import { SignaturePad, SignatureClearButton, type SignaturePadHandle } from '@/components/signature-pad';
 import { SoDeclarationView } from '@/components/so-declaration-view';
@@ -93,6 +93,8 @@ interface KYCDetail {
   reKycFlags?: ReKycFlags;
   // Re-KYC "nothing on file": fields / document types captured in slots that had NOTHING on file (server getOne).
   reKycNotOnFile?: { fields: string[]; docTypes: string[] };
+  // Server getOne: approving leaves the outlet with NO payout method (bank or UPI) → loud reviewer warning.
+  payoutMissingAfterApproval?: boolean;
   gstNumber?: string;
   panNumber?: string;
   bankName?: string;
@@ -1519,6 +1521,7 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
           addressNameMismatch: s.addressNameMismatch === true,
           reKycFlags:      s.reKycFlags                        ?? undefined,
           reKycNotOnFile:  s.reKycNotOnFile                    ?? undefined,
+          payoutMissingAfterApproval: s.payoutMissingAfterApproval === true,
           gstNumber:       s.partner?.gstNumber,
           panNumber:       s.partner?.panNumber,
           bankName:        s.partner?.bankName,
@@ -1899,6 +1902,14 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
           <p className="mt-0.5">
             {[...newlyCapturedFieldLabels, ...(kyc.reKycNotOnFile?.docTypes ?? []).map((t) => NOT_ON_FILE_DOC_LABELS[t] ?? t)].join(', ')}
           </p>
+        </div>
+      )}
+
+      {/* No silent pass-through (owner 2027-01-01): approving leaves the outlet with NO payout method. */}
+      {kyc.payoutMissingAfterApproval && (
+        <div role="alert" data-testid="payout-missing-warning"
+          className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-xs text-red-800">
+          <p className="font-semibold">{PAYOUT_MISSING_REVIEW_WARNING}</p>
         </div>
       )}
 

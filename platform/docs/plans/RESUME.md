@@ -395,6 +395,13 @@ Detailed runbooks: [`runbooks/PROD-CUTOVER-RECORD.md`](runbooks/PROD-CUTOVER-REC
   computed by the server from the last accepted submission — never re-derive it on the phone.
 - **Re-KYC payment details are ONE group:** any payout flag opens bank + UPI + cheque; a changed bank account/IFSC needs a
   NEW cancelled cheque (server 400) — the old cheque is never carried to a new account or a UPI submission.
+- **Re-KYC with NO payout method on file (branch `fix/rekyc-payment-open`, owner-approved platform-wide 2027-01-01, NOT
+  pushed):** "nothing on file" = no UPI ID AND no account number + IFSC (raw partner columns; a hidden unverified rail
+  counts as on file). On a field-flagged re-KYC the payment group then OPENS as if flagged (server `withPayoutNotOnFile`
+  in `common/rekyc-fields`; wizard reads `existingKyc.payoutNotOnFile` — never re-judged). The server refuses a re-KYC
+  that could set a payout but leaves none (`resolveReKycPayout` rule e); reviewers see getOne
+  `payoutMissingAfterApproval` as a red warning. Re-KYC Excel: ONE "Payment details (Bank or UPI)" column (Yes = the
+  five payout text flags → whole group); old files with the six per-field payment columns are still accepted (OR'd).
 - ⚠️ **Known issue, OPEN (not fixed) — re-KYC for a multi-outlet partner:** the on-file docs are computed per
   PARTNER, not per outlet; and approval writes the staged address to the
   partner's **PRIMARY** outlet, not necessarily the outlet being re-KYC'd. → [`PARTNER-MULTI-OUTLET.md`](PARTNER-MULTI-OUTLET.md) §2.5b

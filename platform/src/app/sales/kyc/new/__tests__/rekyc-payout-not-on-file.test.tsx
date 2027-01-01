@@ -1,0 +1,188 @@
+/**
+ * Re-KYC "NOTHING ON FILE ⇒ PAYMENT OPENS" (owner-approved PLATFORM-WIDE 2027-01-01).
+ *
+ * Proven on Bajaj prod (outlet 50580935, vendor-imported, NO bank / UPI / cheque on file): the admin re-KYC Excel
+ * flagged only "Mobile Number". The wizard locked the payment method ("Payment method can't be changed in this re-KYC")
+ * with empty greyed bank fields, the rep submitted without payout details, and reviewers kept rejecting it.
+ *
+ * Rule (lib/rekyc-fields withPayoutNotOnFile, server common/rekyc-fields + payout-rail.helper): on a FIELD-FLAGGED
+ * re-KYC whose partner has NO payout method on file (server-judged: existingKyc.payoutNotOnFile) the payment group
+ * OPENS as if flagged — the rep picks bank or UPI within the permitted rails, the fields are REQUIRED, and a bank
+ * account needs a cancelled cheque. A partner WITH a payout on file keeps today's behaviour (payment locked).
+ */
+import React from 'react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { withPayoutNotOnFile, isPayoutGroupOpen, PAYOUT_NOT_ON_FILE_NOTICE, flaggedLabels } from '@/lib/rekyc-fields';
+import { decidePayoutRail, isPayoutFieldEditable } from '@/lib/payout-rail';
+
+vi.mock('@/lib/location-required', () => ({ isLocationRequired: () => false }));
+vi.mock('@/lib/use-location-setting', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/use-location-setting')>()),
+  useLocationSetting: () => ({ lastKnown: false, gateEnabled: false, requireForForm: false, captureHold: false, settingsNote: false }),
+}));
+vi.mock('next/navigation', () => ({ useRouter: () => ({ push: vi.fn(), back: vi.fn() }) }));
+vi.mock('next/link', () => ({
+  default: ({ href, children, ...p }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { href: string }) =>
+    <a href={href} {...p}>{children}</a>,
+}));
+vi.mock('jsqr', () => ({ default: vi.fn().mockReturnValue(null) }));
+const upi = { enabled: true };
+vi.mock('@/lib/gifsy-settings', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/gifsy-settings')>();
+  return {
+    ...actual,
+    getGifsySettings: () => {
+      const s = actual.getGifsySettings();
+      return { ...s, salesApp: { ...s.salesApp, upiEnabled: upi.enabled, upiManualEntry: true } };
+    },
+  };
+});
+
+import NewKYCPage from '../page';
+
+type Json = Record<string, unknown>;
+const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+
+const MOBILE_ONLY = { mobileNumber: true };
+const ON_FILE_DOCS = ['GST_CERTIFICATE', 'SELFIE', 'STORE_BOARD_PHOTO', 'SHOP_ESTABLISHMENT'];
+
+/** An imported partner: identity on file, NO bank / UPI (the 50580935 shape). */
+const NOTHING = {
+  partnerName: 'Verma Traders', mobile: '7766554433',
+  gstNumber: '27AAPFU0939F1Z5', panNumber: 'AAPFU0939F',
+  address: '12 MG Road', city: 'Pune', state: 'Maharashtra', pincode: '411001',
+  bankName: '', accountHolderName: '', accountNumber: '', ifscCode: '', upiId: '', paymentMode: null,
+  onFileDocTypes: ON_FILE_DOCS, payoutNotOnFile: true,
+};
+const WITH_BANK = {
+  ...NOTHING, bankName: 'HDFC Bank', accountHolderName: 'Suresh Verma', accountNumber: '123456789012',
+  ifscCode: 'HDFC0001234', paymentMode: 'bank', payoutNotOnFile: undefined,
+};
+
+function outlet(existing: Json, requiredPaymentType: 'ANY' | 'BANK' | 'UPI' = 'ANY'): Json {
+  return {
+    id: 'OUT1', outletCode: '50580935', name: 'Verma Traders', mobile: '7766554433',
+    type: 'SSS', kycStatus: 'RE_KYC_REQUIRED', kycId: 'K1', requiredPaymentType,
+    existingKyc: existing, reKycFlags: MOBILE_ONLY,
+  };
+}
+
+function install(o: Json) {
+  vi.stubGlobal('fetch', vi.fn((url: string) => {
+    const u = String(url);
+    if (u.includes('/api/sales/outlets')) return ok({ success: true, data: { outlets: [o] } });
+    if (u.includes('/api/kyc/K1')) {
+      return ok({ success: true, data: { submission: {
+        id: 'K1', status: 'APPROVED', addressNameMismatch: false,
+        documents: ON_FILE_DOCS.map((t) => ({
+          documentType: t, fileKey: `kyc/${t}.jpg`, fileUrl: `https://storage.googleapis.com/b/${t}.jpg`,
+          viewUrl: 'data:image/jpeg;base64,AAAA', fileName: `${t}.jpg`, mimeType: 'image/jpeg', fileSizeBytes: 1000,
+        })),
+        boardPhotoLat: 18.52, boardPhotoLng: 73.85, boardPhotoGeoAccuracy: 10, boardPhotoGeoAt: new Date().toISOString(),
+        paymentLat: 18.52, paymentLng: 73.85, paymentGeoAccuracy: 10, paymentGeoAt: new Date().toISOString(),
+      } } });
+    }
+    return ok({ success: true, data: {} });
+  }));
+}
+
+const gateItems = () => {
+  const g = screen.queryByTestId('step-gate');
+  return g ? within(g).queryAllByRole('listitem').map((li) => li.textContent?.trim()) : [];
+};
+async function continueFrom() {
+  const btn = await screen.findByRole('button', { name: /continue/i });
+  await waitFor(() => expect(btn).not.toBeDisabled());
+  fireEvent.click(btn);
+}
+async function gotoBank(o: Json) {
+  install(o);
+  render(<NewKYCPage />);
+  await waitFor(() =>
+    expect((globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls.some((c) => String(c[0]).includes('/api/kyc/K1'))).toBe(true),
+  );
+  await screen.findByTestId('rekyc-summary-banner');
+  await continueFrom(); // Details → Address
+  await screen.findByPlaceholderText('City');
+  await continueFrom(); // Address → Bank
+  await screen.findByText('Bank Details');
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  upi.enabled = true;
+  localStorage.setItem('token', 'tok');
+  window.history.replaceState({}, '', '/sales/kyc/new?outletId=OUT1');
+});
+afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); });
+
+describe('lib — withPayoutNotOnFile', () => {
+  it('mobile-only flags + nothing on file → payment group open, both rails free; on file → unchanged', () => {
+    const eff = withPayoutNotOnFile(MOBILE_ONLY, true);
+    expect(isPayoutGroupOpen(eff)).toBe(true);
+    const ctx = { isNewKyc: false, flags: eff, stored: {}, liveRail: null, permittedRails: ['bank', 'upi'] as ('bank' | 'upi')[] };
+    for (const f of ['bankName', 'accountHolderName', 'accountNumber', 'ifscCode', 'upiId', 'cheque'] as const) {
+      expect(isPayoutFieldEditable(f, ctx)).toBe(true);
+    }
+    const d = decidePayoutRail(ctx);
+    expect(d.lockedRail).toBeNull();
+    expect(d.lockedByReKyc).toBe(false);
+    // mandate BANK → locked to bank, NOT "because of the re-KYC"
+    const b = decidePayoutRail({ ...ctx, permittedRails: ['bank'] });
+    expect(b).toMatchObject({ lockedRail: 'bank', lockedByReKyc: false });
+    expect(withPayoutNotOnFile(MOBILE_ONLY, false)).toBe(MOBILE_ONLY);
+    expect(withPayoutNotOnFile(null, true)).toBeNull();
+    // the admin's own request wording is unaffected (the wizard reads the raw flags for it)
+    expect(flaggedLabels(MOBILE_ONLY)).toEqual(['Mobile Number']);
+  });
+});
+
+describe('wizard — nothing on file ⇒ payment opens', () => {
+  it('ANY mandate (UPI on): toggle FREE, no rail-lock note, bank fields editable + REQUIRED, cheque required, honest notice', async () => {
+    await gotoBank(outlet(NOTHING));
+    expect(screen.queryByTestId('rekyc-rail-lock-note')).not.toBeInTheDocument();
+    expect(screen.queryByText("Payment method can't be changed in this re-KYC")).not.toBeInTheDocument();
+    expect(await screen.findByTestId('payment-mode-toggle')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('HDFC Bank')).not.toBeDisabled();
+    expect(screen.getByPlaceholderText('Account number')).not.toBeDisabled();
+    await waitFor(() => expect(gateItems()).toEqual(expect.arrayContaining(['Bank name', 'Account number', 'IFSC code', 'Cancelled cheque'])));
+    expect(screen.getByTestId('rekyc-bank-notice')).toHaveTextContent(PAYOUT_NOT_ON_FILE_NOTICE);
+    // opened by "nothing on file", not by the admin → never "Re-enter required"
+    expect(screen.getByTestId('payout-note-accountNumber')).toHaveTextContent('Open in this re-KYC');
+    // the summary banner still lists only what the ADMIN asked for
+    expect(screen.getByTestId('rekyc-summary-banner')).toHaveTextContent('Re-KYC requested for: Mobile Number.');
+  }, 30000);
+
+  it('ANY mandate: switching to UPI → the UPI ID is editable + REQUIRED, no cheque needed', async () => {
+    await gotoBank(outlet(NOTHING));
+    fireEvent.click(await screen.findByRole('button', { name: /upi id/i }));
+    expect(await screen.findByTestId('manual-upi-input')).not.toBeDisabled();
+    await waitFor(() => expect(gateItems()).toContain('UPI ID'));
+    expect(gateItems()).not.toContain('Cancelled cheque');
+    expect(screen.getByTestId('rekyc-bank-notice')).toHaveTextContent('No cancelled cheque is needed for UPI.');
+  }, 30000);
+
+  it('BANK mandate: no toggle (bank only), bank fields editable + required', async () => {
+    await gotoBank(outlet(NOTHING, 'BANK'));
+    expect(screen.queryByTestId('payment-mode-toggle')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('rekyc-rail-lock-note')).not.toBeInTheDocument();
+    expect(screen.getByPlaceholderText('Account number')).not.toBeDisabled();
+    await waitFor(() => expect(gateItems()).toContain('Account number'));
+  }, 30000);
+
+  it('UPI-off tenant (ANY mandate → bank only): no toggle, bank required', async () => {
+    upi.enabled = false;
+    await gotoBank(outlet(NOTHING));
+    expect(screen.queryByTestId('payment-mode-toggle')).not.toBeInTheDocument();
+    expect(screen.getByPlaceholderText('HDFC0001234')).not.toBeDisabled();
+    await waitFor(() => expect(gateItems()).toContain('IFSC code'));
+  }, 30000);
+
+  it('CONTROL — a payout ON FILE + mobile-only flags: payment stays LOCKED (unchanged), nothing demanded', async () => {
+    await gotoBank(outlet(WITH_BANK));
+    expect(await screen.findByPlaceholderText('Account number')).toBeDisabled();
+    expect(screen.queryByTestId('rekyc-bank-notice')).not.toBeInTheDocument();
+    expect(gateItems()).not.toContain('Account number');
+  }, 30000);
+});

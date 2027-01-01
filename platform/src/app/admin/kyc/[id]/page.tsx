@@ -27,6 +27,7 @@ import { readUnassumedGifsy } from '@/lib/kyc-doc-label';
 import { getAssumedBrand, getStoredUser } from '@/lib/auth-client';
 import {
   hasReKycFlags, reKycRemarks, flaggedLabels, flaggedDocTypes, type ReKycFlags, NOT_ON_FILE_FIELD_LABELS,
+  PAYOUT_MISSING_REVIEW_WARNING,
 } from '@/lib/rekyc-fields';
 import type { EntityType, GSTRegistrationType } from '@/lib/invoice';
 import { SoDeclarationView } from '@/components/so-declaration-view';
@@ -121,6 +122,8 @@ interface ApiKycDetail {
   reKycFlags?: ReKycFlags;
   // Re-KYC "nothing on file": captured where NOTHING was on file (server getOne). Absent when none.
   reKycNotOnFile?: { fields: string[]; docTypes: string[] };
+  // Server getOne: approving leaves the outlet with NO payout method (bank or UPI). Absent otherwise.
+  payoutMissingAfterApproval?: boolean;
   // Wave-3 grouped child: per-field "current value matches the approved parent" map,
   // server-computed PRE-MASK (safe under PII masking). Keyed on panNumber/gstNumber/
   // bankAccountNumber/ifscCode/upiId/bankName/bankAccountHolder/ownerName/businessName/phone.
@@ -266,6 +269,7 @@ type KycDetailShape = {
   verificationItems: Array<{ fieldKey: string; decision: string; remark?: string | null; source?: string | null }>;
   reKycFlags: ReKycFlags;
   reKycNotOnFile?: { fields: string[]; docTypes: string[] };
+  payoutMissingAfterApproval: boolean;
   addressNameMismatch: boolean;
   // Re-KYC staged identity/payout changes (proposed vs current), or undefined when none.
   proposedChanges?: ProposedChanges;
@@ -674,6 +678,7 @@ function mapApiKycDetail(s: ApiKycDetail): KycDetailShape {
     id:               s.id,
     reKycFlags:       s.reKycFlags ?? null,
     reKycNotOnFile:   s.reKycNotOnFile ?? undefined,
+    payoutMissingAfterApproval: s.payoutMissingAfterApproval === true,
     addressNameMismatch: s.addressNameMismatch === true,
     proposedChanges,
     parentVerified:   s.parentVerified ?? undefined,
@@ -1905,6 +1910,14 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
                   The signed PDF below is the audit evidence; GST / address-document checks are not required for this flow.
                 </span>
               </div>
+            </div>
+          )}
+
+          {kyc.payoutMissingAfterApproval && (
+            <div role="alert" data-testid="payout-missing-warning"
+              className="flex gap-2.5 items-start bg-red-50 border border-red-200 rounded-xl p-3 text-[12.5px] text-red-800">
+              <AlertTriangle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{PAYOUT_MISSING_REVIEW_WARNING}</span>
             </div>
           )}
 
