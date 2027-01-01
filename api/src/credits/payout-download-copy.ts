@@ -4,7 +4,9 @@ import type { PrismaService } from '../prisma/prisma.service';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import {
   PAYOUT_COPY_TITLE_PREFIX,
+  PAYOUT_RECORD_COPY_LABEL,
   generatePayoutFileBuffer,
+  payoutFileTitle,
   type PayoutBatch,
   type PayoutBatchRow,
 } from './credits.helpers';
@@ -37,6 +39,8 @@ import {
  * row is an outlet the download froze bank details for. Otherwise it stays marked. This is safe for the UTR upload
  * because the upload matches rows by the "Outlet ID" column to the entries still linked to THIS download
  * (credits.helpers parseUtrUpload + credits.service uploadUtr) — never by row position, amount, phone or Deactivated.
+ * Its title row carries a human "RECORD COPY: for entering UTR results only — do NOT send to the bank" label (not the
+ * machine COPY prefix, no "Status now" column), bank details are kept, and its audit row stores the rows handed out.
  *
  * Every download needs an explicit acknowledgement (server-enforced, `requiredAck`): `acknowledgeChanged` when marked;
  * `acknowledgeRecordOnly` for an unmarked REBUILT copy ("only to record UTRs, NOT to send to the bank"); else
@@ -170,6 +174,14 @@ interface BankSnap {
 
 const paiseOf = (rupees: number): number => Math.round(rupees * 100);
 const plural = (n: number, one: string, many: string) => (n === 1 ? one : many);
+/** Indian digit grouping ("2,887", "18,82,081"). */
+const count = (n: number): string => new Intl.NumberFormat('en-IN').format(n);
+/** Same semantics as the platform's formatInrPaise: integer paise → "₹18,82,081.00" (Indian grouping). */
+function inr(paise: number): string {
+  const p = Math.round(paise);
+  const abs = Math.abs(p);
+  return `${p < 0 ? '-' : ''}₹${count(Math.floor(abs / 100))}.${String(abs % 100).padStart(2, '0')}`;
+}
 
 /** "payout-PD-2026-11-003 (copy).xlsx" — the original server filename + " (copy)". */
 export function copyFileName(downloadCode: string): string {
@@ -182,6 +194,16 @@ export function markedCopyTitle(downloadCode: string, rebuiltOnly = false): stri
     ? `${PAYOUT_COPY_TITLE_PREFIX}${downloadCode} — rebuilt copy, not the original file, do NOT upload to the bank as-is`
     : `${PAYOUT_COPY_TITLE_PREFIX}${downloadCode} — some rows already paid/changed, do NOT upload to the bank as-is`;
 }
+
+/**
+ * Title row of an UNMARKED rebuilt copy: the normal title + the RECORD COPY label. Never starts with
+ * PAYOUT_COPY_TITLE_PREFIX, so parseUtrUpload accepts it.
+ */
+export function recordCopyTitle(batch: Pick<PayoutBatch, 'period' | 'groupType' | 'fieldName' | 'fieldId' | 'id'>): string {
+  return `${payoutFileTitle(batch)} — ${PAYOUT_RECORD_COPY_LABEL}`;
+}
+
+const ACK_FLAGS: PayoutCopyAck[] = ['acknowledgeChanged', 'acknowledgeSent', 'acknowledgeRecordOnly'];
 
 async function loadDownload(prisma: PrismaService, user: JwtPayload, id: string): Promise<DownloadRec> {
   // Tenant-scoped exactly like …/payout-downloads/:id/summary: another tenant's id is "not found".
@@ -462,26 +484,31 @@ function toPreview(b: Built, states: CopyRowState[]): PayoutCopyPreview {
   });
   const marked = changedTotal > 0 || incomplete || (b.source === 'REBUILT' && !rebuiltUnmarked);
   const requiredAck: PayoutCopyAck = marked ? 'acknowledgeChanged' : rebuiltUnmarked ? 'acknowledgeRecordOnly' : 'acknowledgeSent';
-  const money = (p: number) => `₹${(p / 100).toFixed(2)}`;
-  const rowsWord = `${rowCount} ${plural(rowCount, 'row', 'rows')}`;
+  const rowsWord = `${count(rowCount)} ${plural(rowCount, 'row', 'rows')}`;
   let caseNote: string;
   if (blocked) {
     caseNote = 'Rebuilt copy — it totals MORE than the original file, so it cannot be downloaded.';
   } else if (rebuiltUnmarked) {
     caseNote =
       `Rebuilt copy — every row is still awaiting the bank result and the total matches the original exactly ` +
-      `(${rowsWord}, ${money(totalPaise)}), so it is not marked and can be used to upload UTRs. ` +
-      'The original row count was not recorded for this older download, so the match is on the exact total.';
+      `(${rowsWord}, ${inr(totalPaise)}), so it is not marked and can be used to upload UTRs.` +
+      (b.originalRowCount === null
+        ? ' The original row count was not recorded for this older download, so the match is on the exact total.'
+        : '');
   } else if (b.source === 'REBUILT') {
+    const diff = Math.abs(totalPaise - originalTotalPaise);
     const why =
-      changedTotal > 0 ? `${changedTotal} ${plural(changedTotal, 'row has', 'rows have')} changed since`
-      : incomplete ? `its total (${money(totalPaise)}) differs from the original (${money(originalTotalPaise)})`
-      : b.originalRowCount !== null && rowCount !== b.originalRowCount ? `it has ${rowsWord} but the original had ${b.originalRowCount}`
-      : b.missingSnapshot > 0 ? `${b.missingSnapshot} ${plural(b.missingSnapshot, 'row has', 'rows have')} no bank details frozen with the original`
+      changedTotal > 0 ? `${count(changedTotal)} ${plural(changedTotal, 'row has', 'rows have')} changed since`
+      : incomplete
+        ? `its total (${inr(totalPaise)}) differs from the original (${inr(originalTotalPaise)})` +
+          // Audit 1 #3: a per-payout TDS rounding difference can move a rebuilt line by a paisa.
+          (diff <= rowCount ? ` — a difference this small (${inr(diff)}) can come from TDS rounding; contact Gifsy tech before relying on it` : '')
+      : b.originalRowCount !== null && rowCount !== b.originalRowCount ? `it has ${rowsWord} but the original had ${count(b.originalRowCount)}`
+      : b.missingSnapshot > 0 ? `${count(b.missingSnapshot)} ${plural(b.missingSnapshot, 'row has', 'rows have')} no bank details frozen with the original`
       : 'it has no rows';
     caseNote = `Rebuilt copy — marked as a COPY because ${why}. It cannot be used to upload UTRs.`;
   } else if (marked) {
-    caseNote = `Exact copy — marked as a COPY because ${changedTotal} ${plural(changedTotal, 'row has', 'rows have')} changed since. It cannot be used to upload UTRs.`;
+    caseNote = `Exact copy — marked as a COPY because ${count(changedTotal)} ${plural(changedTotal, 'row has', 'rows have')} changed since. It cannot be used to upload UTRs.`;
   } else {
     caseNote = 'Exact copy — no row has changed since, so the file is the original content.';
   }
@@ -538,21 +565,32 @@ export async function payoutDownloadCopyFile(
     throw new ConflictException({
       message:
         `No copy was made — the rebuilt ${b.rec.downloadCode} totals MORE than the original file ` +
-        `(₹${(preview.totalPaise / 100).toFixed(2)} vs ₹${(preview.originalTotalPaise / 100).toFixed(2)}), so it cannot be a true copy. ` +
+        `(${inr(preview.totalPaise)} vs ${inr(preview.originalTotalPaise)}), so it cannot be a true copy. ` +
         'Contact Gifsy tech for the original file.',
-      details: { preview },
+      details: { preview, code: 'COPY_BLOCKED' },
     });
   }
-  // Only the acknowledgement the CURRENT state needs counts (a different one — e.g. acknowledgeSent for an unmarked
-  // rebuilt copy — is refused, so the operator always confirmed the wording that applies).
-  if (ack[preview.requiredAck] !== true) {
-    const message =
+  // Only the acknowledgement the CURRENT state needs counts. Any OTHER flag set → ACK_MISMATCH (the operator must have
+  // confirmed exactly the wording that applies — never "tick everything"). Missing → ACK_REQUIRED (with the fresh
+  // preview: usually the statuses changed since the preview the operator confirmed).
+  const extra = ACK_FLAGS.filter((f) => f !== preview.requiredAck && ack[f] === true);
+  const hasRequired = ack[preview.requiredAck] === true;
+  if (extra.length > 0 || !hasRequired) {
+    // The copy-specific wording of what IS needed (when the needed one is missing — usually the statuses changed
+    // since the preview the operator confirmed, and the fresh preview rides along).
+    const needed =
       preview.requiredAck === 'acknowledgeChanged'
-        ? `No copy was made — ${preview.caseNote} Check the counts and confirm again.`
+        ? `No copy was made. ${preview.caseNote} Check the counts and confirm again.`
         : preview.requiredAck === 'acknowledgeRecordOnly'
-          ? 'No copy was made — confirm you will use this rebuilt copy only to record bank results (UTRs) and will NOT send it to the bank.'
+          ? 'No copy was made — confirm you will use this rebuilt copy only to record bank results (UTRs) and will NOT send it to the bank. If this option is not shown, reload the page.'
           : 'No copy was made — confirm you checked with finance that the original file was NOT uploaded to the bank.';
-    throw new ConflictException({ message, details: { preview } });
+    throw new ConflictException({
+      message: hasRequired
+        ? 'No copy was made — a confirmation that does not apply to this copy was also sent (only the one shown for this ' +
+          'copy may be ticked). Reload the page and confirm again.'
+        : needed,
+      details: { preview, code: extra.length > 0 ? 'ACK_MISMATCH' : 'ACK_REQUIRED' },
+    });
   }
   const batch: PayoutBatch = {
     id: b.rec.downloadCode,
@@ -571,6 +609,8 @@ export async function payoutDownloadCopyFile(
   const buffer = generatePayoutFileBuffer(
     batch,
     preview.marked ? { title: markedCopyTitle(b.rec.downloadCode, preview.changed.total === 0 && !preview.incomplete), statusNow: states.map((s) => STATUS_NOW[s]) } : undefined,
+    // Owner 2027-01-01: the unmarked rebuilt copy carries a human "RECORD COPY" label (not the machine COPY prefix).
+    preview.rebuiltUnmarked ? { title: recordCopyTitle(batch) } : {},
   );
   await prisma.auditLog.create({
     data: {
@@ -595,6 +635,11 @@ export async function payoutDownloadCopyFile(
         totalPaise: preview.totalPaise,
         originalTotalPaise: preview.originalTotalPaise,
         originalRowCount: preview.originalRowCount,
+        // The rows this usable rebuilt copy handed out (same shape as the file snapshot — no personal data), so what the
+        // UTR upload later applied can be traced to exactly this file.
+        ...(preview.rebuiltUnmarked
+          ? { rows: b.rows.map((r) => ({ outletId: r.outletId, entryIds: r.entryIds ?? [], amountPaise: paiseOf(r.amount) })) }
+          : {}),
         incomplete: preview.incomplete,
         changed: preview.changed,
       })) as Prisma.InputJsonValue,

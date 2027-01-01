@@ -35,7 +35,7 @@ import {
   ReversalAction,
 } from './dto/credits.dto';
 import { CreditAwardType } from '@prisma/client';
-import { PAYOUT_FILE_HEADERS, generatePayoutFileBuffer } from './credits.helpers';
+import { PAYOUT_FILE_HEADERS, PAYOUT_RECORD_COPY_LABEL, generatePayoutFileBuffer } from './credits.helpers';
 import { RAISED_UNDER_OLD_ENGINE_MESSAGE, ReversalAttentionException, walletNotSequencedMessage } from '../wallet/reversal-policy';
 
 // ─── Mock wallet service ──────────────────────────────────────────────────────
@@ -2924,7 +2924,7 @@ describe('CreditsService', () => {
         id: downloadCode, creditBatchId: 'MULTI', period: '2026-05', groupType: 'STANDARD', status: 'OPEN',
         downloadedAt: '2026-06-01T00:00:00Z', downloadedBy: 'g1', totalAmount: 200, bankSnapshots: [],
         rows: [row('O2', 100, '9000000000', true), row('O1', 100, '9111111111', false)],
-      } as any);
+      } as any, undefined, { title: `Payout File — May 2026 — ${downloadCode} — ${PAYOUT_RECORD_COPY_LABEL}` });
       const aoa = XLSX.utils.sheet_to_json<any[]>(XLSX.read(copy, { type: 'buffer' }).Sheets.Payout, { header: 1, defval: '' });
       const utrCol = aoa[1].indexOf('UTR');
       const okCol = aoa[1].indexOf('Success/Failure');
@@ -2948,6 +2948,70 @@ describe('CreditsService', () => {
         where: { id: { in: ['e1'] }, status: 'PROCESSING' },
         data: { status: 'PAID', utr: 'UTRALPHA0001', paidAt: expect.any(Date) },
       });
+    });
+
+    it('owner 2027-01-01 end-to-end: the REAL rebuilt copy (payoutDownloadCopyFile) → uploadUtr flips only entries still PROCESSING, per outlet', async () => {
+      const rec = {
+        id: 'd1', clientId: 'deoleo', downloadCode, period: '2026-05', groupType: 'STANDARD', fieldId: null, fieldName: null,
+        downloadedBy: 'g1', downloadedAt: new Date('2026-06-01T05:00:00Z'), totalAmountPaise: BigInt(20000),
+        bankSnapshots: [
+          { outletId: 'O1', bankName: 'HDFC', accountNumber: '111', ifscCode: 'HDFC0001', upiId: '', phone: '9900000001', isDeactivated: false },
+          { outletId: 'O2', bankName: 'SBI', accountNumber: '222', ifscCode: 'SBIN0002', upiId: '', phone: '9900000002', isDeactivated: false },
+        ],
+        entries: [
+          { id: 'e1', outletId: 'O1', status: 'PROCESSING', utr: null, amountPaise: BigInt(10000) },
+          { id: 'e2', outletId: 'O2', status: 'PROCESSING', utr: null, amountPaise: BigInt(7500) },
+          { id: 'e3', outletId: 'O2', status: 'PROCESSING', utr: null, amountPaise: BigInt(2500) },
+        ],
+      };
+      mockPrisma.creditPayoutDownload.findFirst.mockResolvedValue(rec);
+      // Linked entries in a different order from the original file (O2 first).
+      const linked = [
+        { id: 'e2', outletId: 'O2', outletName: 'Beta', amountPaise: BigInt(7500), tdsDeductedPaise: BigInt(0), status: 'PROCESSING', utr: null },
+        { id: 'e3', outletId: 'O2', outletName: 'Beta', amountPaise: BigInt(2500), tdsDeductedPaise: BigInt(0), status: 'PROCESSING', utr: null },
+        { id: 'e1', outletId: 'O1', outletName: 'Alpha', amountPaise: BigInt(10000), tdsDeductedPaise: BigInt(0), status: 'PROCESSING', utr: null },
+      ];
+      mockPrisma.creditPayoutEntry.findMany.mockImplementation(async ({ where }: any) => {
+        if (where?.downloadId === 'd1') return linked;
+        if (where?.id?.in) return linked.filter((e) => where.id.in.includes(e.id)).map((e) => ({ id: e.id, status: 'PROCESSING', downloadId: 'd1' }));
+        return [];
+      });
+      mockPrisma.outlet.findMany.mockResolvedValue([
+        { outletCode: 'O1', name: 'A', phone: '', isActive: true, partnerId: 'p1', partner: { ownerName: 'A', phone: '9900000041', bankAccountNumber: '111' } },
+        { outletCode: 'O2', name: 'B', phone: '', isActive: true, partnerId: 'p2', partner: { ownerName: 'B', phone: '9900000042', bankAccountNumber: '222' } },
+      ]);
+      (mockPrisma as any).auditLog = { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({}) };
+
+      const copy = await service.payoutDownloadCopyFile(gifsy, 'd1', { acknowledgeRecordOnly: true });
+      expect(copy.preview).toMatchObject({ source: 'REBUILT', marked: false, rebuiltUnmarked: true });
+      const aoa = XLSX.utils.sheet_to_json<any[]>(XLSX.read(copy.buffer, { type: 'buffer' }).Sheets.Payout, { header: 1, defval: '' });
+      expect(String(aoa[0][0])).toContain('RECORD COPY');
+      expect(aoa.slice(2).map((r) => r[1])).toEqual(['O2', 'O1']);
+      const utrCol = aoa[1].indexOf('UTR');
+      const okCol = aoa[1].indexOf('Success/Failure');
+      for (const r of aoa.slice(2)) {
+        r[utrCol] = r[1] === 'O1' ? 'UTRALPHA0001' : 'UTRBETA00002';
+        r[okCol] = 'Success';
+      }
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'Payout');
+      const file = { buffer: XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer } as Express.Multer.File;
+
+      // Between the copy and the upload, e3 was settled by another apply: only PROCESSING entries may flip.
+      mockTx.creditPayoutEntry.findMany
+        .mockResolvedValueOnce([
+          { id: 'e1', outletId: 'O1', status: 'PROCESSING', amountPaise: BigInt(10000), tdsDeductedPaise: 0n, tdsSection: null, period: '2026-05' },
+          { id: 'e2', outletId: 'O2', status: 'PROCESSING', amountPaise: BigInt(7500), tdsDeductedPaise: 0n, tdsSection: null, period: '2026-05' },
+          { id: 'e3', outletId: 'O2', status: 'PAID', amountPaise: BigInt(2500), tdsDeductedPaise: 0n, tdsSection: null, period: '2026-05' },
+        ])
+        .mockResolvedValueOnce([{ id: 'e1', status: 'PAID' }, { id: 'e2', status: 'PAID' }, { id: 'e3', status: 'PAID' }]);
+      const res = (await service.uploadUtr(gifsy, 'd1', file, true)) as { applied: boolean; paidCount: number };
+      expect(res.applied).toBe(true);
+      const flips = mockTx.creditPayoutEntry.updateMany.mock.calls.map((c: any[]) => c[0]);
+      expect(flips).toContainEqual({ where: { id: { in: ['e2'] }, status: 'PROCESSING' }, data: { status: 'PAID', utr: 'UTRBETA00002', paidAt: expect.any(Date) } });
+      expect(flips).toContainEqual({ where: { id: { in: ['e1'] }, status: 'PROCESSING' }, data: { status: 'PAID', utr: 'UTRALPHA0001', paidAt: expect.any(Date) } });
+      expect(flips.some((f: any) => f.where?.id?.in?.includes('e3'))).toBe(false);
+      delete (mockPrisma as any).auditLog;
     });
 
     it('owner 2026-11-25 "TDS invoice only on success": the 194C TDS hook runs for exactly the rows this apply PAID — never a FAILED one', async () => {
