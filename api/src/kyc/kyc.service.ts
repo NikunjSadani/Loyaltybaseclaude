@@ -600,6 +600,35 @@ export interface BulkVerifyDryRunResult {
   errorCount: number;
   errorsTruncated: boolean;
   summary: KycVerifyParseResult['summary'];
+  /** Audit #5 (owner 2027-01-01): rows whose approval would leave the outlet with NO payout method (bank or UPI).
+   *  Non-blocking, shown per row on the preview. Key absent when none. */
+  warnings?: Array<{ rowNumber: number; submissionId: string; message: string }>;
+}
+
+/** Bulk-verify preview warning (same meaning as getOne payoutMissingAfterApproval). */
+export const BULK_PAYOUT_MISSING_WARNING = 'Approving leaves this outlet unable to receive payouts';
+
+/**
+ * Would approving this submission leave the partner with NO payout method? RAW live routing columns overlaid with the
+ * effective proposal (non-empty staged values + explicit-null clears) — exactly what approval writes. "Any payout on
+ * file counts" (owner 2027-01-01).
+ */
+export function payoutMissingAfterApproval(
+  livePartner: Record<string, unknown> | null | undefined,
+  proposedRaw: unknown,
+  outletReKycFlags: unknown,
+): boolean {
+  if (!livePartner) return false;
+  let prop: Record<string, unknown> = {};
+  if (proposedRaw && typeof proposedRaw === 'object' && !Array.isArray(proposedRaw)) {
+    const eff = effectiveProposedPayout(proposedRaw as Record<string, unknown>, outletReKycFlags, livePartner);
+    prop = { ...eff.proposal, ...eff.clears };
+  }
+  const after = (k: string): unknown =>
+    k in prop && (prop[k] === null || (typeof prop[k] === 'string' && (prop[k] as string).trim() !== ''))
+      ? prop[k]
+      : livePartner[k];
+  return isPayoutMissingOnFile({ upiId: after('upiId'), accountNumber: after('bankAccountNumber'), ifscCode: after('ifscCode') });
 }
 
 /**
@@ -2861,18 +2890,15 @@ export class KycService {
       });
       // "Nothing on file ⇒ payment opens" (owner 2027-01-01): NO payout method on file (raw columns) → the payment
       // group is open on this re-KYC exactly as if flagged (the rep picks bank / UPI; resolveReKycPayout then requires it).
-      // A stored method the outlet may not use (mandate / tenant UPI gate) counts as missing (audit #3).
+      // Owner 2027-01-01: ANY payout on file counts (regardless of mandate / UPI gate).
       const rawFlags = reKycFlags;
       reKycFlags = withPayoutNotOnFile(
         reKycFlags,
-        isPayoutMissingOnFile(
-          {
-            upiId: storedPartner?.upiId,
-            accountNumber: storedPartner?.bankAccountNumber,
-            ifscCode: storedPartner?.ifscCode,
-          },
-          (r) => isPaymentModeAllowed(outlet.requiredPaymentType, r, salesApp.upiEnabled),
-        ),
+        isPayoutMissingOnFile({
+          upiId: storedPartner?.upiId,
+          accountNumber: storedPartner?.bankAccountNumber,
+          ifscCode: storedPartner?.ifscCode,
+        }),
       );
       payoutOpenedNotOnFile = reKycFlags !== rawFlags;
       // "Nothing on file" cheque rule: the bank rail must be reachable — account number AND IFSC each flagged OR
@@ -3804,10 +3830,19 @@ export class KycService {
           [PAYOUT_CARRIED_KEY]: payoutRail
             ? carriedPayoutRouting(payoutRail, partnerDetails as Record<string, unknown>, storedPayout)
             : undefined,
-          // Approval race (owner 2027-01-01): payment opened ONLY because no usable payout was on file → record what
-          // WAS on file; approval refuses (409) if the partner's payout changed since (payoutOnFileChangedSinceSubmit).
-          // Internal bookkeeping (stripped like payoutCarried). Absent otherwise.
-          [PAYOUT_ON_FILE_SNAPSHOT_KEY]: payoutOpenedNotOnFile ? payoutOnFileSnapshot(storedPayout) : undefined,
+          // Approval race (owner 2027-01-01): ANY re-KYC submitted while NO payout method was on file (admin-flagged
+          // payment, blanket re-KYC, or the nothing-on-file opening) records what WAS on file; approval refuses (409)
+          // if the partner's payout changed since (payoutOnFileChangedSinceSubmit). Internal bookkeeping (stripped like
+          // payoutCarried). Absent when a payout was on file, or for a brand-new KYC.
+          [PAYOUT_ON_FILE_SNAPSHOT_KEY]:
+            storedPayout &&
+            isPayoutMissingOnFile({
+              upiId: storedPayout.upiId,
+              accountNumber: storedPayout.bankAccountNumber,
+              ifscCode: storedPayout.ifscCode,
+            })
+              ? payoutOnFileSnapshot(storedPayout)
+              : undefined,
           addressLine1: text.address as string,
           city: text.city as string,
           state: text.state as string,
@@ -4872,46 +4907,26 @@ export class KycService {
     // Audit #2/#3 (owner 2027-01-01): computed ONLY for a submission AWAITING REVIEW (in flight) and never for the
     // submitting rep's own view; "usable" respects the outlet mandate + tenant UPI gate (a stored method the outlet may
     // not be paid on counts as missing — the same reading as create()).
+    // Owner 2027-01-01: ANY payout on file counts (no mandate / UPI-gate reading) → these are pure reads of the partner +
+    // the proposal: no settings read, so nothing can fail silently here. Payout details are PARTNER-level, so a
+    // multi-outlet partner gives the same answer whichever outlet is under review; the banner reads the flags of the
+    // outlet that carries the re-KYC request (reKycOutlet → reKycFlags above).
     const livePartnerRaw = (submission.partner ?? null) as Record<string, unknown> | null;
     const wantsMissingCheck = !!livePartnerRaw && isKycInFlight(submission.status) && submission.userId !== user.sub;
     const wantsNotOnFileBanner =
       !!livePartnerRaw && hasReKycFlags(reKycFlags as ReKycFlags) && !isPayoutGroupOpen(reKycFlags as ReKycFlags);
-    let railAllowed: ((r: PayoutRail) => boolean) | undefined;
-    if (wantsMissingCheck || wantsNotOnFileBanner) {
-      const requiredType = detailOutlets[0]?.requiredPaymentType;
-      try {
-        const upiOn = (await this.tenantSettings.getEffectiveSettings(String(livePartnerRaw!.clientId ?? user.clientId)))
-          .salesApp.upiEnabled;
-        if (requiredType) railAllowed = (r) => isPaymentModeAllowed(requiredType, r, upiOn);
-      } catch {
-        railAllowed = undefined; // never fail the detail; the raw (any-rail) reading applies
-      }
-    }
-    const payoutMissingAfterApproval = (() => {
-      if (!wantsMissingCheck) return false;
-      const live = livePartnerRaw!;
-      const prop = (proposedEffective ?? {}) as Record<string, unknown>;
-      const after = (k: string): unknown =>
-        k in prop && (prop[k] === null || (typeof prop[k] === 'string' && (prop[k] as string).trim() !== ''))
-          ? prop[k]
-          : live[k];
-      return isPayoutMissingOnFile(
-        { upiId: after('upiId'), accountNumber: after('bankAccountNumber'), ifscCode: after('ifscCode') },
-        railAllowed,
-      );
-    })();
+    // Same helper as the bulk-verify preview (one definition of "approval leaves no payout method").
+    const payoutMissing =
+      wantsMissingCheck && payoutMissingAfterApproval(livePartnerRaw, proposedRaw, detailOutlets[0]?.reKycFlags);
     // Audit #6: the outlet's field-flagged re-KYC will OPEN payment because nothing (usable) is on file → the sales detail
     // "Re-KYC requested" banner says so up front. Same verdict as create() / the sales outlets list.
     const payoutNotOnFile =
       wantsNotOnFileBanner &&
-      isPayoutMissingOnFile(
-        {
-          upiId: livePartnerRaw!.upiId,
-          accountNumber: livePartnerRaw!.bankAccountNumber,
-          ifscCode: livePartnerRaw!.ifscCode,
-        },
-        railAllowed,
-      );
+      isPayoutMissingOnFile({
+        upiId: livePartnerRaw!.upiId,
+        accountNumber: livePartnerRaw!.bankAccountNumber,
+        ifscCode: livePartnerRaw!.ifscCode,
+      });
     const proposedMasked = proposedEffective
       ? this.maskPartnerSensitiveFields(proposedEffective, masked)
       : null;
@@ -5202,7 +5217,7 @@ export class KycService {
         // create() wrote) → reviewers tag them "Newly captured — nothing was on file". Absent otherwise.
         ...reKycNotOnFileFromHistory(submission.statusHistory),
         // Reviewer warning: approving leaves the outlet with NO payout method (bank or UPI). Key absent otherwise.
-        ...(payoutMissingAfterApproval ? { payoutMissingAfterApproval: true } : {}),
+        ...(payoutMissing ? { payoutMissingAfterApproval: true } : {}),
         // The outlet's re-KYC opens payment because nothing (usable) is on file. Key absent otherwise.
         ...(payoutNotOnFile ? { payoutNotOnFile: true } : {}),
         // UI audit A (flag ON only): the exact GST Registration Types gstDetails / approval accept now + whether a
@@ -7523,6 +7538,55 @@ export class KycService {
    *   - No sync external side-effect: all DB writes happen inside the tx; notifications
    *     are enqueued (a NotificationQueue row, delivery is P7); no external call.
    */
+  /**
+   * Audit #5: preview warnings for rows that APPROVE (no field rejected) a submission whose approval would leave the
+   * outlet with no payout method. Read-only; a read failure is LOUD (one warning per row saying it couldn't be checked),
+   * never a silent pass.
+   */
+  private async bulkPayoutMissingWarnings(
+    updates: KycVerifyUpdate[],
+  ): Promise<Array<{ rowNumber: number; submissionId: string; message: string }>> {
+    const approving = updates.filter(
+      (u) => Object.keys(u.fields).length > 0 && !Object.values(u.fields).some((f) => f?.decision === 'REJECTED'),
+    );
+    if (!approving.length) return [];
+    try {
+      const subs = await this.prisma.kycSubmission.findMany({
+        where: { id: { in: approving.map((u) => u.submissionId) } },
+        select: {
+          id: true,
+          proposedPartner: true,
+          partner: {
+            select: {
+              upiId: true, bankAccountNumber: true, ifscCode: true,
+              outlets: {
+                where: { deletedAt: null },
+                select: { reKycFlags: true },
+                orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }],
+                take: 1,
+              },
+            },
+          },
+        },
+      });
+      const byId = new Map(subs.map((s) => [s.id, s]));
+      return approving
+        .filter((u) => {
+          const s = byId.get(u.submissionId);
+          return !!s?.partner &&
+            payoutMissingAfterApproval(s.partner as unknown as Record<string, unknown>, s.proposedPartner, s.partner.outlets[0]?.reKycFlags);
+        })
+        .map((u) => ({ rowNumber: u.rowNumber, submissionId: u.submissionId, message: BULK_PAYOUT_MISSING_WARNING }));
+    } catch (err) {
+      this.logger.warn(`bulkVerify preview: payout check unavailable: ${err instanceof Error ? err.message : String(err)}`);
+      return approving.map((u) => ({
+        rowNumber: u.rowNumber,
+        submissionId: u.submissionId,
+        message: "Couldn't check payment details — please verify before approving",
+      }));
+    }
+  }
+
   async bulkVerify(
     user: JwtPayload,
     file: Express.Multer.File,
@@ -7553,11 +7617,13 @@ export class KycService {
 
     // ── Dry-run: no DB writes ─────────────────────────────────────────────────
     if (!apply) {
+      const warnings = await this.bulkPayoutMissingWarnings(parseResult.updates);
       return {
         committed: false,
         updates: parseResult.updates,
         ...cappedParseErrors(parseResult.errors),
         summary: parseResult.summary,
+        ...(warnings.length ? { warnings } : {}),
       };
     }
 

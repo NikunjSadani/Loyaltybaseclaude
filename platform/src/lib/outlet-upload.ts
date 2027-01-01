@@ -297,7 +297,7 @@ export const REKYC_OLD_TEMPLATE_NOTICE =
   `This file uses the older template — download the new one. Its Bank Name / Account Holder Name / Account Number / IFSC Code / UPI ID / Cancelled Cheque columns are read as "${REKYC_PAYMENT_COLUMN}".`;
 /** Row warning: an old-template row whose only payment flag is the cheque now opens the whole payment section (#4). */
 export const REKYC_CHEQUE_MERGED_WARNING =
-  `The old "Cancelled Cheque" column is now part of "${REKYC_PAYMENT_COLUMN}" — this opens the outlet's whole payment section (Payment details = Yes).`;
+  `The old "Cancelled Cheque" column is now part of "${REKYC_PAYMENT_COLUMN}" — this opens the outlet's whole payment section (Payment details = Yes), and a new cancelled cheque will be required if the outlet is paid by bank.`;
 
 /** Header → ReKYCFlagRow property for every flag column a file may carry (new + old template). */
 const REKYC_ROW_PROP_BY_HEADER: Readonly<Record<string, keyof ReKYCFlagRow>> = {
@@ -896,7 +896,7 @@ export function getReKYCFlagTemplateData(): OutletTemplateData {
     ['Document fields (marked "Document")', 'Sales team must re-upload the actual file/photo via the KYC form'],
     ['', ''],
     ['AUTOMATIC', ''],
-    ['No payment details on file', `If an outlet has no usable bank account or UPI ID on file, its payment details ALWAYS open on any re-KYC (even when "${REKYC_PAYMENT_COLUMN}" is blank) — the sales team must ${pay.must} before submitting. A payout captured at redemption and not yet verified counts as on file.`],
+    ['No payment details on file', `If an outlet has no bank account or UPI ID on file, its payment details ALWAYS open on any re-KYC (even when "${REKYC_PAYMENT_COLUMN}" is blank) — the sales team must ${pay.must} before submitting. Any payout on file counts, including one that is not yet verified (e.g. captured at redemption or waiting for re-capture).`],
     ['Older template', `Files from the older template (separate Bank Name / Account Holder Name / Account Number / IFSC Code / UPI ID / Cancelled Cheque columns) are still accepted — "Yes" in any of them opens "${REKYC_PAYMENT_COLUMN}" the same way. Download the new template for future uploads.`],
     ['', ''],
     ['✓ DOs', ''],
@@ -1393,7 +1393,7 @@ export function generateOutletGuideHtml(validOutletTypes: (string | OutletTypeOp
 <ul>
   <li><code>Yes</code> in <strong>Payment details (Bank or UPI)</strong> opens the outlet's whole payment section. ${reKycPaymentWording(getGifsySettings().salesApp?.upiEnabled === true).guide}</li>
   <li>If they enter a <strong>different bank account</strong>, they must upload a <strong>new cancelled cheque</strong> for it. No cheque is needed for UPI. The cheque can't be requested on its own — use this column.</li>
-  <li>An outlet with <strong>no usable bank account or UPI ID on file</strong> always gets its payment details opened on any re-KYC — even if this column is blank — and the KYC can't be submitted until payment details are added. A payout captured at redemption and <strong>not yet verified</strong> counts as on file (payment then stays locked unless this column is <code>Yes</code>).</li>
+  <li>An outlet with <strong>no bank account or UPI ID on file</strong> always gets its payment details opened on any re-KYC — even if this column is blank — and the KYC can't be submitted until payment details are added. Any payout on file counts, including one that is <strong>not yet verified</strong> (captured at redemption or waiting for re-capture) — payment then stays locked unless this column is <code>Yes</code>.</li>
   <li>Files made from the older template (separate Bank Name / Account Holder Name / Account Number / IFSC Code / UPI ID / Cancelled Cheque columns) are still accepted — <code>Yes</code> in any of them works the same way, and the upload shows a notice asking you to download the new template.</li>
   <li>Only the exact word <code>Yes</code> flags a field. Any other value (Y, TRUE, 1…) is ignored and listed as a warning on that row.</li>
 </ul>

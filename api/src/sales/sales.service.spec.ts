@@ -1188,20 +1188,26 @@ describe('SalesService', () => {
         expect((await flagged({ upiId: 'a@upi' }, { mobileNumber: true }))?.payoutHiddenOnFile).toBeUndefined();
       });
 
-      it('ALLOWED RAILS (audit #3): a stored UPI on a UPI-OFF tenant counts as missing → payoutNotOnFile', async () => {
-        const mockTenantSettingsUpi = (on: boolean) =>
-          mockTenantSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: VIS_CONFIG, salesApp: { upiEnabled: on } });
-        mockTenantSettingsUpi(false);
+      it('ANY PAYOUT ON FILE COUNTS (owner 2027-01-01): a stored UPI on a UPI-OFF tenant → NOT payoutNotOnFile', async () => {
+        mockTenantSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: VIS_CONFIG, salesApp: { upiEnabled: false } });
         primeReentryPartner({ upiId: 'a@upi' });
         const assign = await mockPrisma.salesUserAssignment.findMany();
         assign[0].outlet.reKycFlags = { mobileNumber: true };
         assign[0].outlet.requiredPaymentType = 'ANY';
         mockPrisma.salesUserAssignment.findMany.mockResolvedValue(assign);
-        let res = await service.getMyOutlets(caller);
-        expect((res.outlets[0].existingKyc as Record<string, unknown>).payoutNotOnFile).toBe(true);
-        mockTenantSettingsUpi(true);
-        res = await service.getMyOutlets(caller);
+        const res = await service.getMyOutlets(caller);
         expect((res.outlets[0].existingKyc as Record<string, unknown>).payoutNotOnFile).toBeUndefined();
+      });
+
+      it('audit #7: existingKyc.bankOnFile = a COMPLETE bank account on file (hidden / unverified included)', async () => {
+        primeReentryPartner({ bankAccountNumber: '1', ifscCode: 'I', paymentDetailsStatus: 'UNVERIFIED' });
+        let res = await service.getMyOutlets(caller);
+        const ek = res.outlets[0].existingKyc as Record<string, unknown>;
+        expect(ek.bankOnFile).toBe(true);
+        expect(ek.accountNumber).toBe(''); // the hidden VALUE still never reaches the rep
+        primeReentryPartner({ bankAccountNumber: '1' }); // no IFSC → not a complete account
+        res = await service.getMyOutlets(caller);
+        expect((res.outlets[0].existingKyc as Record<string, unknown>).bankOnFile).toBeUndefined();
       });
 
       it("a visible UPI → 'upi' (UPI-first, even when a bank account is also on file)", async () => {

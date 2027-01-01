@@ -238,14 +238,15 @@ describe('payout-rail.helper', () => {
         expect(isPayoutMissingOnFile({ accountNumber: '1', ifscCode: 'I' })).toBe(false);
       });
 
-      it('ALLOWED RAILS: a stored rail the outlet may not use counts as missing (audit #3)', () => {
-        const bankOnly = (r: string) => r === 'bank';
-        const upiOnly = (r: string) => r === 'upi';
-        expect(isPayoutMissingOnFile({ upiId: 'a@upi' }, bankOnly)).toBe(true);
-        expect(isPayoutMissingOnFile({ accountNumber: '1', ifscCode: 'I' }, upiOnly)).toBe(true);
-        expect(isPayoutMissingOnFile({ accountNumber: '1', ifscCode: 'I' }, bankOnly)).toBe(false);
-        expect(isPayoutMissingOnFile({ upiId: 'a@upi', accountNumber: '1', ifscCode: 'I' }, bankOnly)).toBe(false);
-        expect(isPayoutMissingOnFile({ upiId: 'a@upi' }, () => true)).toBe(false);
+      it('ANY payout on file counts (owner 2027-01-01) — regardless of mandate / UPI gate', () => {
+        expect(isPayoutMissingOnFile({ upiId: 'a@upi' })).toBe(false); // even on a UPI-off tenant
+        expect(isPayoutMissingOnFile({ accountNumber: '1', ifscCode: 'I' })).toBe(false); // even under a UPI-only mandate
+        // a UPI partner on a BANK mandate: payout on file → rule e never fires (nothing to refuse for)
+        const d = resolveReKycPayout({
+          mandateMode: 'bank', isRailAllowed: (r) => r === 'bank', requestedMode: undefined,
+          editable: all, submitted: {}, stored: { upiId: 'a@upi' },
+        });
+        expect(d.error).toBe('Enter both account number and IFSC'); // the pinned bank rail itself is incomplete
       });
 
       it('approval-race snapshot: canonical, changed-since detection, stripped from outward surfaces', () => {
