@@ -441,6 +441,8 @@ describe('outlet detail', () => {
       ...parcel,
       ...(head(k) ? ['What happened to the parcel', 'Why it failed'] : []),
     ]);
+    // Parcel dates are days: no time beside them.
+    for (const day of ['01 Oct 2026', '02 Oct 2026']) expect(screen.getByText(day)).toBeInTheDocument();
     const spins = screen.getByRole('table', { name: 'Spin history' });
     expect(within(spins).getAllByRole('columnheader').map((h) => h.textContent)).toEqual(['Spin', 'Result', 'Time', ...(k === 'GIFSY' ? ['Why it lost', 'Win chance used', 'Opened from'] : [])]);
     expect(within(screen.getByRole('list', { name: 'What has happened so far' })).getAllByRole('listitem').map((l) => l.textContent)).toEqual([

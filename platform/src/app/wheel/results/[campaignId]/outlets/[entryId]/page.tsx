@@ -8,7 +8,7 @@ import React, { Suspense } from 'react';
 import Link from 'next/link';
 import { useParams, useSearchParams } from 'next/navigation';
 import { Card } from '@/components/ui/card';
-import { formatISTDateTime } from '@/lib/ist-date';
+import { formatISTDate, formatISTDateTime } from '@/lib/ist-date';
 import { cn } from '@/lib/utils';
 import { ErrorBox, Loading } from '../../../../../scratch/_components/scratch-shared';
 import { claimPaths } from '../../../../claims/_lib/claims-api';
@@ -215,9 +215,9 @@ function Deliveries({ deliveries }: { deliveries: Delivery[] }) {
                 <Line label="Parcel">{count(d.attemptNo)}</Line>
                 <Line label="Status">
                   {parcelText(d.outcome)}
-                  {d.outcomeAt && <span className="block text-xs text-gray-600">{formatISTDateTime(d.outcomeAt)}</span>}
+                  {d.outcomeAt && <span className="block text-xs text-gray-600">{formatISTDate(d.outcomeAt)}</span>}
                 </Line>
-                <Line label="Sent on">{formatISTDateTime(d.dispatchedAt)}</Line>
+                <Line label="Sent on">{formatISTDate(d.dispatchedAt)}</Line>
                 <Line label="Courier">{d.courier}</Line>
                 <Line label="Tracking number">{d.trackingNumber}</Line>
                 {'failedParcel' in d && d.outcome === 'FAILED' && <Line label="What happened to the parcel">{d.failedParcel ? failedParcelText(d.failedParcel) : 'Not known yet'}</Line>}

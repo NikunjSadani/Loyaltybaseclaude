@@ -490,6 +490,12 @@ it('two images with the same label are told apart by their date', async () => {
   expect(f.getByRole('option', { name: /^Address proof, added 09 Jan 2027/ })).toHaveValue('o2');
 });
 
+it('a proof shows the day of the outcome, without a time', async () => {
+  server[`GET ${W}`] = ok(claim({ files: [{ fileId: 'p1', kind: 'PROOF' as const, label: 'Proof for parcel 1', addedAt: '2026-12-31T18:30:00.000Z', isImage: true }] }));
+  open(ClaimPage);
+  expect(await screen.findByText('Proof of the outcome, 01 Jan 2027')).toBeInTheDocument();
+});
+
 describe('the PAN approved in Loyaltybase', () => {
   it('is copied instead of a typed number or photo', async () => {
     server[`GET ${W}`] = ok(claim({ kycPan: { available: true } }));
