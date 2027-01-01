@@ -43,6 +43,7 @@ import { PaymentsReportModule } from './payments-report/payments-report.module';
 import { SchemesModule }  from './schemes/schemes.module';
 import { LeaderboardModule } from './leaderboard/leaderboard.module';
 import { CreditsModule }  from './credits/credits.module';
+import { UtrApplyJobsModule } from './credits/utr-apply-jobs.module';
 import { AdminOutletsModule } from './admin-outlets/admin-outlets.module';
 import { AdminCoreModule } from './admin-core/admin-core.module';
 import { AdminProgramsModule } from './admin-programs/admin-programs.module';
@@ -120,6 +121,8 @@ import { ScratchOnlyGuard }   from './scratch/scratch-only/scratch-only.guard';
     SchemesModule,
     LeaderboardModule,
     CreditsModule,
+    // Background "Apply UTR Results" (owner 2027-01-01) — run by the sales-import worker (credits/utr-apply-jobs.*).
+    UtrApplyJobsModule,
     AdminOutletsModule,
     AdminCoreModule,
     AdminProgramsModule,
