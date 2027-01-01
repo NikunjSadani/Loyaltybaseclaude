@@ -2,13 +2,16 @@
  * VisibilityAuditService — the CLIENT-side review of campaign captures (/v1/visibility/audit/*; VISIBILITY-CAMPAIGNS-
  * DESIGN.md "Review", owner decisions 2026-12-31). DORMANT unless the tenant's `visibilityConfig.campaigns` is on.
  *
- * Who: a Visibility Auditor (MIS_USER + live grant), head office (CLIENT_ADMIN) and an assumed GIFSY_ADMIN — see
- * VisibilityAuditGate. Only captures taken under a campaign (campaignId set) are listed / decided here.
+ * Who: a Visibility Auditor (MIS_USER + live grant), head office (CLIENT_ADMIN) and an assumed GIFSY_ADMIN (VIEW-ONLY,
+ * owner Q4 2027-01-01) — see VisibilityAuditGate. ALL the tenant's captures are listed / decided here (owner 2027-01-01,
+ * additive model): standing (campaignId null, campaign "Standing") and campaign ones.
  *
  * Rules:
  * - Auditor: approve / reject / put on hold a PENDING capture. A HELD capture is read-only for the auditor
  *   ("On hold — waiting for head office").
- * - Head office + assumed Gifsy: approve / reject PENDING and HELD captures (a decision clears the hold).
+ * - Head office: approve / reject PENDING and HELD captures (a decision clears the hold).
+ * - Assumed Gifsy: queue / detail / media only; the detail says canApprove/canReject/canHold false + readOnlyReason
+ *   GIFSY_VIEW_ONLY_MESSAGE; approve / reject / hold → 403 with the same words (gate.forAuditDecision).
  * - On hold is NOT a status: the capture stays SUBMITTED + holdAt/holdByUserId/holdReason (CAPTURE_ON_HOLD event).
  * - Reject reopens the capture for a re-take in the same window (existing rule); after the month ended the response
  *   carries REJECT_AFTER_MONTH_WARNING and retakePossible: false.
@@ -31,8 +34,9 @@ import { windowClosedSafe } from '../visibility-metrics';
 import {
   ActorRef,
   AUDIT_ALREADY_DECIDED_MESSAGE,
-  AUDIT_NOT_A_CAMPAIGN_CAPTURE_MESSAGE,
   AUDIT_REVIEW_STATE_LABEL,
+  STANDING_CAMPAIGN_FILTER,
+  STANDING_CAMPAIGN_LABEL,
   AuditCampaignListResponse,
   AuditCaptureDetail,
   AuditDecisionResponse,
@@ -40,6 +44,7 @@ import {
   CAMPAIGN_STATUS_LABEL,
   currentIstMonth,
   deriveCampaignStatus,
+  GIFSY_VIEW_ONLY_MESSAGE,
   AuditQueueResponse,
   AuditQueueRow,
   AuditReviewState,
@@ -55,7 +60,7 @@ import {
   monthOfWindowKey,
   REJECT_AFTER_MONTH_WARNING,
 } from './campaigns.contract';
-import { AuditCaller, VisibilityAuditGate } from './audit-gate';
+import { AuditCaller, auditKindMayDecide, VisibilityAuditGate } from './audit-gate';
 import { lockAuditorGrant } from './auditor-grant';
 import { AuditQueueQueryDto } from './audit.dto';
 
@@ -132,13 +137,16 @@ export class VisibilityAuditService {
     const page = q.page ?? 1;
     const limit = q.limit ?? 50;
 
-    const base: Prisma.VisibilityCaptureWhereInput = { clientId: caller.clientId, campaignId: { not: null } };
+    // Owner 2027-01-01 (additive model): the client's auditor reviews ALL the tenant's visibility captures — standing
+    // (campaignId null) AND campaign ones. The campaign filter takes a campaign id or STANDING (no campaign).
+    const base: Prisma.VisibilityCaptureWhereInput = { clientId: caller.clientId };
     const and: Prisma.VisibilityCaptureWhereInput[] = [];
     if (q.month !== undefined && q.month !== '') {
       if (!isCampaignMonth(q.month)) throw new BadRequestException(CAMPAIGN_INVALID_MONTH_MESSAGE);
       and.push({ windowKey: { startsWith: `${q.month}-` } });
     }
-    if (q.campaignId) and.push({ campaignId: q.campaignId });
+    if (q.campaignId === STANDING_CAMPAIGN_FILTER) and.push({ campaignId: null });
+    else if (q.campaignId) and.push({ campaignId: q.campaignId });
     const outletWhere: Prisma.OutletWhereInput = {};
     if (q.state) outletWhere.state = { equals: q.state.trim(), mode: 'insensitive' };
     if (q.zone) outletWhere.zone = { equals: q.zone.trim(), mode: 'insensitive' };
@@ -172,7 +180,8 @@ export class VisibilityAuditService {
         take: limit,
       }),
       this.prisma.visibilityCapture.count({ where }),
-      // U14: every held campaign capture of the tenant — independent of the filters ("On hold — waiting for you").
+      // U14: every held capture of the tenant (standing or campaign) — independent of the filters ("On hold — waiting
+      // for you").
       this.prisma.visibilityCapture.count({ where: { ...base, ...stateWhere('ON_HOLD') } }),
       ...AUDIT_REVIEW_STATES.map((s) =>
         this.prisma.visibilityCapture.count({ where: { ...base, AND: [...and, stateWhere(s)] } }),
@@ -211,10 +220,13 @@ export class VisibilityAuditService {
         createdAt: Date | string;
       }>;
     };
-    const campaign = await this.prisma.visibilityCampaign.findFirst({
-      where: { id: rowRec.campaignId as string, clientId: caller.clientId },
-      select: { id: true, name: true, instructions: true, sampleImageKeys: true },
-    });
+    // A standing capture has no campaign (no read, `campaign: null`).
+    const campaign = rowRec.campaignId
+      ? await this.prisma.visibilityCampaign.findFirst({
+          where: { id: rowRec.campaignId, clientId: caller.clientId },
+          select: { id: true, name: true, instructions: true, sampleImageKeys: true },
+        })
+      : null;
     const sampleKeys = Array.isArray(campaign?.sampleImageKeys)
       ? (campaign!.sampleImageKeys as unknown[]).filter((k): k is string => typeof k === 'string')
       : [];
@@ -239,12 +251,14 @@ export class VisibilityAuditService {
           actorRole: e.actorRole ?? null,
           createdAt: new Date(e.createdAt).toISOString(),
         })),
-        campaign: {
-          id: rowRec.campaignId as string,
-          name: campaign?.name ?? row.campaignName,
-          instructions: campaign?.instructions ?? null,
-          sampleImageUrls: sampleKeys.map(auditMediaUrl),
-        },
+        campaign: rowRec.campaignId
+          ? {
+              id: rowRec.campaignId,
+              name: campaign?.name ?? row.campaignName,
+              instructions: campaign?.instructions ?? null,
+              sampleImageUrls: sampleKeys.map(auditMediaUrl),
+            }
+          : null,
         ...perms,
         monthEnded,
         // Stale-review guard: the version the caller saw (decisions send it back as expectedVersion → 409 on a re-take).
@@ -305,7 +319,7 @@ export class VisibilityAuditService {
   // ── Decisions ───────────────────────────────────────────────────────────────────────────────────────────────────
 
   async approve(user: JwtPayload, captureId: string, expectedVersion?: number): Promise<AuditDecisionResponse> {
-    const caller = await this.gate.forAudit(user);
+    const caller = await this.gate.forAuditDecision(user);
     const capture = await this.loadDecidable(caller, captureId, expectedVersion);
     const res = await this.review.approveAsClient(user, capture, this.ctx(user, caller));
     const warnings = res.capture.status === 'APPROVED' ? [] : [AUDIT_APPROVE_STILL_PENDING_WARNING];
@@ -319,7 +333,7 @@ export class VisibilityAuditService {
     reason?: string | null,
     expectedVersion?: number,
   ): Promise<AuditDecisionResponse & { retakePossible: boolean }> {
-    const caller = await this.gate.forAudit(user);
+    const caller = await this.gate.forAuditDecision(user);
     if (!(VISIBILITY_REJECT_REASONS as readonly string[]).includes(reasonCode)) {
       throw new BadRequestException(`reasonCode must be one of: ${VISIBILITY_REJECT_REASONS.join(', ')}`);
     }
@@ -335,7 +349,7 @@ export class VisibilityAuditService {
   }
 
   async hold(user: JwtPayload, captureId: string, reason: unknown, expectedVersion?: number): Promise<AuditDecisionResponse> {
-    const caller = await this.gate.forAudit(user);
+    const caller = await this.gate.forAuditDecision(user);
     const text = typeof reason === 'string' ? reason.trim() : '';
     if (!text) throw new BadRequestException(HOLD_REASON_REQUIRED_MESSAGE);
     if (text.length > HOLD_REASON_MAX) throw new BadRequestException(HOLD_REASON_TOO_LONG_MESSAGE);
@@ -359,15 +373,14 @@ export class VisibilityAuditService {
     }
   }
 
-  /** Full capture row of THIS tenant; 404 on miss; 400 when it was not taken under a campaign. */
+  /** Full capture row of THIS tenant (standing or campaign — owner 2027-01-01); 404 on miss. */
   private async loadCampaignCapture(clientId: string, captureId: string): Promise<ReviewCaptureRow> {
     const capture = await this.prisma.visibilityCapture.findFirst({ where: { id: captureId, clientId } });
     if (!capture) throw new NotFoundException(AUDIT_CAPTURE_NOT_FOUND_MESSAGE);
-    if (!capture.campaignId) throw new BadRequestException(AUDIT_NOT_A_CAMPAIGN_CAPTURE_MESSAGE);
     return capture;
   }
 
-  /** A capture this caller may approve / reject now (pending; held only for head office / Gifsy). */
+  /** A capture this caller may approve / reject now (pending; held only for head office). */
   private async loadDecidable(caller: AuditCaller, captureId: string, expectedVersion?: number): Promise<ReviewCaptureRow> {
     const capture = await this.loadCampaignCapture(caller.clientId, captureId);
     this.assertExpectedVersion(capture, expectedVersion);
@@ -379,7 +392,6 @@ export class VisibilityAuditService {
   private async loadRow(clientId: string, captureId: string): Promise<RowRecord> {
     const row = await this.prisma.visibilityCapture.findFirst({ where: { id: captureId, clientId }, select: ROW_SELECT });
     if (!row) throw new NotFoundException(AUDIT_CAPTURE_NOT_FOUND_MESSAGE);
-    if (!row.campaignId) throw new BadRequestException(AUDIT_NOT_A_CAMPAIGN_CAPTURE_MESSAGE);
     return row;
   }
 
@@ -416,9 +428,9 @@ export class VisibilityAuditService {
         zone: clean(r.outlet?.zone),
         windowKey: r.windowKey,
         month: monthOfWindowKey(r.windowKey),
-        campaignId: r.campaignId as string,
-        // A campaign row that no longer exists is said so — never a blank name.
-        campaignName: campaignName.get(r.campaignId as string) ?? 'Unknown campaign',
+        campaignId: r.campaignId ?? null,
+        // Standing capture → "Standing"; a campaign row that no longer exists is said so — never a blank name.
+        campaignName: r.campaignId ? (campaignName.get(r.campaignId) ?? 'Unknown campaign') : STANDING_CAMPAIGN_LABEL,
         status: r.status,
         reviewState,
         reviewLabel: AUDIT_REVIEW_STATE_LABEL[reviewState],
@@ -472,6 +484,10 @@ export function permissionsFor(
   caller: Pick<AuditCaller, 'kind'>,
   state: AuditReviewState,
 ): { canApprove: boolean; canReject: boolean; canHold: boolean; readOnlyReason: string | null } {
+  // Q4 (owner 2027-01-01): an assumed Gifsy is view-only on the client audit — whatever the capture's state.
+  if (!auditKindMayDecide(caller.kind)) {
+    return { canApprove: false, canReject: false, canHold: false, readOnlyReason: GIFSY_VIEW_ONLY_MESSAGE };
+  }
   if (state === 'PENDING') return { canApprove: true, canReject: true, canHold: true, readOnlyReason: null };
   if (state === 'ON_HOLD') {
     return caller.kind === 'AUDITOR'

@@ -2,10 +2,17 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { TenantService } from '../tenant/tenant.service';
-import { TenantSettingsService } from '../tenant/tenant-settings.service';
+import { TenantSettingsService, VisibilityConfigSettings } from '../tenant/tenant-settings.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { currentWindowKey, windowBoundsForKey } from './visibility-window.helper';
-import { campaignMonthOpts, visibilityUniverseBase, withVisibilityProgramWhere } from './visibility-scope.helper';
+import {
+  campaignMonthOpts,
+  visibilityCampaignMembershipWhere,
+  visibilityUniverseBase,
+  withoutCampaignScope,
+  withVisibilityProgramWhere,
+} from './visibility-scope.helper';
+import { campaignRuleApplies, hasCampaignScopeConfig } from './campaigns/campaigns.contract';
 
 export interface WeeklyReminderResult {
   /** Eligible tenants examined (visibilityEnabled AND capture mode PHOTO_APPROVAL). */
@@ -95,6 +102,9 @@ export class VisibilityNotifyService {
     const config = (await this.tenantSettings.getEffectiveSettings(clientId)).visibilityConfig;
     const { outletScope, frequencyPerMonth, allowedSalesLevels } = config;
 
+    // Tenants with campaign scope information (switch on OR recorded campaign periods): reminded PER STREAM.
+    if (hasCampaignScopeConfig(config)) return this.remindTenantStreams(clientId, now, config);
+
     // No scope configured yet → no outlets in the universe → nothing to remind.
     if (!outletScope || outletScope.length === 0) return { repsNotified: 0, outletsPending: 0 };
 
@@ -133,13 +143,99 @@ export class VisibilityNotifyService {
       },
     });
 
-    const outletsPending = pendingOutlets.length;
+    return this.notifyPendingReps(
+      clientId,
+      pendingOutlets.map((o) => o.salesAssignments[0]?.salesUser),
+      allowedLevels,
+      (count) => `${count} ${count === 1 ? 'outlet' : 'outlets'} still need a photo this period (due ${dueDate}). Tap to capture.`,
+    );
+  }
+
+  /**
+   * Campaign-scope tenants (hasCampaignScopeConfig — switch on OR recorded campaign periods): the reminder counts
+   * pending VISITS per capture stream (owner 2027-01-01, visibility-metrics "Capture STREAMS"):
+   *   - STANDING: an outlet of the standing scope (withoutCampaignScope — type + programme) with no APPROVED standing
+   *     capture (campaignId NULL) for the current window;
+   *   - CAMPAIGN (current month inside a campaign period only): each live membership of the month whose outlet is in
+   *     the month's scope (all outlet guards), with no APPROVED capture OF THAT CAMPAIGN for the window.
+   * A standing outlet that is also in a campaign can be pending twice (one visit per stream) — the rep's capture list
+   * shows both visits. `outletsPending` is then the number of pending visits.
+   */
+  private async remindTenantStreams(
+    clientId: string,
+    now: Date,
+    config: VisibilityConfigSettings,
+  ): Promise<{ repsNotified: number; outletsPending: number }> {
+    const { outletScope, frequencyPerMonth, allowedSalesLevels } = config;
+    const windowKey = currentWindowKey(now, frequencyPerMonth);
+    const month = windowKey.slice(0, 7);
+    const dueDate = this.windowEndDate(windowKey, frequencyPerMonth);
+    const allowedLevels = new Set(allowedSalesLevels ?? []);
+    const assignmentSelect = {
+      where: { unassignedAt: null, salesUser: { clientId, deletedAt: null } },
+      orderBy: { assignedAt: 'desc' as const },
+      take: 1,
+      select: { salesUser: { select: { userId: true, hierarchyLevel: { select: { code: true } } } } },
+    };
+    const base = visibilityUniverseBase(clientId, outletScope ?? []);
+    const standing = await this.prisma.outlet.findMany({
+      where: withVisibilityProgramWhere(
+        { ...base, NOT: { visibilityCaptures: { some: { windowKey, status: 'APPROVED', campaignId: null } } } } as Prisma.OutletWhereInput,
+        withoutCampaignScope(config),
+      ),
+      select: { id: true, salesAssignments: assignmentSelect },
+    });
+    const pendingReps = standing.map((o) => o.salesAssignments[0]?.salesUser);
+    if (campaignRuleApplies(config, month)) {
+      const memberships = await this.prisma.visibilityCampaignOutlet.findMany({
+        where: {
+          clientId,
+          ...visibilityCampaignMembershipWhere(month),
+          outlet: withVisibilityProgramWhere(base, config, { month }),
+        },
+        select: { outletId: true, campaignId: true, outlet: { select: { salesAssignments: assignmentSelect } } },
+      });
+      const approved = new Set<string>();
+      const outletIds = [...new Set(memberships.map((m) => m.outletId))];
+      for (let i = 0; i < outletIds.length; i += 5000) {
+        const rows = await this.prisma.visibilityCapture.findMany({
+          where: { clientId, windowKey, status: 'APPROVED', campaignId: { not: null }, outletId: { in: outletIds.slice(i, i + 5000) } },
+          select: { outletId: true, campaignId: true },
+        });
+        for (const r of rows) approved.add(`${r.outletId}|${r.campaignId}`);
+      }
+      const seen = new Set<string>();
+      for (const m of memberships) {
+        const k = `${m.outletId}|${m.campaignId}`;
+        if (approved.has(k) || seen.has(k)) continue;
+        seen.add(k);
+        pendingReps.push(m.outlet?.salesAssignments[0]?.salesUser);
+      }
+    }
+    return this.notifyPendingReps(
+      clientId,
+      pendingReps,
+      allowedLevels,
+      (count) => `${count} outlet ${count === 1 ? 'visit' : 'visits'} still need a photo this period (due ${dueDate}). Tap to capture.`,
+    );
+  }
+
+  /**
+   * Aggregate the pending items per capturing rep and enqueue one push each. `reps[i]` = the assigned rep of one
+   * pending item (undefined = no active assignment). Returns outletsPending = every pending item (incl. unassigned).
+   */
+  private async notifyPendingReps(
+    clientId: string,
+    reps: Array<{ userId: string; hierarchyLevel: { code: string } } | undefined>,
+    allowedLevels: Set<string>,
+    bodyOf: (count: number) => string,
+  ): Promise<{ repsNotified: number; outletsPending: number }> {
+    const outletsPending = reps.length;
     if (outletsPending === 0) return { repsNotified: 0, outletsPending: 0 };
 
     // Aggregate pending-outlet COUNT per capturing rep (login userId).
     const pendingPerRep = new Map<string, number>();
-    for (const outlet of pendingOutlets) {
-      const rep = outlet.salesAssignments[0]?.salesUser;
+    for (const rep of reps) {
       // No active assignment → no natural front-line capturer → skip for NOTIFICATION.
       // (The outlet still surfaces on the sales Tasks page for managers to action.)
       if (!rep) continue;
@@ -158,15 +254,9 @@ export class VisibilityNotifyService {
     // One aggregated push per rep. displayName prefixes the title (e.g. "Deoleo Visibility").
     const displayName = await this.tenantDisplayName(clientId);
     await Promise.all(
-      Array.from(pendingPerRep.entries()).map(([userId, count]) => {
-        const noun = count === 1 ? 'outlet' : 'outlets';
-        return this.enqueuePush(
-          userId,
-          `${displayName} Visibility`,
-          `${count} ${noun} still need a photo this period (due ${dueDate}). Tap to capture.`,
-          '/sales/visibility',
-        );
-      }),
+      Array.from(pendingPerRep.entries()).map(([userId, count]) =>
+        this.enqueuePush(userId, `${displayName} Visibility`, bodyOf(count), '/sales/visibility'),
+      ),
     );
 
     return { repsNotified: pendingPerRep.size, outletsPending };

@@ -35,10 +35,12 @@ const K2_FORM_V1 = { fields: [{ id: 'w1', type: 'CAMERA', label: 'Window 1', req
 interface Outlet extends FakeOutletRow {
   name: string;
 }
-const outlet = (n: number): Outlet => ({
-  id: `o${n}`, clientId: T, outletCode: `A00${n}`, name: `Shop ${n}`, typeCode: 'RET', partnerId: null,
+const outlet = (n: number, typeCode = 'RET'): Outlet => ({
+  id: `o${n}`, clientId: T, outletCode: `A00${n}`, name: `Shop ${n}`, typeCode, partnerId: null,
   createdAt: at('2026-01-01T00:00:00Z'),
 });
+/** Outlet-type display name the fake returns (the standing scope is RET only; WHS is outside it). */
+const TYPE_NAME: Record<string, string> = { RET: 'Retailer', WHS: 'Wholesaler' };
 
 export interface Db {
   outlets: Outlet[];
@@ -66,9 +68,32 @@ const cap = (o: Partial<any> & { id: string; outletId: string }) => {
   };
 };
 
-export function campaignDb(): Db {
+/**
+ * The fixture. STANDING scope = outlet type RET (o1..o6). Campaign memberships (Nov 2026): o1, o2, o5, o7 in K1; o3 in
+ * K2; o6 removed from K2. o7 / o8 are WHS (outside the standing scope): o7 is CAMPAIGN-ONLY (K1, not captured), o8 is in
+ * neither stream. Base captures: c1 (o1 K1), c2 (o2 K1, held), c3 (o3 K2), c4 (o4 standing).
+ * `{ streams: true }` adds the two-stream cases (kept out of the base so the switch-off goldens stay the recorded ones):
+ *   - c1s: o1's STANDING capture (Waiting) — o1 is standing AND in K1 with a capture in BOTH streams the same month;
+ *   - c6k: a K2 capture of o6 whose membership was removed → not in any campaign stream ("out of scope", loudly).
+ */
+export function campaignDb(opts: { streams?: boolean } = {}): Db {
+  const db = baseCampaignDb();
+  if (opts.streams) {
+    db.captures.push(
+      cap({ id: 'c1s', outletId: 'o1', status: 'SUBMITTED', formVersion: 3, receivedAt: at('2026-11-10T05:01:00Z'), capturedAt: at('2026-11-10T05:00:00Z') }),
+      cap({ id: 'c6k', outletId: 'o6', status: 'APPROVED', campaignId: 'K2', formVersion: 1 }),
+    );
+    db.submissions.push({
+      clientId: T, captureId: 'c1s', windowKey: '2026-11-P1', version: 1, campaignId: null, formVersion: 3,
+      createdAt: at('2026-11-10T05:01:00Z'), formValues: { w1: `visibility-media/${T}/c1s-w1.jpg` }, photoReviews: null,
+    });
+  }
+  return db;
+}
+
+function baseCampaignDb(): Db {
   return {
-    outlets: [outlet(1), outlet(2), outlet(3), outlet(4), outlet(5), outlet(6)],
+    outlets: [outlet(1), outlet(2), outlet(3), outlet(4), outlet(5), outlet(6), outlet(7, 'WHS'), outlet(8, 'WHS')],
     campaigns: [
       { id: 'K1', clientId: T, name: 'Diwali Windows', archivedAt: null },
       { id: 'K2', clientId: T, name: 'Summer Shelf', archivedAt: null },
@@ -81,6 +106,8 @@ export function campaignDb(): Db {
       { id: 'm5', clientId: T, campaignId: 'K1', outletId: 'o5', fromMonth: '2026-11', toMonth: '2026-12', removedAt: null, addedAt: at('2026-10-20T00:00:00Z') },
       // o6: removed from K2 → not in any live campaign (o4 never was).
       { id: 'm6', clientId: T, campaignId: 'K2', outletId: 'o6', fromMonth: '2026-11', toMonth: '2026-11', removedAt: at('2026-11-02T00:00:00Z'), addedAt: at('2026-10-21T00:00:00Z') },
+      // o7 (WHS — outside the standing scope): a campaign-only outlet (K1 adds it).
+      { id: 'm7', clientId: T, campaignId: 'K1', outletId: 'o7', fromMonth: '2026-11', toMonth: '2026-12', removedAt: null, addedAt: at('2026-10-22T00:00:00Z') },
     ],
     captures: [
       // Approved by a Visibility Auditor (the event carries actorRole MIS_USER); taken on campaign K1's form v1.
@@ -172,13 +199,18 @@ function matchMembership(db: Db, m: Db['memberships'][number], w: any): boolean 
 /** Outlet where = the real scope rule + the campaign membership clause. */
 export function matchOutletWithCampaigns(db: Db, o: Outlet, w: any): boolean {
   if (!w) return true;
-  const { AND, visibilityCampaignOutlets, ...rest } = w;
+  // AND / OR / NOT are evaluated HERE (their branches may hold the membership clause — the additive scope is
+  // `{ OR: [standing, { AND: [guards, membership] }] }`); every other key goes to the real scope matcher.
+  const { AND, OR, NOT, visibilityCampaignOutlets, ...rest } = w;
+  const list = (v: any): any[] => (Array.isArray(v) ? v : [v]);
   if (visibilityCampaignOutlets) {
     const some = visibilityCampaignOutlets.some;
     if (!some || Object.keys(visibilityCampaignOutlets).length !== 1) throw new Error('campaigns testkit: unsupported membership filter');
     if (!db.memberships.some((m) => m.outletId === o.id && m.clientId === o.clientId && matchMembership(db, m, some))) return false;
   }
-  if (AND && !(AND as any[]).every((x) => matchOutletWithCampaigns(db, o, x))) return false;
+  if (AND && !list(AND).every((x) => matchOutletWithCampaigns(db, o, x))) return false;
+  if (OR && !list(OR).some((x) => matchOutletWithCampaigns(db, o, x))) return false;
+  if (NOT && list(NOT).some((x) => matchOutletWithCampaigns(db, o, x))) return false;
   return Object.keys(rest).length === 0 || matchOutlet(o, rest);
 }
 
@@ -210,8 +242,12 @@ export function campaignPrisma(db: Db) {
   const log = (k: string, a: unknown) => (calls[k] ??= []).push(a);
   const outletRel = (id: string) => {
     const o = db.outlets.find((x) => x.id === id)!;
-    return { name: o.name, city: 'Pune', state: 'MH', programName: null, programCategory: null, partnerId: null, latitude: null, longitude: null, outletType: { code: 'RET', name: 'Retailer' } };
+    return { name: o.name, city: 'Pune', state: 'MH', programName: null, programCategory: null, partnerId: null, latitude: null, longitude: null, outletType: { code: o.typeCode, name: TYPE_NAME[o.typeCode] } };
   };
+  const outletRow = (o: Outlet) => ({
+    id: o.id, outletCode: o.outletCode, name: o.name, city: 'Pune', state: 'MH', programName: null, programCategory: null,
+    outletType: { code: o.typeCode, name: TYPE_NAME[o.typeCode] },
+  });
   const capSort = (x: any, y: any) => cmp(x.windowKey, y.windowKey) || cmp(x.outletCode, y.outletCode) || cmp(x.id, y.id);
   return {
     calls,
@@ -283,7 +319,7 @@ export function campaignPrisma(db: Db) {
           .filter((o) => matchOutletWithCampaigns(db, o, a.where))
           .sort((x, y) => cmp(x.outletCode, y.outletCode) || cmp(x.id, y.id))
           .slice(0, a.take ?? Infinity)
-          .map((o) => ({ id: o.id, outletCode: o.outletCode, name: o.name, city: 'Pune', state: 'MH', programName: null, programCategory: null, outletType: { code: 'RET', name: 'Retailer' } }));
+          .map((o) => outletRow(o));
       },
     },
     salesUser: { findMany: async () => [] },
@@ -324,11 +360,19 @@ export function campaignPrisma(db: Db) {
     visibilityCampaignOutlet: {
       findMany: async (a: any) => {
         log('visibilityCampaignOutlet.findMany', a);
-        const { outletId, ...rest } = a.where;
+        const { outletId, outlet: outletWhere, ...rest } = a.where;
+        // Order as asked (addedAt asc | desc, then id) — the default is newest first.
+        const asc = Array.isArray(a.orderBy) && a.orderBy[0]?.addedAt === 'asc';
         return db.memberships
-          .filter((m) => outletId.in.includes(m.outletId) && matchMembership(db, m, rest))
-          .sort((x, y) => y.addedAt.getTime() - x.addedAt.getTime() || cmp(x.id, y.id))
-          .map((m) => pick(m, a.select));
+          .filter((m) => !outletId || outletId.in.includes(m.outletId))
+          .filter((m) => matchMembership(db, m, rest))
+          .filter((m) => !outletWhere || matchOutletWithCampaigns(db, db.outlets.find((o) => o.id === m.outletId)!, outletWhere))
+          .sort((x, y) => (asc ? 1 : -1) * (x.addedAt.getTime() - y.addedAt.getTime()) || cmp(x.id, y.id))
+          .map((m) => {
+            const out = pick(m, a.select);
+            if (a.select?.outlet) out.outlet = outletRow(db.outlets.find((o) => o.id === m.outletId)!);
+            return out;
+          });
       },
     },
   };

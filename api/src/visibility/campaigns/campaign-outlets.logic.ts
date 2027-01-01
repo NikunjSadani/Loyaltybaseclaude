@@ -9,10 +9,7 @@ import type { Prisma } from '@prisma/client';
 import { buildXlsx } from '../../common/xlsx';
 import { readSpinSheet } from '../../spin/list/spin-xlsx';
 import {
-  visibilityNotApplicable,
   visibilityOutOfScopeReason,
-  visibilityUniverseBase,
-  withVisibilityProgramWhere,
   withoutCampaignScope,
   type VisibilityProgramScopeLike,
 } from '../visibility-scope.helper';
@@ -110,20 +107,29 @@ const clean = (xs: string[] | undefined): string[] =>
   [...new Set((xs ?? []).map((s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean))];
 
 /**
- * Outlets of the visibility universe (the existing scope helpers, WITHOUT any campaign clause) narrowed by the filter.
- * Each list matches case-insensitively; an empty / absent list does not narrow.
+ * ANY live outlet of the tenant (ADDITIVE model, owner 2027-01-01 — a campaign may add outlets that are NOT in the
+ * standing visibility scope): not removed, not deactivated, not marked Not interested — narrowed by the filter. KYC-
+ * pending / Parked outlets match and are added with the classification's warning. Each list matches case-insensitively;
+ * an empty / absent list does not narrow. (`cfg` is kept in the signature for the callers; the standing scope is not
+ * applied here.)
  */
 export function campaignFilterWhere(
   clientId: string,
   cfg: VisibilityProgramScopeLike & { outletScope: ReadonlyArray<string> },
   f: OutletFilterPreviewRequest,
 ): Prisma.OutletWhereInput {
+  void cfg;
   const ci = (field: 'state' | 'zone' | 'programName' | 'programCategory', vals: string[]): Prisma.OutletWhereInput => ({
     OR: vals.map((v) => ({ [field]: { equals: v, mode: 'insensitive' } }) as Prisma.OutletWhereInput),
   });
-  // The universe WITHOUT the campaign clause (we are choosing which outlets join a campaign).
-  const scope = withoutCampaignScope(cfg);
-  const and: Prisma.OutletWhereInput[] = [withVisibilityProgramWhere(visibilityUniverseBase(clientId, scope.outletScope), scope)];
+  const and: Prisma.OutletWhereInput[] = [
+    {
+      clientId,
+      deletedAt: null,
+      deactivatedAt: null,
+      OR: [{ kycIntent: null }, { kycIntent: { not: 'NOT_INTERESTED' } }],
+    },
+  ];
   const states = clean(f.states);
   const zones = clean(f.zones);
   const types = clean(f.outletTypes);
@@ -207,14 +213,6 @@ export interface ClassifyInput {
   othersByOutlet: Map<string, OtherMembership[]>;
 }
 
-/** Plain reason an outlet's TYPE / PROGRAMME keeps it out of visibility (the existing helper's words). */
-function notApplicableReason(o: ClassifyOutlet, cfg: ClassifyInput['cfg']): string {
-  return (
-    visibilityOutOfScopeReason({ ...o, deletedAt: null, deactivatedAt: null, kycIntent: null, isActive: true }, cfg) ??
-    'This outlet is not part of the visibility programme.'
-  );
-}
-
 export function classifyOutletRows(rawInput: ClassifyInput): ClassifiedRow[] {
   // Membership is what we are deciding — the scope rules apply WITHOUT the campaign clause.
   const input: ClassifyInput = { ...rawInput, cfg: withoutCampaignScope(rawInput.cfg) };
@@ -247,13 +245,10 @@ export function classifyOutletRows(rawInput: ClassifyInput): ClassifiedRow[] {
       continue;
     }
     const who = { outletId: o.id, outletCode: o.outletCode, outletName: o.name, state: o.state, zone: o.zone };
-    // Can never be captured as it stands → refused (removed / deactivated / not interested / wrong type or programme).
+    // Can never be captured as it stands → refused (removed / deactivated / not interested). The outlet TYPE /
+    // PROGRAMME does not matter: a campaign ADDS outlets to visibility for its months (owner 2027-01-01).
     if (o.deletedAt || o.deactivatedAt || o.kycIntent === 'NOT_INTERESTED') {
       out.push(row('NOT_APPLICABLE', visibilityOutOfScopeReason(o, input.cfg), who));
-      continue;
-    }
-    if (visibilityNotApplicable(o, input.cfg)) {
-      out.push(row('NOT_APPLICABLE', notApplicableReason(o, input.cfg), who));
       continue;
     }
     // Already in THIS campaign.

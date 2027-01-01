@@ -48,6 +48,7 @@ const mockPrisma = {
   kycSubmission: { findMany: jest.fn() },
   outlet: { count: jest.fn() },
   redemptionOrder: { findMany: jest.fn() },
+  visibilityCampaignOutlet: { findMany: jest.fn() },
 };
 
 const mockTenant = {
@@ -480,6 +481,49 @@ describe('OperationsDashboardService', () => {
       expect(res.rows[0]).toMatchObject({ outletCode: 'b', reasons: ['DUPLICATE_PHOTO'], duplicateOf: [{ outletCode: 'X9', windowKey: '2026-07-P1' }] });
       const p2 = await service.visibilityFlags(user, '2026-10', 2, 1);
       expect(p2.rows[0]).toMatchObject({ outletCode: 'c', reasons: ['OUTSIDE_FENCE'], outsidePhotos: ['Window 1'], status: 'WAITING' });
+    });
+
+    it('campaign tenant: counted PER CAPTURE STREAM — in scope = standing outlets + live memberships; participation per stream', async () => {
+      mockTenantSettings.getEffectiveSettings.mockResolvedValue({
+        visibilityConfig: {
+          outletScope: ['SSS'], frequencyPerMonth: 1, programs: [], subPrograms: [], geoFence: { enabled: true, radiusMeters: 200 },
+          campaigns: true,
+        },
+      });
+      // Live memberships of October: o-a (standing AND in K1) and o-z (campaign-only).
+      mockPrisma.visibilityCampaignOutlet.findMany.mockResolvedValue([
+        { outletId: 'o-a', campaignId: 'K1' },
+        { outletId: 'o-z', campaignId: 'K1' },
+      ]);
+      mockPrisma.visibilityCapture.groupBy.mockImplementation((args: any) =>
+        Promise.resolve(
+          args.by.includes('campaignId')
+            ? [
+                { status: 'APPROVED', windowKey: '2026-10-P1', outletId: 'o-a', campaignId: 'K1', _count: { _all: 1 } },
+                { status: 'APPROVED', windowKey: '2026-10-P1', outletId: 'o-q', campaignId: 'K1', _count: { _all: 1 } }, // no membership
+              ]
+            : args.by.includes('status')
+              ? [{ status: 'APPROVED', windowKey: '2026-10-P1', _count: { _all: 2 } }]
+              : [{ windowKey: '2026-10-P1', _count: { _all: 0 } }],
+        ),
+      );
+      const captures = [cap('a', 'APPROVED'), cap('b', 'APPROVED')];
+      mockPrisma.visibilityCapture.findMany.mockImplementation((args: any) =>
+        Promise.resolve(
+          !args.distinct
+            ? captures
+            : args.where.campaignId === null
+              ? [{ outletId: 'o-a' }, { outletId: 'o-b' }]
+              : [{ outletId: 'o-a', campaignId: 'K1' }, { outletId: 'o-q', campaignId: 'K1' }],
+        ),
+      );
+      const v = (await service.operations(user, '2026-10')).visibility as any;
+      // 2 standing approved + o-a's K1 approval (o-q has no live K1 membership → not counted).
+      expect(v).toMatchObject({ submitted: 3, approved: 3 });
+      // 8 standing outlets + 2 memberships = 10 visits due; o-a + o-b standing + o-a K1 = 3 with a capture.
+      expect(v).toMatchObject({ inScopeOutlets: 10, participatingOutlets: 3, participationPct: 30 });
+      const standingCapWhere = mockPrisma.visibilityCapture.findMany.mock.calls.find((c: any[]) => c[0].distinct && c[0].where.campaignId === null)[0].where;
+      expect(standingCapWhere.outlet).toMatchObject({ outletType: { code: { in: ['SSS'] } } });
     });
 
     it('flags list 400s for an AMOUNT_UPLOAD tenant', async () => {

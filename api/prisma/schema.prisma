@@ -2130,7 +2130,13 @@ model VisibilityCapture {
   submissions VisibilityCaptureSubmission[]
   imageHashes VisibilityImageHash[]
 
-  @@unique([clientId, outletId, windowKey])
+  // ONE capture per (client, outlet, window) PER STREAM (owner 2027-01-01 — a standing outlet that is also in a live
+  // campaign is captured twice that month: a STANDING capture (campaignId null) and a CAMPAIGN capture). Enforced by two
+  // PARTIAL unique indexes Prisma cannot model (migration 20270101110000_visibility_capture_streams):
+  //   visibility_captures_standing_window_key  (clientId, outletId, windowKey)             WHERE "campaignId" IS NULL
+  //   visibility_captures_campaign_window_key  (clientId, outletId, windowKey, campaignId) WHERE "campaignId" IS NOT NULL
+  // so a tenant without campaigns (every row campaignId null — Bajaj) has exactly the old uniqueness. Look a capture up
+  // with findFirst({ clientId, outletId, windowKey, campaignId: <id> | null }).
   @@index([clientId, windowKey])
   @@index([clientId, status])
   @@index([outletId])

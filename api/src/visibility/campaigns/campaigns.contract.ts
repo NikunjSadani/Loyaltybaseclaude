@@ -158,11 +158,6 @@ export function formatCampaignMonthRange(fromMonth: string, toMonth: string): st
     : `${formatCampaignMonth(fromMonth)} – ${formatCampaignMonth(toMonth)}`;
 }
 
-/** Out-of-scope reason for a rep / capture refusal when campaigns are on. `month` = 'YYYY-MM'. */
-export function outOfCampaignReason(month: string): string {
-  return `This outlet is not in a live visibility campaign for ${formatCampaignMonth(month)}.`;
-}
-
 /** One overlap clash (an outlet already in another live campaign for overlapping months). */
 export interface CampaignClash {
   outletId: string;
@@ -224,12 +219,22 @@ export const CAMPAIGN_FORM_NOT_PUBLISHED_MESSAGE =
   'This campaign has no published photo form yet. Publish the campaign form before reps can capture.';
 export const CAMPAIGN_FORM_NO_DRAFT_MESSAGE = 'There is no draft to publish. Save the form first.';
 
-/** Sales-app banner: outlets of the rep's team that are in visibility scope but not in any live campaign this month. */
-export function notInCampaignBanner(count: number): string {
-  return count === 1
-    ? '1 outlet in your team is not in a campaign this month.'
-    : `${count.toLocaleString('en-IN')} outlets in your team are not in a campaign this month.`;
+// Two capture streams (owner 2027-01-01): STANDING (campaignId null, tenant form) and one per live campaign.
+/** 400 — a campaign-stream capture / form / status for an outlet that is not a live member of that campaign this month. */
+export function outletNotInCampaignMessage(campaignName: string): string {
+  return `This outlet is not in the campaign "${campaignName}" this month.`;
 }
+/** 400 — a STANDING capture for an outlet that is only in the visibility programme through a campaign this month. */
+export function campaignOnlyOutletMessage(campaignName: string): string {
+  return `This outlet has no standing visibility capture — it is only in the campaign "${campaignName}" this month. Capture it under that campaign.`;
+}
+/** 400 — the campaign-stream sales form was asked for without the outlet it is for. */
+export const CAMPAIGN_STREAM_NEEDS_OUTLET_MESSAGE = 'Choose the outlet to load this campaign’s photo form.';
+
+/** The campaign label of a capture / outlet that is not in a campaign (additive model: the normal standing scope). */
+export const STANDING_CAMPAIGN_LABEL = 'Standing';
+/** The campaign-filter value for "standing only (no campaign)" — report, Excel and audit queue. */
+export const STANDING_CAMPAIGN_FILTER = 'STANDING' as const;
 
 // Review / hold / auditor copy.
 export const HOLD_REASON_REQUIRED_MESSAGE = 'Please give a reason for putting this capture on hold.';
@@ -237,11 +242,18 @@ export const HOLD_REASON_MAX = 500;
 export const HOLD_REASON_TOO_LONG_MESSAGE = `The hold reason can be at most ${HOLD_REASON_MAX} characters.`;
 export const HOLD_ONLY_PENDING_MESSAGE = 'Only a capture that is waiting for review can be put on hold.';
 export const HOLD_ALREADY_MESSAGE = 'This capture is already on hold.';
+/**
+ * Q4 (owner 2027-01-01): on a tenant with campaign scope information (hasCampaignScopeConfig — switch on OR recorded
+ * campaign periods) the CLIENT reviews its own visibility photos; Gifsy is view-only. 403 on every Gifsy review
+ * decision and the `readOnlyReason` / `reviewReadOnlyReason` shown to Gifsy.
+ */
+export const GIFSY_VIEW_ONLY_MESSAGE =
+  'This client reviews its own visibility photos (Visibility Auditor and head office). Gifsy can view these captures but cannot approve, reject or review photos.';
+
 /** A held capture shown to an auditor (read-only). */
 export const HELD_READ_ONLY_TEXT = 'On hold — waiting for head office';
 export const HELD_AUDITOR_CANNOT_DECIDE_MESSAGE =
   'This capture is on hold — only head office can approve or reject it now.';
-export const AUDIT_NOT_A_CAMPAIGN_CAPTURE_MESSAGE = 'This capture was not taken under a visibility campaign.';
 export const AUDIT_ALREADY_DECIDED_MESSAGE = 'This capture has already been reviewed. Refresh to see the latest.';
 /** Shown (and returned as a warning) when rejecting after the capture month ended. */
 export const REJECT_AFTER_MONTH_WARNING =
@@ -612,7 +624,8 @@ export interface AuditQueueRow {
   zone: string | null;
   windowKey: string;
   month: string;
-  campaignId: string;
+  /** null = a STANDING capture (no campaign); campaignName is then STANDING_CAMPAIGN_LABEL. */
+  campaignId: string | null;
   campaignName: string;
   status: string;
   reviewState: AuditReviewState;
@@ -626,7 +639,7 @@ export interface AuditQueueRow {
 export interface AuditQueueResponse {
   captures: AuditQueueRow[];
   counts: Record<AuditReviewState, number>;
-  /** U14: every held campaign capture of the tenant, regardless of the filters ("On hold — waiting for you"). */
+  /** U14: every held capture of the tenant (standing or campaign), regardless of the filters ("On hold — waiting for you"). */
   heldTotal: number;
   pagination: { page: number; limit: number; total: number; pages: number };
 }
@@ -648,7 +661,8 @@ export interface AuditCaptureDetail extends AuditQueueRow {
     createdAt: string;
   }>;
   /** Campaign instructions + reference images (the rep saw the same). */
-  campaign: { id: string; name: string; instructions: string | null; sampleImageUrls: string[] };
+  /** null = a STANDING capture (no campaign — owner 2027-01-01: the auditor reviews standing captures too). */
+  campaign: { id: string; name: string; instructions: string | null; sampleImageUrls: string[] } | null;
   /** Whether THIS caller may approve / reject / hold now. */
   canApprove: boolean;
   canReject: boolean;

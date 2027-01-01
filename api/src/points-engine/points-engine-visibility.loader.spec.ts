@@ -222,6 +222,55 @@ describe('loadVisibilityInputs — PHOTO_APPROVAL', () => {
   });
 });
 
+describe('loadVisibilityInputs — visibility campaigns (Q6, owner 2027-01-01): points use ONLY the standing capture', () => {
+  const CFG1 = { outletScope: ['SSS'], frequencyPerMonth: 1, programs: [], subPrograms: [] };
+  const IN_CAMPAIGN = { ...CFG1, campaigns: true, campaignPeriods: [{ fromMonth: '2026-10', toMonth: null }] };
+  const OLD_SELECT_KEYS = ['outletCode', 'programName', 'programCategory', 'outletType', 'deletedAt', 'deactivatedAt', 'isActive', 'kycIntent'];
+
+  it('Bajaj (no campaign keys): the capture query is exactly the old one — no campaignId key', async () => {
+    await load(CFG1);
+    const args = mockPrisma.visibilityCapture.findMany.mock.calls[0][0];
+    expect(args.where).toEqual({ clientId: 'bajaj', windowKey: { startsWith: '2026-10-P' } });
+    expect(Object.keys(args.where)).toEqual(['clientId', 'windowKey']);
+    expect(Object.keys(args.select.outlet.select)).toEqual(OLD_SELECT_KEYS);
+  });
+
+  it.each([
+    ['switch on, campaign month', IN_CAMPAIGN],
+    ['switch on, no periods (legacy — every month)', { ...CFG1, campaigns: true }],
+    ['switched off, month inside a recorded period', { ...CFG1, campaignPeriods: [{ fromMonth: '2026-09', toMonth: '2026-10' }] }],
+    ['switch on, month before the period', { ...CFG1, campaigns: true, campaignPeriods: [{ fromMonth: '2026-11', toMonth: null }] }],
+  ])('campaign tenant (%s): standing captures only (campaignId: null) + the STANDING universe', async (_n, config) => {
+    const data = await load(config as never);
+    const args = mockPrisma.visibilityCapture.findMany.mock.calls[0][0];
+    expect(args.where).toEqual({ clientId: 'bajaj', windowKey: { startsWith: '2026-10-P' }, campaignId: null });
+    expect(Object.keys(args.select.outlet.select)).toEqual(OLD_SELECT_KEYS);
+    expect(data.scopeConfig).toEqual({ outletScope: ['SSS'], programs: [], subPrograms: [] });
+    const universe = JSON.stringify(mockPrisma.outlet.findMany.mock.calls[0][0].where);
+    expect(universe).not.toContain('visibilityCampaignOutlets');
+    // Same universe as a tenant without campaigns.
+    jest.clearAllMocks();
+    clearVisibilityGoLiveCache();
+    await load(CFG1);
+    expect(JSON.stringify(mockPrisma.outlet.findMany.mock.calls[0][0].where)).toBe(universe);
+  });
+
+  it('a campaign month does not change points: same standing captures → same facts as Bajaj', async () => {
+    const standing = [cap('A', '2026-10-P1', 'APPROVED'), cap('B', '2026-10-P1', 'REJECTED'), cap('L', '2026-10-P1', 'APPROVED')];
+    const facts = async (config: Record<string, unknown>) => {
+      jest.clearAllMocks();
+      clearVisibilityGoLiveCache();
+      mockPrisma.visibilityCapture.findMany.mockResolvedValue(standing);
+      mockPrisma.outlet.findMany.mockResolvedValue([{ outletCode: 'A' }, { outletCode: 'B' }]);
+      const d = await load(config as never);
+      return { byOutlet: [...d.byOutlet.entries()], counted: [...d.countedOutsideByOutlet.entries()], excluded: [...d.excludedByOutlet.entries()] };
+    };
+    const bajaj = await facts(CFG1);
+    expect(await facts(IN_CAMPAIGN)).toEqual(bajaj);
+    expect(bajaj.byOutlet.map(([code]) => code).sort()).toEqual(['A', 'B', 'L']); // L = late-loaded, counted (standing rule)
+  });
+});
+
 describe('loadVisibilityInputs — AMOUNT_UPLOAD', () => {
   it('reads the month’s uploaded status records: APPROVED → 1 of 1, other statuses → 0 + pending, no record → NO_RECORD', async () => {
     mockPrisma.outletVisibilityRecord.findMany.mockResolvedValue([

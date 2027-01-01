@@ -338,7 +338,9 @@ describe('add outlets: preview → confirm', () => {
     expect(by['2']).toMatchObject({ status: 'WILL_ADD', outletCode: 'A-OK', statusLabel: 'Will add' });
     expect(by['3']).toMatchObject({ status: 'ALREADY_IN', message: `This outlet is already in this campaign for ${formatCampaignMonth(CUR)} – ${formatCampaignMonth(M(2))}.` });
     expect(by['4']).toMatchObject({ status: 'UNKNOWN_CODE', message: 'No outlet with this code exists for this client.' });
-    expect(by['5']).toMatchObject({ status: 'NOT_APPLICABLE', message: 'Outlet type WS is not part of the visibility programme.' });
+    // Q3 (owner 2027-01-01, ADDITIVE campaigns): head office may add ANY active outlet — a type outside the standing
+    // visibility programme (WS) is exactly what a campaign adds.
+    expect(by['5']).toMatchObject({ status: 'WILL_ADD', outletCode: 'A-WS', message: null });
     expect(by['6']).toMatchObject({ status: 'NOT_CAPTURABLE_WARN', message: 'This outlet is not KYC-approved yet — visibility can be captured once its KYC is approved.' });
     expect(by['7']).toMatchObject({ status: 'NOT_CAPTURABLE_WARN', message: 'This outlet is marked Parked, so visibility cannot be captured for it.' });
     expect(by['8']).toMatchObject({ status: 'DUPLICATE_IN_FILE' });
@@ -351,30 +353,30 @@ describe('add outlets: preview → confirm', () => {
     expect(by['9'].clash).toMatchObject({ otherCampaignId: campB, otherCampaignName: 'Clash B', otherFromMonth: M(1), otherToMonth: M(3) });
     expect(by['10']).toMatchObject({ status: 'NOT_APPLICABLE', message: 'This outlet is deactivated, so visibility cannot be captured for it.' });
     expect(by['11']).toMatchObject({ status: 'UNKNOWN_CODE' }); // another tenant's outlet is unknown here
-    expect(pv.counts).toEqual({ WILL_ADD: 1, ALREADY_IN: 1, UNKNOWN_CODE: 2, NOT_APPLICABLE: 2, NOT_CAPTURABLE_WARN: 2, DUPLICATE_IN_FILE: 1, CLASH: 1 });
+    expect(pv.counts).toEqual({ WILL_ADD: 2, ALREADY_IN: 1, UNKNOWN_CODE: 2, NOT_APPLICABLE: 1, NOT_CAPTURABLE_WARN: 2, DUPLICATE_IN_FILE: 1, CLASH: 1 });
     expect(pv.refusedDownloadUrl).toBe(`/v1/visibility/campaigns/${campA}/outlets/preview/${pv.previewId}/refused.xlsx`);
 
     // Refused rows workbook (preview stage).
     const pre = await svc.refusedXlsx(CA1, campA, pv.previewId);
     const sheet = XLSX.read(pre.buffer, { type: 'buffer' }).Sheets[REFUSED_SHEET_NAME];
     const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet);
-    expect(rows).toHaveLength(7);
+    expect(rows).toHaveLength(6);
     expect(rows[0]).toEqual(expect.objectContaining({ 'Row in file': 3, 'Outlet code': 'A-IN', Status: 'Already in this campaign' }));
 
     const res = await svc.confirmOutlets(CA1, campA, pv.previewId);
-    expect(res.added).toBe(3);
-    expect(res.refused.map((r) => r.status).sort()).toEqual(['ALREADY_IN', 'CLASH', 'DUPLICATE_IN_FILE', 'NOT_APPLICABLE', 'NOT_APPLICABLE', 'UNKNOWN_CODE', 'UNKNOWN_CODE']);
-    expect(res.campaign.outletCount).toBe(4);
+    expect(res.added).toBe(4);
+    expect(res.refused.map((r) => r.status).sort()).toEqual(['ALREADY_IN', 'CLASH', 'DUPLICATE_IN_FILE', 'NOT_APPLICABLE', 'UNKNOWN_CODE', 'UNKNOWN_CODE']);
+    expect(res.campaign.outletCount).toBe(5);
     const codes = (await svc.listOutlets(CA1, campA, {})).outlets.map((o) => o.outletCode);
-    expect(codes).toEqual(['A-IN', 'A-KYC', 'A-OK', 'A-PARK']);
+    expect(codes).toEqual(['A-IN', 'A-KYC', 'A-OK', 'A-PARK', 'A-WS']);
     const ev = (await svc.history(CA1, campA)).events[0];
-    expect(ev).toMatchObject({ action: 'OUTLETS_ADDED', outletCount: 3, changes: expect.objectContaining({ addedWithWarning: 2, refused: 7 }) });
-    expect(ev.outletCodes?.sort()).toEqual(['A-KYC', 'A-OK', 'A-PARK']);
+    expect(ev).toMatchObject({ action: 'OUTLETS_ADDED', outletCount: 4, changes: expect.objectContaining({ addedWithWarning: 2, refused: 6 }) });
+    expect(ev.outletCodes?.sort()).toEqual(['A-KYC', 'A-OK', 'A-PARK', 'A-WS']);
     // A preview is one-shot.
     expect((await msgOf(svc.confirmOutlets(CA1, campA, pv.previewId))).message).toBe(CAMPAIGN_PREVIEW_EXPIRED_MESSAGE);
     // After confirm, the download returns the rows refused AT confirm.
     const post = await svc.refusedXlsx(CA1, campA, pv.previewId);
-    expect(XLSX.utils.sheet_to_json(XLSX.read(post.buffer, { type: 'buffer' }).Sheets[REFUSED_SHEET_NAME])).toHaveLength(7);
+    expect(XLSX.utils.sheet_to_json(XLSX.read(post.buffer, { type: 'buffer' }).Sheets[REFUSED_SHEET_NAME])).toHaveLength(6);
   });
 
   it('confirm RE-VALIDATES under the lock: a clash created after the preview is refused at confirm', async () => {
@@ -407,16 +409,20 @@ describe('add outlets: preview → confirm', () => {
     expect(live).toHaveLength(1);
   });
 
-  it('filter preview: universe outlets narrowed by state / zone / type (no match → explicit 400)', async () => {
+  it('filter preview: the client\'s active outlets narrowed by state / zone / type (no match → explicit 400)', async () => {
     await outlet('t1', 'F-1', { state: 'Kerala', zone: 'South' });
     await outlet('t1', 'F-2', { state: 'Kerala', zone: 'North' });
     await outlet('t1', 'F-3', { state: 'Kerala', zone: 'South', isActive: false });
     const { campaign } = await svc.create(CA1, { name: newName('Filter'), startMonth: M(11), endMonth: M(11) });
     const pv = await svc.previewOutlets(CA1, campaign.id, undefined, { states: ['kerala'], zones: ['SOUTH'], outletTypes: ['sss'] });
-    expect(pv.rows.map((r) => [r.rowNumber, r.outletCode, r.status])).toEqual([[null, 'F-1', 'WILL_ADD']]);
+    // Q3 (owner 2027-01-01): any active outlet may be added — a KYC-pending one (F-3) is added WITH its warning.
+    expect(pv.rows.map((r) => [r.rowNumber, r.outletCode, r.status])).toEqual([
+      [null, 'F-1', 'WILL_ADD'],
+      [null, 'F-3', 'NOT_CAPTURABLE_WARN'],
+    ]);
     expect(pv.refusedDownloadUrl).toBeNull();
     expect((await msgOf(svc.previewOutlets(CA1, campaign.id, undefined, { states: ['Atlantis'] }))).message).toBe(
-      'No outlets in visibility scope match this filter. Nothing to preview.',
+      'No active outlets of this client match this filter. Nothing to preview.',
     );
   });
 

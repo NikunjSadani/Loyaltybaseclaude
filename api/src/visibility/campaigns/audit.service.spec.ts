@@ -26,10 +26,12 @@ import {
 import { currentWindowKey } from '../visibility-window.helper';
 import {
   AUDIT_ALREADY_DECIDED_MESSAGE,
-  AUDIT_NOT_A_CAMPAIGN_CAPTURE_MESSAGE,
   AUDITOR_NO_GRANT_MESSAGE,
   CAMPAIGNS_OFF_MESSAGE,
   currentIstMonth,
+  GIFSY_VIEW_ONLY_MESSAGE,
+  STANDING_CAMPAIGN_FILTER,
+  STANDING_CAMPAIGN_LABEL,
   HELD_AUDITOR_CANNOT_DECIDE_MESSAGE,
   HELD_READ_ONLY_TEXT,
   HOLD_ALREADY_MESSAGE,
@@ -235,14 +237,15 @@ describe('VisibilityAuditService (client Visibility Auditor)', () => {
       await expect(audit.listCaptures(mis, {})).rejects.toThrow(new ForbiddenException(AUDITOR_NO_GRANT_MESSAGE));
     });
 
-    it('MIS user WITH a live grant → the queue (campaign captures of this tenant only)', async () => {
+    it('MIS user WITH a live grant → the queue (ALL captures of this tenant — standing and campaign)', async () => {
       const res = await audit.listCaptures(mis, {});
       expect(res.captures).toHaveLength(1);
       expect(res.captures[0]).toEqual(
         expect.objectContaining({ campaignName: 'Diwali 2026', reviewState: 'PENDING', state: 'Kerala', zone: 'South' }),
       );
       const where = mockPrisma.visibilityCapture.findMany.mock.calls[0][0].where;
-      expect(where).toEqual(expect.objectContaining({ clientId: CAMPAIGN_TENANT, campaignId: { not: null } }));
+      expect(where).toEqual({ clientId: CAMPAIGN_TENANT, AND: [] });
+      expect(JSON.stringify(where)).not.toContain('campaignId');
     });
 
     it('a revoked grant → 403', async () => {
@@ -301,10 +304,57 @@ describe('VisibilityAuditService (client Visibility Auditor)', () => {
       await expect(audit.listCaptures(ho, {})).rejects.toThrow(new ForbiddenException(PHOTO_MODE_NOT_ACTIVE_MESSAGE));
     });
 
-    it('a capture not taken under a campaign → 400', async () => {
+    it('a STANDING capture (campaignId null) is listed as "Standing", has no campaign in the detail, and head office decides it', async () => {
       setRow(baseCapture({ campaignId: null }));
-      await expect(audit.getCapture(ho, 'cap1')).rejects.toThrow(new BadRequestException(AUDIT_NOT_A_CAMPAIGN_CAPTURE_MESSAGE));
-      await expect(audit.approve(ho, 'cap1')).rejects.toThrow(new BadRequestException(AUDIT_NOT_A_CAMPAIGN_CAPTURE_MESSAGE));
+      const list = await audit.listCaptures(ho, {});
+      expect(list.captures[0]).toEqual(expect.objectContaining({ campaignId: null, campaignName: STANDING_CAMPAIGN_LABEL }));
+      const { capture } = await audit.getCapture(ho, 'cap1');
+      expect(capture.campaign).toBeNull();
+      expect(capture.campaignName).toBe(STANDING_CAMPAIGN_LABEL);
+      expect(capture).toEqual(expect.objectContaining({ canApprove: true, canReject: true, canHold: true, readOnlyReason: null }));
+      expect(mockPrisma.visibilityCampaign.findFirst).not.toHaveBeenCalled();
+      await audit.approve(ho, 'cap1');
+      expect(lastUpdateData()).toEqual(expect.objectContaining({ status: 'APPROVED', approvedByUserId: 'ho1' }));
+      expect(lastEvents()[0]).toEqual(expect.objectContaining({ action: 'CAPTURE_APPROVED_ALL', actorRole: 'CLIENT_ADMIN' }));
+    });
+
+    it('a STANDING capture can be put on hold / rejected by the auditor too', async () => {
+      setRow(baseCapture({ campaignId: null }));
+      await audit.hold(mis, 'cap1', 'check the brand');
+      expect(lastUpdateData()).toEqual({ holdAt: expect.any(Date), holdByUserId: 'mis1', holdReason: 'check the brand' });
+      setRow(baseCapture({ campaignId: null }));
+      const res = await audit.reject(mis, 'cap1', 'BLURRY');
+      expect(lastUpdateData()).toEqual(expect.objectContaining({ status: 'REJECTED', rejectionReasonCode: 'BLURRY' }));
+      expect(res.capture.campaignName).toBe(STANDING_CAMPAIGN_LABEL);
+    });
+
+    it('assumed Gifsy is VIEW-ONLY: queue / detail / media open, detail flags off + readOnlyReason; approve / reject / hold → 403', async () => {
+      await expect(audit.listCaptures(gifsyAssumed, {})).resolves.toEqual(expect.objectContaining({ captures: expect.any(Array) }));
+      mockMedia.viewMedia.mockResolvedValue({ stream: null, size: 1, contentType: 'image/jpeg', inline: true });
+      await expect(audit.viewMedia(gifsyAssumed, 'visibility-media/t1/x.jpg')).resolves.toBeDefined();
+      for (const over of [{}, { campaignId: null }, { holdAt: new Date(), holdByUserId: 'mis1', holdReason: 'check' }]) {
+        setRow(baseCapture(over));
+        const { capture } = await audit.getCapture(gifsyAssumed, 'cap1');
+        expect(capture).toEqual(
+          expect.objectContaining({
+            canApprove: false,
+            canReject: false,
+            canHold: false,
+            readOnlyReason: GIFSY_VIEW_ONLY_MESSAGE,
+            approveBlockedReason: null,
+          }),
+        );
+      }
+      setRow(baseCapture());
+      const viewOnly = new ForbiddenException(GIFSY_VIEW_ONLY_MESSAGE);
+      await expect(audit.approve(gifsyAssumed, 'cap1')).rejects.toThrow(viewOnly);
+      await expect(audit.reject(gifsyAssumed, 'cap1', 'BLURRY')).rejects.toThrow(viewOnly);
+      await expect(audit.hold(gifsyAssumed, 'cap1', 'check')).rejects.toThrow(viewOnly);
+      expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+      expect(mockPrisma.visibilityReviewEvent.createMany).not.toHaveBeenCalled();
+      // Head office + auditor are unchanged on the same capture.
+      expect((await audit.getCapture(ho, 'cap1')).capture.canApprove).toBe(true);
+      expect((await audit.getCapture(mis, 'cap1')).capture.canHold).toBe(true);
     });
 
     it('media goes through the tenant-pinned media service after the gate', async () => {
@@ -331,6 +381,15 @@ describe('VisibilityAuditService (client Visibility Auditor)', () => {
       );
       // One count per review state (badges) + the total + the filter-independent held total (U14).
       expect(mockPrisma.visibilityCapture.count).toHaveBeenCalledTimes(7);
+    });
+
+    it('campaignId=STANDING → only standing captures (campaignId null); no campaign filter → no campaignId clause', async () => {
+      await audit.listCaptures(ho, { campaignId: STANDING_CAMPAIGN_FILTER });
+      const where = mockPrisma.visibilityCapture.findMany.mock.calls[0][0].where;
+      expect(where.AND).toEqual([{ campaignId: null }]);
+      // Every badge count uses the same filter.
+      const countWheres = mockPrisma.visibilityCapture.count.mock.calls.map((c: [{ where: Record<string, unknown> }]) => c[0].where);
+      expect(countWheres.filter((w) => 'AND' in w).every((w) => JSON.stringify(w).includes('"campaignId":null'))).toBe(true);
     });
 
     it('a bad month / status → 400 with plain words', async () => {
@@ -391,16 +450,23 @@ describe('VisibilityAuditService (client Visibility Auditor)', () => {
       expect(rawSql().some((s) => s.includes('FOR SHARE'))).toBe(false);
     });
 
-    it('Gifsy approve on the EXISTING queue clears a hold (no actorRole on the Gifsy path)', async () => {
+    it('Q4: Gifsy approve / reject / photo-review on the EXISTING queue of a campaign tenant → 403 view-only, nothing written', async () => {
       setRow(baseCapture({ holdAt: new Date(), holdByUserId: 'mis1', holdReason: 'check' }));
-      await review.approve(gifsyAssumed, 'cap1');
-      expect(lastUpdateData()).toEqual(expect.objectContaining({ status: 'APPROVED', holdAt: null, holdByUserId: null, holdReason: null }));
-      expect(lastEvents()[0]).not.toHaveProperty('actorRole');
+      const viewOnly = new ForbiddenException(GIFSY_VIEW_ONLY_MESSAGE);
+      await expect(review.approve(gifsyAssumed, 'cap1')).rejects.toThrow(viewOnly);
+      await expect(review.reject(gifsyAssumed, 'cap1', 'BLURRY')).rejects.toThrow(viewOnly);
+      await expect(review.reviewPhoto(gifsyAssumed, 'cap1', 'photo', 'REJECTED', 'BLURRY')).rejects.toThrow(viewOnly);
+      expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+      expect(mockPrisma.visibilityReviewEvent.createMany).not.toHaveBeenCalled();
     });
 
-    it('Gifsy reject on the existing queue clears a hold too', async () => {
-      setRow(baseCapture({ holdAt: new Date(), holdByUserId: 'mis1', holdReason: 'check' }));
-      await review.reject(gifsyAssumed, 'cap1', 'BLURRY');
+    it('a leftover hold on a tenant with NO campaign config (legacy on-without-periods, switched off): Gifsy approve / reject clear it, no actorRole', async () => {
+      setRow(baseCapture({ clientId: BAJAJ, holdAt: new Date(), holdByUserId: 'mis1', holdReason: 'check' }));
+      await review.approve(bajajGifsy, 'cap1');
+      expect(lastUpdateData()).toEqual(expect.objectContaining({ status: 'APPROVED', holdAt: null, holdByUserId: null, holdReason: null }));
+      expect(lastEvents()[0]).not.toHaveProperty('actorRole');
+      setRow(baseCapture({ clientId: BAJAJ, holdAt: new Date(), holdByUserId: 'mis1', holdReason: 'check' }));
+      await review.reject(bajajGifsy, 'cap1', 'BLURRY');
       expect(lastUpdateData()).toEqual(expect.objectContaining({ status: 'REJECTED', holdAt: null }));
     });
 
@@ -611,9 +677,17 @@ describe('VisibilityAuditService (client Visibility Auditor)', () => {
       expect(lastEvents()[0]).not.toHaveProperty('actorRole');
     });
 
-    it('Gifsy per-photo reject → Needs re-take on a campaign capture notifies the rep; never-held capture gets no hold keys', async () => {
-      await review.reviewPhoto(gifsyAssumed, 'cap1', 'photo', 'REJECTED', 'BLURRY');
-      expect(lastUpdateData().status).toBe('CHANGES_REQUESTED');
+    it('Q4: Gifsy per-photo reject on a campaign tenant is refused (view-only) → no write, no rep notification', async () => {
+      await expect(review.reviewPhoto(gifsyAssumed, 'cap1', 'photo', 'REJECTED', 'BLURRY')).rejects.toThrow(
+        new ForbiddenException(GIFSY_VIEW_ONLY_MESSAGE),
+      );
+      expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+      expect(mockNotifications.writeInApp).not.toHaveBeenCalled();
+    });
+
+    it('head office reject of a STANDING capture on a campaign tenant notifies the rep (re-take needed)', async () => {
+      setRow(baseCapture({ campaignId: null }));
+      await audit.reject(ho, 'cap1', 'BLURRY');
       expect(lastUpdateData()).not.toHaveProperty('holdAt');
       expect(mockNotifications.writeInApp).toHaveBeenCalledWith(expect.objectContaining({ subject: RETAKE_NEEDED_SUBJECT }));
     });
@@ -673,6 +747,16 @@ describe('VisibilityAuditService (client Visibility Auditor)', () => {
         }),
       );
       expect((res.capture.reviewHistory as Array<Record<string, unknown>>)[0].actorRole).toBe('MIS_USER');
+      // Q4: Gifsy is view-only on a campaign tenant — the dialog says so.
+      expect(res.capture.reviewReadOnlyReason).toBe(GIFSY_VIEW_ONLY_MESSAGE);
+    });
+
+    it('Q4: the client audit detail never carries the Gifsy-only reviewReadOnlyReason; Bajaj Gifsy detail has no such key', async () => {
+      const { capture } = await audit.getCapture(ho, 'cap1');
+      expect(capture).not.toHaveProperty('reviewReadOnlyReason');
+      setRow(baseCapture({ clientId: BAJAJ, campaignId: null }));
+      const bajaj = (await review.adminGetCapture(bajajGifsy, 'cap1')) as unknown as { capture: Record<string, unknown> };
+      expect(bajaj.capture).not.toHaveProperty('reviewReadOnlyReason');
     });
   });
 
@@ -698,8 +782,11 @@ describe('VisibilityAuditService (client Visibility Auditor)', () => {
       expect(Object.keys(res.capture).some((k) => CAMPAIGN_KEYS.includes(k))).toBe(false);
     });
 
-    it('S5: switch ON — the Gifsy decision response keeps the campaign columns', async () => {
-      const res = (await review.reject(gifsyAssumed, 'cap1', 'BLURRY')) as { capture: Record<string, unknown> };
+    it('S5 / Q4: switch ON — Gifsy has no decision response at all (view-only 403); the client path keeps the campaign columns', async () => {
+      await expect(review.reject(gifsyAssumed, 'cap1', 'BLURRY')).rejects.toThrow(new ForbiddenException(GIFSY_VIEW_ONLY_MESSAGE));
+      const res = (await review.rejectAsClient(ho, baseCapture() as never, 'BLURRY', undefined, { actorRole: 'CLIENT_ADMIN' })) as {
+        capture: Record<string, unknown>;
+      };
       expect(res.capture.campaignId).toBe('camp1');
     });
 
@@ -748,27 +835,30 @@ describe('VisibilityAuditService (client Visibility Auditor)', () => {
     });
 
     it('S11: rejecting a capture that was already REJECTED / CHANGES_REQUESTED sends no second "Re-take needed"', async () => {
+      // (Q4: Gifsy can no longer decide on a campaign tenant, and the audit path only decides SUBMITTED captures — so the
+      // reject core's "already told" guard is exercised directly on the shared core.)
+      const ctx = { actorRole: 'CLIENT_ADMIN' };
       for (const status of ['REJECTED', 'CHANGES_REQUESTED']) {
         mockNotifications.writeInApp.mockClear();
         setRow(baseCapture({ status }));
-        await review.reject(gifsyAssumed, 'cap1', 'BLURRY');
+        await review.rejectAsClient(ho, baseCapture({ status }) as never, 'BLURRY', undefined, ctx);
         expect(mockNotifications.writeInApp).not.toHaveBeenCalled();
       }
       mockNotifications.writeInApp.mockClear();
       setRow(baseCapture());
-      await review.reject(gifsyAssumed, 'cap1', 'BLURRY');
+      await audit.reject(ho, 'cap1', 'BLURRY');
       expect(mockNotifications.writeInApp).toHaveBeenCalledWith(expect.objectContaining({ subject: RETAKE_NEEDED_SUBJECT }));
     });
 
     it('S11: a rep with no user login → no notification, and it is logged (warn)', async () => {
       mockPrisma.salesUser.findFirst.mockResolvedValue({ userId: null });
       const warn = jest.spyOn((review as unknown as { notifyLogger: { warn: (m: string) => void } }).notifyLogger, 'warn').mockImplementation(() => undefined);
-      await review.reject(gifsyAssumed, 'cap1', 'BLURRY');
+      await audit.reject(ho, 'cap1', 'BLURRY');
       expect(mockNotifications.writeInApp).not.toHaveBeenCalled();
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('has no user login'));
     });
 
-    it('U14: heldTotal counts every held campaign capture of the tenant, ignoring the filters', async () => {
+    it('U14: heldTotal counts every held capture of the tenant (standing + campaign), ignoring the filters', async () => {
       mockPrisma.visibilityCapture.count.mockImplementation((args: { where: Record<string, unknown> }) =>
         Promise.resolve(JSON.stringify(args.where).includes('"holdAt":{"not":null}') && !('AND' in args.where) ? 7 : 1),
       );
@@ -777,7 +867,7 @@ describe('VisibilityAuditService (client Visibility Auditor)', () => {
       const heldCall = mockPrisma.visibilityCapture.count.mock.calls.find(
         (c: [{ where: Record<string, unknown> }]) => !('AND' in c[0].where),
       );
-      expect(heldCall![0].where).toEqual({ clientId: CAMPAIGN_TENANT, campaignId: { not: null }, status: 'SUBMITTED', holdAt: { not: null } });
+      expect(heldCall![0].where).toEqual({ clientId: CAMPAIGN_TENANT, status: 'SUBMITTED', holdAt: { not: null } });
     });
   });
 });

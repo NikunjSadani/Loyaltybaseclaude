@@ -9,9 +9,12 @@ import {
 } from '@nestjs/common';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
+  GIFSY_VIEW_ONLY_MESSAGE,
+  hasCampaignScopeConfig,
   HOLD_ALREADY_MESSAGE,
   HOLD_ONLY_PENDING_MESSAGE,
   isCampaignsOn,
+  STANDING_CAMPAIGN_LABEL,
 } from './campaigns/campaigns.contract';
 import { getCampaignFormVersion, isCampaignCaptureRef, resolveCampaignFormVersion } from './campaigns/campaign-form.helper';
 import { Prisma, VisibilityCaptureStatus } from '@prisma/client';
@@ -244,6 +247,19 @@ export class VisibilityReviewService {
   }
 
   /**
+   * Q4 (owner 2027-01-01): on a tenant with campaign scope information (hasCampaignScopeConfig — the campaigns switch on
+   * OR recorded campaign periods; tenant-level, not per capture) the CLIENT reviews its own photos (Visibility Auditor +
+   * head office) and Gifsy is VIEW-ONLY → every Gifsy review decision (approve / reject / per-photo review) is refused
+   * 403 GIFSY_VIEW_ONLY_MESSAGE, nothing written. A tenant without any campaign config (Bajaj) → no-op (one cached
+   * settings read; the decision then runs exactly as before).
+   */
+  private async assertGifsyMayDecide(clientId: string): Promise<void> {
+    if (hasCampaignScopeConfig((await this.tenantSettings.getEffectiveSettings(clientId))?.visibilityConfig)) {
+      throw new ForbiddenException(GIFSY_VIEW_ONLY_MESSAGE);
+    }
+  }
+
+  /**
    * The tenant's approve-override switch (`visibilityConfig.allowApproveOverride`, strict `=== true`). Read FRESH (cache
    * busted) — it gates a money path, so turning it OFF must take effect at once on every API instance.
    */
@@ -457,6 +473,7 @@ export class VisibilityReviewService {
     }
     const capture = await this.loadCapture(user, captureId);
     await this.assertEnabled(capture.clientId);
+    await this.assertGifsyMayDecide(capture.clientId);
     if (capture.status === 'APPROVED') {
       throw new BadRequestException('This capture is already approved.');
     }
@@ -567,13 +584,14 @@ export class VisibilityReviewService {
     this.assertGifsy(user);
     const capture = await this.loadCapture(user, captureId);
     await this.assertEnabled(capture.clientId);
+    await this.assertGifsyMayDecide(capture.clientId);
     return this.decisionParity(capture.clientId, await this.approveCore(user, capture, opts));
   }
 
   /**
-   * Client audit path (/v1/visibility/audit — Visibility Auditor / head office / assumed Gifsy). The CALLER
-   * (VisibilityAuditService) has already run every gate (role, grant, visibility on, PHOTO_APPROVAL, campaigns on,
-   * campaign capture, hold rules) on this freshly loaded row. Never an override; records actorRole; the auditor grant is
+   * Client audit path (/v1/visibility/audit — Visibility Auditor / head office; an assumed Gifsy is view-only there and
+   * never reaches this). The CALLER (VisibilityAuditService) has already run every gate (role, grant, visibility on,
+   * PHOTO_APPROVAL, campaigns on, Gifsy refused, hold rules) on this freshly loaded row (standing or campaign capture). Never an override; records actorRole; the auditor grant is
    * re-checked FOR SHARE inside the write transaction via `ctx.lockInTx`.
    */
   async approveAsClient(user: JwtPayload, capture: ReviewCaptureRow, ctx: ClientReviewContext) {
@@ -674,6 +692,7 @@ export class VisibilityReviewService {
     }
     const capture = await this.loadCapture(user, captureId);
     await this.assertEnabled(capture.clientId);
+    await this.assertGifsyMayDecide(capture.clientId);
     return this.decisionParity(capture.clientId, await this.rejectCore(user, capture, reasonCode, reason));
   }
 
@@ -776,9 +795,13 @@ export class VisibilityReviewService {
 
   // ── Visibility campaigns: notifications (campaign captures only; best-effort, never fail the decision) ──────────
 
-  /** True when this capture was taken under a campaign AND the tenant's switch is (still) on. */
+  /**
+   * True when the capture's tenant has the campaigns switch on (campaign tenants only get these notifications — for
+   * standing AND campaign captures alike, owner 2027-01-01: the client's auditor reviews every capture). A tenant
+   * without the switch (Bajaj) → false: nothing is sent (one cached settings read).
+   */
   private async isCampaignCapture(capture: { clientId: string; campaignId?: string | null }): Promise<boolean> {
-    if (!capture.campaignId || !this.notifications) return false;
+    if (!this.notifications) return false;
     try {
       return isCampaignsOn((await this.tenantSettings.getEffectiveSettings(capture.clientId)).visibilityConfig);
     } catch {
@@ -865,10 +888,21 @@ export class VisibilityReviewService {
     if (q.status) where.status = q.status;
     if (q.outletCode) where.outletCode = q.outletCode;
 
+    // Additive `windowClosed` (IST, the tenant's frequency): the queue shows a re-take / rejection left when its window
+    // closed as "Not approved — window closed" — the same words as the report screen + Excel (plainStatusOf).
+    const cfg = (await this.tenantSettings.getEffectiveSettings(user.clientId)).visibilityConfig;
+    const freq = cfg.frequencyPerMonth ?? 1;
+    // Q4 + two capture streams (owner 2027-01-01), campaign-scope tenants ONLY (switch on or recorded periods): Gifsy is
+    // view-only (top-level `reviewReadOnlyReason`), and a standing outlet in a live campaign has TWO captures for the
+    // same window (standing + campaign) → every row carries its stream (`campaignId` + `campaignName`, "Standing" for
+    // campaignId null) so the two are never confused. Every other tenant (Bajaj): no extra select, no extra key.
+    const campaignScoped = hasCampaignScopeConfig(cfg);
+
     const [rows, total] = await Promise.all([
       this.prisma.visibilityCapture.findMany({
         where,
         select: {
+          ...(campaignScoped ? { campaignId: true } : {}),
           id: true,
           outletId: true,
           outletCode: true,
@@ -896,10 +930,27 @@ export class VisibilityReviewService {
       }),
       this.prisma.visibilityCapture.count({ where }),
     ]);
-    // Additive `windowClosed` (IST, the tenant's frequency): the queue shows a re-take / rejection left when its window
-    // closed as "Not approved — window closed" — the same words as the report screen + Excel (plainStatusOf).
-    const freq = (await this.tenantSettings.getEffectiveSettings(user.clientId)).visibilityConfig.frequencyPerMonth ?? 1;
     const now = new Date();
+
+    let streamOf: ((campaignId: string | null | undefined) => { campaignId: string | null; campaignName: string }) | null =
+      null;
+    if (campaignScoped) {
+      const ids = [
+        ...new Set(rows.map((r) => (r as { campaignId?: string | null }).campaignId).filter((x): x is string => !!x)),
+      ];
+      const campaigns = ids.length
+        ? await this.prisma.visibilityCampaign.findMany({
+            where: { id: { in: ids }, clientId: user.clientId },
+            select: { id: true, name: true },
+          })
+        : [];
+      const names = new Map(campaigns.map((c) => [c.id, c.name]));
+      // A campaign row that no longer exists is said so — never a blank name (same words as the audit queue).
+      streamOf = (id) => ({
+        campaignId: id ?? null,
+        campaignName: id ? (names.get(id) ?? 'Unknown campaign') : STANDING_CAMPAIGN_LABEL,
+      });
+    }
 
     return {
       // Additive: programName / programCategory flattened from the live outlet master
@@ -908,8 +959,10 @@ export class VisibilityReviewService {
         ...r,
         ...outletProgram(outlet),
         windowClosed: windowClosedSafe(r.windowKey, now, freq),
+        ...(streamOf ? streamOf((r as { campaignId?: string | null }).campaignId) : {}),
       })),
       pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+      ...(campaignScoped ? { reviewReadOnlyReason: GIFSY_VIEW_ONLY_MESSAGE } : {}),
     };
   }
 
@@ -920,7 +973,7 @@ export class VisibilityReviewService {
    */
   async adminGetCapture(user: JwtPayload, captureId: string) {
     this.assertGifsy(user);
-    return this.captureDetail(user.clientId, captureId);
+    return this.captureDetail(user.clientId, captureId, { gifsy: true });
   }
 
   /**
@@ -932,7 +985,12 @@ export class VisibilityReviewService {
     return this.captureDetail(clientId, captureId);
   }
 
-  private async captureDetail(clientId: string, captureId: string) {
+  private async captureDetail(
+    clientId: string,
+    captureId: string,
+    /** The Gifsy review dialog (adminGetCapture) — NOT the client audit path (captureDetailForClient). */
+    opts: { gifsy?: boolean } = {},
+  ) {
     const capture = await this.prisma.visibilityCapture.findFirst({
       where: { id: captureId, clientId },
       include: {
@@ -1058,6 +1116,10 @@ export class VisibilityReviewService {
         ...(config?.allowApproveOverride === true ? { allowApproveOverride: true } : {}),
         // Additive, campaign tenants only: { campaign: { id, name } | null, hold: HoldInfo | null }.
         ...campaignExtra,
+        // Q4 (owner 2027-01-01), Gifsy detail on a campaign-scope tenant ONLY (switch on or recorded periods): Gifsy can
+        // view but not decide (approve / reject / photo-review → 403 with the same words). Absent for every other tenant
+        // (Bajaj byte-identical) and never on the client audit path.
+        ...(opts.gifsy && hasCampaignScopeConfig(config) ? { reviewReadOnlyReason: GIFSY_VIEW_ONLY_MESSAGE } : {}),
       },
     };
   }

@@ -44,12 +44,11 @@ import type { EvalContext } from './points-engine.types';
 import { monthWindows } from '../visibility/visibility-metrics';
 import { windowRangeUtc } from '../visibility/visibility-report-scope';
 import {
-  visibilityCampaignMembershipWhere,
   visibilityNotApplicable,
   visibilityOutOfScopeReason,
   visibilityWindowUniverseWhere,
 } from '../visibility/visibility-scope.helper';
-import { campaignRuleApplies, outOfCampaignReason } from '../visibility/campaigns/campaigns.contract';
+import { hasCampaignScopeConfig } from '../visibility/campaigns/campaigns.contract';
 import {
   classifyWindowAgainstGoLive,
   importedWindowKeys,
@@ -113,7 +112,8 @@ export interface VisibilityInputData {
   countedOutsideByOutlet: Map<string, number>;
   /** outletCode → APPROVED captures NOT counted, by reason (so out-of-scope rows can say so). */
   excludedByOutlet: Map<string, ExcludedApprovals>;
-  scopeConfig?: { outletScope: string[]; programs: string[]; subPrograms: string[]; campaigns?: true };
+  /** The STANDING scope the universe was built from (never a campaign key — points use the standing stream only). */
+  scopeConfig?: { outletScope: string[]; programs: string[]; subPrograms: string[] };
 }
 
 /** Summary on ComputePreview.visibility (only when a rule used visibility). */
@@ -230,16 +230,17 @@ export async function loadVisibilityInputs(
   if (outletScope.length === 0) {
     return unavailable(month, mode, 'No outlet types are in the visibility programme yet, so no outlet has a visibility result.', windows.length);
   }
-  // Visibility campaigns: carried ONLY when the switch is strictly on AND this month is on/after the month campaigns
-  // were switched on (owner 2027-01-01 — campaignRuleApplies), so every other tenant's object (and every earlier month's)
-  // — and every query built from it — is exactly what it was. With it, each window's universe requires a live campaign
-  // membership for the window's month (visibilityWindowUniverseWhere derives the month from the window).
-  const campaignsOn = campaignRuleApplies(config, month);
-  const scopeCfg: { outletScope: string[]; programs: string[]; subPrograms: string[]; campaigns?: true } = {
+  // Visibility campaigns (owner 2027-01-01, Q6): POINTS USE ONLY THE STANDING STREAM. Campaigns are ADDITIVE and a
+  // standing outlet in a live campaign is captured twice that month (standing capture campaignId NULL + campaign capture
+  // campaignId set); the campaign capture feeds reports / Excel only. So the universe here is the STANDING scope — the
+  // scope config NEVER carries `campaigns` / `campaignPeriods` / `campaignsFromMonth` (no campaign branch, no campaign
+  // month), for every tenant — and a tenant with campaign scope information reads only standing captures
+  // (`campaignId: null`). A tenant without it (Bajaj) runs exactly the query it ran before (no new key).
+  const standingOnly = hasCampaignScopeConfig(config);
+  const scopeCfg: { outletScope: string[]; programs: string[]; subPrograms: string[] } = {
     outletScope,
     programs: Array.isArray(config?.programs) ? config!.programs! : [],
     subPrograms: Array.isArray(config?.subPrograms) ? config!.subPrograms! : [],
-    ...(campaignsOn ? { campaigns: true as const } : {}),
   };
   const windowKeys = new Set(windows.map((w) => w.key));
   const closedOf = new Map(windows.map((w) => [w.key, w.closed]));
@@ -248,7 +249,9 @@ export async function loadVisibilityInputs(
   // dated universe (THE Visibility report rule) + the old-app history classification (same as the report).
   const [captures, universes, goLive, importedKeys] = await Promise.all([
     prisma.visibilityCapture.findMany({
-      where: { clientId, windowKey: { startsWith: `${month}-P` } },
+      where: standingOnly
+        ? { clientId, windowKey: { startsWith: `${month}-P` }, campaignId: null }
+        : { clientId, windowKey: { startsWith: `${month}-P` } },
       select: {
         windowKey: true,
         status: true,
@@ -263,16 +266,6 @@ export async function loadVisibilityInputs(
             deactivatedAt: true,
             isActive: true,
             kycIntent: true,
-            // Campaigns-on tenants only: the outlet's live membership for this month (rule (b) still needs it).
-            ...(campaignsOn
-              ? {
-                  visibilityCampaignOutlets: {
-                    where: visibilityCampaignMembershipWhere(month),
-                    select: { id: true },
-                    take: 1,
-                  },
-                }
-              : {}),
           },
         },
       },
@@ -332,13 +325,10 @@ export async function loadVisibilityInputs(
     if (!universeByKey.get(c.windowKey)?.has(code)) {
       if (c.status !== 'APPROVED') continue; // not in this window's scope and not proven → not a visit due
       // ONLY the created / KYC-approval DATES are relaxed: every other in-scope rule (visibilityUniverseBase) holds.
-      const reason = campaignsOn
-        ? visibilityOutOfScopeReason(o, scopeCfg, { month })
-        : visibilityOutOfScopeReason(o, scopeCfg);
+      // Standing rules only (points never use the campaign scope — scopeCfg carries no campaign key).
+      const reason = visibilityOutOfScopeReason(o, scopeCfg);
       if (reason !== null) {
-        // Campaigns-on: an outlet in no live campaign for the month is "not in the visibility programme" that month.
-        const notInProgramme =
-          visibilityNotApplicable(o, scopeCfg) || (campaignsOn && reason === outOfCampaignReason(month));
+        const notInProgramme = visibilityNotApplicable(o, scopeCfg);
         excludeFor(code, notInProgramme ? 'notInProgramme' : 'notLive');
         continue;
       }
@@ -427,10 +417,7 @@ export function visibilityFactsFor(
   const why =
     data.scopeConfig && visibilityNotApplicable(outlet, data.scopeConfig)
       ? `outlet type ${outlet.outletType?.code ?? '(none)'} / programme is not part of the visibility programme`
-      : data.scopeConfig?.campaigns === true
-        ? // Campaigns-on tenants: the window universe also needs a live campaign membership for the month.
-          'the outlet was not in a live visibility campaign, or not live and KYC-approved, during this month’s windows'
-        : 'the outlet was not live and KYC-approved during this month’s windows';
+      : 'the outlet was not live and KYC-approved during this month’s windows';
   const lost: string[] = [];
   if (excl.notInProgramme) lost.push(`${plural(excl.notInProgramme, 'approved capture')} not counted — outlet not in the visibility programme`);
   if (excl.notLive) lost.push(`${plural(excl.notLive, 'approved capture')} not counted — outlet removed / deactivated / not KYC-approved / parked`);

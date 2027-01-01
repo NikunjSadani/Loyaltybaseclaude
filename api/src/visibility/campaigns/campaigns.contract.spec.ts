@@ -22,9 +22,13 @@ import {
   monthInRange,
   monthOfWindowKey,
   monthRangesOverlap,
-  notInCampaignBanner,
-  outOfCampaignReason,
   shiftCampaignMonth,
+  STANDING_CAMPAIGN_FILTER,
+  STANDING_CAMPAIGN_LABEL,
+  CAMPAIGN_STREAM_NEEDS_OUTLET_MESSAGE,
+  GIFSY_VIEW_ONLY_MESSAGE,
+  campaignOnlyOutletMessage,
+  outletNotInCampaignMessage,
 } from './campaigns.contract';
 
 describe('campaigns.contract', () => {
@@ -68,8 +72,20 @@ describe('campaigns.contract', () => {
     expect(CAMPAIGN_STATUS_LABEL).toEqual({ SCHEDULED: 'Scheduled', LIVE: 'Live', ENDED: 'Ended', ARCHIVED: 'Archived' });
   });
 
-  it('out-of-campaign reason names the month in words', () => {
-    expect(outOfCampaignReason('2027-01')).toBe('This outlet is not in a live visibility campaign for January 2027.');
+  it('additive model (owner 2027-01-01): the standing label + filter value', () => {
+    expect(STANDING_CAMPAIGN_LABEL).toBe('Standing');
+    expect(STANDING_CAMPAIGN_FILTER).toBe('STANDING');
+  });
+
+  it('two capture streams + Gifsy view-only (owner 2027-01-01): the exact words', () => {
+    expect(outletNotInCampaignMessage('Diwali endcaps')).toBe('This outlet is not in the campaign "Diwali endcaps" this month.');
+    expect(campaignOnlyOutletMessage('Diwali endcaps')).toBe(
+      'This outlet has no standing visibility capture — it is only in the campaign "Diwali endcaps" this month. Capture it under that campaign.',
+    );
+    expect(CAMPAIGN_STREAM_NEEDS_OUTLET_MESSAGE).toBe('Choose the outlet to load this campaign’s photo form.');
+    expect(GIFSY_VIEW_ONLY_MESSAGE).toBe(
+      'This client reviews its own visibility photos (Visibility Auditor and head office). Gifsy can view these captures but cannot approve, reject or review photos.',
+    );
   });
 
   it('clash message names the outlet, the other campaign and both month ranges', () => {
@@ -95,11 +111,6 @@ describe('campaigns.contract', () => {
     expect(campaignDateEditClashMessage(57)).toBe(
       'This change would put 57 outlets in two live campaigns at once. Nothing was changed. The first 20 are listed.',
     );
-  });
-
-  it('sales banner singular / plural', () => {
-    expect(notInCampaignBanner(1)).toBe('1 outlet in your team is not in a campaign this month.');
-    expect(notInCampaignBanner(4)).toBe('4 outlets in your team are not in a campaign this month.');
   });
 
   it('audit review state: On hold = SUBMITTED + holdAt (not a status)', () => {

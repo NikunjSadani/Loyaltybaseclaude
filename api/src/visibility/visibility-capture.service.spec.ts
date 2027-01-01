@@ -38,6 +38,7 @@ import { istMonthKey } from '../common/ist-date';
 import { VisibilityGuideService } from './visibility-guide.service';
 import { loadEnabledGuide, resolveGuideForOutlet } from './visibility-guide.read';
 import { visibilityOutOfScopeReason } from './visibility-scope.helper';
+import { CAMPAIGNS_OFF_MESSAGE } from './campaigns/campaigns.contract';
 import { fenceDisplayMeters, fenceRawDistanceMeters, formatDistance, formatRadius, outsideFenceMessage } from './geo-fence.helper';
 
 const mockPrisma = {
@@ -72,6 +73,18 @@ const mockPrisma = {
     typeof arg === 'function' ? arg(mockPrisma) : Promise.all(arg),
   ),
 };
+
+/**
+ * The (outlet, window) capture lookups of a submit are findFirst (the old compound unique became two per-stream partial
+ * indexes): `rows` answer them in order (prior row, then the in-tx re-read); the in-tx first-approved check
+ * (where.status === 'APPROVED') answers `approved`. Anything past the queue → null.
+ */
+function captureLookups(rows: unknown[], approved: unknown = null): void {
+  const queue = [...rows];
+  mockPrisma.visibilityCapture.findFirst.mockImplementation((args: { where?: { status?: string } }) =>
+    Promise.resolve(args?.where?.status === 'APPROVED' ? approved : queue.length ? queue.shift() : null),
+  );
+}
 
 const mockTenant = {
   resolveVisibilityEnabled: jest.fn(),
@@ -470,12 +483,14 @@ describe('VisibilityCaptureService', () => {
           ] },
         });
         // A CHANGES_REQUESTED row whose APPROVED photo carries an old location elsewhere.
-        mockPrisma.visibilityCapture.findUnique.mockResolvedValueOnce({
-          id: 'cap1', status: 'CHANGES_REQUESTED', currentVersion: 1,
-          formValues: { old: { key: 'visibility-media/t1/o.jpg', geo: { lat: 13.5, lng: 78.5, accuracy: 5, capturedAt: '2026-01-01T00:00:00.000Z' } }, plain: 'visibility-media/t1/p.jpg' },
-          photoReviews: { old: { status: 'APPROVED' }, plain: { status: 'REJECTED' } },
-        });
-        mockPrisma.visibilityCapture.findUnique.mockResolvedValueOnce({ id: 'cap1', status: 'CHANGES_REQUESTED', currentVersion: 1 });
+        captureLookups([
+          {
+            id: 'cap1', status: 'CHANGES_REQUESTED', currentVersion: 1,
+            formValues: { old: { key: 'visibility-media/t1/o.jpg', geo: { lat: 13.5, lng: 78.5, accuracy: 5, capturedAt: '2026-01-01T00:00:00.000Z' } }, plain: 'visibility-media/t1/p.jpg' },
+            photoReviews: { old: { status: 'APPROVED' }, plain: { status: 'REJECTED' } },
+          },
+          { id: 'cap1', status: 'CHANGES_REQUESTED', currentVersion: 1 },
+        ]);
         await service.submitCapture(user, {
           outletId: 'o1',
           formValues: { plain: 'visibility-media/t1/p2.jpg' },
@@ -496,12 +511,14 @@ describe('VisibilityCaptureService', () => {
           ] },
         });
         // Carried APPROVED photo ~145 m away (inside 200 m, the farthest); the re-shot photo ~15 m away.
-        mockPrisma.visibilityCapture.findUnique.mockResolvedValueOnce({
-          id: 'cap1', status: 'CHANGES_REQUESTED', currentVersion: 1,
-          formValues: { a: { key: 'visibility-media/t1/a.jpg', geo: { lat: 12.9013, lng: 77.5, accuracy: 8, capturedAt: '2026-01-01T00:00:00.000Z' } }, b: { key: 'visibility-media/t1/b.jpg' } },
-          photoReviews: { a: { status: 'APPROVED' }, b: { status: 'REJECTED' } },
-        });
-        mockPrisma.visibilityCapture.findUnique.mockResolvedValueOnce({ id: 'cap1', status: 'CHANGES_REQUESTED', currentVersion: 1 });
+        captureLookups([
+          {
+            id: 'cap1', status: 'CHANGES_REQUESTED', currentVersion: 1,
+            formValues: { a: { key: 'visibility-media/t1/a.jpg', geo: { lat: 12.9013, lng: 77.5, accuracy: 8, capturedAt: '2026-01-01T00:00:00.000Z' } }, b: { key: 'visibility-media/t1/b.jpg' } },
+            photoReviews: { a: { status: 'APPROVED' }, b: { status: 'REJECTED' } },
+          },
+          { id: 'cap1', status: 'CHANGES_REQUESTED', currentVersion: 1 },
+        ]);
         const res = await service.submitCapture(user, {
           outletId: 'o1',
           formValues: { b: { key: 'visibility-media/t1/b2.jpg', geo: { lat: 12.9001, lng: 77.5001, accuracy: 6, capturedAt: new Date().toISOString() } } },
@@ -711,14 +728,35 @@ describe('VisibilityCaptureService', () => {
   });
 
   it('rejects a fresh submit over an existing SUBMITTED (awaiting) capture', async () => {
-    mockPrisma.visibilityCapture.findUnique.mockResolvedValue({
-      id: 'cap1',
-      status: 'SUBMITTED',
-      currentVersion: 1,
-    });
+    // The (outlet, window) lookups are findFirst (the compound unique became two per-stream partial indexes); the
+    // in-tx first-approved check filters status APPROVED → null.
+    captureLookups([
+      { id: 'cap1', status: 'SUBMITTED', currentVersion: 1 },
+      { id: 'cap1', status: 'SUBMITTED', currentVersion: 1 },
+    ]);
     await expect(service.submitCapture(user, { outletId: 'o1', formValues: nearFormValues })).rejects.toThrow(
       BadRequestException,
     );
+  });
+
+  it('tenant without campaign config (Bajaj): the (outlet, window) lookups are exactly the 3-key where — no campaignId key', async () => {
+    await service.submitCapture(user, { outletId: 'o1', formValues: nearFormValues });
+    const wheres = mockPrisma.visibilityCapture.findFirst.mock.calls.map((c) => (c[0] as { where: Record<string, unknown> }).where);
+    expect(wheres.length).toBeGreaterThanOrEqual(3);
+    for (const w of wheres) expect(w).not.toHaveProperty('campaignId');
+    expect(wheres).toContainEqual({ clientId: 't1', outletId: 'o1', windowKey: CUR_WINDOW });
+    expect(wheres).toContainEqual({ clientId: 't1', outletId: 'o1', windowKey: CUR_WINDOW, status: 'APPROVED' });
+    expect(mockPrisma.visibilityCapture.create.mock.calls[0][0].data).not.toHaveProperty('campaignId');
+  });
+
+  it('tenant without the switch: a campaignId stream on submit → 400 CAMPAIGNS_OFF_MESSAGE, nothing read or written', async () => {
+    await expect(
+      service.submitCapture(user, { outletId: 'o1', formValues: nearFormValues, campaignId: 'camp1' }),
+    ).rejects.toThrow(new BadRequestException(CAMPAIGNS_OFF_MESSAGE));
+    expect(mockPrisma.visibilityCapture.create).not.toHaveBeenCalled();
+    // …while an explicit null stream is exactly today's standing submit.
+    const res = await service.submitCapture(user, { outletId: 'o1', formValues: nearFormValues, campaignId: null });
+    expect(res.version).toBe(1);
   });
 
   // ── Versioned reject → resubmit ──────────────────────────────────────────────

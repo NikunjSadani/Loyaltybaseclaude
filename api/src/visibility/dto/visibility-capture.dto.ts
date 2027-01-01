@@ -61,6 +61,16 @@ export class SubmitCaptureDto {
   @IsOptional()
   @IsString()
   clientNow?: string;
+
+  /**
+   * Visibility campaigns (owner 2027-01-01, two capture streams): the STREAM this capture is for — absent / null = the
+   * STANDING capture (tenant form); a campaign id = that campaign's capture (its published form; the outlet must be a
+   * live member of that campaign for the month). Tenants without the campaigns switch: must be absent / null (else 400).
+   */
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  campaignId?: string | null;
 }
 
 /**

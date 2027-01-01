@@ -67,7 +67,8 @@ export function campaignOutletsTooManyMatchMessage(total: number): string {
   return `${total} outlets match this filter — at most 10000 can be added at once. Narrow the filter.`;
 }
 
-export const CAMPAIGN_FILTER_NO_MATCH_MESSAGE = 'No outlets in visibility scope match this filter. Nothing to preview.';
+/** Filter preview matched nothing (any live outlet of the client may join a campaign — additive model). */
+export const CAMPAIGN_FILTER_NO_MATCH_MESSAGE = "No active outlets of this client match this filter. Nothing to preview.";
 export const CAMPAIGN_UPLOAD_EMPTY_MESSAGE = 'The file has no outlet codes under the "Outlet code" column.';
 export const CAMPAIGN_UPLOAD_UNREADABLE_MESSAGE = 'This file could not be read. Upload an Excel (.xlsx) file with a column named "Outlet code".';
 export const CAMPAIGN_UPLOAD_ROW_NO_CODE_MESSAGE = 'This row has no outlet code.';

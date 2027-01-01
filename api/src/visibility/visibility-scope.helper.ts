@@ -15,7 +15,7 @@ import type { PrismaService } from '../prisma/prisma.service';
 import { AppliesTo, AppliesToOutletFacets, appliesToOutlet, isUnscoped, normalizeAppliesTo } from '../common/applies-to/applies-to';
 import { appliesToOutletWhere } from '../common/applies-to/applies-to.prisma';
 import { istMonthKey } from '../common/ist-date';
-import { campaignRuleApplies, hasCampaignScopeConfig, outOfCampaignReason } from './campaigns/campaigns.contract';
+import { campaignRuleApplies, hasCampaignScopeConfig } from './campaigns/campaigns.contract';
 
 /** The config slice these helpers read (programs/subPrograms tolerated absent on legacy rows). */
 export interface VisibilityProgramScopeLike {
@@ -115,8 +115,15 @@ export function visibilityProgramMatches(
  * UNCHANGED (same object, byte-identical query); scoped → `{ AND: [base, programWhere] }` (never a
  * spread — `base` may carry its own OR/AND).
  *
- * Campaigns ON (`cfg.campaigns === true`) → the live-campaign membership clause for `opts.month` (default: the current
- * IST month) is AND-ed in as well. Switch off → exactly the result above (same object when unscoped).
+ * CAMPAIGNS ARE ADDITIVE (owner 2027-01-01: "the outlets mapped for visibility will anyways be there; campaigns are for
+ * specific months where ADDITIONAL outlets will have this visibility"). For a month inside a recorded campaign period
+ * (campaignRuleApplies) the result is `{ OR: [STANDING, CAMPAIGN] }`:
+ *   - STANDING = exactly the switch-off result above (today's rule, untouched);
+ *   - CAMPAIGN = `base` WITHOUT its outlet-type facet (and without the programme narrowing) AND a live campaign membership
+ *     covering the month. So a campaign outlet keeps every guard `base` carries — same tenant, not deleted / deactivated,
+ *     KYC-approved (isActive), not Not-interested / Parked, the caller's id list / dates — but need not be of a standing
+ *     outlet type or programme (that is what "additional" means).
+ * Outside campaign months / tenants without the key (Bajaj) → exactly the standing result (same object when unscoped).
  */
 export function withVisibilityProgramWhere(
   base: Prisma.OutletWhereInput,
@@ -124,11 +131,20 @@ export function withVisibilityProgramWhere(
   opts?: VisibilityScopeMonthOpts,
 ): Prisma.OutletWhereInput {
   const scope = visibilityProgramScope(cfg);
-  // Owner 2027-01-01: only for a month on/after the month campaigns were switched on (earlier months: as before).
+  const standing: Prisma.OutletWhereInput = isUnscoped(scope) ? base : { AND: [base, appliesToOutletWhere(scope)] };
   const month = scopeMonth(opts);
-  const campaign = campaignRuleApplies(cfg, month) ? visibilityCampaignOutletWhere(month) : null;
-  if (isUnscoped(scope)) return campaign ? { AND: [base, campaign] } : base;
-  return campaign ? { AND: [base, appliesToOutletWhere(scope), campaign] } : { AND: [base, appliesToOutletWhere(scope)] };
+  if (!campaignRuleApplies(cfg, month)) return standing;
+  return { OR: [standing, visibilityCampaignBranchWhere(base, month)] };
+}
+
+/**
+ * The CAMPAIGN branch of the additive scope: `base` minus its outlet-type facet, AND a live membership for `month`.
+ * (Exported for specs and the reason helper; every caller goes through withVisibilityProgramWhere.)
+ */
+export function visibilityCampaignBranchWhere(base: Prisma.OutletWhereInput, month: string): Prisma.OutletWhereInput {
+  const { outletType: _type, ...guards } = base;
+  void _type;
+  return { AND: [guards, visibilityCampaignOutletWhere(month)] };
 }
 
 /**
@@ -260,8 +276,8 @@ export const OUT_OF_SCOPE_REASON_SELECT = {
 
 /**
  * The select for {@link visibilityOutOfScopeReason}: switch off → {@link OUT_OF_SCOPE_REASON_SELECT} itself (same
- * object, byte-identical query); campaigns on → plus the outlet's active membership covering `month` (≤ 1 row), so the
- * reason can say "not in a live campaign" in plain words.
+ * object, byte-identical query); a campaign month → plus the outlet's active membership covering `month` (≤ 1 row), so
+ * the reason knows the campaign ADDS the outlet.
  */
 export function outOfScopeReasonSelect(
   cfg: VisibilityProgramScopeLike | null | undefined,
@@ -297,10 +313,11 @@ export function visibilityNotApplicable(
  * the "Capture Visibility" button. This only EXPLAINS a decision: whether an outlet is in scope is always decided by
  * the database query on {@link visibilityUniverseWhere}. Checks run in the rule's order; null = no rule fails here.
  *
- * Campaigns ON: after every other rule passes, an outlet with no active membership covering `opts.month` (default:
- * the current IST month) gets {@link outOfCampaignReason}. Read the outlet with {@link outOfScopeReasonSelect} so
- * `visibilityCampaignOutlets` holds that membership; when the field was not read the outlet is treated as having
- * none (fail-closed — this only explains a decision the database already made). Switch off → unchanged.
+ * Campaign months (ADDITIVE model, owner 2027-01-01): after the outlet-level guards (removed / deactivated / Parked /
+ * KYC), an outlet with a live membership covering `opts.month` is IN scope whatever its type / programme (the campaign
+ * adds it). Without one, the standing rules explain it exactly as before. Read the outlet with
+ * {@link outOfScopeReasonSelect} so `visibilityCampaignOutlets` holds that membership; when the field was not read the
+ * outlet is treated as having none (only the standing rules). Outside campaign months → unchanged.
  */
 export function visibilityOutOfScopeReason(
   outlet: {
@@ -322,17 +339,19 @@ export function visibilityOutOfScopeReason(
     return `This outlet is marked ${outlet.kycIntent === 'PARKED' ? 'Parked' : 'Not interested'}, so visibility cannot be captured for it.`;
   }
   if (!outlet.isActive) return 'This outlet is not KYC-approved yet — visibility can be captured once its KYC is approved.';
+  // A live campaign membership for the month ADDS the outlet (campaign months only).
+  if (
+    campaignRuleApplies(cfg, scopeMonth(opts)) &&
+    !!outlet.visibilityCampaignOutlets &&
+    outlet.visibilityCampaignOutlets.length > 0
+  ) {
+    return null;
+  }
   if (!outlet.outletType?.code || !cfg.outletScope.includes(outlet.outletType.code)) {
     return `Outlet type ${outlet.outletType?.code ?? '(none)'} is not part of the visibility programme.`;
   }
   if (!visibilityProgramMatches(cfg, { program: outlet.programName ?? null, subProgram: outlet.programCategory ?? null })) {
     return "This outlet's programme / sub-programme is not part of the visibility programme.";
-  }
-  if (
-    campaignRuleApplies(cfg, scopeMonth(opts)) &&
-    !(outlet.visibilityCampaignOutlets && outlet.visibilityCampaignOutlets.length > 0)
-  ) {
-    return outOfCampaignReason(scopeMonth(opts));
   }
   return null;
 }

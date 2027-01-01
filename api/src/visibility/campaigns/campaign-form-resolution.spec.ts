@@ -10,6 +10,7 @@
  * Run: npx jest src/visibility/campaigns/campaign-form-resolution.spec.ts
  */
 import { Test, TestingModule } from '@nestjs/testing';
+import { ForbiddenException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { TenantService } from '../../tenant/tenant.service';
 import { TenantSettingsService } from '../../tenant/tenant-settings.service';
@@ -21,6 +22,7 @@ import { VisibilityReviewService } from '../visibility-review.service';
 import { currentWindowKey } from '../visibility-window.helper';
 import { loadFraudFlags } from '../visibility-metrics';
 import { campaignFormKey, isCampaignCaptureRef, loadCampaignFormSchemas } from './campaign-form.helper';
+import { GIFSY_VIEW_ONLY_MESSAGE } from './campaigns.contract';
 
 const T = 't1';
 const thisWindow = currentWindowKey(new Date(), 1);
@@ -73,6 +75,8 @@ const mockPrisma = {
   visibilityImageHash: { findMany: jest.fn() },
   visibilityFormVersion: { findUnique: jest.fn(), findMany: jest.fn() },
   visibilityCampaignFormVersion: { findUnique: jest.fn(), findMany: jest.fn() },
+  // Fraud flags on a campaign tenant count a campaign capture only in its own stream (o1's live membership of camp1).
+  visibilityCampaignOutlet: { findMany: jest.fn().mockResolvedValue([{ outletId: 'o1', campaignId: 'camp1' }]) },
   visibilityCampaignForm: { findUnique: jest.fn() },
   visibilityForm: { findUnique: jest.fn() },
   visibilityCampaign: { findFirst: jest.fn(), findMany: jest.fn() },
@@ -288,12 +292,16 @@ describe('campaign form resolution (review / audit / fraud flags)', () => {
       expect(res.capture.status).toBe('APPROVED');
     });
 
-    it('per-photo review of a campaign-only field resolves the campaign form (shelf is a known photo field)', async () => {
+    it('Q4: Gifsy per-photo review on a campaigns tenant is refused (view-only) — nothing written, no form read', async () => {
+      // (Owner 2027-01-01: the client reviews its own photos; the shared form resolution is covered by the
+      // approveAsClient cases above — resolveReviewContext is the same code for both.)
       row = capture({ formValues: { photo: 'visibility-media/t1/a.jpg', shelf: 'visibility-media/t1/b.jpg' } });
-      await review.reviewPhoto(gifsy, 'cap1', 'shelf', 'APPROVED');
+      await expect(review.reviewPhoto(gifsy, 'cap1', 'shelf', 'APPROVED')).rejects.toThrow(
+        new ForbiddenException(GIFSY_VIEW_ONLY_MESSAGE),
+      );
+      expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
       expect(mockPrisma.visibilityFormVersion.findUnique).not.toHaveBeenCalled();
-      const reviews = (row.photoReviews ?? {}) as Record<string, { status: string }>;
-      expect(reviews.shelf?.status).toBe('APPROVED');
+      expect(mockPrisma.visibilityCampaignFormVersion.findUnique).not.toHaveBeenCalled();
     });
   });
 

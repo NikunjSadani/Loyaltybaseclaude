@@ -9,6 +9,7 @@ import {
   countReviewActions,
   foldStatusCounts,
   loadFraudFlags,
+  loadMonthStreamParticipation,
   loadMonthStatusCounts,
   monthCaptureWhere,
   monthWindows,
@@ -299,6 +300,68 @@ describe('fraud flags (loadFraudFlags)', () => {
     const res = await loadFraudFlags(p, 't1', cfg, '2026-10', NOW, 1);
     expect(res.outsideFence).toBe(1);
     expect(p.kycSubmission.findMany.mock.calls[0][0].where).toMatchObject({ partnerId: { in: ['p1'] }, status: 'APPROVED' });
+  });
+
+  it('campaign tenant (capture streams): standing captures + campaign captures of a LIVE membership of THAT campaign only', async () => {
+    const captures = [
+      cap('s', { geoFenceOk: false, campaignId: null }), // standing, flagged
+      cap('k', { geoFenceOk: false, campaignId: 'K1', outletId: 'o-k' }), // o-k in K1 → counted
+      cap('x', { geoFenceOk: false, campaignId: 'K1', outletId: 'o-x' }), // o-x has no live K1 membership → not counted
+    ];
+    const p = prismaWith(captures, []);
+    p.visibilityCampaignOutlet = { findMany: jest.fn().mockResolvedValue([{ outletId: 'o-k', campaignId: 'K1' }]) };
+    p.visibilityCampaignFormVersion = { findMany: jest.fn().mockResolvedValue([{ campaignId: 'K1', version: 1, formSchema: schema }]) };
+    const res = await loadFraudFlags(p, 't1', { ...cfg, campaigns: true } as any, '2026-10', NOW, 1);
+    expect(res.submitted).toBe(2);
+    expect(res.rows.map((r) => r.outletCode).sort()).toEqual(['K', 'S']);
+    const where = p.visibilityCapture.findMany.mock.calls[0][0].where;
+    expect(where.OR[0]).toMatchObject({ campaignId: null, outlet: { outletType: { code: { in: ['SSS'] } } } });
+    expect(where.OR[1].campaignId).toEqual({ not: null });
+    expect(p.visibilityCapture.findMany.mock.calls[0][0].select.campaignId).toBe(true);
+  });
+
+  it('campaign tenant, no live membership this month → the campaign branch is not even queried', async () => {
+    const p = prismaWith([cap('s', { campaignId: null })], []);
+    p.visibilityCampaignOutlet = { findMany: jest.fn().mockResolvedValue([]) };
+    const res = await loadFraudFlags(p, 't1', { ...cfg, campaigns: true } as any, '2026-10', NOW, 1);
+    expect(res.submitted).toBe(1);
+    expect(p.visibilityCapture.findMany.mock.calls[0][0].where.OR).toHaveLength(1);
+  });
+});
+
+describe('loadMonthStreamParticipation (campaign tenants — Operations funnel)', () => {
+  it('in scope = standing outlets + live memberships; participating = visits with a capture IN THEIR OWN stream', async () => {
+    const prisma = {
+      outlet: { count: jest.fn().mockResolvedValue(5) },
+      visibilityCapture: {
+        findMany: jest.fn().mockImplementation(({ where }: any) =>
+          Promise.resolve(
+            where.campaignId === null
+              ? [{ outletId: 'o1' }, { outletId: 'o2' }]
+              : [
+                  { outletId: 'o1', campaignId: 'K1' }, // live membership → counts
+                  { outletId: 'o9', campaignId: 'K1' }, // not a member of K1 → does not count
+                ],
+          ),
+        ),
+      },
+      visibilityCampaignOutlet: {
+        findMany: jest.fn().mockResolvedValue([
+          { outletId: 'o1', campaignId: 'K1' }, // standing AND in K1 → a second visit due
+          { outletId: 'o7', campaignId: 'K1' }, // campaign-only
+        ]),
+      },
+    } as any;
+    const cfg = { outletScope: ['SSS'], programs: [], subPrograms: [], campaigns: true };
+    expect(await loadMonthStreamParticipation(prisma, 't1', cfg, '2026-11')).toEqual({ inScope: 7, participating: 3 });
+    // The membership read is narrowed to the month's full universe (outlet guards).
+    expect(prisma.visibilityCampaignOutlet.findMany.mock.calls[0][0].where.outlet).toBeDefined();
+
+    // A month outside every campaign period → standing only.
+    prisma.visibilityCampaignOutlet.findMany.mockClear();
+    const off = await loadMonthStreamParticipation(prisma, 't1', { ...cfg, campaignPeriods: [{ fromMonth: '2026-12', toMonth: null }] }, '2026-11');
+    expect(off).toEqual({ inScope: 5, participating: 2 });
+    expect(prisma.visibilityCampaignOutlet.findMany).not.toHaveBeenCalled();
   });
 });
 

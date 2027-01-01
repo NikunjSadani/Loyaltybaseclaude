@@ -2,9 +2,10 @@
  * Visibility campaigns — the report screen endpoints (VisibilityReportService), Lane D.
  *   - Switch OFF (Bajaj-shaped): no new key anywhere, a `campaignId` param is refused with 400 (S9), no campaign
  *     table read.
- *   - Switch ON: summary + breakdown rows gain `onHold`; outlet rows gain `campaignId` / `campaign` / `onHold`; the
- *     scope is the live campaign members (scope helper clause); `campaignId` narrows every number to that campaign;
- *     unknown / another tenant's campaign → 404 (report) and 404 before an export is queued.
+ *   - Switch ON: summary + breakdown rows gain `onHold`; outlet rows gain `campaignId` / `campaign` / `onHold`; slots
+ *     are per (outlet, window, STREAM) — standing outlets ↔ standing captures, live memberships ↔ that campaign's
+ *     captures (owner 2027-01-01: an outlet in both is due twice); `campaignId` = one campaign's stream, 'STANDING' =
+ *     the standing stream; unknown / another tenant's campaign → 404 (report) and 404 before an export is queued.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { BadRequestException, NotFoundException } from '@nestjs/common';
@@ -17,9 +18,9 @@ import { CAMPAIGN_TABLE_CALLS, NOW, T, campaignDb, campaignPrisma, visibilityCon
 const gifsy: JwtPayload = { sub: 'g', role: 'GIFSY_ADMIN', clientId: T, phone: '', name: '' };
 const clientAdmin: JwtPayload = { sub: 'c', role: 'CLIENT_ADMIN', clientId: T, phone: '', name: '' };
 
-function svc(campaigns: unknown, extra: Record<string, unknown> = {}) {
+function svc(campaigns: unknown, extra: Record<string, unknown> = {}, db = campaignDb()) {
   clearVisibilityGoLiveCache();
-  const prisma = campaignPrisma(campaignDb());
+  const prisma = campaignPrisma(db);
   const tenant = { resolveVisibilityEnabled: async () => true, resolveVisibilityCaptureMode: async () => 'PHOTO_APPROVAL' };
   const settings = { getEffectiveSettings: async () => ({ visibilityConfig: visibilityConfig(campaigns, extra) }) };
   return { service: new VisibilityReportService(prisma as any, tenant as any, settings as any), prisma };
@@ -74,64 +75,118 @@ describe('visibility report — campaigns switch OFF (Bajaj-shaped)', () => {
   });
 });
 
+// Per-stream slots (owner 2027-01-01): STANDING stream = RET outlets o1..o6 ↔ standing captures (c4; + c1s with
+// `streams`); CAMPAIGN streams (Nov) = o1/o2/o5/o7 in K1 ↔ K1 captures (c1, c2), o3 in K2 ↔ c3. o7 is campaign-only
+// (WHS), o8 is in neither, o6's K2 membership was removed.
 describe('visibility report — campaign periods (owner 2027-01-01)', () => {
-  it('switched OFF, the month ran under campaigns → the campaign scope stays (no campaign keys in the payload)', async () => {
-    const rep = await svc(undefined, { campaignPeriods: [{ fromMonth: '2026-10', toMonth: '2026-11' }] }).service.gifsyReport(gifsy, { month: '2026-11' });
-    expect(rep.summary).toMatchObject({ inScope: 4, notCaptured: 1 });
+  it('switched OFF, the month ran under campaigns → both streams stay (11 slots), but no campaign keys in the payload', async () => {
+    const { service } = svc(undefined, { campaignPeriods: [{ fromMonth: '2026-10', toMonth: '2026-11' }] });
+    const rep = await service.gifsyReport(gifsy, { month: '2026-11' });
+    expect(rep.summary).toMatchObject({ inScope: 11, approved: 2, waiting: 1, rejected: 1, notCaptured: 7 });
+    expect(rep.outletsInScope).toBe(7);
+    expect(rep.notCounted.outOfScope).toBe(0);
     for (const k of NEW_KEYS) expect(keysDeep(rep).has(k)).toBe(false);
+    // The outlet list has two rows for an outlet in both streams (no campaign key to tell them apart — see report).
+    const out = await service.gifsyOutlets(gifsy, { month: '2026-11', pageSize: 200 });
+    expect(out.rows.filter((r) => r.outletCode === 'A001').map((r) => r.status)).toEqual(['NOT_CAPTURED', 'APPROVED']);
+    for (const k of NEW_KEYS) expect(keysDeep(out).has(k)).toBe(false);
   });
 
-  it('switched OFF, the month is outside every period → exactly the switch-off report', async () => {
-    const a = await svc(undefined).service.gifsyReport(gifsy, { month: '2026-11' });
+  it('switched OFF, the month is outside every period → the standing stream only; its campaign captures are out of scope (loudly)', async () => {
     const b = await svc(undefined, { campaignPeriods: [{ fromMonth: '2026-08', toMonth: '2026-10' }] }).service.gifsyReport(gifsy, { month: '2026-11' });
-    expect(b).toEqual(a);
+    // Same 6 standing slots as the switch-off report; only the standing capture (c4) fills one. (A Bajaj tenant never
+    // has campaign captures — the fixture's c1..c3 exist only to prove the streams are kept apart.)
+    expect(b.summary).toMatchObject({ inScope: 6, approved: 1, waiting: 0, rejected: 0, notCaptured: 5 });
+    expect(b.notCounted).toEqual({ outOfScope: 3, otherWindow: 0 });
+    for (const k of NEW_KEYS) expect(keysDeep(b).has(k)).toBe(false);
   });
 
-  it('switch ON, the month is before the period began → the switch-off scope (every in-scope outlet)', async () => {
-    const rep = await svc(true, { campaignPeriods: [{ fromMonth: '2026-12', toMonth: null }] }).service.gifsyReport(gifsy, { month: '2026-11' });
-    expect(rep.summary).toMatchObject({ inScope: 6 });
+  it('switch ON, the month is before the period began → the standing stream only (campaign captures out of scope)', async () => {
+    const rep: any = await svc(true, { campaignPeriods: [{ fromMonth: '2026-12', toMonth: null }] }).service.gifsyReport(gifsy, { month: '2026-11' });
+    expect(rep.summary).toMatchObject({ inScope: 6, approved: 1, notCaptured: 5 });
+    expect(rep.notCounted.outOfScope).toBe(3);
   });
 });
 
-describe('visibility report — campaigns switch ON', () => {
-  it('scope = live campaign members; summary + breakdown rows carry onHold; captures outside every campaign are not counted (loudly)', async () => {
+describe('visibility report — campaigns switch ON (two capture streams)', () => {
+  it('slots = standing outlets + live memberships; a capture counts only in its own stream; onHold on summary + breakdowns', async () => {
     const { service } = svc(true);
     const rep: any = await service.gifsyReport(gifsy, { month: '2026-11' });
-    // o1, o2, o3, o5 are live members; o4 (never) and o6 (removed) are out of scope.
-    expect(rep.summary).toMatchObject({ inScope: 4, approved: 1, waiting: 1, rejected: 1, notCaptured: 1, onHold: 1 });
-    expect(rep.notCounted.outOfScope).toBe(1); // c4 — captured before the outlet was in any campaign
+    expect(rep.summary).toMatchObject({ inScope: 11, approved: 2, waiting: 1, rejected: 1, notCaptured: 7, onHold: 1 });
+    expect(rep.outletsInScope).toBe(7); // distinct outlets (o1..o7); o8 is in neither stream
+    expect(rep.notCounted.outOfScope).toBe(0);
     expect(rep.campaignId).toBeNull();
     for (const g of ['programme', 'rep', 'manager']) {
       for (const row of rep.breakdowns[g]) expect(typeof row.onHold).toBe('number');
       expect(rep.breakdowns[g].reduce((n: number, r: any) => n + r.onHold, 0)).toBe(1);
+      expect(rep.breakdowns[g].reduce((n: number, r: any) => n + r.inScope, 0)).toBe(11);
     }
   });
 
-  it('outlet rows: campaign name + onHold', async () => {
+  it('outlet rows: one per (outlet, stream) — "Standing" / campaign name + campaignId', async () => {
     const { service } = svc(true);
-    const out: any = await service.tenantOutlets(clientAdmin, { month: '2026-11' });
+    const out: any = await service.tenantOutlets(clientAdmin, { month: '2026-11', pageSize: 200 });
     expect(out.rows.map((r: any) => [r.outletCode, r.campaign, r.campaignId, r.onHold, r.status])).toEqual([
+      ['A001', 'Standing', null, false, 'NOT_CAPTURED'], // standing AND in K1: the K1 capture does not fill the standing visit
       ['A001', 'Diwali Windows', 'K1', false, 'APPROVED'],
+      ['A002', 'Standing', null, false, 'NOT_CAPTURED'],
       ['A002', 'Diwali Windows', 'K1', true, 'WAITING'],
+      ['A003', 'Standing', null, false, 'NOT_CAPTURED'],
       ['A003', 'Summer Shelf', 'K2', false, 'REJECTED'],
-      ['A005', 'Diwali Windows', 'K1', false, 'NOT_CAPTURED'], // not captured → the outlet's membership
+      ['A004', 'Standing', null, false, 'APPROVED'], // standing only
+      ['A005', 'Standing', null, false, 'NOT_CAPTURED'],
+      ['A005', 'Diwali Windows', 'K1', false, 'NOT_CAPTURED'],
+      ['A006', 'Standing', null, false, 'NOT_CAPTURED'], // removed from K2 → standing only
+      ['A007', 'Diwali Windows', 'K1', false, 'NOT_CAPTURED'], // campaign-only (WHS)
     ]);
+    expect(out.pagination.total).toBe(11);
     expect(out.campaignId).toBeNull();
-    expect(REPORT_NO_CAMPAIGN_LABEL).toBe('Not in a campaign');
+    expect(REPORT_NO_CAMPAIGN_LABEL).toBe('Standing');
   });
 
-  it('campaignId=K1 narrows every number; other campaigns\' captures are not "out of scope" of this one', async () => {
-    const { service } = svc(true);
+  it('an outlet captured in BOTH streams the same month → two slots, each with its own capture; a campaign capture with no live membership is out of scope', async () => {
+    const { service } = svc(true, {}, campaignDb({ streams: true }));
+    const rep: any = await service.gifsyReport(gifsy, { month: '2026-11' });
+    expect(rep.summary).toMatchObject({ inScope: 11, approved: 2, waiting: 2, rejected: 1, notCaptured: 6, onHold: 1 });
+    expect(rep.notCounted.outOfScope).toBe(1); // c6k — K2 capture of o6, whose K2 membership was removed
+    const out: any = await service.gifsyOutlets(gifsy, { month: '2026-11', pageSize: 200 });
+    expect(out.rows.filter((r: any) => r.outletCode === 'A001').map((r: any) => [r.campaign, r.status, r.captureId])).toEqual([
+      ['Standing', 'WAITING', 'c1s'],
+      ['Diwali Windows', 'APPROVED', 'c1'],
+    ]);
+  });
+
+  it('campaignId=K1 → that campaign\'s stream only; other streams\' captures are not "out of scope" of it', async () => {
+    const { service } = svc(true, {}, campaignDb({ streams: true }));
     const rep: any = await service.gifsyReport(gifsy, { month: '2026-11', campaignId: 'K1' });
     expect(rep.campaignId).toBe('K1');
-    expect(rep.summary).toMatchObject({ inScope: 3, approved: 1, waiting: 1, rejected: 0, notCaptured: 1, onHold: 1 });
+    expect(rep.summary).toMatchObject({ inScope: 4, approved: 1, waiting: 1, rejected: 0, notCaptured: 2, onHold: 1 });
     expect(rep.notCounted.outOfScope).toBe(0);
-    const out: any = await service.gifsyOutlets(gifsy, { month: '2026-11', campaignId: 'K1', status: 'WAITING' });
-    expect(out.rows.map((r: any) => r.outletCode)).toEqual(['A002']);
+    const out: any = await service.gifsyOutlets(gifsy, { month: '2026-11', campaignId: 'K1' });
+    expect(out.rows.map((r: any) => [r.outletCode, r.campaign, r.status])).toEqual([
+      ['A001', 'Diwali Windows', 'APPROVED'],
+      ['A002', 'Diwali Windows', 'WAITING'],
+      ['A005', 'Diwali Windows', 'NOT_CAPTURED'],
+      ['A007', 'Diwali Windows', 'NOT_CAPTURED'],
+    ]);
     expect(out.campaignId).toBe('K1');
 
-    const k2: any = await svc(true).service.gifsyReport(gifsy, { month: '2026-11', campaignId: 'K2' });
+    const k2: any = await svc(true, {}, campaignDb({ streams: true })).service.gifsyReport(gifsy, { month: '2026-11', campaignId: 'K2' });
     expect(k2.summary).toMatchObject({ inScope: 1, rejected: 1, onHold: 0 });
+    expect(k2.notCounted.outOfScope).toBe(1); // c6k is a K2 capture with no live K2 membership
+  });
+
+  it('campaignId=STANDING → the standing stream only (campaign captures are not "out of scope" of it)', async () => {
+    const { service } = svc(true, {}, campaignDb({ streams: true }));
+    const rep: any = await service.gifsyReport(gifsy, { month: '2026-11', campaignId: 'STANDING' });
+    expect(rep.campaignId).toBe('STANDING');
+    expect(rep.summary).toMatchObject({ inScope: 6, approved: 1, waiting: 1, notCaptured: 4, onHold: 0 });
+    expect(rep.notCounted.outOfScope).toBe(0);
+    const out: any = await service.gifsyOutlets(gifsy, { month: '2026-11', campaignId: 'STANDING' });
+    expect(out.rows.map((r: any) => [r.outletCode, r.campaign])).toEqual(
+      ['A001', 'A002', 'A003', 'A004', 'A005', 'A006'].map((c) => [c, 'Standing']),
+    );
+    await expect(service.assertExportScope(T, { month: '2026-11', campaignId: 'STANDING' }, NOW)).resolves.toBeUndefined();
   });
 
   it.each([['KX'], ['nope']])('campaignId=%p (another tenant / unknown) → 404 on report, outlets and export pre-check', async (id) => {

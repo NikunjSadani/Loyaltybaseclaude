@@ -16,8 +16,14 @@
 import { Prisma, VisibilityCaptureStatus } from '@prisma/client';
 import { istDateKey, istMonthKey } from '../common/ist-date';
 import { isWindowClosed, windowsForMonth } from './visibility-window.helper';
-import { visibilityUniverseWhere, VisibilityProgramScopeLike, withoutCampaignScope } from './visibility-scope.helper';
-import { hasCampaignScopeConfig, isCampaignsOn } from './campaigns/campaigns.contract';
+import {
+  visibilityCampaignMembershipWhere,
+  visibilityUniverseBase,
+  visibilityUniverseWhere,
+  VisibilityProgramScopeLike,
+  withoutCampaignScope,
+} from './visibility-scope.helper';
+import { campaignRuleApplies, hasCampaignScopeConfig } from './campaigns/campaigns.contract';
 import { campaignFormKey, loadCampaignFormSchemas } from './campaigns/campaign-form.helper';
 import {
   MEDIA_FIELD_TYPES,
@@ -137,10 +143,64 @@ type MetricsPrisma = Pick<
   | 'visibilityFormVersion'
   | 'visibilityForm'
   | 'visibilityCampaignFormVersion'
+  | 'visibilityCampaignOutlet'
   | 'outlet'
   | 'kycSubmission'
   | 'client'
 >;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Capture STREAMS (visibility campaigns, owner 2027-01-01) — tenants with campaign scope information only
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// A tenant with campaign scope information (hasCampaignScopeConfig: switch on OR recorded campaign periods) has TWO
+// capture streams per outlet-window:
+//   - the STANDING stream: every outlet of the standing rule (withoutCampaignScope(config) — today's type / programme
+//     scope), captured with campaignId NULL;
+//   - one CAMPAIGN stream per live membership of the window's month (only in a month campaignRuleApplies to): the
+//     outlet (with every outlet guard of the scope) AND its membership of campaign K, captured with campaignId = K.
+// A standing outlet that is also in a live campaign that month is therefore due TWICE. A "visit due" (slot) is one
+// (outlet, window, stream); every report / dashboard / digest number on such a tenant counts slots, and a capture is
+// counted only in ITS OWN stream (a campaign capture never counts for the standing stream and vice versa).
+// Tenants with no campaign key at all (Bajaj) never reach any of this — their queries are exactly as before.
+
+/** The key of one CAMPAIGN stream: an outlet's live membership of a campaign. */
+export function campaignStreamKey(outletId: string, campaignId: string): string {
+  return `${outletId}|${campaignId}`;
+}
+
+/**
+ * The live memberships (campaign streams) of `month` as campaignStreamKey's — optionally only for outlets matching
+ * `outlet` (e.g. the month's full universe) and / or one campaign.
+ */
+export async function loadCampaignStreamKeys(
+  prisma: Pick<MetricsPrisma, 'visibilityCampaignOutlet'>,
+  clientId: string,
+  month: string,
+  opts: { outlet?: Prisma.OutletWhereInput; campaignId?: string } = {},
+): Promise<Set<string>> {
+  const rows = await prisma.visibilityCampaignOutlet.findMany({
+    where: {
+      clientId,
+      ...visibilityCampaignMembershipWhere(month),
+      ...(opts.campaignId ? { campaignId: opts.campaignId } : {}),
+      ...(opts.outlet ? { outlet: opts.outlet } : {}),
+    },
+    select: { outletId: true, campaignId: true },
+  });
+  return new Set((rows ?? []).map((r) => campaignStreamKey(r.outletId, r.campaignId)));
+}
+
+/**
+ * The outlet guards of the scope WITHOUT the outlet-type facet (not deleted / deactivated, KYC-approved, not Not
+ * interested / Parked) — what a campaign capture's outlet must still satisfy in a month-independent read (Gifsy's
+ * whole waiting queue), where no one month's membership may hide another month's capture.
+ */
+function campaignCaptureGuards(clientId: string, outletScope: ReadonlyArray<string>): Prisma.OutletWhereInput {
+  const { outletType: _type, ...guards } = visibilityUniverseBase(clientId, outletScope);
+  void _type;
+  return guards;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Status counts for a month (tile / funnel / digest)
@@ -217,7 +277,7 @@ export function foldStatusCounts(
  * dashboard's program filter) — ANDed with the in-scope rule. `now` / `freq` decide which windows have closed.
  */
 export async function loadMonthStatusCounts(
-  prisma: Pick<MetricsPrisma, 'visibilityCapture'>,
+  prisma: Pick<MetricsPrisma, 'visibilityCapture' | 'visibilityCampaignOutlet'>,
   clientId: string,
   config: ScopeConfig,
   month: string,
@@ -233,20 +293,11 @@ export async function loadMonthStatusCounts(
     includeOutlet?: (outletId: string) => boolean;
   },
 ): Promise<MonthStatusCounts> {
+  // Tenants with campaign scope information: counted PER STREAM (see "Capture STREAMS" above).
+  if (hasCampaignScopeConfig(config)) return loadStreamMonthStatusCounts(prisma, clientId, config, month, opts);
   if (!config.outletScope?.length) return foldStatusCounts(month, [], undefined, []);
-  // Campaigns-on tenants: membership for THIS month (switch off → the exact call of before).
-  // (recorded campaign periods count even with the switch off — owner 2027-01-01)
-  const universe = hasCampaignScopeConfig(config)
-    ? visibilityUniverseWhere(clientId, config, { month })
-    : visibilityUniverseWhere(clientId, config);
+  const universe = visibilityUniverseWhere(clientId, config);
   const outlet = opts.extraOutlet ? { AND: [universe, opts.extraOutlet] } : universe;
-  // Gifsy's queue spans every month — on a campaigns tenant one month's membership must not hide another month's
-  // waiting capture, so the queue count drops the campaign clause (switch off → the same `outlet` as before).
-  const waitingUniverse = hasCampaignScopeConfig(config)
-    ? visibilityUniverseWhere(clientId, withoutCampaignScope(config))
-    : universe;
-  const waitingOutlet =
-    waitingUniverse === universe ? outlet : opts.extraOutlet ? { AND: [waitingUniverse, opts.extraOutlet] } : waitingUniverse;
   const keep = opts.includeOutlet;
   const byOutlet = <T extends string>(by: T[]) => (keep ? [...by, 'outletId' as T] : by);
   const only = <R>(rows: R[]): R[] => (keep ? rows.filter((r) => keep(String((r as { outletId?: unknown }).outletId))) : rows);
@@ -258,7 +309,7 @@ export async function loadMonthStatusCounts(
   // Gifsy's queue is month-independent: every capture still waiting, whichever month it belongs to.
   const waitingRows = await prisma.visibilityCapture.groupBy({
     by: byOutlet(['windowKey']) as ['windowKey'],
-    where: { clientId, status: 'SUBMITTED', outlet: waitingOutlet },
+    where: { clientId, status: 'SUBMITTED', outlet },
     _count: { _all: true },
   });
   return foldStatusCounts(
@@ -267,6 +318,106 @@ export async function loadMonthStatusCounts(
     (wk) => windowClosedSafe(wk, opts.now, opts.freq),
     only(waitingRows as unknown as Array<{ windowKey: string; _count: { _all: number } }>),
   );
+}
+
+/**
+ * loadMonthStatusCounts for a tenant with campaign scope information — PER STREAM, the report screen's rule:
+ *   - STANDING stream: captures with campaignId NULL of outlets in the standing scope (withoutCampaignScope);
+ *   - CAMPAIGN streams (a month campaignRuleApplies to): captures with a campaignId whose (outlet, campaign) is a live
+ *     membership of the month, the outlet passing the month's scope guards. A campaign capture of an outlet no longer
+ *     in that campaign for the month is not counted (like a standing capture of an outlet out of scope).
+ * Gifsy's whole waiting queue (any month) = every waiting STANDING capture of a standing-scope outlet + every waiting
+ * CAMPAIGN capture of an outlet that still passes the outlet guards (not removed / deactivated / Parked, KYC-approved)
+ * — the same meaning as before: all captures still waiting for review.
+ */
+async function loadStreamMonthStatusCounts(
+  prisma: Pick<MetricsPrisma, 'visibilityCapture' | 'visibilityCampaignOutlet'>,
+  clientId: string,
+  config: ScopeConfig,
+  month: string,
+  opts: { now: Date; freq: number; extraOutlet?: Prisma.OutletWhereInput; includeOutlet?: (outletId: string) => boolean },
+): Promise<MonthStatusCounts> {
+  const and = (w: Prisma.OutletWhereInput): Prisma.OutletWhereInput => (opts.extraOutlet ? { AND: [w, opts.extraOutlet] } : w);
+  const standingOutlet = and(visibilityUniverseWhere(clientId, withoutCampaignScope(config)));
+  const keep = opts.includeOutlet;
+  const byOutlet = <T extends string>(by: T[]) => (keep ? [...by, 'outletId' as T] : by);
+  const only = <R>(rows: R[]): R[] => (keep ? rows.filter((r) => keep(String((r as { outletId?: unknown }).outletId))) : rows);
+  const standingRows = await prisma.visibilityCapture.groupBy({
+    by: byOutlet(['status', 'windowKey']) as ['status', 'windowKey'],
+    where: { ...monthCaptureWhere(clientId, month), campaignId: null, outlet: standingOutlet },
+    _count: { _all: true },
+  });
+  let campaignRows: StatusWindowRow[] = [];
+  if (campaignRuleApplies(config, month)) {
+    const streams = await loadCampaignStreamKeys(prisma, clientId, month);
+    if (streams.size > 0) {
+      const rows = (await prisma.visibilityCapture.groupBy({
+        by: ['status', 'windowKey', 'outletId', 'campaignId'],
+        where: {
+          ...monthCaptureWhere(clientId, month),
+          campaignId: { not: null },
+          outlet: and(visibilityUniverseWhere(clientId, config, { month })),
+        },
+        _count: { _all: true },
+      })) as unknown as Array<StatusWindowRow & { outletId: string; campaignId: string | null }>;
+      campaignRows = rows.filter((r) => !!r.campaignId && streams.has(campaignStreamKey(r.outletId, r.campaignId)));
+    }
+  }
+  const waitingRows = await prisma.visibilityCapture.groupBy({
+    by: byOutlet(['windowKey']) as ['windowKey'],
+    where: {
+      clientId,
+      status: 'SUBMITTED',
+      OR: [
+        { campaignId: null, outlet: standingOutlet },
+        { campaignId: { not: null }, outlet: and(campaignCaptureGuards(clientId, config.outletScope ?? [])) },
+      ],
+    },
+    _count: { _all: true },
+  });
+  return foldStatusCounts(
+    month,
+    only([...(standingRows as unknown as StatusWindowRow[]), ...campaignRows]),
+    (wk) => windowClosedSafe(wk, opts.now, opts.freq),
+    only(waitingRows as unknown as Array<{ windowKey: string; _count: { _all: number } }>),
+  );
+}
+
+/**
+ * Participation of a month (Operations funnel) for a tenant with campaign scope information, PER STREAM:
+ * `inScope` = visits due = standing-scope outlets + live campaign memberships of the month (outlet in the month's
+ * scope); `participating` = of those, the ones with at least one capture of the month IN THEIR OWN STREAM. A standing
+ * outlet that is also in a campaign counts twice (once per stream) — the report screen's slot count (one window a
+ * month on campaign tenants). Tenants without campaign scope information never call this.
+ */
+export async function loadMonthStreamParticipation(
+  prisma: Pick<MetricsPrisma, 'visibilityCapture' | 'visibilityCampaignOutlet' | 'outlet'>,
+  clientId: string,
+  config: ScopeConfig,
+  month: string,
+): Promise<{ inScope: number; participating: number }> {
+  const standing = visibilityUniverseWhere(clientId, withoutCampaignScope(config));
+  let inScope = await prisma.outlet.count({ where: standing });
+  const standingCaptured = await prisma.visibilityCapture.findMany({
+    where: { ...monthCaptureWhere(clientId, month), campaignId: null, outlet: standing },
+    select: { outletId: true },
+    distinct: ['outletId'],
+  });
+  let participating = standingCaptured.length;
+  if (campaignRuleApplies(config, month)) {
+    const full = visibilityUniverseWhere(clientId, config, { month });
+    const streams = await loadCampaignStreamKeys(prisma, clientId, month, { outlet: full });
+    inScope += streams.size;
+    if (streams.size > 0) {
+      const caps = await prisma.visibilityCapture.findMany({
+        where: { ...monthCaptureWhere(clientId, month), campaignId: { not: null }, outlet: full },
+        select: { outletId: true, campaignId: true },
+        distinct: ['outletId', 'campaignId'],
+      });
+      participating += caps.filter((c) => !!c.campaignId && streams.has(campaignStreamKey(c.outletId, c.campaignId))).length;
+    }
+  }
+  return { inScope, participating };
 }
 
 /**
@@ -374,31 +525,46 @@ export async function loadFraudFlags(
   const empty: FraudFlagResult = {
     month, submitted: 0, flagged: 0, duplicate: 0, outsideFence: 0, flagRatePct: null, rows: [],
   };
-  if (!config.outletScope?.length) return empty;
-
-  const campaignsOn = isCampaignsOn(config);
-  const captures = await prisma.visibilityCapture.findMany({
-    where: {
-      ...monthCaptureWhere(clientId, month),
-      // Campaigns-on tenants: membership for THIS month (switch off → the exact call of before).
-      // (recorded campaign periods count even with the switch off now — owner 2027-01-01)
-      outlet: hasCampaignScopeConfig(config)
-        ? visibilityUniverseWhere(clientId, config, { month })
-        : visibilityUniverseWhere(clientId, config),
-    },
+  // Tenants with campaign scope information (switch on OR recorded campaign periods): the month's captures PER STREAM
+  // (see "Capture STREAMS") — standing captures of standing-scope outlets + campaign captures of the month's live
+  // memberships of THAT campaign. Every other tenant (Bajaj): exactly the call of before.
+  const streamed = hasCampaignScopeConfig(config);
+  const campaignsOn = streamed;
+  if (!streamed && !config.outletScope?.length) return empty;
+  const streamKeys = streamed && campaignRuleApplies(config, month) ? await loadCampaignStreamKeys(prisma, clientId, month) : null;
+  const captureWhere: Prisma.VisibilityCaptureWhereInput = streamed
+    ? {
+        ...monthCaptureWhere(clientId, month),
+        OR: [
+          { campaignId: null, outlet: visibilityUniverseWhere(clientId, withoutCampaignScope(config)) },
+          ...(streamKeys && streamKeys.size > 0
+            ? [{ campaignId: { not: null }, outlet: visibilityUniverseWhere(clientId, config, { month }) }]
+            : []),
+        ],
+      }
+    : { ...monthCaptureWhere(clientId, month), outlet: visibilityUniverseWhere(clientId, config) };
+  const fetched = await prisma.visibilityCapture.findMany({
+    where: captureWhere,
     select: {
       id: true, outletId: true, outletCode: true, outletName: true, windowKey: true, status: true,
       formVersion: true, formValues: true, geoFenceOk: true,
-      // Campaigns on: a campaign capture's formVersion is its CAMPAIGN form's version (switch off → the same select).
+      // Campaign tenants: a campaign capture's formVersion is its CAMPAIGN form's version (others → the same select).
       ...(campaignsOn ? { campaignId: true as const } : {}),
       outlet: { select: { latitude: true, longitude: true, partnerId: true } },
     },
   });
-  /** The campaign a capture was taken under (only ever selected on a campaigns tenant). */
+  /** The campaign a capture was taken under (only ever selected on a campaign tenant). */
   const campaignOf = (c: object): string | null => {
     const v = (c as { campaignId?: unknown }).campaignId;
     return typeof v === 'string' && v.length > 0 ? v : null;
   };
+  // A campaign capture counts only in its own stream (the outlet's live membership of THAT campaign this month).
+  const captures = streamed
+    ? fetched.filter((c) => {
+        const cid = campaignOf(c);
+        return !cid || (!!streamKeys && streamKeys.has(campaignStreamKey(c.outletId, cid)));
+      })
+    : fetched;
   if (captures.length === 0) return empty;
   const ids = captures.map((c) => c.id);
 

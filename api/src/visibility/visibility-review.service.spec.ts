@@ -23,6 +23,7 @@ import {
   PHOTO_REJECTED_NO_OVERRIDE_MESSAGE,
 } from './visibility-review.service';
 import { IMPORTED_REVIEW_ACTOR_LABEL } from './visibility-review-events';
+import { GIFSY_VIEW_ONLY_MESSAGE, STANDING_CAMPAIGN_LABEL } from './campaigns/campaigns.contract';
 import { PrismaService } from '../prisma/prisma.service';
 import { TenantService } from '../tenant/tenant.service';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
@@ -51,6 +52,8 @@ const mockPrisma = {
   visibilityGuideCampaign: { findMany: jest.fn() },
   // Per-photo review persists the capture row + the version snapshot in one tx.
   $transaction: jest.fn(),
+  // Visibility campaigns (Q4 block only): campaign names for the Gifsy list / detail of a campaign-scope tenant.
+  visibilityCampaign: { findMany: jest.fn(), findFirst: jest.fn() },
 };
 
 const mockTenant = { resolveVisibilityEnabled: jest.fn() };
@@ -1299,6 +1302,117 @@ describe('VisibilityReviewService', () => {
       expect(res.capture.status).toBe('REJECTED');
       expect(data.rejectionReasonCode).toBe('POSM_NOT_VISIBLE');
       expect(data.photoReviews.photo.status).toBe('REJECTED');
+    });
+  });
+
+  // ── Q4 (owner 2027-01-01): Gifsy is VIEW-ONLY on a campaign-scope tenant (switch on OR recorded periods) ─────────
+  describe('Q4 — Gifsy view-only on campaign-scope tenants', () => {
+    const geo = { enabled: true, radiusMeters: 50 };
+    const CAMPAIGN_ON = { geoFence: geo, frequencyPerMonth: 1, campaigns: true };
+    const OFF_WITH_PERIODS = {
+      geoFence: geo,
+      frequencyPerMonth: 1,
+      campaigns: false,
+      campaignPeriods: [{ fromMonth: '2026-01', toMonth: '2026-02' }],
+    };
+    const BAJAJ_CFG = { geoFence: geo, frequencyPerMonth: 2 };
+    const detailRow = (over: Record<string, unknown> = {}) => ({
+      id: 'cap1',
+      clientId: 't1',
+      outletId: 'o1',
+      outletCode: 'OC1',
+      windowKey: currentWindowKey(new Date(), 1),
+      status: 'SUBMITTED',
+      formVersion: 1,
+      currentVersion: 1,
+      formValues: { photo: 'visibility-media/t1/x.jpg' },
+      photoReviews: null,
+      campaignId: null,
+      holdAt: null,
+      holdByUserId: null,
+      holdReason: null,
+      submissions: [],
+      imageHashes: [],
+      submittedBy: { id: 'su1', employeeCode: 'E1' },
+      approvedBy: null,
+      ...over,
+    });
+    const cfgIs = (visibilityConfig: Record<string, unknown>) =>
+      mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig });
+
+    for (const [label, cfg] of [
+      ['switch ON', CAMPAIGN_ON],
+      ['switch OFF with recorded campaign periods', OFF_WITH_PERIODS],
+    ] as const) {
+      it(`${label}: approve / reject / reviewPhoto → 403 GIFSY_VIEW_ONLY_MESSAGE, nothing written`, async () => {
+        cfgIs(cfg);
+        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(detailRow());
+        const viewOnly = new ForbiddenException(GIFSY_VIEW_ONLY_MESSAGE);
+        await expect(service.approve(gifsy, 'cap1')).rejects.toThrow(viewOnly);
+        await expect(service.approve(gifsy, 'cap1', { overrideRejected: true, expectedVersion: 1 })).rejects.toThrow(viewOnly);
+        await expect(service.reject(gifsy, 'cap1', 'BLURRY')).rejects.toThrow(viewOnly);
+        await expect(service.reviewPhoto(gifsy, 'cap1', 'photo', 'APPROVED')).rejects.toThrow(viewOnly);
+        await expect(service.reviewPhoto(gifsy, 'cap1', 'photo', 'REJECTED', 'BLURRY')).rejects.toThrow(viewOnly);
+        expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+        expect(mockPrisma.visibilityReviewEvent.createMany).not.toHaveBeenCalled();
+        expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+      });
+
+      it(`${label}: the Gifsy detail carries reviewReadOnlyReason; the list says it once at the top + each row's stream`, async () => {
+        cfgIs(cfg);
+        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(detailRow());
+        const res = (await service.adminGetCapture(gifsy, 'cap1')) as unknown as { capture: Record<string, unknown> };
+        expect(res.capture.reviewReadOnlyReason).toBe(GIFSY_VIEW_ONLY_MESSAGE);
+
+        mockPrisma.visibilityCapture.findMany.mockResolvedValue([
+          { id: 'a', windowKey: currentWindowKey(new Date(), 1), campaignId: null, outlet: null },
+          { id: 'b', windowKey: currentWindowKey(new Date(), 1), campaignId: 'camp1', outlet: null },
+          { id: 'c', windowKey: currentWindowKey(new Date(), 1), campaignId: 'gone', outlet: null },
+        ]);
+        mockPrisma.visibilityCapture.count.mockResolvedValue(3);
+        mockPrisma.visibilityCampaign.findMany.mockResolvedValue([{ id: 'camp1', name: 'Diwali' }]);
+        const list = (await service.adminListCaptures(gifsy, {} as never)) as unknown as {
+          reviewReadOnlyReason?: string;
+          captures: Array<Record<string, unknown>>;
+        };
+        expect(list.reviewReadOnlyReason).toBe(GIFSY_VIEW_ONLY_MESSAGE);
+        expect(list.captures.map((r) => [r.id, r.campaignId, r.campaignName])).toEqual([
+          ['a', null, STANDING_CAMPAIGN_LABEL],
+          ['b', 'camp1', 'Diwali'],
+          ['c', 'gone', 'Unknown campaign'],
+        ]);
+        expect(mockPrisma.visibilityCapture.findMany.mock.calls[0][0].select).toHaveProperty('campaignId', true);
+        expect(mockPrisma.visibilityCampaign.findMany).toHaveBeenCalledWith(
+          expect.objectContaining({ where: { id: { in: ['camp1', 'gone'] }, clientId: 't1' } }),
+        );
+      });
+    }
+
+    it('Bajaj (no switch, no periods): decisions run as before; detail + list carry NO Q4 key / no stream columns', async () => {
+      cfgIs(BAJAJ_CFG);
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(detailRow());
+      await expect(service.approve(gifsy, 'cap1')).resolves.toEqual(
+        expect.objectContaining({ capture: expect.objectContaining({ status: 'APPROVED' }) }),
+      );
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(detailRow());
+      await expect(service.reject(gifsy, 'cap1', 'BLURRY')).resolves.toBeDefined();
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(detailRow());
+      await expect(service.reviewPhoto(gifsy, 'cap1', 'photo', 'REJECTED', 'BLURRY')).resolves.toBeDefined();
+      expect(mockPrisma.visibilityCapture.update).toHaveBeenCalledTimes(3);
+
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(detailRow());
+      const res = (await service.adminGetCapture(gifsy, 'cap1')) as unknown as { capture: Record<string, unknown> };
+      expect(res.capture).not.toHaveProperty('reviewReadOnlyReason');
+
+      mockPrisma.visibilityCapture.findMany.mockResolvedValue([{ id: 'a', windowKey: currentWindowKey(new Date(), 2), outlet: null }]);
+      mockPrisma.visibilityCapture.count.mockResolvedValue(1);
+      const list = (await service.adminListCaptures(gifsy, {} as never)) as unknown as Record<string, unknown>;
+      expect(Object.keys(list).sort()).toEqual(['captures', 'pagination']);
+      const row = (list.captures as Array<Record<string, unknown>>)[0];
+      expect(row).not.toHaveProperty('campaignName');
+      expect(row).not.toHaveProperty('campaignId');
+      expect(mockPrisma.visibilityCapture.findMany.mock.calls[0][0].select).not.toHaveProperty('campaignId');
+      expect(mockPrisma.visibilityCampaign.findMany).not.toHaveBeenCalled();
     });
   });
 });

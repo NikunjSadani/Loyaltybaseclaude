@@ -6,9 +6,9 @@
  *    same fixture — whose database already holds campaign rows, held captures and actorRole events, all ignored.
  *    No campaign table is read and no campaign column is selected.
  * 2. Switch ON: Campaign column, "On hold" status + count, Held by / on / reason, Reviewed by role (event actorRole,
- *    else the reviewer's role), the campaign's own photo form, Not captured narrowed to live campaign members (with a
- *    Campaign column), About paragraphs.
- * 3. Campaign filter (switch on): one campaign's visits + outlets; unknown / other tenant's id → 400.
+ *    else the reviewer's role), the campaign's own photo form, Not captured per (outlet, window, STREAM) — standing
+ *    visits ("Standing") + live memberships (campaign name), an outlet in both can be listed twice — About paragraphs.
+ * 3. Campaign filter (switch on): one campaign's stream, or 'STANDING' = the standing stream; unknown id → 400.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { BadRequestException } from '@nestjs/common';
@@ -32,9 +32,10 @@ async function run(
   campaigns: unknown,
   params: Record<string, unknown> = { month: '2026-11' },
   extra: Record<string, unknown> = {},
+  db = campaignDb(),
 ) {
   clearVisibilityGoLiveCache();
-  const prisma = campaignPrisma(campaignDb());
+  const prisma = campaignPrisma(db);
   const res = await runKindToBuffer(VISIBILITY_CAPTURES_KIND, params, {
     prisma,
     moduleRef: fakeModuleRef([
@@ -146,21 +147,31 @@ describe('visibility campaigns — Excel, switch OFF (Bajaj-shaped): byte-identi
 });
 
 describe('visibility campaigns — Excel, campaign periods (owner 2027-01-01)', () => {
-  it('switched OFF, the month ran under campaigns → Not captured keeps the campaign scope (no campaign columns)', async () => {
+  it('switched OFF, the month ran under campaigns → Not captured lists BOTH streams (no campaign columns)', async () => {
     const { sheet, header } = await run(undefined, { month: '2026-11' }, { campaignPeriods: [{ fromMonth: '2026-10', toMonth: '2026-11' }] });
-    expect(sheet('Not captured').slice(1).map((r) => r[0])).toEqual(['A005']);
-    expect(header).toEqual(GOLDEN_VIS_HEADERS);
+    // Standing visits missing (o4 has its standing capture), then the campaign visits missing (o5 K1, o7 K1).
+    expect(sheet('Not captured').slice(1).map((r) => [r[0], r.length])).toEqual([
+      ['A001', 12], ['A002', 12], ['A003', 12], ['A005', 12], ['A006', 12], ['A005', 12], ['A007', 12],
+    ]);
+    // No campaign / hold / role column (switch off) — but a campaign capture's photos are read with ITS campaign form
+    // (K1's extra "Shelf" photo gets its column group), never the tenant form of the same version number.
+    expect(header).toEqual([...GOLDEN_VIS_HEADERS, ...['Photo', 'Decision', 'Reason', 'Reviewed by', 'Reviewed on', 'Location'].map((s) => `Shelf – ${s}`)]);
   });
 
-  it('switched OFF, the month is after the campaign period → exactly the switch-off workbook', async () => {
-    const off = await run(undefined);
+  it('switched OFF, the month is after the campaign period → the standing stream only (a campaign capture never fills a standing visit)', async () => {
     const after = await run(undefined, { month: '2026-11' }, { campaignPeriods: [{ fromMonth: '2026-08', toMonth: '2026-10' }] });
-    expectSameWorkbook(after.res.buffer, off.res.buffer);
+    expect(after.header.slice(0, GOLDEN_VIS_HEADERS.length)).toEqual(GOLDEN_VIS_HEADERS);
+    expect(after.sheet('Visibility').slice(1).map((r) => r[0])).toEqual(['A001', 'A002', 'A003', 'A004']); // one row per capture
+    expect(after.sheet('Not captured').slice(1).map((r) => r[0])).toEqual(['A001', 'A002', 'A003', 'A005', 'A006']);
   });
 
-  it('switch ON, the month is before the period began → exactly the switch-off workbook scope (Not captured A005, A006)', async () => {
+  it('switch ON, the month is before the period began → the standing stream only', async () => {
     const before = await run(true, { month: '2026-11' }, { campaignPeriods: [{ fromMonth: '2026-12', toMonth: null }] });
-    expect(before.sheet('Not captured').slice(1).map((r) => r[0])).toEqual(['A005', 'A006']);
+    const nc = before.sheet('Not captured');
+    const ci = (nc[0] as string[]).indexOf('Campaign');
+    expect(nc.slice(1).map((r) => [r[0], r[ci]])).toEqual(
+      ['A001', 'A002', 'A003', 'A005', 'A006'].map((c) => [c, NO_CAMPAIGN_CELL]),
+    );
   });
 });
 
@@ -212,14 +223,38 @@ describe('visibility campaigns — Excel, switch ON', () => {
     expect(c4('Reviewed by role')).toBe('Gifsy Admin');
   });
 
-  it('Not captured: only live campaign members (removed / never-members dropped), with their Campaign', async () => {
+  it('Not captured: one row per missing (outlet, stream) — standing visits ("Standing") + live memberships (campaign name)', async () => {
     const { sheet } = await run(true);
     const nc = sheet('Not captured');
     const hdr: string[] = [...VISIBILITY_NOT_CAPTURED_HEADERS];
     hdr.splice(hdr.indexOf('State') + 1, 0, 'Campaign');
     expect(nc[0]).toEqual(hdr);
     expect(nc.slice(1).map((r) => [r[0], r[hdr.indexOf('Campaign')], r[hdr.indexOf('Status')]])).toEqual([
+      // STANDING stream (RET outlets; o4's standing capture fills its visit; a K1/K2 capture never does).
+      ['A001', 'Standing', 'Not captured yet'],
+      ['A002', 'Standing', 'Not captured yet'],
+      ['A003', 'Standing', 'Not captured yet'],
+      ['A005', 'Standing', 'Not captured yet'],
+      ['A006', 'Standing', 'Not captured yet'], // removed from K2 → standing only
+      // CAMPAIGN streams (o1/o2 K1 and o3 K2 are captured): o5 (standing AND in K1) and o7 (campaign-only, WHS).
       ['A005', 'Diwali Windows', 'Not captured yet'],
+      ['A007', 'Diwali Windows', 'Not captured yet'],
+    ]);
+    expect(nc.slice(1).map((r) => r[hdr.indexOf('Outlet Type')])).toEqual([...Array(6).fill('Retailer'), 'Wholesaler']);
+  });
+
+  it('an outlet captured in both streams the same month: two Visibility rows (Standing + campaign), no Not captured row for it', async () => {
+    const { sheet, header } = await run(true, { month: '2026-11' }, {}, campaignDb({ streams: true }));
+    const ci = header.indexOf('Campaign');
+    const si = header.indexOf('Status');
+    expect(sheet('Visibility').slice(1).filter((r) => r[0] === 'A001').map((r) => [r[ci], r[si]])).toEqual([
+      ['Diwali Windows', 'Approved'],
+      ['Standing', 'Waiting for review'],
+    ]);
+    const nc = sheet('Not captured');
+    const nci = (nc[0] as string[]).indexOf('Campaign');
+    expect(nc.slice(1).map((r) => `${r[0]}:${r[nci]}`)).toEqual([
+      'A002:Standing', 'A003:Standing', 'A005:Standing', 'A006:Standing', 'A005:Diwali Windows', 'A007:Diwali Windows',
     ]);
   });
 
@@ -232,10 +267,12 @@ describe('visibility campaigns — Excel, switch ON', () => {
     expect(items.indexOf('  On hold')).toBe(items.indexOf('  Not approved — window closed') + 1);
     expect(items.indexOf('On hold')).toBe(items.indexOf('Waiting for review') + 1);
     expect(about.get('On hold')).toMatch(/head office/);
-    expect(about.get('Campaign')).toMatch(/Not in a campaign/);
+    expect(about.get('Campaign')).toMatch(/"Standing" for the normal \(standing\) visit/);
+    expect(about.get('Campaign')).toMatch(/captured twice that month/);
     expect(about.get('Reviewed by role')).toMatch(/Visibility Auditor/);
     expect(about.get('Held by / Held on / Hold reason')).toMatch(/On hold right now/);
-    expect(about.get('CAMPAIGNS')).toMatch(/only outlets that were in a campaign/);
+    expect(about.get('CAMPAIGNS')).toMatch(/A campaign ADDS visits for its months/);
+    expect(about.get('CAMPAIGNS')).toMatch(/captured twice that month/);
     expect(about.get('Covers')).toBe('November 2026 — every window of the month');
     // Every original About item is still there, in the same order.
     expect(items.filter((i) => GOLDEN_ABOUT_ITEMS.includes(i as string))).toEqual(GOLDEN_ABOUT_ITEMS);
@@ -261,9 +298,19 @@ describe('visibility campaigns — Excel campaign filter (switch ON)', () => {
     const { sheet, about } = await run(true, { month: '2026-11', campaignId: 'K1' });
     expect(sheet('Visibility').slice(1).map((r) => r[0])).toEqual(['A001', 'A002']);
     expect([...new Set(sheet('Review history').slice(1).map((r) => r[0]))]).toEqual(['A001', 'A002']);
-    expect(sheet('Not captured').slice(1).map((r) => r[0])).toEqual(['A005']);
+    expect(sheet('Not captured').slice(1).map((r) => r[0])).toEqual(['A005', 'A007']);
     expect(about.get('Covers')).toBe('November 2026 — every window of the month — campaign "Diwali Windows" only');
     expect(about.get('CAMPAIGNS')).toMatch(/This file covers the campaign "Diwali Windows" only\./);
+  });
+
+  it('campaignId=STANDING: only standing visits, history and missing standing visits; Covers says so', async () => {
+    const { sheet, about, header } = await run(true, { month: '2026-11', campaignId: 'STANDING' }, {}, campaignDb({ streams: true }));
+    const ci = header.indexOf('Campaign');
+    expect(sheet('Visibility').slice(1).map((r) => [r[0], r[ci]])).toEqual([['A001', 'Standing'], ['A004', 'Standing']]);
+    expect([...new Set(sheet('Review history').slice(1).map((r) => r[0]))]).toEqual(['A001', 'A004']);
+    expect(sheet('Not captured').slice(1).map((r) => r[0])).toEqual(['A002', 'A003', 'A005', 'A006']);
+    expect(about.get('Covers')).toBe('November 2026 — every window of the month — standing visits only (not the campaign visits)');
+    expect(about.get('CAMPAIGNS')).toMatch(/This file covers the standing visits only\./);
   });
 
   it('campaignId=K2: o3 only; nothing to list as not captured', async () => {

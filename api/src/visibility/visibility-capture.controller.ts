@@ -49,24 +49,39 @@ export class VisibilityCaptureController {
   // ── Active capture form schema (sales-safe read; GIFSY owns authoring) ───────
   @Get('sales/form')
   @RequirePermission('visibility:read')
-  salesForm(@CurrentUser() user: JwtPayload, @Query('outletId') outletId?: string) {
-    // `outletId` is read ONLY on visibility-campaigns tenants (each campaign has its own form); ignored otherwise.
-    return this.capture.getSalesForm(user, outletId);
+  salesForm(
+    @CurrentUser() user: JwtPayload,
+    @Query('outletId') outletId?: string,
+    @Query('campaignId') campaignId?: string,
+  ) {
+    // Visibility-campaigns tenants: `campaignId` = the capture STREAM (absent = the standing / tenant form; set = that
+    // campaign's published form, `outletId` required). Switch off: `outletId` ignored, a `campaignId` → 400.
+    return this.capture.getSalesForm(user, outletId, campaignId);
   }
 
   // ── One outlet: all windows of the current month ───────────────────────────
   @Get('outlet/:outletId/status')
   @RequirePermission('visibility:read')
-  outletStatus(@CurrentUser() user: JwtPayload, @Param('outletId') outletId: string) {
-    return this.capture.getOutletStatus(user, outletId);
+  outletStatus(
+    @CurrentUser() user: JwtPayload,
+    @Param('outletId') outletId: string,
+    @Query('campaignId') campaignId?: string,
+  ) {
+    // Visibility-campaigns tenants: `campaignId` = the stream whose windows are shown (absent = standing).
+    return this.capture.getOutletStatus(user, outletId, campaignId);
   }
 
   // ── Visibility Guide: what to photograph at this outlet this month (display only) ──
   // Static `sales/outlets/…` prefix: no collision with the admin `outlets` list or any `:id` route.
   @Get('sales/outlets/:outletId/guide')
   @RequirePermission('visibility:read')
-  outletGuide(@CurrentUser() user: JwtPayload, @Param('outletId') outletId: string) {
-    return this.capture.getOutletGuide(user, outletId);
+  outletGuide(
+    @CurrentUser() user: JwtPayload,
+    @Param('outletId') outletId: string,
+    @Query('campaignId') campaignId?: string,
+  ) {
+    // Visibility-campaigns tenants: `campaignId` = the stream (its campaign form's photos); absent = standing.
+    return this.capture.getOutletGuide(user, outletId, campaignId);
   }
 
   // ── One capture's CURRENT photos (sales photo view — tenant-scoped via salesPhotoViewLevels) ──

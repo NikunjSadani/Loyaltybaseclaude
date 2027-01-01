@@ -130,11 +130,12 @@ describe('scope helper (report / Excel / dashboards / metrics path) — both sid
   it('a month BEFORE the period: exactly the switch-off where (same object)', () => {
     expect(withVisibilityProgramWhere(base, onNow, { month: M(-1) })).toBe(base);
   });
-  it('the period\'s months: the live-campaign clause is AND-ed in', () => {
+  it('the period\'s months: standing OR the live-campaign branch (ADDITIVE)', () => {
     for (const m of [cur, M(1)]) {
-      const w = withVisibilityProgramWhere(base, onNow, { month: m }) as { AND: unknown[] };
-      expect(w.AND).toHaveLength(2);
-      expect(JSON.stringify(w.AND[1])).toContain(`"lte":"${m}"`);
+      const w = withVisibilityProgramWhere(base, onNow, { month: m }) as { OR: unknown[] };
+      expect(w.OR).toHaveLength(2);
+      expect(w.OR[0]).toBe(base);
+      expect(JSON.stringify(w.OR[1])).toContain(`"lte":"${m}"`);
     }
   });
   it('switched OFF: a CLOSED window of a campaign month keeps the clause; a later month and a month before do not', () => {
@@ -157,8 +158,13 @@ describe('scope helper (report / Excel / dashboards / metrics path) — both sid
     const bajaj = { outletScope: ['SSS'], programs: [] as string[] };
     expect(withoutCampaignScope(bajaj)).toBe(bajaj);
   });
-  it('out-of-scope reason: campaign reason only for a campaign month', () => {
-    expect(visibilityOutOfScopeReason(live, offAfter, { month: M(-3) })).toMatch(/not in a live visibility campaign/);
+  it('out-of-scope reason: a campaign member of a campaign month is in scope whatever its type; else the standing rules', () => {
+    const wholesaler = { ...live, outletType: { code: 'WS' } };
+    expect(visibilityOutOfScopeReason({ ...wholesaler, visibilityCampaignOutlets: [{ id: 'm' }] }, offAfter, { month: M(-3) })).toBeNull();
+    expect(visibilityOutOfScopeReason({ ...wholesaler, visibilityCampaignOutlets: [{ id: 'm' }] }, offAfter, { month: M(-1) })).toMatch(
+      /Outlet type WS is not part/,
+    );
+    expect(visibilityOutOfScopeReason(live, offAfter, { month: M(-3) })).toBeNull(); // standing, no membership
     expect(visibilityOutOfScopeReason(live, offAfter, { month: M(-1) })).toBeNull();
     expect(outOfScopeReasonSelect(onNow, { month: M(-1) })).toBe(OUT_OF_SCOPE_REASON_SELECT);
     expect(outOfScopeReasonSelect(onNow, { month: cur })).toHaveProperty('visibilityCampaignOutlets');
