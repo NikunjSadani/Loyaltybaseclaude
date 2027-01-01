@@ -10,8 +10,9 @@ import { useRef, useState } from 'react';
 import { ImagePlus, Loader2, Save, X } from 'lucide-react';
 import { isIdentityChanged } from '@/lib/page-identity';
 import { currentIstMonth } from '@/lib/visibility-report';
+import { toBrowserPath } from '@/lib/visibility-campaigns-shared';
 import {
-  visibilityCampaignsApi, toBrowserPath, type CampaignDto, type CampaignInput, type CampaignWriteFailure,
+  visibilityCampaignsApi, type CampaignDto, type CampaignInput, type CampaignWriteFailure,
 } from '@/lib/visibility-campaigns';
 import { RefusalNote } from './campaign-ui';
 

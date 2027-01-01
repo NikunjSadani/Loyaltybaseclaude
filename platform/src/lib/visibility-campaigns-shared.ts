@@ -1,0 +1,51 @@
+/**
+ * Visibility campaigns — the ONE home of what the campaign screens (lane A), the audit screens (lane B) and the sales /
+ * report / nav pieces (lane C) share: month wording, the `/v1 → /api` view-path rule, and the small shapes they all
+ * read. No API client import, so the sales bundle can use it too.
+ *
+ * Month wording mirrors api/src/visibility/campaigns/campaigns.contract.ts (`formatCampaignMonth` /
+ * `formatCampaignMonthRange`: "January 2027", "January 2027 – March 2027") so a screen never words a month differently
+ * from the server's own messages.
+ */
+
+const MONTHS_LONG = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+];
+
+/** 'YYYY-MM' → 'January 2027' (api formatCampaignMonth); anything else unchanged. */
+export function formatCampaignMonth(month: string): string {
+  const m = /^(\d{4})-(\d{2})$/.exec(month);
+  if (!m) return month;
+  const i = Number(m[2]) - 1;
+  return i >= 0 && i < 12 ? `${MONTHS_LONG[i]} ${m[1]}` : month;
+}
+
+/** 'January 2027 – March 2027'; a single month reads as that month only (api formatCampaignMonthRange). */
+export function formatCampaignMonthRange(fromMonth: string, toMonth: string): string {
+  return fromMonth === toMonth
+    ? formatCampaignMonth(fromMonth)
+    : `${formatCampaignMonth(fromMonth)} – ${formatCampaignMonth(toMonth)}`;
+}
+
+/** Backend view paths are `/v1/…`; the browser calls the same-origin `/api/…` proxy. Idempotent. */
+export function toBrowserPath(p: string): string {
+  return p.replace(/^\/v1\//, '/api/');
+}
+
+/** Who did something (api ActorRef). */
+export interface ActorRef {
+  id: string;
+  name: string | null;
+  role: string | null;
+}
+
+/** One campaign as a filter lists it (report filter, audit queue filter). */
+export interface CampaignOption {
+  id: string;
+  name: string;
+  startMonth: string;
+  endMonth: string;
+  status: string;
+  statusLabel: string;
+}

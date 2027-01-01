@@ -315,7 +315,8 @@ describe('VISFORM — VisibilityFormBuilder', () => {
     });
     render(<VisibilityFormBuilder />);
 
-    expect(await screen.findByTestId('geo-fence-no-gps-warning')).toBeInTheDocument();
+    // The tenant Form tab (Gifsy) keeps its wording exactly (campaign forms word the way out per role instead).
+    expect(await screen.findByTestId('geo-fence-no-gps-warning')).toHaveTextContent('(or disable the geo-fence on the Config tab)');
     const saveBtn = await screen.findByRole('button', { name: /save form/i });
     expect(saveBtn).toBeDisabled();
     fireEvent.click(saveBtn);

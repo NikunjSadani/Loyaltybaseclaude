@@ -1,4 +1,4 @@
-# Visibility campaigns + client Visibility Auditor (Deoleo) — DESIGN (backend Phase 1+2 built, unpushed; FE not built)
+# Visibility campaigns + client Visibility Auditor (Deoleo) — DESIGN (backend Phase 1+2 + FE lanes A/B/C built and integrated on `feat/visibility-campaigns`, unpushed; audits + staging still to do)
 
 Status: ✅ APPROVED by owner 2026-12-31 ("yes, approve as recommended") as a PLATFORM-WIDE change, with ONE change:
 open question 4 → **per-campaign photo form** (each campaign has its own form, created as a copy of the tenant form
@@ -147,7 +147,7 @@ true and keeps the frequency lock.
 | GET `/` | `CampaignListQuery` (status, q, page, limit) | `CampaignListResponse` | — |
 | POST `/` | `CreateCampaignRequest` | `CampaignResponse` (+ CREATED event) | 400 name required/too long, invalid month, end before start, month in past, >3 images |
 | GET `/:id` | — | `CampaignResponse` | 404 not found |
-| PATCH `/:id` | `UpdateCampaignRequest` (absent = unchanged) | `CampaignResponse` (+ UPDATED event) | 400 start locked after start, end < current month; 409 `CampaignClashError` (whole edit refused, first 20 + total); 400 ended/archived read-only |
+| PATCH `/:id` | `UpdateCampaignRequest` (absent = unchanged) | `CampaignResponse` (+ UPDATED event) | 400 start locked after start, end < current month; 409 `CampaignClashError` (whole edit refused, first 20 + total — body `{ success:false, error, details: { clashes, totalClashes } }`); 400 ended/archived read-only |
 | POST `/:id/end` | — | `CampaignResponse` (+ ENDED) | 400 only a live campaign; ⚠️ exact end month for "End now" (current vs previous month) is for the campaign lane to propose |
 | POST `/:id/archive` | — | `CampaignResponse` (+ ARCHIVED) | 400 only before start |
 | POST `/:id/unarchive` | — | `CampaignResponse` (+ UPDATED) | 409 clash |
@@ -212,7 +212,9 @@ carry; each refusal has exactly one wording; nothing in it repeats a contract me
 ### Audit — `/v1/visibility/audit` (MIS_USER with a live grant, CLIENT_ADMIN, assumed GIFSY_ADMIN)
 | Method + path | As built |
 |---|---|
-| GET `/captures` · GET `/captures/:id` · GET `/captures/media?key=` | as Phase 1. The detail renders the capture against its **campaign** form version |
+| GET `/me` | `{ canAudit, role, reason? }` — the SAME gate as every audit route, answered instead of a 403 (admin nav uses it for MIS users) |
+| GET `/campaigns` | `{ campaigns: [{ id, name, startMonth, endMonth, status, statusLabel }] }` — read-only, this tenant, archived left out; same gate as the queue (the audit queue's campaign filter) |
+| GET `/captures` · GET `/captures/:id` · GET `/captures/media?key=` | as Phase 1. The detail renders the capture against its **campaign** form version, and carries **`currentVersion`** (send back as `expectedVersion`) + the Gifsy review's **`geo`** / **`geoFence`** (verdict, distance, accuracy) |
 | POST `/captures/:id/approve` | body `{ expectedVersion? }` (409 if the capture changed). A required photo of the campaign form still missing → stays waiting + warning "A required photo is missing …" |
 | POST `/captures/:id/reject` | `{ reasonCode, reason?, expectedVersion? }`; response adds **`retakePossible: boolean`** (false + `REJECT_AFTER_MONTH_WARNING` once the month has ended) |
 | POST `/captures/:id/hold` | `{ reason, expectedVersion? }`. **Allowed for all three roles** (auditor, head office, Gifsy) on a PENDING capture; a HELD capture is read-only for the auditor only |
@@ -220,7 +222,7 @@ carry; each refusal has exactly one wording; nothing in it repeats a contract me
 ### Auditor grants — `/v1/visibility/audit/grants` (CLIENT_ADMIN, assumed GIFSY_ADMIN)
 | Method + path | As built |
 |---|---|
-| GET `/` · POST `/` | as Phase 1 |
+| GET `/` · POST `/` | as Phase 1; **phones are masked to the last 4 digits** (`XXXXXX3210`) in every grants reply (list, eligible users, grant, revoke) |
 | DELETE `/:userId` | **optional JSON body `{ reason? }`** (≤ 500 chars, recorded on the revoke); 404 no live grant |
 
 ### Existing routes touched (additive, campaigns-on tenants only)

@@ -12,8 +12,9 @@ import { Download, FileSpreadsheet, Filter, Loader2, Plus, Search, Trash2, X } f
 import { isIdentityChanged } from '@/lib/page-identity';
 import { useScopeOptions, typeOptions, valueOptions } from '@/lib/kpi-scope';
 import { ScopeMultiSelect } from '@/components/admin/scope-multi-select';
+import { formatCampaignMonthRange as monthRangeLabel } from '@/lib/visibility-campaigns-shared';
 import {
-  visibilityCampaignsApi, monthRangeLabel, OUTLET_PREVIEW_ADDABLE,
+  visibilityCampaignsApi, OUTLET_PREVIEW_ADDABLE,
   type CampaignDto, type CampaignOutletRow, type CampaignRemoveOutcome, type CampaignWriteFailure,
   type OutletConfirmResponse, type OutletFilter, type OutletPreviewResponse, type OutletPreviewRow,
   type OutletPreviewStatus, type OutletRemoveResponse, type Pagination,

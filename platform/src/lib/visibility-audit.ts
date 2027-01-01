@@ -9,6 +9,9 @@
  * campaigns switch on — a tenant without it (Bajaj) sees that plain refusal and nothing else. Never throws.
  */
 import { call, type FundResult } from '@/lib/fund';
+import { formatCampaignMonth, toBrowserPath, type ActorRef, type CampaignOption } from '@/lib/visibility-campaigns-shared';
+
+export type { ActorRef, CampaignOption };
 
 /** Page routes (the navigation lane wires these into the admin menu for campaign tenants only). */
 export const VISIBILITY_AUDIT_ROUTE = '/admin/visibility-audit';
@@ -31,12 +34,6 @@ export const AUDIT_STATES: readonly AuditReviewState[] = ['PENDING', 'ON_HOLD', 
 export const HOLD_REASON_MAX = 500;
 /** Reject detail max (AuditRejectDto @MaxLength(500)). */
 export const REJECT_DETAIL_MAX = 500;
-
-export interface ActorRef {
-  id: string;
-  name: string | null;
-  role: string | null;
-}
 
 export interface HoldInfo {
   heldAt: string;
@@ -119,8 +116,28 @@ export interface AuditCaptureDetail extends AuditQueueRow {
   canHold: boolean;
   readOnlyReason: string | null;
   monthEnded: boolean;
-  /** Not sent by the API today — when it is, decisions carry it as `expectedVersion` (409 if the capture changed). */
+  /**
+   * The capture version on screen — every decision sends it back as `expectedVersion`; a re-take meanwhile → 409 and
+   * the drawer re-reads. Always sent by the API (optional only so an older reply still renders).
+   */
   currentVersion?: number;
+  /** GPS fields with their own distance to the outlet (same as the Gifsy review). */
+  geo?: Array<{ fieldId: string; label: string; value: unknown; usedForFence: boolean; ownDistanceMeters: number | null }>;
+  /** Capture-level fence verdict + distance / accuracy (same as the Gifsy review). */
+  geoFence?: {
+    geoFenceOk: boolean | null;
+    distanceMeters: number | null;
+    captureLat: number | null;
+    captureLng: number | null;
+    captureAccuracy: number | null;
+  };
+}
+
+/** GET /v1/visibility/audit/me — the SAME gate every audit route runs, as a yes/no (never a 403 for the 3 roles). */
+export interface AuditSelfCheck {
+  canAudit: boolean;
+  role: string;
+  reason?: string;
 }
 
 export interface AuditDecisionResponse {
@@ -155,12 +172,6 @@ export interface AuditorGrantListResponse {
   eligibleUsers: AuditorEligibleUser[];
 }
 
-export interface CampaignOption {
-  id: string;
-  name: string;
-  statusLabel?: string;
-}
-
 const BASE = '/api/visibility/audit';
 
 function qs(q: Record<string, unknown>): string {
@@ -180,11 +191,11 @@ const jsonInit = (method: 'POST' | 'DELETE', body: unknown): RequestInit => ({
 });
 
 /** The browser path of an audit media URL (`/v1/…` → same-origin `/api/…`). */
-export function mediaSrc(url: string): string {
-  return url.replace(/^\/v1\//, '/api/');
-}
+export const mediaSrc = toBrowserPath;
 
 export const visibilityAuditApi = {
+  /** May I open the visibility audit? (nav + page role gate) */
+  me: (): Promise<FundResult<AuditSelfCheck>> => call<AuditSelfCheck>(`${BASE}/me`),
   list: (q: AuditQueueQuery): Promise<FundResult<AuditQueueResponse>> =>
     call<AuditQueueResponse>(`${BASE}/captures${qs(q as Record<string, unknown>)}`),
   get: (id: string): Promise<FundResult<{ capture: AuditCaptureDetail }>> =>
@@ -202,9 +213,9 @@ export const visibilityAuditApi = {
   hold: (id: string, body: { reason: string; expectedVersion?: number }): Promise<FundResult<AuditDecisionResponse>> =>
     call<AuditDecisionResponse>(`${BASE}/captures/${encodeURIComponent(id)}/hold`, jsonInit('POST', body)),
 
-  /** Campaign names for the filter — head office / Gifsy only (an auditor is refused; the page falls back). */
+  /** Campaign names for the filter — every audit caller (auditor included); this tenant, archived left out. */
   campaigns: (): Promise<FundResult<{ campaigns: CampaignOption[] }>> =>
-    call<{ campaigns: CampaignOption[] }>('/api/visibility/campaigns?limit=100'),
+    call<{ campaigns: CampaignOption[] }>(`${BASE}/campaigns`),
 
   grants: (): Promise<FundResult<AuditorGrantListResponse>> => call<AuditorGrantListResponse>(`${BASE}/grants`),
   grant: (userId: string): Promise<FundResult<{ grant: AuditorGrantRow }>> =>
@@ -250,16 +261,14 @@ export function actorLine(name: string | null | undefined, role: string | null |
   return r ? `${who} (${r})` : who;
 }
 
-/** A phone shown as "ending 3210" (the full number is not needed to pick a person). */
+/**
+ * A phone shown as "ending 3210". The server already sends it masked to the last 4 digits ("XXXXXX3210"); this reads
+ * the digits that are there, so either form shows the same.
+ */
 export function phoneEnding(phone: string | null | undefined): string | null {
   const digits = (phone ?? '').replace(/\D/g, '');
   return digits.length >= 4 ? `ending ${digits.slice(-4)}` : null;
 }
 
-/** 'YYYY-MM' → "January 2027" (IST-independent: pure calendar month). */
-export function monthLabel(month: string): string {
-  const m = /^(\d{4})-(\d{2})$/.exec(month);
-  if (!m) return month;
-  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, 1));
-  return d.toLocaleString('en-IN', { month: 'long', year: 'numeric', timeZone: 'UTC' });
-}
+/** 'YYYY-MM' → "January 2027" (the shared campaign month wording). */
+export const monthLabel = formatCampaignMonth;

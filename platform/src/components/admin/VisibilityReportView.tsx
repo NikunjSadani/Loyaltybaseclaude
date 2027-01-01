@@ -45,11 +45,11 @@ import { DownloadActionStatus } from '@/components/exports/download-action-statu
 import { useGifsySettings } from '@/lib/gifsy-settings';
 import {
   CAMPAIGN_OPTIONS_LIMIT,
-  isVisibilityCampaignsOn,
   listCampaignOptions,
   type CampaignOption,
 } from '@/lib/visibility-campaigns-access';
-import { formatCampaignMonthRange } from '@/lib/visibility-campaign-capture';
+import { isCampaignsOnFor } from '@/lib/visibility-campaigns-gate';
+import { formatCampaignMonthRange } from '@/lib/visibility-campaigns-shared';
 
 type CampaignOptionsState =
   | { status: 'idle' | 'loading' }
@@ -166,7 +166,7 @@ export function VisibilityReportView({ variant }: { variant: Variant }) {
   const monthAction = useDownloadAction();
   const reqId = useRef(0);
   // Visibility campaigns (switch on only): the Campaign filter. '' = every campaign. Off → never sent anywhere.
-  const campaignsOn = isVisibilityCampaignsOn(useGifsySettings());
+  const campaignsOn = isCampaignsOnFor(useGifsySettings());
   const campaignOptions = useCampaignOptions(campaignsOn);
   const [pickedCampaignId, setPickedCampaignId] = useState('');
   const campaignId = campaignsOn ? pickedCampaignId : '';

@@ -4,8 +4,9 @@
  *   /admin/visibility-campaigns → CLIENT_ADMIN only;
  *   /admin/visibility-audit     → CLIENT_ADMIN + an MIS_USER with a live Visibility Auditor grant;
  * both ONLY when the tenant's campaigns switch is on (visibility on + photo approval + visibilityConfig.campaigns).
- * Switch off (Bajaj / Deoleo today) → neither entry and no auditor probe: the nav of before.
- * The MIS grant is read from the audit queue (200 = grant, 403 = none; any other failure keeps the entry).
+ * Switch off (Bajaj / Deoleo today) → neither entry and no auditor self-check: the nav of before.
+ * The MIS grant is the server's own answer — GET /api/visibility/audit/me `{ canAudit }` (the same gate as every audit
+ * route); a failed read keeps the entry (the page shows the real answer).
  */
 import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -53,14 +54,15 @@ vi.mock('@/lib/scratch-landing', async (orig) => ({
   useScratchLanding: () => ({ status: 'ready', scratchCards: false, scratchOnly: false, redirectToScratch: false, retry: () => {} }),
 }));
 
-// The auditor probe (GET /api/visibility/audit/captures?limit=1) — answered here; every other cached read passes through.
-const probe = vi.hoisted(() => ({ calls: 0, result: { success: true, data: {} } as Record<string, unknown> }));
+// The auditor self-check (GET /api/visibility/audit/me) — answered here; every other cached read passes through.
+const CAN_AUDIT = { success: true, data: { canAudit: true, role: 'MIS_USER' } };
+const probe = vi.hoisted(() => ({ calls: 0, result: {} as Record<string, unknown> }));
 vi.mock('@/lib/session-cache', async (orig) => {
   const actual = await orig<typeof import('@/lib/session-cache')>();
   return {
     ...actual,
     getCached: (key: string, loader: () => Promise<unknown>, opts?: unknown) => {
-      if (key === '/api/visibility/audit/captures?limit=1') { probe.calls++; return Promise.resolve(probe.result); }
+      if (key === '/api/visibility/audit/me') { probe.calls++; return Promise.resolve(probe.result); }
       return (actual.getCached as (k: string, l: () => Promise<unknown>, o?: unknown) => Promise<unknown>)(key, loader, opts);
     },
   };
@@ -77,7 +79,7 @@ beforeEach(() => {
   roleRef.current = 'CLIENT_ADMIN';
   settingsRef.current = ON;
   probe.calls = 0;
-  probe.result = { success: true, data: {} };
+  probe.result = CAN_AUDIT;
 });
 
 describe('Admin nav — Visibility campaigns', () => {
@@ -112,9 +114,12 @@ describe('Admin nav — Visibility campaigns', () => {
     expect(probe.calls).toBe(1);
   });
 
-  it('MIS_USER without a grant (403) → neither entry', async () => {
+  it('MIS_USER without a grant (canAudit false) → neither entry', async () => {
     roleRef.current = 'MIS_USER';
-    probe.result = { success: false, status: 403, error: 'You do not have Visibility Auditor access for this client.' };
+    probe.result = {
+      success: true,
+      data: { canAudit: false, role: 'MIS_USER', reason: 'You do not have Visibility Auditor access for this client.' },
+    };
     render(<AdminLayout><div /></AdminLayout>);
     await screen.findByRole('link', { name: /Overview/ });
     await Promise.resolve();
@@ -123,7 +128,7 @@ describe('Admin nav — Visibility campaigns', () => {
     expect(campaignsLink()).toBeNull();
   });
 
-  it('MIS_USER, probe fails (network / 5xx) → Audit kept (the page shows the real answer)', async () => {
+  it('MIS_USER, self-check fails (network / 5xx) → Audit kept (the page shows the real answer)', async () => {
     roleRef.current = 'MIS_USER';
     probe.result = { success: false, status: 502, error: 'Bad Gateway' };
     render(<AdminLayout><div /></AdminLayout>);

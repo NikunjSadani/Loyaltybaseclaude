@@ -66,6 +66,9 @@ const detail = (over: Partial<AuditCaptureDetail> = {}): AuditCaptureDetail => (
   canHold: true,
   readOnlyReason: null,
   monthEnded: false,
+  currentVersion: 1,
+  geo: [],
+  geoFence: { geoFenceOk: true, distanceMeters: 34.4, captureLat: 19.1, captureLng: 72.8, captureAccuracy: 20 },
   ...over,
 });
 
@@ -74,8 +77,12 @@ const fail = (message: string, status: number) => ({ ok: false, status, json: as
 
 type Handler = (url: string, init?: RequestInit) => unknown;
 let fetchMock: ReturnType<typeof vi.fn>;
-function route(h: Handler) {
-  fetchMock.mockImplementation(async (url: string, init?: RequestInit) => h(url, init));
+const AUDIT_CAMPAIGNS = '/api/visibility/audit/campaigns';
+/** Every audit caller reads the campaign names; unless a test answers it itself, it gets an empty list. */
+function route(h: Handler, handlesCampaigns = false) {
+  fetchMock.mockImplementation(async (url: string, init?: RequestInit) =>
+    !handlesCampaigns && url === AUDIT_CAMPAIGNS ? ok({ campaigns: [] }) : h(url, init),
+  );
 }
 const calls = (pred: (url: string, init?: RequestInit) => boolean) =>
   fetchMock.mock.calls.filter(([u, i]) => pred(String(u), i as RequestInit | undefined));
@@ -115,16 +122,26 @@ describe('/admin/visibility-audit — role matrix', () => {
     expect(screen.queryByRole('table')).not.toBeInTheDocument();
   });
 
-  it('auditor: pending queue, no hold badge / Auditor access link, does not read the head-office campaign list', async () => {
-    route((u) => (isList(u) ? ok(queue([row()], { PENDING: 1, ON_HOLD: 2 })) : fail('x', 500)));
+  it('auditor: pending queue, no hold badge / Auditor access link; campaign names from the AUDIT list (never the head-office route)', async () => {
+    route((u) => {
+      if (u === '/api/visibility/audit/campaigns') return ok({ campaigns: [{ id: 'camp2', name: 'Spring shelf', startMonth: '2027-02', endMonth: '2027-03', status: 'SCHEDULED', statusLabel: 'Scheduled' }] });
+      return isList(u) ? ok(queue([row()], { PENDING: 1, ON_HOLD: 2 })) : fail('x', 500);
+    }, true);
     render(<Page />);
     expect(await screen.findByTestId('audit-row-c1')).toHaveTextContent('Sharma Stores');
     expect(screen.queryByTestId('audit-hold-badge')).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /Auditor access/ })).not.toBeInTheDocument();
     expect(calls((u) => u.startsWith('/api/visibility/campaigns')).length).toBe(0);
     expect(calls(isList)[0][0]).toContain('status=PENDING');
-    // campaign options come from the queue for an auditor
+    // every campaign of the tenant — also one with no capture in the queue yet
+    expect(await screen.findByRole('option', { name: 'Spring shelf (Scheduled)' })).toBeInTheDocument();
+  });
+
+  it('campaign list read fails → falls back to the campaigns seen in the queue, and says so', async () => {
+    route((u) => (isList(u) ? ok(queue([row()], { PENDING: 1 })) : fail('Server error', 500)), true);
+    render(<Page />);
     expect(await screen.findByRole('option', { name: 'Olive Jan push' })).toBeInTheDocument();
+    expect(await screen.findByText(/Couldn't load the campaign list: Server error/)).toHaveTextContent('seen in this queue so far');
   });
 
   it('auditor: a held capture is read-only ("On hold — waiting for head office"), no decision buttons', async () => {
@@ -148,10 +165,10 @@ describe('/admin/visibility-audit — role matrix', () => {
     asRole('CLIENT_ADMIN');
     const held = row({ id: 'c9', reviewState: 'ON_HOLD', reviewLabel: 'On hold', hold: { heldAt: '2027-01-03T06:00:00.000Z', heldBy: { id: 'a2', name: 'Priya', role: 'MIS_USER' }, reason: 'Logo unclear' } });
     route((u) => {
-      if (u.startsWith('/api/visibility/campaigns')) return ok({ campaigns: [{ id: 'camp1', name: 'Olive Jan push', statusLabel: 'Live' }], pagination: {} });
+      if (u === '/api/visibility/audit/campaigns') return ok({ campaigns: [{ id: 'camp1', name: 'Olive Jan push', startMonth: '2027-01', endMonth: '2027-01', status: 'LIVE', statusLabel: 'Live' }] });
       if (isList(u)) return u.includes('status=ON_HOLD') ? ok(queue([held], { PENDING: 1, ON_HOLD: 3 })) : ok(queue([row()], { PENDING: 1, ON_HOLD: 3 }));
       return fail('x', 500);
-    });
+    }, true);
     render(<Page />);
     const badge = await screen.findByTestId('audit-hold-badge');
     expect(badge).toHaveTextContent('3 on hold — waiting for you');
@@ -168,7 +185,7 @@ describe('/admin/visibility-audit — role matrix', () => {
     const held = row({ reviewState: 'ON_HOLD', reviewLabel: 'On hold', hold: { heldAt: '2027-01-03T06:00:00.000Z', heldBy: { id: 'a2', name: 'Priya', role: 'MIS_USER' }, reason: 'Logo unclear' } });
     let approved = false;
     route((u, init) => {
-      if (u.startsWith('/api/visibility/campaigns')) return ok({ campaigns: [] });
+      if (u === '/api/visibility/audit/campaigns') return ok({ campaigns: [] });
       if (isList(u)) return ok(queue([held], { ON_HOLD: 1 }));
       if (u === '/api/visibility/audit/captures/c1/approve' && init?.method === 'POST') {
         approved = true;
@@ -241,7 +258,8 @@ describe('/admin/visibility-audit — review drawer', () => {
     fireEvent.click(within(drawer).getByRole('button', { name: 'Reject capture' }));
     expect(await within(drawer).findByTestId('drawer-notice')).toHaveTextContent('the rep has been asked to take the photos again');
     const [, init] = calls((u) => u.endsWith('/reject'))[0];
-    expect(JSON.parse(String((init as RequestInit).body))).toEqual({ reasonCode: 'BLURRY', reason: 'too dark' });
+    // expectedVersion = the detail's currentVersion (stale-review guard)
+    expect(JSON.parse(String((init as RequestInit).body))).toEqual({ reasonCode: 'BLURRY', reason: 'too dark', expectedVersion: 1 });
   });
 
   it('reject after the month ended: warns before, and the server warning is shown loudly after', async () => {
@@ -274,7 +292,61 @@ describe('/admin/visibility-audit — review drawer', () => {
     fireEvent.click(within(drawer).getAllByRole('button', { name: 'Put on hold' }).at(-1)!);
     expect(await within(drawer).findByTestId('drawer-notice')).toHaveTextContent('head office has been told');
     const [, init] = calls((u) => u.endsWith('/hold'))[0];
-    expect(JSON.parse(String((init as RequestInit).body))).toEqual({ reason: 'Logo unclear' });
+    expect(JSON.parse(String((init as RequestInit).body))).toEqual({ reason: 'Logo unclear', expectedVersion: 1 });
+  });
+
+  it('approve sends the version on screen (currentVersion → expectedVersion); a re-take meanwhile (409) re-reads', async () => {
+    let retaken = false;
+    route((u, init) => {
+      if (isList(u)) return ok(queue([row()], { PENDING: 1 }));
+      if (init?.method === 'POST') {
+        retaken = true;
+        return fail('This capture changed while you were looking at it. Reload to see the latest.', 409);
+      }
+      if (u === '/api/visibility/audit/captures/c1') return ok({ capture: detail({ currentVersion: retaken ? 3 : 2 }) });
+      return fail('x', 500);
+    });
+    render(<Page />);
+    const drawer = await open();
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Approve' }));
+    expect(await within(drawer).findByTestId('drawer-notice')).toHaveTextContent('Someone else has already acted on this capture');
+    const [, init] = calls((u) => u.endsWith('/approve'))[0];
+    expect(JSON.parse(String((init as RequestInit).body))).toEqual({ expectedVersion: 2 });
+    // the re-read detail (version 3) is what the next decision would send
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Approve' }));
+    await waitFor(() => expect(calls((u) => u.endsWith('/approve')).length).toBe(2));
+    expect(JSON.parse(String((calls((u) => u.endsWith('/approve'))[1][1] as RequestInit).body))).toEqual({ expectedVersion: 3 });
+  });
+
+  it('shows the capture distance + accuracy from the outlet (same as the Gifsy review), and a GPS answer its own distance', async () => {
+    route((u) => {
+      if (isList(u)) return ok(queue([row()], { PENDING: 1 }));
+      if (u === '/api/visibility/audit/captures/c1')
+        return ok({
+          capture: detail({
+            formValues: { photo1: 'k1', loc: { lat: 19.1, lng: 72.8, accuracy: 12 } },
+            fieldLabels: { loc: 'Shop location' },
+            geo: [{ fieldId: 'loc', label: 'Shop location', value: { lat: 19.1, lng: 72.8 }, usedForFence: true, ownDistanceMeters: 1260 }],
+          }),
+        });
+      return fail('x', 500);
+    });
+    render(<Page />);
+    const drawer = await open();
+    expect(within(drawer).getByTestId('drawer-distance')).toHaveTextContent('Taken 34 m from the outlet (±20 m)');
+    expect(within(drawer).getByTestId('audit-answers')).toHaveTextContent('1.3 km from the outlet');
+  });
+
+  it('no distance known (fence off / no outlet location) → no distance line, never a made-up number', async () => {
+    route((u) => {
+      if (isList(u)) return ok(queue([row()], { PENDING: 1 }));
+      if (u === '/api/visibility/audit/captures/c1')
+        return ok({ capture: detail({ geoFence: { geoFenceOk: null, distanceMeters: null, captureLat: null, captureLng: null, captureAccuracy: null } }) });
+      return fail('x', 500);
+    });
+    render(<Page />);
+    const drawer = await open();
+    expect(within(drawer).queryByTestId('drawer-distance')).not.toBeInTheDocument();
   });
 
   it('conflict: someone else already decided → says so, re-reads the capture and the queue', async () => {

@@ -14,6 +14,7 @@
  * wording identical.
  */
 import type { SalesEligibleOutlet, SalesEligibleResponse } from '@/lib/visibility-types';
+import { toBrowserPath } from '@/lib/visibility-campaigns-shared';
 
 /** One live campaign as the sales app shows it (api `SalesCampaignCard`). */
 export interface SalesCampaignCard {
@@ -47,25 +48,7 @@ export function isCampaignEligible(res: object | null | undefined): boolean {
   return !!res && Object.prototype.hasOwnProperty.call(res, 'notInCampaign');
 }
 
-const MONTHS_LONG = [
-  'January', 'February', 'March', 'April', 'May', 'June',
-  'July', 'August', 'September', 'October', 'November', 'December',
-];
-
-/** 'YYYY-MM' → 'January 2027' (api formatCampaignMonth); anything else unchanged. */
-export function formatCampaignMonth(month: string): string {
-  const m = /^(\d{4})-(\d{2})$/.exec(month);
-  if (!m) return month;
-  const i = Number(m[2]) - 1;
-  return i >= 0 && i < 12 ? `${MONTHS_LONG[i]} ${m[1]}` : month;
-}
-
-/** 'January 2027 – March 2027'; a single month reads as that month only (api formatCampaignMonthRange). */
-export function formatCampaignMonthRange(fromMonth: string, toMonth: string): string {
-  return fromMonth === toMonth
-    ? formatCampaignMonth(fromMonth)
-    : `${formatCampaignMonth(fromMonth)} – ${formatCampaignMonth(toMonth)}`;
-}
+// Month wording: lib/visibility-campaigns-shared (formatCampaignMonth / formatCampaignMonthRange — one copy).
 
 /** Sales banner (api notInCampaignBanner). */
 export function notInCampaignBanner(count: number): string {
@@ -76,10 +59,10 @@ export function notInCampaignBanner(count: number): string {
 
 /**
  * Browser-facing view URL of a campaign reference image: the backend's `/v1/…` path on the same-origin `/api/…` proxy
- * (same rule as lib/visibility `rewriteMediaViewPath`; kept local so this file has no dependency on the API client).
+ * (the shared `toBrowserPath` rule).
  */
 export function campaignImageUrl(img: { key: string; url: string }): string {
-  if (typeof img.url === 'string' && img.url) return img.url.replace(/^\/v1\//, '/api/');
+  if (typeof img.url === 'string' && img.url) return toBrowserPath(img.url);
   return `/api/visibility/captures/media?key=${encodeURIComponent(img.key)}`;
 }
 

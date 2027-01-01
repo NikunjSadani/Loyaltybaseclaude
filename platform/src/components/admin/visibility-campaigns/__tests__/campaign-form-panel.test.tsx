@@ -10,13 +10,18 @@
  */
 
 import React from 'react';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { vi, describe, it, expect, beforeEach } from 'vitest';
 
+const env = vi.hoisted(() => ({ fence: false, role: 'CLIENT_ADMIN' }));
 vi.mock('@/lib/gifsy-settings', () => ({
-  useGifsySettings: () => ({ outletCategories: [], visibilityConfig: { geoFence: { enabled: false, radiusMeters: 50 } } }),
+  useGifsySettings: () => ({ outletCategories: [], visibilityConfig: { geoFence: { enabled: env.fence, radiusMeters: 50 } } }),
   useGifsySettingsReady: () => true,
 }));
+vi.mock('@/lib/admin-session', async () => {
+  const actual = await vi.importActual<typeof import('@/lib/admin-session')>('@/lib/admin-session');
+  return { ...actual, useAdminSession: () => ({ ...actual.getAdminSession(), role: env.role }) };
+});
 const apiGet = vi.fn();
 vi.mock('@/lib/api-client', () => ({ api: { get: (...a: unknown[]) => apiGet(...a), put: vi.fn(), post: vi.fn() } }));
 
@@ -48,6 +53,8 @@ const campaign = (over: Record<string, unknown> = {}) => ({
 }) as never;
 
 beforeEach(() => {
+  env.fence = false;
+  env.role = 'CLIENT_ADMIN';
   Object.values(m).forEach((f) => f.mockReset());
   Object.values(tenantForm).forEach((f) => f.mockReset());
   apiGet.mockReset();
@@ -83,7 +90,8 @@ describe('VCF — campaign photo form', () => {
     expect(tenantForm.upsertForm).not.toHaveBeenCalled();
 
     const publish = screen.getByRole('button', { name: 'Publish' });
-    expect(publish).toBeEnabled();
+    // The parent hears "no unsaved edits" one effect later — wait for it (suite-load flake otherwise).
+    await waitFor(() => expect(publish).toBeEnabled());
     fireEvent.click(publish);
     expect(await screen.findByText(/Published as version 2/)).toBeInTheDocument();
     expect(m.publishForm).toHaveBeenCalledTimes(1);
@@ -111,5 +119,18 @@ describe('VCF — campaign photo form', () => {
     expect(screen.getByTestId('form-builder-read-only')).toHaveTextContent('This campaign has ended');
     expect(screen.getByRole('button', { name: 'Save draft' })).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Publish' })).not.toBeInTheDocument();
+  });
+
+  it('VCF5: geo-fence on + a form with no location → the way out is worded for the role (client admin cannot reach Config)', async () => {
+    env.fence = true;
+    const { unmount } = render(<CampaignFormPanel campaign={campaign()} onPublished={vi.fn()} />);
+    const warning = await screen.findByTestId('geo-fence-no-gps-warning');
+    expect(warning).toHaveTextContent('ask Gifsy to turn the geo-fence off for this client');
+    expect(warning).not.toHaveTextContent('Config tab');
+    unmount();
+
+    env.role = 'GIFSY_ADMIN';
+    render(<CampaignFormPanel campaign={campaign()} onPublished={vi.fn()} />);
+    expect(await screen.findByTestId('geo-fence-no-gps-warning')).toHaveTextContent('Visibility Config tab');
   });
 });

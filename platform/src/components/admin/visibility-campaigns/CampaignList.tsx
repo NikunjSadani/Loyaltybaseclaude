@@ -5,9 +5,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Plus, Search } from 'lucide-react';
 import { isIdentityChanged } from '@/lib/page-identity';
-import { monthLabel } from '@/lib/visibility-report';
+import { formatCampaignMonth as monthLabel, formatCampaignMonthRange as monthRangeLabel } from '@/lib/visibility-campaigns-shared';
 import {
-  visibilityCampaignsApi, monthRangeLabel, type CampaignDto, type CampaignStatus, type Pagination,
+  visibilityCampaignsApi, type CampaignDto, type CampaignStatus, type Pagination,
 } from '@/lib/visibility-campaigns';
 import { ErrorBlock, LoadingBlock, StatusBadge } from './campaign-ui';
 

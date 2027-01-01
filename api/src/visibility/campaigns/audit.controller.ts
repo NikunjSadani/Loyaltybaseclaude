@@ -26,6 +26,20 @@ import {
 export class VisibilityAuditController {
   constructor(private readonly audit: VisibilityAuditService) {}
 
+  /** May THIS caller open the visibility audit? `{ canAudit, role, reason? }` — never a 403 for the three roles. */
+  @Get('me')
+  @Roles('MIS_USER', 'CLIENT_ADMIN', 'GIFSY_ADMIN')
+  me(@CurrentUser() user: JwtPayload) {
+    return this.audit.selfCheck(user);
+  }
+
+  /** Campaign names for the queue filter (read-only, this tenant; same gate as the queue). */
+  @Get('campaigns')
+  @Roles('MIS_USER', 'CLIENT_ADMIN', 'GIFSY_ADMIN')
+  campaigns(@CurrentUser() user: JwtPayload) {
+    return this.audit.listCampaigns(user);
+  }
+
   @Get('captures')
   @Roles('MIS_USER', 'CLIENT_ADMIN', 'GIFSY_ADMIN')
   list(@CurrentUser() user: JwtPayload, @Query() query: AuditQueueQueryDto) {

@@ -46,12 +46,9 @@ import {
   Flag,
   ClipboardCheck,
 } from 'lucide-react';
-import {
-  isVisibilityCampaignsOn,
-  useVisibilityCampaignNav,
-  VISIBILITY_AUDIT_PATH,
-  VISIBILITY_CAMPAIGNS_PATH,
-} from '@/lib/visibility-campaigns-access';
+import { useVisibilityCampaignNav } from '@/lib/visibility-campaigns-access';
+import { isCampaignsOnFor, VISIBILITY_CAMPAIGNS_ROUTE } from '@/lib/visibility-campaigns-gate';
+import { VISIBILITY_AUDIT_ROUTE } from '@/lib/visibility-audit';
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { appDisplayName } from '@/lib/platform/app-display-name';
 import { useTenantFeatures, ADMIN_FEATURES_URL } from '@/lib/tenant-features';
@@ -152,8 +149,8 @@ const ALL_NAV_ITEMS = [
   // Visibility campaigns (VISIBILITY-CAMPAIGNS-DESIGN.md "Screens") — only when the tenant's campaigns switch is on.
   // Campaigns: CLIENT_ADMIN. Audit: CLIENT_ADMIN + an MIS_USER holding a Visibility Auditor grant. Gifsy works from
   // /admin/visibility, so neither item shows for Gifsy roles (see useVisibilityCampaignNav).
-  { href: VISIBILITY_CAMPAIGNS_PATH, label: 'Visibility Campaigns', icon: Flag, featureFlag: null, visibilityCampaignNav: 'campaigns' as const },
-  { href: VISIBILITY_AUDIT_PATH, label: 'Visibility Audit', icon: ClipboardCheck, featureFlag: null, visibilityCampaignNav: 'audit' as const },
+  { href: VISIBILITY_CAMPAIGNS_ROUTE, label: 'Visibility Campaigns', icon: Flag, featureFlag: null, visibilityCampaignNav: 'campaigns' as const },
+  { href: VISIBILITY_AUDIT_ROUTE, label: 'Visibility Audit', icon: ClipboardCheck, featureFlag: null, visibilityCampaignNav: 'audit' as const },
   {
     href: '/admin/invoices',
     label: 'Visibility Invoices',
@@ -340,7 +337,7 @@ function AdminShell({ children }: { children: React.ReactNode }) {
   const gifsySettings = useGifsySettings();
   const visibilityEnabled = gifsySettings.visibilityEnabled === true;
   // Visibility campaigns switch (dormant by default — every tenant without it gets exactly the previous menu).
-  const campaignNav = useVisibilityCampaignNav(adminSession.role, isVisibilityCampaignsOn(gifsySettings));
+  const campaignNav = useVisibilityCampaignNav(adminSession.role, isCampaignsOnFor(gifsySettings));
   const todayLabel = useTodayLabel();
   // Off-portal payments register nav (B7): GIFSY_ADMIN always; CLIENT_ADMIN only when the client has entries.
   const offPortalNavVisible = useOffPortalNavVisible(adminSession.role);

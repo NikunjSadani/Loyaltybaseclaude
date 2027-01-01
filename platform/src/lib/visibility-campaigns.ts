@@ -22,15 +22,15 @@ import {
 } from '@/lib/safe-response';
 import { downloadOrQueue } from '@/lib/exports/download';
 import type { VisibilityFormSchema } from '@/lib/visibility-types';
-import { monthLabel } from '@/lib/visibility-report';
+import { formatCampaignMonthRange, toBrowserPath, type ActorRef } from '@/lib/visibility-campaigns-shared';
+
+export type { ActorRef };
 
 const BASE = '/api/visibility/campaigns';
 
 /* ─── Shapes (mirror of campaigns.contract.ts) ─────────────────────────────── */
 
 export type CampaignStatus = 'SCHEDULED' | 'LIVE' | 'ENDED' | 'ARCHIVED';
-
-export interface ActorRef { id: string; name: string | null; role: string | null }
 
 export interface CampaignProgress {
   month: string;
@@ -189,26 +189,16 @@ export type CampaignWriteResult<T> = { success: true; data: T } | CampaignWriteF
 
 /* ─── Helpers ──────────────────────────────────────────────────────────────── */
 
-/** 'Jan 2027' or 'Jan 2027 – Mar 2027' (a single month reads as that month only). */
-export function monthRangeLabel(from: string, to: string): string {
-  return from === to ? monthLabel(from) : `${monthLabel(from)} – ${monthLabel(to)}`;
-}
-
 /**
- * One clash in plain words (same sentence as the backend's campaignClashMessage — the 409 body carries the clash
- * list but no per-clash text).
+ * One clash in plain words (same sentence as the backend's campaignClashMessage, months worded the same way — the 409
+ * `details` carry the clash list but no per-clash text).
  */
 export function clashText(c: CampaignClash): string {
   const who = c.outletName ? `${c.outletCode} (${c.outletName})` : c.outletCode;
   return (
     `Outlet ${who} is already in the campaign "${c.otherCampaignName}" for ` +
-    `${monthRangeLabel(c.otherFromMonth, c.otherToMonth)}, which overlaps ${monthRangeLabel(c.fromMonth, c.toMonth)}.`
+    `${formatCampaignMonthRange(c.otherFromMonth, c.otherToMonth)}, which overlaps ${formatCampaignMonthRange(c.fromMonth, c.toMonth)}.`
   );
-}
-
-/** Backend view paths are `/v1/…`; the browser calls `/api/…`. Idempotent. */
-export function toBrowserPath(p: string): string {
-  return p.replace(/^\/v1\//, '/api/');
 }
 
 function qs(params: Record<string, unknown>): string {
@@ -220,10 +210,11 @@ function qs(params: Record<string, unknown>): string {
   return parts.length ? `?${parts.join('&')}` : '';
 }
 
+/** The 409 clash list — the server sends it under `details` (the global exception filter's only extras key). */
 function clashListOf(body: unknown): { clashes?: CampaignClash[]; totalClashes?: number } {
   if (!body || typeof body !== 'object') return {};
-  const b = body as { clashes?: unknown; totalClashes?: unknown; details?: { clashes?: unknown; totalClashes?: unknown } };
-  const src = Array.isArray(b.details?.clashes) ? b.details : Array.isArray(b.clashes) ? b : null;
+  const b = body as { details?: { clashes?: unknown; totalClashes?: unknown } };
+  const src = Array.isArray(b.details?.clashes) ? b.details : null;
   if (!src) return {};
   const clashes = src.clashes as CampaignClash[];
   return { clashes, totalClashes: typeof src.totalClashes === 'number' ? src.totalClashes : clashes.length };

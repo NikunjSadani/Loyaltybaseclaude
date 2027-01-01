@@ -1,56 +1,43 @@
 'use client';
 
 /**
- * Visibility campaigns — who sees what (VISIBILITY-CAMPAIGNS-DESIGN.md "Screens"):
- *   - the tenant switch `visibilityConfig.campaigns` (GET /v1/settings, readable by every role of the tenant),
- *   - the admin menu entries /admin/visibility-campaigns (CLIENT_ADMIN) and /admin/visibility-audit (CLIENT_ADMIN +
- *     MIS_USER with a live Visibility Auditor grant),
+ * Visibility campaigns — who sees what in the admin menu + the report's campaign filter (VISIBILITY-CAMPAIGNS-DESIGN.md
+ * "Screens"):
+ *   - the tenant switch: `isCampaignsOnFor` (lib/visibility-campaigns-gate — the ONE rule, same as the API's gates),
+ *   - the menu entries VISIBILITY_CAMPAIGNS_ROUTE (CLIENT_ADMIN) and VISIBILITY_AUDIT_ROUTE (CLIENT_ADMIN + an MIS_USER
+ *     the server says may audit — GET /v1/visibility/audit/me, the same gate every audit route runs),
  *   - the campaign list behind the report's campaign filter.
  *
- * Switch off (Bajaj and every other tenant): `isVisibilityCampaignsOn` is false → no menu entry, no request, no filter.
+ * Switch off (Bajaj and every other tenant): no menu entry, no request, no filter.
  */
 import { useEffect, useState } from 'react';
 import { api } from '@/lib/api-client';
 import { getCached, FEATURES_TTL_MS } from '@/lib/session-cache';
-import type { GifsySettings } from '@/types';
+import type { CampaignOption } from '@/lib/visibility-campaigns-shared';
 
-export const VISIBILITY_CAMPAIGNS_PATH = '/admin/visibility-campaigns';
-export const VISIBILITY_AUDIT_PATH = '/admin/visibility-audit';
+export type { CampaignOption };
 
-/**
- * The tenant has visibility campaigns on: visibility enabled, photo-approval mode, and the campaigns switch stored
- * true (the same three gates the API checks before every campaign / audit route).
- */
-export function isVisibilityCampaignsOn(
-  s: Pick<GifsySettings, 'visibilityEnabled' | 'visibilityCaptureMode' | 'visibilityConfig'> | null | undefined,
-): boolean {
-  if (!s || s.visibilityEnabled !== true) return false;
-  if ((s.visibilityCaptureMode ?? 'PHOTO_APPROVAL') !== 'PHOTO_APPROVAL') return false;
-  return s.visibilityConfig?.campaigns === true;
-}
-
-/** The auditor-access probe URL (the audit queue, one row). */
-export const AUDITOR_PROBE_URL = '/api/visibility/audit/captures?limit=1';
+/** The auditor self-check (GET /v1/visibility/audit/me → `{ canAudit, role, reason? }`). */
+export const AUDITOR_SELF_CHECK_URL = '/api/visibility/audit/me';
 
 /**
- * Whether an MIS user may open the Visibility audit. There is no "am I an auditor" read in the API, so this asks the
- * audit queue for one row: 200 = a live grant, 403 = no grant (or the switch went off) → no menu entry. Any other
- * failure (network / 5xx) keeps the entry (fail-open): the page itself then shows the server's own refusal, so a
- * flaky read never silently hides the auditor's work. Cached 60 s per session (the project's settings freshness rule).
+ * Whether an MIS user may open the Visibility audit — the server's own answer (`canAudit`), cached 60 s per session
+ * (the project's settings freshness rule). A failed read (network / 5xx / an unexpected 403) keeps the entry
+ * (fail-open): the page then shows the server's own refusal, so a flaky read never silently hides an auditor's work.
  */
-export async function probeAuditorAccess(): Promise<boolean> {
+export async function checkAuditorAccess(): Promise<boolean> {
   const res = await getCached(
-    AUDITOR_PROBE_URL,
-    () => api.get<unknown>(AUDITOR_PROBE_URL, { background: true }),
-    { shouldCache: (r) => r.success || r.status === 403, ttlMs: FEATURES_TTL_MS },
+    AUDITOR_SELF_CHECK_URL,
+    () => api.get<{ canAudit: boolean; role: string; reason?: string }>(AUDITOR_SELF_CHECK_URL, { background: true }),
+    { shouldCache: (r) => r.success, ttlMs: FEATURES_TTL_MS },
   );
-  if (res.success) return true;
-  return res.status !== 403;
+  if (res.success) return res.data?.canAudit === true;
+  return true;
 }
 
 /**
  * Menu visibility for the two campaign entries. `campaigns` = CLIENT_ADMIN only. `audit` = CLIENT_ADMIN, or an
- * MIS_USER whose probe says they hold a grant (false while the probe is in flight — the entry appears when it lands).
+ * MIS_USER the self-check admits (false while it is in flight — the entry appears when it lands).
  * Every other role (GIFSY_ADMIN uses the existing Gifsy screens, GIFSY_STAFF, sales …): neither.
  */
 export function useVisibilityCampaignNav(
@@ -62,7 +49,7 @@ export function useVisibilityCampaignNav(
   useEffect(() => {
     if (!campaignsOn || !isMis) { setMisAuditor(false); return; }
     let live = true;
-    void probeAuditorAccess().then((ok) => { if (live) setMisAuditor(ok); });
+    void checkAuditorAccess().then((ok) => { if (live) setMisAuditor(ok); });
     return () => { live = false; };
   }, [campaignsOn, isMis]);
   if (!campaignsOn) return { campaigns: false, audit: false };
@@ -71,20 +58,10 @@ export function useVisibilityCampaignNav(
   return { campaigns: false, audit: false };
 }
 
-/** One campaign as the report filter lists it (a subset of the API CampaignDto). */
-export interface CampaignOption {
-  id: string;
-  name: string;
-  startMonth: string;
-  endMonth: string;
-  status: string;
-  statusLabel: string;
-}
-
 /** The most campaigns the filter lists (the API's page limit). */
 export const CAMPAIGN_OPTIONS_LIMIT = 100;
 
-/** GET /v1/visibility/campaigns (CLIENT_ADMIN / assumed GIFSY_ADMIN) — every status, latest start month first. */
+/** GET /v1/visibility/campaigns (CLIENT_ADMIN / assumed GIFSY_ADMIN — the report's roles) — every status. */
 export function listCampaignOptions() {
   return api.get<{ campaigns: CampaignOption[]; pagination: { total: number } }>(
     `/api/visibility/campaigns?limit=${CAMPAIGN_OPTIONS_LIMIT}`,

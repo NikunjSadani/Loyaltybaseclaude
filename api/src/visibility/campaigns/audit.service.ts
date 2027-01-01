@@ -33,8 +33,13 @@ import {
   AUDIT_ALREADY_DECIDED_MESSAGE,
   AUDIT_NOT_A_CAMPAIGN_CAPTURE_MESSAGE,
   AUDIT_REVIEW_STATE_LABEL,
+  AuditCampaignListResponse,
   AuditCaptureDetail,
   AuditDecisionResponse,
+  AuditSelfCheckResponse,
+  CAMPAIGN_STATUS_LABEL,
+  currentIstMonth,
+  deriveCampaignStatus,
   AuditQueueResponse,
   AuditQueueRow,
   AuditReviewState,
@@ -186,6 +191,9 @@ export class VisibilityAuditService {
     const rowRec = await this.loadRow(caller.clientId, captureId);
     const [row] = await this.toRows(caller.clientId, [rowRec]);
     const detail = (await this.review.captureDetailForClient(caller.clientId, captureId)).capture as unknown as {
+      currentVersion: number;
+      geo?: AuditCaptureDetail['geo'];
+      geoFence?: Partial<AuditCaptureDetail['geoFence']>;
       formVersion: number;
       formValues: Record<string, unknown> | null;
       fieldLabels: Record<string, string>;
@@ -237,7 +245,51 @@ export class VisibilityAuditService {
         },
         ...perms,
         monthEnded,
+        // Stale-review guard: the version the caller saw (decisions send it back as expectedVersion → 409 on a re-take).
+        currentVersion: detail.currentVersion,
+        // Same geo the Gifsy review shows (this tenant's own capture data).
+        geo: detail.geo ?? [],
+        geoFence: {
+          geoFenceOk: detail.geoFence?.geoFenceOk ?? null,
+          distanceMeters: detail.geoFence?.distanceMeters ?? null,
+          captureLat: detail.geoFence?.captureLat ?? null,
+          captureLng: detail.geoFence?.captureLng ?? null,
+          captureAccuracy: detail.geoFence?.captureAccuracy ?? null,
+        },
       },
+    };
+  }
+
+  // ── Self-check + campaign names (nav / queue filter) ────────────────────────────────────────────────────────────
+
+  /**
+   * May THIS caller open the visibility audit? Runs the SAME gate as every audit route (role, assumed Gifsy, visibility
+   * on, PHOTO_APPROVAL, campaigns on, MIS live grant) and returns its refusal words instead of throwing a 403.
+   */
+  async selfCheck(user: JwtPayload): Promise<AuditSelfCheckResponse> {
+    try {
+      await this.gate.forAudit(user);
+      return { canAudit: true, role: user.role };
+    } catch (e) {
+      if (e instanceof ForbiddenException) return { canAudit: false, role: user.role, reason: e.message };
+      throw e;
+    }
+  }
+
+  /** Campaign names for the queue filter — this tenant only, read-only, archived (never started) left out. */
+  async listCampaigns(user: JwtPayload): Promise<AuditCampaignListResponse> {
+    const caller = await this.gate.forAudit(user);
+    const rows = await this.prisma.visibilityCampaign.findMany({
+      where: { clientId: caller.clientId, archivedAt: null },
+      select: { id: true, name: true, startMonth: true, endMonth: true, archivedAt: true },
+      orderBy: [{ startMonth: 'desc' }, { name: 'asc' }],
+    });
+    const now = currentIstMonth();
+    return {
+      campaigns: rows.map((c) => {
+        const status = deriveCampaignStatus(c, now);
+        return { id: c.id, name: c.name, startMonth: c.startMonth, endMonth: c.endMonth, status, statusLabel: CAMPAIGN_STATUS_LABEL[status] };
+      }),
     };
   }
 

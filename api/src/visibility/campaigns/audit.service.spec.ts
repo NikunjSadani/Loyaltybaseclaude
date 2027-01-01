@@ -486,6 +486,102 @@ describe('VisibilityAuditService (client Visibility Auditor)', () => {
     });
   });
 
+  // ── Stale review (rep re-took the photos after the reviewer opened the capture) ─────────────────────────────────
+  describe('stale-review guard (currentVersion → expectedVersion)', () => {
+    it('detail carries currentVersion; after a re-take (version 2) every decision sent with version 1 → 409, nothing written', async () => {
+      const { capture } = await audit.getCapture(mis, 'cap1');
+      expect(capture.currentVersion).toBe(1);
+      setRow(baseCapture({ currentVersion: 2 })); // the rep re-took the photos meanwhile
+      const changed = new ConflictException(CAPTURE_CHANGED_MESSAGE);
+      await expect(audit.approve(mis, 'cap1', capture.currentVersion)).rejects.toThrow(changed);
+      await expect(audit.reject(mis, 'cap1', 'BLURRY', undefined, capture.currentVersion)).rejects.toThrow(changed);
+      await expect(audit.hold(mis, 'cap1', 'check', capture.currentVersion)).rejects.toThrow(changed);
+      expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+      expect(mockPrisma.visibilityReviewEvent.createMany).not.toHaveBeenCalled();
+    });
+
+    it('the matching version decides normally', async () => {
+      setRow(baseCapture({ currentVersion: 3 }));
+      const { capture } = await audit.getCapture(ho, 'cap1');
+      await expect(audit.approve(ho, 'cap1', capture.currentVersion)).resolves.toBeDefined();
+      expect(lastUpdateData()).toEqual(expect.objectContaining({ status: 'APPROVED' }));
+    });
+  });
+
+  // ── Geo in the audit detail ─────────────────────────────────────────────────────────────────────────────────────
+  describe('detail geo', () => {
+    it('carries the same geoFence (verdict, distance, accuracy) + GPS geo list as the Gifsy review', async () => {
+      setRow(baseCapture({ geoFenceOk: false, distanceMeters: 812, captureLat: 9.9, captureLng: 76.2, captureAccuracy: 18 }));
+      const { capture } = await audit.getCapture(mis, 'cap1');
+      expect(capture.geoFence).toEqual({ geoFenceOk: false, distanceMeters: 812, captureLat: 9.9, captureLng: 76.2, captureAccuracy: 18 });
+      expect(Array.isArray(capture.geo)).toBe(true);
+      const gifsy = (await review.adminGetCapture(gifsyAssumed, 'cap1')) as unknown as { capture: { geoFence: unknown; geo: unknown } };
+      expect(capture.geoFence).toEqual(gifsy.capture.geoFence);
+      expect(capture.geo).toEqual(gifsy.capture.geo);
+    });
+
+    it('a capture without location → nulls, never a made-up distance', async () => {
+      const { capture } = await audit.getCapture(ho, 'cap1');
+      expect(capture.geoFence).toEqual({ geoFenceOk: true, distanceMeters: null, captureLat: null, captureLng: null, captureAccuracy: null });
+    });
+  });
+
+  // ── Self-check (nav) ────────────────────────────────────────────────────────────────────────────────────────────
+  describe('GET /audit/me (self-check)', () => {
+    it('the same rule as the queue: MIS + grant / CLIENT_ADMIN / assumed Gifsy → true; otherwise false + the gate words', async () => {
+      await expect(audit.selfCheck(mis)).resolves.toEqual({ canAudit: true, role: 'MIS_USER' });
+      await expect(audit.selfCheck(ho)).resolves.toEqual({ canAudit: true, role: 'CLIENT_ADMIN' });
+      await expect(audit.selfCheck(gifsyAssumed)).resolves.toEqual({ canAudit: true, role: 'GIFSY_ADMIN' });
+      await expect(audit.selfCheck(gifsyUnassumed)).resolves.toEqual({ canAudit: false, role: 'GIFSY_ADMIN', reason: AUDIT_GIFSY_ASSUME_MESSAGE });
+      await expect(audit.selfCheck(sales)).resolves.toEqual({ canAudit: false, role: 'SALES_SO', reason: AUDIT_ROLE_MESSAGE });
+      grantLive = false;
+      await expect(audit.selfCheck(mis)).resolves.toEqual({ canAudit: false, role: 'MIS_USER', reason: AUDITOR_NO_GRANT_MESSAGE });
+    });
+
+    it('Bajaj (switch off) → canAudit false with the campaigns-off words, for every role', async () => {
+      const bajajMis: JwtPayload = { ...mis, clientId: BAJAJ };
+      const bajajHo: JwtPayload = { ...ho, clientId: BAJAJ };
+      for (const u of [bajajMis, bajajHo, { ...bajajGifsy, assumed: true }]) {
+        await expect(audit.selfCheck(u)).resolves.toEqual({ canAudit: false, role: u.role, reason: CAMPAIGNS_OFF_MESSAGE });
+      }
+    });
+
+    it('a non-403 failure is NOT swallowed', async () => {
+      mockTenant.resolveVisibilityEnabled.mockRejectedValueOnce(new Error('db down'));
+      await expect(audit.selfCheck(ho)).rejects.toThrow('db down');
+    });
+  });
+
+  // ── Campaign names for the filter ───────────────────────────────────────────────────────────────────────────────
+  describe('GET /audit/campaigns', () => {
+    it('auditor gets this tenant\'s campaigns (archived left out) with derived status; read scoped to the caller tenant', async () => {
+      const cur = currentIstMonth();
+      mockPrisma.visibilityCampaign.findMany.mockResolvedValueOnce([
+        { id: 'c2', name: 'Next', startMonth: shiftCampaignMonth(cur, 1), endMonth: shiftCampaignMonth(cur, 2), archivedAt: null },
+        { id: 'c1', name: 'Now', startMonth: cur, endMonth: cur, archivedAt: null },
+        { id: 'c0', name: 'Old', startMonth: shiftCampaignMonth(cur, -3), endMonth: shiftCampaignMonth(cur, -2), archivedAt: null },
+      ]);
+      const res = await audit.listCampaigns(mis);
+      expect(res.campaigns.map((c) => [c.id, c.status, c.statusLabel])).toEqual([
+        ['c2', 'SCHEDULED', 'Scheduled'],
+        ['c1', 'LIVE', 'Live'],
+        ['c0', 'ENDED', 'Ended'],
+      ]);
+      expect(Object.keys(res.campaigns[0]).sort()).toEqual(['endMonth', 'id', 'name', 'startMonth', 'status', 'statusLabel']);
+      expect(mockPrisma.visibilityCampaign.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { clientId: CAMPAIGN_TENANT, archivedAt: null } }),
+      );
+    });
+
+    it('same gate as the queue: no grant / switch off → 403, nothing read', async () => {
+      grantLive = false;
+      await expect(audit.listCampaigns(mis)).rejects.toThrow(new ForbiddenException(AUDITOR_NO_GRANT_MESSAGE));
+      settingsByTenant[CAMPAIGN_TENANT] = { visibilityConfig: { frequencyPerMonth: 1, geoFence: { enabled: true, radiusMeters: 50 } } };
+      await expect(audit.listCampaigns(ho)).rejects.toThrow(new ForbiddenException(CAMPAIGNS_OFF_MESSAGE));
+      expect(mockPrisma.visibilityCampaign.findMany).not.toHaveBeenCalled();
+    });
+  });
+
   // ── Notifications ───────────────────────────────────────────────────────────────────────────────────────────────
   describe('notifications (campaign tenants only)', () => {
     it('hold → every other ACTIVE CLIENT_ADMIN gets in-app + push', async () => {

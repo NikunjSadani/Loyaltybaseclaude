@@ -421,12 +421,15 @@ export class VisibilityCampaignService {
     return hits.sort((a, b) => a.outletCode.localeCompare(b.outletCode));
   }
 
+  /**
+   * 409 with the clash list under `details` — the ONLY key the global AllExceptionsFilter passes through to the
+   * envelope (`{ success:false, error, details: { clashes, totalClashes } }`), so the screen can name every clash.
+   */
   private static throwClashes(clashes: CampaignClash[]): never {
     throw new ConflictException({
       statusCode: 409,
       message: campaignDateEditClashMessage(clashes.length),
-      clashes: clashes.slice(0, CLASH_LIST_LIMIT),
-      totalClashes: clashes.length,
+      details: { clashes: clashes.slice(0, CLASH_LIST_LIMIT), totalClashes: clashes.length },
     });
   }
 

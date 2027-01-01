@@ -52,6 +52,13 @@ export const ROUTE_PERMISSIONS: Record<string, string> = {
   // Visibility (POSM) + tenant read-only reports
   '/admin/visibility':               'visibility:read',
   '/admin/visibility-reports':       'visibility:read',
+  // Visibility campaigns (VISIBILITY-CAMPAIGNS-DESIGN.md) — sibling paths, so listed explicitly ('/'-boundary). The
+  // backend admits CLIENT_ADMIN / assumed GIFSY_ADMIN (+ MIS auditors on the audit) and NEVER GIFSY_STAFF; these keys
+  // are the staff floor (a staff without them sees AccessDenied; one with them still gets the server's own refusal).
+  '/admin/visibility-campaigns':     'visibility:read',
+  '/admin/visibility-audit':         'visibility:read',
+  // Managing who is an auditor is a write.
+  '/admin/visibility-audit/access':  'visibility:write',
 
   // Visibility self-billing invoices (list + upload)
   '/admin/invoices':                 'invoices:read',

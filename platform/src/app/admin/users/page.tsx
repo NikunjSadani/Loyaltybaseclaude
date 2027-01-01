@@ -8,6 +8,9 @@ import { useAdminSession, type AdminRole } from '@/lib/admin-session';
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { getAssumedBrand } from '@/lib/auth-client';
 import { usePermissions, STAFF_ROLE } from '@/lib/use-permissions';
+import { useGifsySettings } from '@/lib/gifsy-settings';
+import { isCampaignsOnFor } from '@/lib/visibility-campaigns-gate';
+import { visibilityAuditApi } from '@/lib/visibility-audit';
 import {
   EditUserModal,
   ROLE_META,
@@ -342,6 +345,23 @@ export default function AdminUsersPage() {
   // or suspended login (the server refuses: activating could skip KYC).
   const canStatusAction = (u: AdminUser) => !isStaff || u.status === 'ACTIVE' || u.status === 'INACTIVE';
 
+  // Visibility campaigns tenants only (VISIBILITY-CAMPAIGNS-DESIGN.md "Auditor role"): an "Auditor" badge on MIS users
+  // holding a live Visibility Auditor grant. Read from the grants screen's own list (head office / assumed Gifsy only —
+  // the same callers who manage grants); switch off (Bajaj, every other tenant) → no request, no badge.
+  const gifsySettings = useGifsySettings();
+  const canSeeAuditorGrants =
+    isCampaignsOnFor(gifsySettings) &&
+    (session.role === 'CLIENT_ADMIN' || (session.role === 'GIFSY_ADMIN' && !!assumedBrand));
+  const [auditorIds, setAuditorIds] = useState<ReadonlySet<string>>(() => new Set());
+  useEffect(() => {
+    if (!canSeeAuditorGrants) { setAuditorIds(new Set()); return; }
+    let live = true;
+    void visibilityAuditApi.grants().then((r) => {
+      if (live && r.ok) setAuditorIds(new Set(r.data.grants.filter((g) => g.active).map((g) => g.userId)));
+    });
+    return () => { live = false; };
+  }, [canSeeAuditorGrants]);
+
   const loadUsers = useCallback(() => {
     setLoading(true);
     setError(null);
@@ -609,7 +629,18 @@ export default function AdminUsersPage() {
                       <span className="text-gray-300">—</span>
                     )}
                   </td>
-                  <td className="px-5 py-3">{roleBadge(u.role, u.salesUser?.hierarchyLevel?.name)}</td>
+                  <td className="px-5 py-3">
+                    {roleBadge(u.role, u.salesUser?.hierarchyLevel?.name)}
+                    {u.role === 'MIS_USER' && auditorIds.has(u.id) && (
+                      <span
+                        className="ml-1 inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium border bg-purple-50 text-purple-700 border-purple-200 whitespace-nowrap"
+                        data-testid={`auditor-badge-${u.id}`}
+                        title="Visibility Auditor — can review campaign photo captures"
+                      >
+                        Auditor
+                      </span>
+                    )}
+                  </td>
                   <td className="px-5 py-3">
                     {/* Real status, never "Inactive" for a pending / suspended login (staging check 2026-12-24). */}
                     <span

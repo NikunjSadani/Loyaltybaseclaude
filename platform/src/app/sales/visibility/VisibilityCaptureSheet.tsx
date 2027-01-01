@@ -57,7 +57,7 @@ import { GuideRepNotice, guideShownFieldIds } from '@/components/visibility/Guid
 import { istMonthKey } from '@/lib/ist-date';
 import { useLastCapturePhotos } from '@/components/visibility/RecapturePhotos';
 import { useGifsySettings } from '@/lib/gifsy-settings';
-import { isVisibilityCampaignsOn } from '@/lib/visibility-campaigns-access';
+import { isCampaignsOnFor } from '@/lib/visibility-campaigns-gate';
 import { hasCampaignKey, type CampaignAwareOutlet } from '@/lib/visibility-campaign-capture';
 import { SalesCampaignCard } from '@/components/visibility/SalesCampaignCard';
 
@@ -246,7 +246,7 @@ export function VisibilityCaptureSheet({
   // (the server answers with the outlet's live campaign form — the one submit validates against). The row carries the
   // `campaign` key only on a campaigns tenant; the settings switch covers a row loaded just before it was turned on.
   // Every other tenant (Bajaj): campaignMode false → exactly the form request and screens of before.
-  const campaignsSwitch = isVisibilityCampaignsOn(useGifsySettings());
+  const campaignsSwitch = isCampaignsOnFor(useGifsySettings());
   const campaignMode = hasCampaignKey(outlet) || campaignsSwitch;
   const campaign = (outlet as CampaignAwareOutlet).campaign ?? null;
   // Geo-fence tenants (Bajaj, features.outletMasterGeo) use the timed high-accuracy acquire for

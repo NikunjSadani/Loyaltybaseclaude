@@ -17,7 +17,7 @@ import {
   AUDITOR_GRANT_NOT_MIS_MESSAGE,
   CAMPAIGNS_OFF_MESSAGE,
 } from './campaigns.contract';
-import { VisibilityAuditGrantsService } from './audit-grants.service';
+import { maskAuditorPhone, VisibilityAuditGrantsService } from './audit-grants.service';
 import { AUDIT_GIFSY_ASSUME_MESSAGE, AUDIT_GRANTS_ROLE_MESSAGE, VisibilityAuditGate } from './audit-gate';
 
 const T = 't1';
@@ -186,5 +186,31 @@ describe('VisibilityAuditGrantsService', () => {
     const again = await svc.list(ho);
     expect(again.grants.find((g) => g.userId === 'mis2')!.active).toBe(false);
     expect(again.eligibleUsers.map((u) => u.userId)).toEqual(['mis2']);
+  });
+
+  it('phone numbers leave the server masked to the last 4 digits (grants, eligible users, grant + revoke replies)', async () => {
+    users.mis1.phone = '+91 98765 43210';
+    users.mis2.phone = '9123456789';
+    users.misOff.status = 'ACTIVE';
+    users.misOff.phone = '12'; // too short to show anything
+    const granted = await svc.grant(ho, 'mis1');
+    expect(granted.grant.phone).toBe('XXXXXX3210');
+    const res = await svc.list(ho);
+    expect(res.grants.find((g) => g.userId === 'mis1')!.phone).toBe('XXXXXX3210');
+    const byId = Object.fromEntries(res.eligibleUsers.map((u) => [u.userId, u.phone]));
+    expect(byId).toEqual({ mis2: 'XXXXXX6789', misOff: null });
+    expect(JSON.stringify(res)).not.toContain('98765');
+    expect(JSON.stringify(res)).not.toContain('9123456789');
+    const revoked = await svc.revoke(ho, 'mis1');
+    expect(revoked.grant.phone).toBe('XXXXXX3210');
+  });
+});
+
+describe('maskAuditorPhone', () => {
+  it('keeps only the last 4 digits; null when there are fewer than 4', () => {
+    expect(maskAuditorPhone('9876543210')).toBe('XXXXXX3210');
+    expect(maskAuditorPhone('+91-98765-43210')).toBe('XXXXXX3210');
+    expect(maskAuditorPhone('123')).toBeNull();
+    expect(maskAuditorPhone(null)).toBeNull();
   });
 });

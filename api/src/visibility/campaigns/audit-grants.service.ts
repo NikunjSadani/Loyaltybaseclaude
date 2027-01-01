@@ -38,6 +38,15 @@ import {
 
 const TX_OPTS = { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 15_000, maxWait: 10_000 };
 
+/**
+ * A phone as the Auditor access screen may see it: the last 4 digits only ("XXXXXX3210") — enough to pick a person,
+ * never the full number (PII). Fewer than 4 digits / none → null.
+ */
+export function maskAuditorPhone(phone: string | null | undefined): string | null {
+  const digits = (phone ?? '').replace(/\D/g, '');
+  return digits.length >= 4 ? `XXXXXX${digits.slice(-4)}` : null;
+}
+
 interface GrantRec {
   userId: string;
   grantedAt: Date;
@@ -87,7 +96,7 @@ export class VisibilityAuditGrantsService {
     return {
       userId: g.userId,
       name: u?.name ?? null,
-      phone: u?.phone ?? null,
+      phone: maskAuditorPhone(u?.phone),
       email: u?.email ?? null,
       active: live && eligible,
       grantedAt: g.grantedAt.toISOString(),
@@ -129,7 +138,7 @@ export class VisibilityAuditGrantsService {
       grants: grants.map((g) => this.toRow(g, byId.get(g.userId) ?? null, clientId, actors)),
       eligibleUsers: mis
         .filter((u) => !liveIds.has(u.id))
-        .map((u) => ({ userId: u.id, name: u.name ?? null, phone: u.phone ?? null, email: u.email ?? null })),
+        .map((u) => ({ userId: u.id, name: u.name ?? null, phone: maskAuditorPhone(u.phone), email: u.email ?? null })),
     };
   }
 

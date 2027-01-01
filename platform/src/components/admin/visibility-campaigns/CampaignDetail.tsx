@@ -9,10 +9,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, Loader2 } from 'lucide-react';
 import { isIdentityChanged } from '@/lib/page-identity';
-import { currentIstMonth, monthLabel } from '@/lib/visibility-report';
-import {
-  visibilityCampaignsApi, monthRangeLabel, type CampaignDto, type CampaignWriteFailure,
-} from '@/lib/visibility-campaigns';
+import { currentIstMonth } from '@/lib/visibility-report';
+import { formatCampaignMonth as monthLabel, formatCampaignMonthRange as monthRangeLabel } from '@/lib/visibility-campaigns-shared';
+import { visibilityCampaignsApi, type CampaignDto, type CampaignWriteFailure } from '@/lib/visibility-campaigns';
 import { ErrorBlock, LoadingBlock, RefusalNote, StatusBadge } from './campaign-ui';
 import { CampaignEditor } from './CampaignEditor';
 import { CampaignOutlets } from './CampaignOutlets';

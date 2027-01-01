@@ -10,6 +10,7 @@ import { BadRequestException, ConflictException, ForbiddenException, NotFoundExc
 import * as XLSX from 'xlsx';
 import { startPglitePrisma, type PglitePrisma } from '../../common/testing/pglite-prisma-testkit-spec';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
+import { AllExceptionsFilter } from '../../common/filters/all-exceptions.filter';
 import { VisibilityCampaignService } from './visibility-campaign.service';
 import { resolveCampaignFormVersion } from './campaign-form.helper';
 import { REFUSED_SHEET_NAME } from './campaign-outlets.logic';
@@ -433,10 +434,23 @@ describe('add outlets: preview → confirm', () => {
     expect(r.body).toMatchObject({
       statusCode: 409,
       message: 'This change would put 1 outlet in two live campaigns at once. Nothing was changed.',
-      totalClashes: 1,
-      clashes: [expect.objectContaining({ outletCode: 'A-CLASH', otherCampaignName: 'Clash B', fromMonth: CUR, toMonth: M(1) })],
+      details: {
+        totalClashes: 1,
+        clashes: [expect.objectContaining({ outletCode: 'A-CLASH', otherCampaignName: 'Clash B', fromMonth: CUR, toMonth: M(1) })],
+      },
     });
     expect((await svc.get(CA1, campaign.id)).campaign.endMonth).toBe(CUR);
+    // Through the real global filter: the envelope carries the list under `details` (what the screen reads).
+    const sent: { status?: number; body?: unknown } = {};
+    const res = { status: (s: number) => { sent.status = s; return { json: (b: unknown) => { sent.body = b; } }; } };
+    const err = await svc.update(CA1, campaign.id, { endMonth: M(1) }).catch((e: unknown) => e);
+    new AllExceptionsFilter().catch(err, { switchToHttp: () => ({ getResponse: () => res }) } as never);
+    expect(sent.status).toBe(409);
+    expect(sent.body).toMatchObject({
+      success: false,
+      error: 'This change would put 1 outlet in two live campaigns at once. Nothing was changed.',
+      details: { totalClashes: 1, clashes: [expect.objectContaining({ outletCode: 'A-CLASH' })] },
+    });
   });
 });
 

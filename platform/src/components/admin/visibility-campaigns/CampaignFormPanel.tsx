@@ -14,13 +14,24 @@ import { VisibilityFormBuilder, type VisibilityFormBuilderSource } from '@/compo
 import {
   visibilityCampaignsApi, type CampaignDto, type CampaignFormResponse, type CampaignWriteFailure,
 } from '@/lib/visibility-campaigns';
+import { useAdminSession } from '@/lib/admin-session';
 import { RefusalNote, formatWhen } from './campaign-ui';
+
+/** The geo-fence warning's way out, by who is editing (only a Gifsy admin can open the Visibility Config tab). */
+export function campaignFenceOffHint(role: string | null | undefined): string {
+  return role === 'GIFSY_ADMIN'
+    ? 'turn the geo-fence off on the Visibility Config tab (Gifsy only)'
+    : 'ask Gifsy to turn the geo-fence off for this client';
+}
 
 export function CampaignFormPanel({
   campaign, onPublished, onDirtyChange,
 }: { campaign: CampaignDto; onPublished: () => void; onDirtyChange?: (dirty: boolean) => void }) {
   const settings = useGifsySettings();
   const geoFenceEnabled = settings.visibilityConfig?.geoFence?.enabled === true;
+  // The geo-fence switch lives on the Gifsy-only Visibility Config tab — a client admin cannot reach it.
+  const role = useAdminSession().role;
+  const geoFenceOffHint = campaignFenceOffHint(role);
   const [form, setForm] = useState<CampaignFormResponse | null>(null);
   const [dirty, setDirty] = useState(false);
   const [publishing, setPublishing] = useState(false);
@@ -62,12 +73,13 @@ export function CampaignFormPanel({
       return { success: true as const, key: r.data.key };
     },
     geoFenceEnabled,
+    geoFenceOffHint,
     saveLabel: 'Save draft',
     savedText: 'Draft saved. Reps still use the published version until you publish.',
     readOnlyReason,
     onDirtyChange: setDirty,
     onSaved: () => { setPublished(null); setPublishRefusal(null); },
-  }), [campaign.id, geoFenceEnabled, readOnlyReason]);
+  }), [campaign.id, geoFenceEnabled, geoFenceOffHint, readOnlyReason]);
 
   useEffect(() => { setPublished(null); setPublishRefusal(null); }, [campaign.id]);
   useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);

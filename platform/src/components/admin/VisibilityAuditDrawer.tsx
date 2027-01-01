@@ -70,6 +70,18 @@ function PhotoFence({ status }: { status: NonNullable<AuditMedia['fenceStatus']>
   return <span className={`px-1.5 py-0.5 rounded-full border text-[11px] font-medium ${cls}`}>{words}</span>;
 }
 
+/** Metres as the Gifsy review shows them: "34 m" / "1.2 km". */
+export function formatDistance(m: number): string {
+  return m >= 1000 ? `${(m / 1000).toFixed(1)} km` : `${Math.round(m)} m`;
+}
+
+/** "Taken 34 m from the outlet (±20 m)" — null when the fence gave no distance (no outlet location / fence off). */
+export function distanceLine(distanceMeters: number | null | undefined, accuracy: number | null | undefined): string | null {
+  if (distanceMeters == null || !Number.isFinite(distanceMeters)) return null;
+  const acc = accuracy != null && Number.isFinite(accuracy) ? ` (±${Math.round(accuracy)} m)` : '';
+  return `Taken ${formatDistance(distanceMeters)} from the outlet${acc}`;
+}
+
 function reasonLabel(code: string | null | undefined): string {
   if (!code) return '';
   return VISIBILITY_REJECT_REASON_LABELS[code as VisibilityRejectReasonCode] ?? code;
@@ -261,7 +273,12 @@ export function VisibilityAuditDrawer({
                       {detail.submittedBy?.employeeCode ? ` (${detail.submittedBy.employeeCode})` : ''}
                     </span>
                     <span>Sent {formatISTDateTime(detail.receivedAt)}</span>
-                    <GeoFenceBadge ok={detail.geoFenceOk} />
+                    <GeoFenceBadge ok={detail.geoFence?.geoFenceOk ?? detail.geoFenceOk} />
+                    {distanceLine(detail.geoFence?.distanceMeters, detail.geoFence?.captureAccuracy) && (
+                      <span data-testid="drawer-distance">
+                        {distanceLine(detail.geoFence?.distanceMeters, detail.geoFence?.captureAccuracy)}
+                      </span>
+                    )}
                   </div>
                 )}
               </div>
@@ -400,7 +417,13 @@ export function VisibilityAuditDrawer({
                       {answers.map(([k, v]) => (
                         <div key={k} className="flex justify-between gap-3 text-xs">
                           <dt className={detail.fieldLabels[k] ? 'text-gray-600' : 'font-mono text-gray-600'}>{detail.fieldLabels[k] ?? k}</dt>
-                          <dd className="break-words text-right font-medium text-gray-900">{formatAnswer(v)}</dd>
+                          <dd className="break-words text-right font-medium text-gray-900">
+                            {formatAnswer(v)}
+                            {(() => {
+                              const own = detail.geo?.find((g) => g.fieldId === k)?.ownDistanceMeters;
+                              return own != null ? <span className="ml-1 font-normal text-gray-600">· {formatDistance(own)} from the outlet</span> : null;
+                            })()}
+                          </dd>
                         </div>
                       ))}
                     </dl>

@@ -527,6 +527,11 @@ export interface VisibilityFormBuilderSource {
   savedText: string;
   /** Plain words when the form cannot be changed (e.g. an ended campaign) — Save is disabled and this is shown. */
   readOnlyReason?: string | null;
+  /**
+   * How THIS editor can turn the geo-fence off, worded for their role (the geo-fence warning's way out). A client admin
+   * cannot reach the Config tab → "ask Gifsy …". Absent = the Gifsy Form tab wording ("… on the Config tab").
+   */
+  geoFenceOffHint?: string;
   onSaved?(): void;
   onDirtyChange?(dirty: boolean): void;
 }
@@ -615,6 +620,8 @@ export function VisibilityFormBuilder({ source }: { source?: VisibilityFormBuild
   const dirty = hasSource && savedJson !== null && JSON.stringify(value) !== savedJson;
   useEffect(() => { sourceRef.current?.onDirtyChange?.(dirty); }, [dirty]);
   const readOnlyReason = source?.readOnlyReason ?? null;
+  // The geo-fence warning's way out, worded for who is editing (the tenant Form tab = Gifsy → its Config tab).
+  const fenceOffHint = source?.geoFenceOffHint ?? 'disable the geo-fence on the Config tab';
 
   const fields = value.fields;
   const setFields = (next: VisibilityFormField[]) => setValue((v) => ({ ...v, fields: next }));
@@ -668,7 +675,7 @@ export function VisibilityFormBuilder({ source }: { source?: VisibilityFormBuild
     const errs = validateVisibilityFormSchema(value);
     if (errs.length > 0) { setMsg({ kind: 'err', text: 'Fix the highlighted issues before saving.' }); return; }
     if (geoFenceNeedsGps) {
-      setMsg({ kind: 'err', text: 'The geo-fence is enabled for this tenant but this form records no location. Tick "Capture location with this photo" and "This photo must be inside the geo-fence" on a Camera field (or add a GPS field), or disable the geo-fence on the Config tab.' });
+      setMsg({ kind: 'err', text: `The geo-fence is enabled for this tenant but this form records no location. Tick "Capture location with this photo" and "This photo must be inside the geo-fence" on a Camera field (or add a GPS field), or ${fenceOffHint}.` });
       return;
     }
     if (source) {
@@ -750,7 +757,7 @@ export function VisibilityFormBuilder({ source }: { source?: VisibilityFormBuild
                 location — the fence can never be checked (every capture would silently pass). On a Camera
                 field tick <strong>Capture location with this photo</strong> and <strong>This photo must be inside
                 the geo-fence</strong> (each photo then carries its own location), or add a <strong>GPS
-                Location</strong> field (or disable the geo-fence on the Config tab). Saving is blocked until then.
+                Location</strong> field (or {fenceOffHint}). Saving is blocked until then.
               </p>
             </div>
           )}

@@ -18,7 +18,8 @@ import Page from '../page';
 const grant = (over: Partial<AuditorGrantRow> = {}): AuditorGrantRow => ({
   userId: 'u1',
   name: 'Meera',
-  phone: '9876543210',
+  // The server sends phones masked to the last 4 digits (maskAuditorPhone).
+  phone: 'XXXXXX3210',
   email: null,
   active: true,
   grantedAt: '2027-01-01T05:00:00.000Z',
@@ -64,7 +65,7 @@ describe('/admin/visibility-audit/access', () => {
     render(<Page />);
     const row = await screen.findByTestId('grant-u1');
     expect(row).toHaveTextContent('Mobile ending 3210');
-    expect(row).not.toHaveTextContent('9876543210');
+    expect(row).not.toHaveTextContent('XXXXXX');
     expect(row).toHaveTextContent('given by Head (Head office)');
     expect(screen.getByTestId('past-u2')).toHaveTextContent('Turned off automatically: user was deactivated');
     expect(screen.getByTestId('access-no-eligible')).toBeInTheDocument();

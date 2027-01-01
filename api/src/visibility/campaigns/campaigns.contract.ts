@@ -343,12 +343,18 @@ export type UpdateCampaignRequest = Partial<CreateCampaignRequest>;
 export interface CampaignResponse {
   campaign: CampaignDto;
 }
-/** 409 body when a date edit / End now / un-archive / confirm is refused for clashes. */
+/**
+ * 409 thrown when a date edit / End now / un-archive / confirm is refused for clashes. The list rides under `details`
+ * (the only extras key the global exception filter passes) → the HTTP body is
+ * `{ success: false, error: message, details: { clashes, totalClashes } }`.
+ */
 export interface CampaignClashError {
   statusCode: 409;
   message: string;
-  clashes: CampaignClash[]; // first CLASH_LIST_LIMIT
-  totalClashes: number;
+  details: {
+    clashes: CampaignClash[]; // first CLASH_LIST_LIMIT
+    totalClashes: number;
+  };
 }
 
 export interface SampleImageUploadResponse {
@@ -544,9 +550,46 @@ export interface AuditCaptureDetail extends AuditQueueRow {
   readOnlyReason: string | null;
   /** The capture's month has ended → a reject is final (REJECT_AFTER_MONTH_WARNING). */
   monthEnded: boolean;
+  /**
+   * The capture version the caller is looking at — send it back as `expectedVersion` on approve / reject / hold; a
+   * re-take in the meantime bumps it and the decision is refused (409 CAPTURE_CHANGED_MESSAGE). Same value the Gifsy
+   * review uses.
+   */
+  currentVersion: number;
+  /** GPS_POINT fields with their own distance to the outlet (same as the Gifsy review `geo`). */
+  geo: Array<{ fieldId: string; label: string; value: unknown; usedForFence: boolean; ownDistanceMeters: number | null }>;
+  /** Capture-level fence verdict + distance / accuracy (same as the Gifsy review `geoFence`). */
+  geoFence: {
+    geoFenceOk: boolean | null;
+    distanceMeters: number | null;
+    captureLat: number | null;
+    captureLng: number | null;
+    captureAccuracy: number | null;
+  };
 }
 export interface AuditCaptureDetailResponse {
   capture: AuditCaptureDetail;
+}
+
+/** GET /v1/visibility/audit/me — may THIS caller open the visibility audit (the same gate every audit route uses). */
+export interface AuditSelfCheckResponse {
+  canAudit: boolean;
+  role: string;
+  /** The gate's own refusal words when canAudit is false. */
+  reason?: string;
+}
+
+/** GET /v1/visibility/audit/campaigns — campaign names for the audit queue filter (read-only, tenant-scoped). */
+export interface AuditCampaignOption {
+  id: string;
+  name: string;
+  startMonth: string;
+  endMonth: string;
+  status: CampaignStatus;
+  statusLabel: string;
+}
+export interface AuditCampaignListResponse {
+  campaigns: AuditCampaignOption[];
 }
 
 export interface AuditRejectRequest {

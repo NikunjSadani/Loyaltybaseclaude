@@ -57,23 +57,22 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
   const [openId, setOpenId] = useState<string | null>(null);
   const seq = useRef(0);
 
-  // Campaign options: head office / Gifsy read the campaign list; an auditor cannot (that route is head-office only),
-  // so for them the options are the campaigns seen in the queue so far — said on screen.
-  const [campaignOptions, setCampaignOptions] = useState<CampaignOption[]>([]);
+  // Campaign options: every audit caller (auditor included) reads GET /audit/campaigns (this tenant's campaigns). If
+  // that read fails, the options fall back to the campaigns seen in the queue so far — and the screen says so.
+  const [campaignOptions, setCampaignOptions] = useState<CampaignOption[] | null>(null);
   const [campaignListError, setCampaignListError] = useState<string | null>(null);
   const [seenCampaigns, setSeenCampaigns] = useState<Record<string, string>>({});
   useEffect(() => {
-    if (!headOffice) return;
     let alive = true;
     void visibilityAuditApi.campaigns().then((r) => {
       if (!alive) return;
-      if (r.ok) setCampaignOptions(r.data.campaigns.map((c) => ({ id: c.id, name: c.name, statusLabel: c.statusLabel })));
+      if (r.ok) setCampaignOptions(r.data.campaigns);
       else setCampaignListError(r.message);
     });
     return () => {
       alive = false;
     };
-  }, [headOffice]);
+  }, []);
 
   const query = useMemo(
     () => ({
@@ -146,7 +145,7 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
   const counts = data?.counts;
   const onHold = counts?.ON_HOLD ?? 0;
   const allCount = counts ? AUDIT_STATES.reduce((n, s) => n + (counts[s] ?? 0), 0) : null;
-  const options: CampaignOption[] = headOffice
+  const options: Array<Pick<CampaignOption, 'id' | 'name'> & { statusLabel?: string }> = campaignOptions
     ? campaignOptions
     : Object.entries(seenCampaigns)
         .map(([id, name]) => ({ id, name }))
@@ -288,12 +287,9 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
             Clear filters
           </button>
         )}
-        {!headOffice && (
-          <p className="basis-full text-xs text-gray-500">The campaign list shows the campaigns seen in this queue so far.</p>
-        )}
-        {headOffice && campaignListError && (
+        {campaignListError && (
           <p role="alert" className="basis-full text-xs text-red-700">
-            Couldn&apos;t load the campaign list: {campaignListError}
+            Couldn&apos;t load the campaign list: {campaignListError} The list shows the campaigns seen in this queue so far.
           </p>
         )}
       </form>

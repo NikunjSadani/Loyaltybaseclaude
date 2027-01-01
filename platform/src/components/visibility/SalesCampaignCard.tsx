@@ -10,11 +10,8 @@
  */
 import React, { useId, useState } from 'react';
 import { ChevronDown, Flag } from 'lucide-react';
-import {
-  campaignImageUrl,
-  formatCampaignMonthRange,
-  type SalesCampaignCard as Campaign,
-} from '@/lib/visibility-campaign-capture';
+import { campaignImageUrl, type SalesCampaignCard as Campaign } from '@/lib/visibility-campaign-capture';
+import { formatCampaignMonthRange } from '@/lib/visibility-campaigns-shared';
 
 export function SalesCampaignCard({
   campaign,
