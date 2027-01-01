@@ -1,0 +1,265 @@
+/**
+ * Visibility campaigns — the client VISIBILITY AUDIT (queue + review drawer) and the "Auditor access" screen.
+ * Typed fetch helpers for /api/visibility/audit/* → backend /v1/visibility/audit/* (api/src/visibility/campaigns/
+ * audit.controller.ts). Shapes mirror api/src/visibility/campaigns/campaigns.contract.ts (AuditQueueRow,
+ * AuditCaptureDetail, AuditorGrantRow …) — keep the two in step. Every user-facing refusal comes from the SERVER
+ * (the words live in the contract); this file only carries the labels the screen needs before any reply exists.
+ *
+ * DORMANT: every route 403s ("Visibility campaigns are not turned on for this client.") unless the tenant has the
+ * campaigns switch on — a tenant without it (Bajaj) sees that plain refusal and nothing else. Never throws.
+ */
+import { call, type FundResult } from '@/lib/fund';
+
+/** Page routes (the navigation lane wires these into the admin menu for campaign tenants only). */
+export const VISIBILITY_AUDIT_ROUTE = '/admin/visibility-audit';
+/** Head office / assumed Gifsy only: who is a Visibility Auditor. */
+export const VISIBILITY_AUDITOR_ACCESS_ROUTE = '/admin/visibility-audit/access';
+
+export type AuditReviewState ='PENDING' | 'ON_HOLD' | 'APPROVED' | 'REJECTED' | 'CHANGES_REQUESTED';
+
+/** Same words as the contract's AUDIT_REVIEW_STATE_LABEL (the server also sends `reviewLabel` on every row). */
+export const AUDIT_STATE_LABEL: Record<AuditReviewState, string> = {
+  PENDING: 'Waiting for review',
+  ON_HOLD: 'On hold',
+  APPROVED: 'Approved',
+  REJECTED: 'Rejected',
+  CHANGES_REQUESTED: 'Needs re-take',
+};
+export const AUDIT_STATES: readonly AuditReviewState[] = ['PENDING', 'ON_HOLD', 'APPROVED', 'CHANGES_REQUESTED', 'REJECTED'];
+
+/** Contract HOLD_REASON_MAX — the server refuses longer (its own message); the box stops at it too. */
+export const HOLD_REASON_MAX = 500;
+/** Reject detail max (AuditRejectDto @MaxLength(500)). */
+export const REJECT_DETAIL_MAX = 500;
+
+export interface ActorRef {
+  id: string;
+  name: string | null;
+  role: string | null;
+}
+
+export interface HoldInfo {
+  heldAt: string;
+  heldBy: ActorRef;
+  reason: string;
+}
+
+export interface AuditQueueRow {
+  id: string;
+  outletId: string;
+  outletCode: string;
+  outletName: string;
+  state: string | null;
+  zone: string | null;
+  windowKey: string;
+  month: string;
+  campaignId: string;
+  campaignName: string;
+  status: string;
+  reviewState: AuditReviewState;
+  reviewLabel: string;
+  hold: HoldInfo | null;
+  capturedAt: string | null;
+  receivedAt: string;
+  geoFenceOk: boolean | null;
+  submittedBy: { name: string | null; employeeCode: string | null } | null;
+}
+
+export interface AuditQueueResponse {
+  captures: AuditQueueRow[];
+  counts: Record<AuditReviewState, number>;
+  pagination: { page: number; limit: number; total: number; pages: number };
+}
+
+export interface AuditQueueQuery {
+  month?: string;
+  campaignId?: string;
+  state?: string;
+  zone?: string;
+  status?: AuditReviewState;
+  q?: string;
+  page?: number;
+  limit?: number;
+}
+
+export interface AuditMedia {
+  fieldId: string;
+  key: string;
+  /** Auth-gated audit media path (`/v1/visibility/audit/captures/media?key=…`) — see mediaSrc(). */
+  url: string;
+  label?: string;
+  type?: string;
+  /** Per-photo shutter-time GPS fix, when the photo carries one. */
+  geo?: { lat: number; lng: number; accuracy?: number | null } | null;
+  fenceStatus?: 'inside' | 'outside' | 'unverifiable';
+  review?: { status?: 'APPROVED' | 'REJECTED' | null; reasonCode?: string | null; reason?: string | null } | null;
+}
+
+export interface AuditHistoryEvent {
+  id: string;
+  action: string;
+  actionLabel: string;
+  reasonCode: string | null;
+  reason: string | null;
+  actorName: string | null;
+  actorRole: string | null;
+  createdAt: string;
+}
+
+export interface AuditCaptureDetail extends AuditQueueRow {
+  formVersion: number;
+  formValues: Record<string, unknown> | null;
+  fieldLabels: Record<string, string>;
+  media: AuditMedia[];
+  photoReviews: Record<string, unknown>;
+  reviewHistory: AuditHistoryEvent[];
+  campaign: { id: string; name: string; instructions: string | null; sampleImageUrls: string[] };
+  canApprove: boolean;
+  canReject: boolean;
+  canHold: boolean;
+  readOnlyReason: string | null;
+  monthEnded: boolean;
+  /** Not sent by the API today — when it is, decisions carry it as `expectedVersion` (409 if the capture changed). */
+  currentVersion?: number;
+}
+
+export interface AuditDecisionResponse {
+  capture: AuditQueueRow;
+  warnings: string[];
+  retakePossible?: boolean;
+}
+
+export interface AuditorGrantRow {
+  userId: string;
+  name: string | null;
+  phone: string | null;
+  email: string | null;
+  active: boolean;
+  grantedAt: string;
+  grantedBy: ActorRef | null;
+  revokedAt: string | null;
+  revokedBy: ActorRef | null;
+  revokedReason: string | null;
+  revokedText: string | null;
+}
+
+export interface AuditorEligibleUser {
+  userId: string;
+  name: string | null;
+  phone: string | null;
+  email: string | null;
+}
+
+export interface AuditorGrantListResponse {
+  grants: AuditorGrantRow[];
+  eligibleUsers: AuditorEligibleUser[];
+}
+
+export interface CampaignOption {
+  id: string;
+  name: string;
+  statusLabel?: string;
+}
+
+const BASE = '/api/visibility/audit';
+
+function qs(q: Record<string, unknown>): string {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(q)) {
+    if (v === undefined || v === null || v === '') continue;
+    p.set(k, String(v));
+  }
+  const s = p.toString();
+  return s ? `?${s}` : '';
+}
+
+const jsonInit = (method: 'POST' | 'DELETE', body: unknown): RequestInit => ({
+  method,
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body ?? {}),
+});
+
+/** The browser path of an audit media URL (`/v1/…` → same-origin `/api/…`). */
+export function mediaSrc(url: string): string {
+  return url.replace(/^\/v1\//, '/api/');
+}
+
+export const visibilityAuditApi = {
+  list: (q: AuditQueueQuery): Promise<FundResult<AuditQueueResponse>> =>
+    call<AuditQueueResponse>(`${BASE}/captures${qs(q as Record<string, unknown>)}`),
+  get: (id: string): Promise<FundResult<{ capture: AuditCaptureDetail }>> =>
+    call<{ capture: AuditCaptureDetail }>(`${BASE}/captures/${encodeURIComponent(id)}`),
+  approve: (id: string, expectedVersion?: number): Promise<FundResult<AuditDecisionResponse>> =>
+    call<AuditDecisionResponse>(
+      `${BASE}/captures/${encodeURIComponent(id)}/approve`,
+      jsonInit('POST', expectedVersion !== undefined ? { expectedVersion } : {}),
+    ),
+  reject: (
+    id: string,
+    body: { reasonCode: string; reason?: string; expectedVersion?: number },
+  ): Promise<FundResult<AuditDecisionResponse>> =>
+    call<AuditDecisionResponse>(`${BASE}/captures/${encodeURIComponent(id)}/reject`, jsonInit('POST', body)),
+  hold: (id: string, body: { reason: string; expectedVersion?: number }): Promise<FundResult<AuditDecisionResponse>> =>
+    call<AuditDecisionResponse>(`${BASE}/captures/${encodeURIComponent(id)}/hold`, jsonInit('POST', body)),
+
+  /** Campaign names for the filter — head office / Gifsy only (an auditor is refused; the page falls back). */
+  campaigns: (): Promise<FundResult<{ campaigns: CampaignOption[] }>> =>
+    call<{ campaigns: CampaignOption[] }>('/api/visibility/campaigns?limit=100'),
+
+  grants: (): Promise<FundResult<AuditorGrantListResponse>> => call<AuditorGrantListResponse>(`${BASE}/grants`),
+  grant: (userId: string): Promise<FundResult<{ grant: AuditorGrantRow }>> =>
+    call<{ grant: AuditorGrantRow }>(`${BASE}/grants`, jsonInit('POST', { userId })),
+  revoke: (userId: string, reason?: string): Promise<FundResult<{ grant: AuditorGrantRow }>> =>
+    call<{ grant: AuditorGrantRow }>(
+      `${BASE}/grants/${encodeURIComponent(userId)}`,
+      jsonInit('DELETE', reason && reason.trim() ? { reason: reason.trim() } : {}),
+    ),
+};
+
+/**
+ * A decision refused because someone else got there first (or the capture changed): 409 (lost update / changed),
+ * 400 "already been reviewed" / "already on hold" / "only … waiting for review", 403 "on hold — only head office".
+ * The drawer then re-reads the capture and shows the server's words.
+ */
+export function isStaleDecision(r: { ok: false; status?: number; message: string }): boolean {
+  if (r.status === 409) return true;
+  if (r.status === 400 || r.status === 403) {
+    return /already been reviewed|already on hold|waiting for review can be put on hold|only head office can approve/i.test(r.message);
+  }
+  return false;
+}
+
+/** Plain words for a role code in "who did it" lines. */
+export function roleWord(role: string | null | undefined): string {
+  switch (role) {
+    case 'MIS_USER':
+      return 'Visibility Auditor';
+    case 'CLIENT_ADMIN':
+      return 'Head office';
+    case 'GIFSY_ADMIN':
+      return 'Gifsy';
+    default:
+      return '';
+  }
+}
+
+/** "Name (role)" — never blank. */
+export function actorLine(name: string | null | undefined, role: string | null | undefined): string {
+  const who = name && name.trim() ? name.trim() : 'Unknown user';
+  const r = roleWord(role);
+  return r ? `${who} (${r})` : who;
+}
+
+/** A phone shown as "ending 3210" (the full number is not needed to pick a person). */
+export function phoneEnding(phone: string | null | undefined): string | null {
+  const digits = (phone ?? '').replace(/\D/g, '');
+  return digits.length >= 4 ? `ending ${digits.slice(-4)}` : null;
+}
+
+/** 'YYYY-MM' → "January 2027" (IST-independent: pure calendar month). */
+export function monthLabel(month: string): string {
+  const m = /^(\d{4})-(\d{2})$/.exec(month);
+  if (!m) return month;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, 1));
+  return d.toLocaleString('en-IN', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+}
