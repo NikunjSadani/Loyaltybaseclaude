@@ -54,8 +54,8 @@ export interface OctCorrectionDebtSource {
   kind: 'OCT_POINTS_CORRECTION';
   batchId: string | null;
   runId: string | null;
-  /** Positive magnitude the correction took off the October credit; null when the audit row carried no amount. */
-  reducedPoints: number | null;
+  /** Points the correction put on the wallet's debt (net over runs); null when the audit rows don't say. */
+  debtAddedPoints: number | null;
   at: string | null;
   outletCode?: string | null;
 }
@@ -102,7 +102,7 @@ const day = (iso: string | null) =>
 /** Points a source put on the wallet's debt (owed + debt restored + points that were covering earlier debt). */
 export const sourcePoints = (s: DebtSource) =>
   isOctCorrection(s)
-    ? Math.abs(s.reducedPoints ?? 0)
+    ? Math.abs(s.debtAddedPoints ?? 0)
     : isUploadDeduction(s)
       ? Math.abs(s.deductedPoints)
       : s.owedPoints + s.debtRestoredPoints + (s.debtExposedPoints ?? 0);
@@ -111,9 +111,10 @@ const UPLOAD_DEDUCTION_TEXT = 'Upload deduction';
 
 export function sourceText(s: DebtSource): string {
   if (isOctCorrection(s)) {
-    return s.reducedPoints == null
+    // Same shape as the reversal lines ("<what> — N pts"): points put on the debt, not a balance.
+    return s.debtAddedPoints == null
       ? OCT_CORRECTION_TEXT
-      : `${OCT_CORRECTION_TEXT} · −${sourcePoints(s).toLocaleString('en-IN')} pts`;
+      : `${OCT_CORRECTION_TEXT} — ${sourcePoints(s).toLocaleString('en-IN')} pts`;
   }
   if (isUploadDeduction(s)) {
     const parts = [UPLOAD_DEDUCTION_TEXT, s.fieldName, s.period].filter(Boolean).join(' · ');
@@ -143,8 +144,10 @@ export function buildWalletsInDebtXlsx(list: DebtWallet[], opts: { total?: numbe
     if (w.sources.length === 0) rows.push([...base, w.note ?? '', '', '', '', '', '', '']);
     for (const s of w.sources) {
       if (isOctCorrection(s)) {
+        // "Reversal" (the reference column, shared with the other sources) carries the corrected batch id so the row is
+        // traceable; "Approved on" carries the correction date (header left as-is — it is shared with the other sources).
         rows.push([
-          ...base, OCT_CORRECTION_TEXT, s.reducedPoints == null ? '' : sourcePoints(s), s.outletCode ?? '', '',
+          ...base, OCT_CORRECTION_TEXT, s.debtAddedPoints == null ? '' : sourcePoints(s), s.outletCode ?? '', s.batchId ?? '',
           s.at ? new Date(s.at) : '', '', '',
         ]);
         continue;
