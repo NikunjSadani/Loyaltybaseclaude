@@ -15,6 +15,9 @@
  *
  * Self-contained: loads the current form on mount and persists via
  * visibilityApi.upsertForm (versioned). It does NOT import the scheme feature.
+ *
+ * Optional `source` prop (Visibility campaigns): the SAME builder edits a campaign's own photo form through the
+ * caller's load / save / upload functions. Without it (Gifsy Form tab, Bajaj) behaviour is unchanged.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -395,8 +398,13 @@ function ConditionEditor({
 // ── Camera sample-image uploader ──────────────────────────────────────────────
 
 function SampleImageUploader({
-  sampleImageKey, onChange,
-}: { sampleImageKey: string | undefined; onChange: (key: string | undefined) => void }) {
+  sampleImageKey, onChange, upload,
+}: {
+  sampleImageKey: string | undefined;
+  onChange: (key: string | undefined) => void;
+  /** Campaign forms upload through the campaign route (a client admin cannot use the Gifsy-only /media route). */
+  upload?: VisibilityFormBuilderSource['uploadMedia'];
+}) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -406,6 +414,14 @@ function SampleImageUploader({
     if (!file) return;
     setUploading(true);
     setError(null);
+    if (upload) {
+      const r = await upload(file);
+      setUploading(false);
+      if (r.success) onChange(r.key);
+      else setError(r.error || 'Upload failed');
+      if (inputRef.current) inputRef.current.value = '';
+      return;
+    }
     const res = await visibilityApi.uploadMedia(file);
     setUploading(false);
     if (res.success && res.data?.key) onChange(res.data.key);
@@ -484,7 +500,38 @@ function PreviewField({ field }: { field: VisibilityFormField }) {
 
 // ── Main component ────────────────────────────────────────────────────────────
 
-export function VisibilityFormBuilder() {
+/** A loaded campaign-form schema in the builder's shape (same coercions as the tenant-form load below). */
+function normaliseSourceSchema(fs: VisibilityFormSchema | null | undefined): VisibilityFormSchema {
+  const rawFields = Array.isArray(fs?.fields) ? fs!.fields : [];
+  return {
+    captureGpsOnSubmit: !!fs?.captureGpsOnSubmit,
+    // Coerce any persisted dead `ON_PHOTO` GPS trigger → `MANUAL` on load (per-photo geotag replaces it).
+    fields: rawFields.map((f) =>
+      f.captureTrigger === 'ON_PHOTO' ? { ...f, captureTrigger: 'MANUAL' as GpsCaptureTrigger } : f,
+    ),
+  };
+}
+
+/**
+ * Optional alternate form source (Visibility campaigns — each campaign has its own versioned photo form, edited in
+ * THIS builder). Absent (the Gifsy Form tab) = the tenant form, loaded/saved exactly as before.
+ */
+export interface VisibilityFormBuilderSource {
+  /** The schema to edit (null = nothing authored yet). */
+  load(): Promise<{ success: true; schema: VisibilityFormSchema | null } | { success: false; error: string }>;
+  save(schema: VisibilityFormSchema): Promise<{ success: true } | { success: false; error: string }>;
+  uploadMedia(file: File): Promise<{ success: true; key: string } | { success: false; error: string }>;
+  /** The tenant's geo-fence switch (the caller reads it — a client admin cannot read /visibility/config). */
+  geoFenceEnabled: boolean;
+  saveLabel: string;
+  savedText: string;
+  /** Plain words when the form cannot be changed (e.g. an ended campaign) — Save is disabled and this is shown. */
+  readOnlyReason?: string | null;
+  onSaved?(): void;
+  onDirtyChange?(dirty: boolean): void;
+}
+
+export function VisibilityFormBuilder({ source }: { source?: VisibilityFormBuilderSource } = {}) {
   // Tenant-configured Sub-Program values (outletCategories) — offered as the value options
   // when a condition keys on the Outlet Sub-Program source.
   const settings = useGifsySettings();
@@ -517,10 +564,29 @@ export function VisibilityFormBuilder() {
   // Whether the tenant's geo-fence is enabled (from config) — a form with no location
   // field silently defeats it (D10), so we warn + block save while that's the case.
   const [geoFenceEnabled, setGeoFenceEnabled] = useState(false);
+  // Campaign source only: the last loaded / saved schema (JSON) → "unsaved changes" for the caller's Publish button.
+  const [savedJson, setSavedJson] = useState<string | null>(null);
+  const sourceRef = useRef(source);
+  sourceRef.current = source;
+  const hasSource = !!source;
 
   const hydrate = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
+    const src = sourceRef.current;
+    if (src) {
+      const r = await src.load();
+      if (r.success) {
+        const next = normaliseSourceSchema(r.schema);
+        setValue(next);
+        setSavedJson(JSON.stringify(next));
+      } else {
+        setLoadError(r.error);
+      }
+      setGeoFenceEnabled(src.geoFenceEnabled);
+      setLoading(false);
+      return;
+    }
     // Load the form AND the config (the geo-fence cross-check needs the config's flag).
     const [res, cfgRes] = await Promise.all([
       visibilityApi.getForm(),
@@ -544,6 +610,11 @@ export function VisibilityFormBuilder() {
   }, []);
 
   useEffect(() => { void hydrate(); }, [hydrate]);
+
+  // Campaign source: tell the caller whether there are unsaved edits (it publishes only the SAVED draft).
+  const dirty = hasSource && savedJson !== null && JSON.stringify(value) !== savedJson;
+  useEffect(() => { sourceRef.current?.onDirtyChange?.(dirty); }, [dirty]);
+  const readOnlyReason = source?.readOnlyReason ?? null;
 
   const fields = value.fields;
   const setFields = (next: VisibilityFormField[]) => setValue((v) => ({ ...v, fields: next }));
@@ -598,6 +669,21 @@ export function VisibilityFormBuilder() {
     if (errs.length > 0) { setMsg({ kind: 'err', text: 'Fix the highlighted issues before saving.' }); return; }
     if (geoFenceNeedsGps) {
       setMsg({ kind: 'err', text: 'The geo-fence is enabled for this tenant but this form records no location. Tick "Capture location with this photo" and "This photo must be inside the geo-fence" on a Camera field (or add a GPS field), or disable the geo-fence on the Config tab.' });
+      return;
+    }
+    if (source) {
+      if (readOnlyReason || saving) return;
+      setSaving(true);
+      const snapshot = value;
+      const r = await source.save(snapshot);
+      setSaving(false);
+      if (r.success) {
+        setSavedJson(JSON.stringify(snapshot));
+        setMsg({ kind: 'ok', text: source.savedText });
+        source.onSaved?.();
+      } else {
+        setMsg({ kind: 'err', text: r.error });
+      }
       return;
     }
     setSaving(true);
@@ -778,6 +864,7 @@ export function VisibilityFormBuilder() {
                             className="w-full text-xs border border-gray-200 rounded-lg px-2.5 py-1.5" />
                         </div>
                         <SampleImageUploader sampleImageKey={field.sampleImageKey}
+                          upload={source?.uploadMedia}
                           onChange={(key) => patch(field.id, { sampleImageKey: key })} />
                         <label className="flex items-center gap-2 cursor-pointer text-[11px] text-gray-600">
                           <input type="checkbox" checked={field.noGallery ?? false} onChange={(e) => patch(field.id, { noGallery: e.target.checked })}
@@ -884,11 +971,17 @@ export function VisibilityFormBuilder() {
         </p>
       )}
 
+      {readOnlyReason && (
+        <p role="status" data-testid="form-builder-read-only" className="text-xs text-gray-600 bg-gray-50 border border-gray-200 rounded-lg px-3 py-2">
+          {readOnlyReason}
+        </p>
+      )}
+
       <div className="flex justify-end">
-        <button onClick={save} disabled={saving || geoFenceNeedsGps}
+        <button onClick={save} disabled={saving || geoFenceNeedsGps || !!readOnlyReason}
           className="flex items-center gap-2 px-5 py-2.5 text-sm font-medium bg-[var(--brand-primary)] text-white rounded-lg hover:bg-[var(--brand-primary-dark)] transition-colors disabled:opacity-60 disabled:cursor-not-allowed">
           {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-          {saving ? 'Saving…' : 'Save form'}
+          {saving ? 'Saving…' : (source?.saveLabel ?? 'Save form')}
         </button>
       </div>
     </div>
