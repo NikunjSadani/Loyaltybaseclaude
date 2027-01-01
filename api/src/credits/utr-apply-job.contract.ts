@@ -51,11 +51,25 @@ export const UTR_APPLY_MAX_ATTEMPTS = 3;
 export const UTR_APPLY_STALE_HEARTBEAT_MINUTES = 10;
 /** Heartbeat + progress write interval while running. */
 export const UTR_APPLY_HEARTBEAT_MS = 15_000;
+/**
+ * A job still QUEUED this long after it was queued never started (the worker is not running): it is marked FAILED with a
+ * plain reason, its file dropped, and it is never claimed afterwards — no silent "queued forever", no surprise apply
+ * hours later.
+ */
+export const UTR_APPLY_QUEUED_EXPIRY_MINUTES = 30;
+/** Background job only: how long the apply waits for another apply of the same payout file (the per-download lock). */
+export const UTR_APPLY_LOCK_TIMEOUT = '10s';
+
+/** START refused because no background worker could be started — nothing recorded, nothing applied. */
+export const UTR_WORKER_UNAVAILABLE_MESSAGE =
+  "The background worker isn't available — nothing was applied. Contact Gifsy tech.";
 
 export interface UtrApplyJobDto {
   id: string;
   downloadId: string;
   downloadCode: string;
+  /** The page's per-click id sent with the start (null for a start without one). */
+  requestId: string | null;
   status: UtrApplyJobStatus;
   stage: UtrApplyStage;
   processed: number;
@@ -66,6 +80,15 @@ export interface UtrApplyJobDto {
   createdAt: string;
   startedAt: string | null;
   finishedAt: string | null;
+  /** Last sign of life of a RUNNING job (the worker's heartbeat / progress write). */
+  heartbeatAt: string | null;
+  /**
+   * Seconds (server clock) since the job last changed: QUEUED → since it was queued; RUNNING → since the last heartbeat;
+   * finished → since it finished. The page uses it for "hasn't started yet" / "no progress" notes — never its own clock.
+   */
+  secondsSinceUpdate: number;
+  /** Seconds since it finished (null while queued / running) — the page shows a result finished in the last 24 h. */
+  secondsSinceFinished: number | null;
   attempts: number;
   /** DONE: the apply's answer (same fields as the old synchronous apply response). */
   result: UtrApplyResult | null;
@@ -79,4 +102,19 @@ export interface UtrApplyStarted {
   alreadyRunning: boolean;
   /** alreadyRunning: whether the running job applies the same file (sha256) as this upload. */
   sameFile: boolean;
+  /** How the worker was started for this job ('inline' locally, 'job' = Cloud Run Job); absent when it was already running. */
+  kicked?: 'inline' | 'job' | 'none';
+}
+
+/** notification_outbox sourceType/id of a job's "payout credited" messages. */
+export interface UtrApplyNotifications {
+  jobId: string;
+  total: number;
+  sent: number;
+  failed: number;
+  skipped: number;
+  pending: number;
+  /** FAILED and certainly not sent — what "Resend failed" would send. */
+  resendable: number;
+  done: boolean;
 }

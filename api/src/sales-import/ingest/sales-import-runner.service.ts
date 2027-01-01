@@ -47,13 +47,17 @@ export class SalesImportRunnerService {
     this.extraClaimables.push(fn);
   }
 
-  /** True when any registered job table has claimable work (a failing check counts as "no", never throws). */
+  /**
+   * True when any registered job table has claimable work. A failing check counts as "maybe work" (the worker is kicked
+   * anyway — a spare run is cheap, a job left unrecovered is not) and is logged as an error. Never throws.
+   */
   async hasExtraClaimable(): Promise<boolean> {
     for (const fn of this.extraClaimables) {
       try {
         if (await fn()) return true;
       } catch (e) {
-        this.logger.warn(`Sales Import drain: a job-table check failed: ${(e as Error).message}`);
+        this.logger.error(`Sales Import drain: a job-table check failed — kicking the worker anyway: ${(e as Error).message}`);
+        return true;
       }
     }
     return false;

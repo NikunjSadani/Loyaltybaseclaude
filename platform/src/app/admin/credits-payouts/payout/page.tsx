@@ -60,19 +60,32 @@ import {
   UTR_JOB_CLOSE_PAGE_NOTE,
   UTR_JOB_POLL_MS,
   UTR_JOB_REAPPLY_SAFE_NOTE,
+  UTR_JOB_RESULT_SHOWN_SECONDS,
+  UTR_LOOKUP_UNKNOWN_MESSAGE,
+  UTR_MESSAGES_NEXT_MINUTE_NOTE,
+  UTR_START_UNCONFIRMED_MESSAGE,
   isActiveJob,
   isMissingRoute,
+  newRequestId,
   readStoredUtrJob,
   readUtrJob,
+  readUtrJobNotifications,
   storeUtrJob,
   utrJobPercent,
   utrJobProgressText,
+  utrJobStageAnnouncement,
+  utrJobStallText,
+  type JobLookup,
   type UtrApplyJob,
+  type UtrJobNotifications,
 } from '@/lib/utr-apply-job';
 
-/** Start of a background apply whose answer was lost AND no job of this payout file was found — nothing was applied. */
-const UTR_JOB_NOT_STARTED_MESSAGE =
-  "The apply didn't start (the server couldn't be reached) — nothing was applied. Try Apply again.";
+/** Polling stopped: the job is gone / belongs to another client. */
+const UTR_JOB_NOT_FOUND_MESSAGE =
+  "This apply can't be found — it may have been removed, or it belongs to another client. Select the payout file again to check.";
+/** Polling stopped: signed out / no access any more. */
+const UTR_JOB_NO_ACCESS_MESSAGE =
+  'Your session has ended or you no longer have access — sign in again, then select this payout file to see the apply (it keeps running on the server).';
 
 /** LEGACY fallback only (an API without the background apply): the synchronous APPLY response is lost
  *  (network drop / non-JSON 5xx). The apply may or may not have committed. Re-applying the same file is safe: the API serialises applies per download, only
@@ -574,6 +587,16 @@ function PayoutPageInner() {
   const [utrJobPollTrouble, setUtrJobPollTrouble] = useState(false);
   /** The job shown was found when the payout file was selected / the page reloaded (not started in this visit). */
   const [utrJobResumed, setUtrJobResumed] = useState(false);
+  /** B2: the job shown is ANOTHER admin's apply (my different file was NOT applied) — persistent notice through DONE. */
+  const [utrForeignNotice, setUtrForeignNotice] = useState('');
+  /** Polling stopped for a reason the operator must see (404 / no access). */
+  const [utrJobStopMsg, setUtrJobStopMsg] = useState('');
+  /** The selected payout file's apply state could not be read. */
+  const [utrLookupNote, setUtrLookupNote] = useState('');
+  /** S10: the finished job's payout-credited messages (outbox counts). */
+  const [utrNotify, setUtrNotify] = useState<UtrJobNotifications | null>(null);
+  const [utrNotifyBusy, setUtrNotifyBusy] = useState(false);
+  const [utrNotifyMsg, setUtrNotifyMsg] = useState('');
 
   // Reversal state
   const [revAction,          setRevAction]          = useState<{ id: string; action: 'approve' | 'reject' } | null>(null);
@@ -746,6 +769,12 @@ function PayoutPageInner() {
     setUtrJob(null);
     setUtrJobResumed(false);
     setUtrJobPollTrouble(false);
+    setUtrForeignNotice('');
+    setUtrJobStopMsg('');
+    setUtrLookupNote('');
+    setUtrNotify(null);
+    setUtrNotifyMsg('');
+    utrForeignRef.current = false;
     storeUtrJob(null);
     // A fresh preview is the re-check that re-enables Apply after an unconfirmed apply.
     setUtrApplyUnconfirmed(false);
@@ -813,49 +842,134 @@ function PayoutPageInner() {
     );
   }
 
-  /** Follow a job: active → keep polling; DONE → the summary; FAILED → the server's reason (Apply available again). */
-  function followJob(job: UtrApplyJob, opts: { resumed?: boolean } = {}) {
+  /**
+   * Follow a job: active → keep polling; DONE → the summary (+ its payout messages); FAILED → the server's reason.
+   * `foreign` = another admin's apply that was already running when I pressed Apply: its result is shown, but MY
+   * preview stays (my file was NOT applied — it must be re-uploaded after).
+   */
+  function followJob(job: UtrApplyJob, opts: { resumed?: boolean; foreign?: boolean } = {}) {
     setUtrJob(job);
     setUtrJobResumed(!!opts.resumed);
+    setUtrJobStopMsg('');
+    setUtrLookupNote('');
+    utrForeignRef.current = !!opts.foreign;
     if (isActiveJob(job)) {
-      storeUtrJob({ downloadId: job.downloadId, jobId: job.id });
+      // Remembered so a reload resumes it (only my own apply — not someone else's).
+      if (!utrForeignRef.current) storeUtrJob({ downloadId: job.downloadId, jobId: job.id });
       return;
     }
-    if (job.status === 'DONE') {
+    onJobFinished(job);
+  }
+
+  /** A followed job ended: show it, forget it (S6 — it is found again by the 24 h rule), refresh the payout list. */
+  function onJobFinished(job: UtrApplyJob) {
+    storeUtrJob(null);
+    if (job.status === 'DONE' && !utrForeignRef.current) {
       showApplyResult(job.result ?? {});
-      loadAll().catch(() => { /* status refresh is best-effort */ });
+      void loadJobNotifications(job.id);
+    }
+    loadAll().catch(() => { /* status refresh is best-effort */ });
+  }
+
+  /** S10: the job's payout-credited messages (outbox) — refreshed every 10 s while some are still waiting. */
+  async function loadJobNotifications(jobId: string) {
+    try {
+      const res = await fetch(`/api/admin/credits/utr-apply-jobs/${encodeURIComponent(jobId)}/notifications`);
+      const json = await readJsonSafe(res);
+      const n = json?.success ? readUtrJobNotifications(json.data) : null;
+      if (utrJobIdRef.current !== jobId) return;
+      if (n) setUtrNotify(n);
+    } catch {
+      /* the counts are informational — the messages are sent regardless */
+    }
+  }
+  const utrJobIdRef = useRef<string | null>(null);
+  useEffect(() => { utrJobIdRef.current = utrJob?.id ?? null; }, [utrJob?.id]);
+  useEffect(() => {
+    if (!utrJob || utrJob.status !== 'DONE' || !utrNotify || utrNotify.pending === 0) return;
+    const id = utrJob.id;
+    const t = setTimeout(() => { void loadJobNotifications(id); }, 10_000);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [utrJob?.id, utrJob?.status, utrNotify]);
+
+  async function resendJobNotifications() {
+    if (!utrJob) return;
+    setUtrNotifyBusy(true);
+    setUtrNotifyMsg('');
+    try {
+      const res = await fetch(`/api/admin/credits/utr-apply-jobs/${encodeURIComponent(utrJob.id)}/notifications/resend`, { method: 'POST' });
+      const json = await readJsonSafe(res);
+      if (json?.success) {
+        const n = Number(json.data?.requeued) || 0;
+        setUtrNotifyMsg(n > 0 ? `${n} message${n === 1 ? '' : 's'} put back in the queue — ${UTR_MESSAGES_NEXT_MINUTE_NOTE.toLowerCase()}` : 'Nothing to resend.');
+        await loadJobNotifications(utrJob.id);
+      } else {
+        setUtrNotifyMsg(responseErrorMessage(res, json, NOTHING_SAVED_NOTE));
+      }
+    } catch {
+      setUtrNotifyMsg(networkErrorMessage(NOTHING_SAVED_NOTE));
+    } finally {
+      setUtrNotifyBusy(false);
     }
   }
 
-  // Poll the followed job while it is queued / running (survives nothing of the request — the job is on the server).
+  // Poll the followed job while it is queued / running. S9: 404 / 401 / 403 stop with a reason; 409 (stale tab) stops
+  // (the page's identity notice takes over); anything else (network / 5xx) keeps checking with a back-off.
   const utrJobId = utrJob && isActiveJob(utrJob) ? utrJob.id : null;
   useEffect(() => {
     if (!utrJobId) return;
     let stopped = false;
+    let fails = 0;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    const next = () => {
+      if (stopped) return;
+      const delay = fails === 0 ? UTR_JOB_POLL_MS : Math.min(UTR_JOB_POLL_MS * 2 ** fails, 30_000);
+      timer = setTimeout(tick, delay);
+    };
     const tick = async () => {
+      let res: Response;
       try {
-        const res = await fetch(`/api/admin/credits/utr-apply-jobs/${encodeURIComponent(utrJobId)}`);
-        const json = await readJsonSafe(res);
-        const job = json?.success ? readUtrJob(json.data) : null;
-        if (stopped) return;
-        if (job) {
-          setUtrJobPollTrouble(false);
-          setUtrJob(job);
-          if (!isActiveJob(job)) {
-            if (job.status === 'DONE') {
-              showApplyResult(job.result ?? {});
-              loadAll().catch(() => { /* best-effort */ });
-            }
-            return; // finished — stop polling
-          }
-        } else {
-          setUtrJobPollTrouble(true);
-        }
+        res = await fetch(`/api/admin/credits/utr-apply-jobs/${encodeURIComponent(utrJobId)}`);
       } catch {
-        if (!stopped) setUtrJobPollTrouble(true);
+        if (stopped) return;
+        fails += 1;
+        setUtrJobPollTrouble(true);
+        next();
+        return;
       }
-      if (!stopped) timer = setTimeout(tick, UTR_JOB_POLL_MS);
+      if (stopped) return;
+      if (res.status === 404) {
+        storeUtrJob(null);
+        setUtrJob(null);
+        setUtrJobPollTrouble(false);
+        setUtrJobStopMsg(UTR_JOB_NOT_FOUND_MESSAGE);
+        return;
+      }
+      if (res.status === 401 || res.status === 403) {
+        setUtrJobPollTrouble(false);
+        setUtrJobStopMsg(UTR_JOB_NO_ACCESS_MESSAGE);
+        setUtrJob(null);
+        return;
+      }
+      if (res.status === 409) return; // stale tab — the page-wide identity notice handles it
+      const json = await readJsonSafe(res);
+      if (stopped) return;
+      const job = json?.success ? readUtrJob(json.data) : null;
+      if (!job) {
+        fails += 1;
+        setUtrJobPollTrouble(true);
+        next();
+        return;
+      }
+      fails = 0;
+      setUtrJobPollTrouble(false);
+      setUtrJob(job);
+      if (!isActiveJob(job)) {
+        onJobFinished(job);
+        return; // finished — stop polling
+      }
+      next();
     };
     timer = setTimeout(tick, UTR_JOB_POLL_MS);
     return () => {
@@ -865,32 +979,53 @@ function PayoutPageInner() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [utrJobId]);
 
-  /** The newest job of a payout file (null when none / the API has no background apply). */
-  async function fetchLatestJob(downloadId: string): Promise<UtrApplyJob | null> {
+  /** B4: the newest job of a payout file — found / none / could not tell. */
+  async function lookupLatestJob(downloadId: string): Promise<JobLookup> {
     try {
       const res = await fetch(`/api/admin/credits/payout-downloads/${encodeURIComponent(downloadId)}/utr-apply-jobs/latest`);
       const json = await readJsonSafe(res);
-      return json?.success ? readUtrJob(json.data?.job) : null;
+      if (!json?.success) return isMissingRoute(res.status, json) || res.status === 404 ? { kind: 'none' } : { kind: 'unknown' };
+      const job = readUtrJob(json.data?.job);
+      return job ? { kind: 'found', job } : json.data?.job == null ? { kind: 'none' } : { kind: 'unknown' };
     } catch {
-      return null;
+      return { kind: 'unknown' };
     }
   }
 
-  /** Selecting a payout file resumes its running apply (or shows the last one's result / reason). */
+  /** B3: the job THIS click started (by its requestId) — found / none / could not tell. */
+  async function lookupJobByRequest(requestId: string): Promise<JobLookup> {
+    try {
+      const res = await fetch(`/api/admin/credits/utr-apply-jobs?requestId=${encodeURIComponent(requestId)}`);
+      const json = await readJsonSafe(res);
+      if (!json?.success) return { kind: 'unknown' };
+      const job = readUtrJob(json.data?.job);
+      return job && job.requestId === requestId ? { kind: 'found', job } : { kind: 'none' };
+    } catch {
+      return { kind: 'unknown' };
+    }
+  }
+
+  /**
+   * Selecting a payout file: its running apply is followed; an apply of it that finished in the last 24 h (server
+   * clock) is shown with who / when — whoever started it, regardless of this browser's memory (S5).
+   */
   async function resumeForDownload(downloadId: string) {
     if (!downloadId) return;
-    const job = await fetchLatestJob(downloadId);
-    if (!job || utrDownloadIdRef.current !== downloadId) return;
-    // A finished apply is shown only when this page was following it (remembered) — an old result is not re-shown
-    // every time the file is picked; a running one always is.
-    const remembered = readStoredUtrJob();
-    if (isActiveJob(job) || (remembered && remembered.jobId === job.id)) followJob(job, { resumed: true });
+    const found = await lookupLatestJob(downloadId);
+    if (utrDownloadIdRef.current !== downloadId) return;
+    if (found.kind === 'unknown') { setUtrLookupNote(UTR_LOOKUP_UNKNOWN_MESSAGE); return; }
+    if (found.kind === 'none') return;
+    const job = found.job;
+    const recent = job.secondsSinceFinished != null && job.secondsSinceFinished < UTR_JOB_RESULT_SHOWN_SECONDS;
+    if (isActiveJob(job) || recent) followJob(job, { resumed: true });
   }
 
   const utrDownloadIdRef = useRef('');
   useEffect(() => { utrDownloadIdRef.current = utrDownloadId; }, [utrDownloadId]);
+  /** B2: the followed job is another admin's (my file was not applied). */
+  const utrForeignRef = useRef(false);
 
-  // Reload / coming back: resume the apply this page was following.
+  // Reload / coming back: resume the apply this page was following — unless the operator already picked a file.
   useEffect(() => {
     const remembered = readStoredUtrJob();
     if (!remembered) return;
@@ -905,6 +1040,8 @@ function PayoutPageInner() {
           if (res.status === 404) storeUtrJob(null); // gone / another tenant — forget it
           return;
         }
+        // Never override the operator's own choice made while this was loading.
+        if (utrDownloadIdRef.current && utrDownloadIdRef.current !== job.downloadId) return;
         utrDownloadIdRef.current = job.downloadId;
         setUtrDownloadId(job.downloadId);
         followJob(job, { resumed: true });
@@ -922,44 +1059,58 @@ function PayoutPageInner() {
     setUtrMsg('');
     setUtrJob(null);
     setUtrJobPollTrouble(false);
+    setUtrJobStopMsg('');
+    setUtrForeignNotice('');
+    setUtrNotify(null);
+    setUtrNotifyMsg('');
+    utrForeignRef.current = false;
     const downloadId = utrDownloadId;
+    const requestId = newRequestId();
+
+    /** The start's answer was lost / unreadable: accept ONLY the job this click created (its requestId). */
+    const confirmByRequest = async () => {
+      const found = await lookupJobByRequest(requestId);
+      setUtrApplying(false);
+      if (found.kind === 'found') followJob(found.job);
+      else setUtrMsg(UTR_START_UNCONFIRMED_MESSAGE);
+    };
 
     // BACKGROUND apply: the request only STARTS the job (202 at once) — the browser never waits on the apply.
     const start = new FormData();
     start.append('file', utrFile);
+    start.append('requestId', requestId);
     let res: Response;
     try {
       res = await fetch(`/api/admin/credits/payout-downloads/${downloadId}/utr-apply-jobs`, { method: 'POST', body: start });
     } catch {
-      // The start's answer was lost: look for the job instead of guessing.
-      const job = await fetchLatestJob(downloadId);
-      setUtrApplying(false);
-      if (job && (isActiveJob(job) || Date.now() - Date.parse(job.createdAt) < 5 * 60_000)) followJob(job);
-      else setUtrMsg(UTR_JOB_NOT_STARTED_MESSAGE);
+      await confirmByRequest();
       return;
     }
     const json = await readJsonSafe(res);
     if (!isMissingRoute(res.status, json)) {
-      setUtrApplying(false);
       const job = json?.success ? readUtrJob(json.data?.job) : null;
       if (job) {
-        followJob(job);
-        if (json.data?.alreadyRunning === true) {
-          setUtrMsg(json.data?.sameFile === false
-            ? 'An apply of this payout file was already running (started with a different file) — showing it. Check its result before applying this file.'
-            : '');
+        setUtrApplying(false);
+        if (json.data?.alreadyRunning === true && json.data?.sameFile === false) {
+          // B2: someone else's apply of this payout file is running with a DIFFERENT file — mine was NOT applied.
+          setUtrForeignNotice(
+            `Your file was NOT applied — an apply by ${job.requestedBy || 'another admin'} was already running. Re-upload your file after it finishes.`,
+          );
+          setUtrApplyUnconfirmed(true); // Apply paused until the file is uploaded again (the payouts changed meanwhile)
+          followJob(job, { resumed: true, foreign: true });
+        } else {
+          followJob(job, { resumed: json.data?.alreadyRunning === true });
         }
         return;
       }
       if (!json) {
-        if (res.status === 413) { setUtrMsg(FILE_TOO_LARGE_MESSAGE); return; }
-        // No readable answer: find out from the server whether a job exists.
-        const found = await fetchLatestJob(downloadId);
-        if (found && (isActiveJob(found) || Date.now() - Date.parse(found.createdAt) < 5 * 60_000)) followJob(found);
-        else setUtrMsg(UTR_JOB_NOT_STARTED_MESSAGE);
+        if (res.status === 413) { setUtrApplying(false); setUtrMsg(FILE_TOO_LARGE_MESSAGE); return; }
+        // No readable answer (proxy error page / cut body): ask the server about THIS click.
+        await confirmByRequest();
         return;
       }
-      // A refusal before anything was recorded (400 file errors / 404 …) — the server's words.
+      // A refusal before anything was recorded (400 file errors / 404 / 503 worker unavailable) — the server's words.
+      setUtrApplying(false);
       setUtrMsg(responseErrorMessage(res, json, NOTHING_SAVED_NOTE));
       return;
     }
@@ -1004,6 +1155,12 @@ function PayoutPageInner() {
     setUtrJob(null);
     setUtrJobPollTrouble(false);
     setUtrJobResumed(false);
+    setUtrForeignNotice('');
+    setUtrJobStopMsg('');
+    setUtrLookupNote('');
+    setUtrNotify(null);
+    setUtrNotifyMsg('');
+    utrForeignRef.current = false;
     // Switching payout files keeps the remembered apply (it is resumed when that file is selected again).
     if (!keepRemembered) storeUtrJob(null);
     setUtrDownloadId('');
@@ -1350,23 +1507,45 @@ function PayoutPageInner() {
             className="border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary)]/30 w-full max-w-sm"
           >
             <option value="">Select a download batch…</option>
-            {downloads
-              .filter((d) => d.status !== 'PAID')
-              .map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.downloadCode} · {d.groupType}{d.fieldName ? ` / ${d.fieldName}` : ''} · {d.status}
-                </option>
-              ))}
+            {/* PAID files stay selectable so a finished apply's result can be seen (re-applying one is a safe no-op). */}
+            {downloads.map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.downloadCode} · {d.groupType}{d.fieldName ? ` / ${d.fieldName}` : ''} · {d.status}
+              </option>
+            ))}
+            {/* The file being followed is always listed, even when it is not in this period's list. */}
+            {utrDownloadId && !downloads.some((d) => d.id === utrDownloadId) && (
+              <option value={utrDownloadId}>{utrJob?.downloadCode || 'Selected payout file'}</option>
+            )}
           </select>
         </div>
 
         {utrDownloadId && (
           <>
             {/* Background apply (owner 2027-01-01): progress while it runs — the browser never waits on the apply. */}
+            {/* Screen readers hear stage changes and completion only — never every row count (NIT11). */}
+            {utrJob && (
+              <p className="sr-only" role="status" aria-live="polite" data-testid="utr-job-announce">
+                {utrJobStageAnnouncement(utrJob)}
+              </p>
+            )}
+
+            {/* B2: my different file was NOT applied — kept on screen until I upload again. */}
+            {utrForeignNotice && (
+              <div role="alert" data-testid="utr-foreign-notice" className="rounded-xl p-3 border bg-amber-50 border-amber-300 text-xs text-amber-900 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{utrForeignNotice}</span>
+              </div>
+            )}
+
+            {(utrJobStopMsg || utrLookupNote) && (
+              <div role="alert" data-testid="utr-job-stop" className="rounded-xl p-3 border bg-amber-50 border-amber-200 text-xs text-amber-900">
+                {utrJobStopMsg || utrLookupNote}
+              </div>
+            )}
+
             {utrJob && isActiveJob(utrJob) && (
               <div
-                role="status"
-                aria-live="polite"
                 data-testid="utr-job-progress"
                 className="rounded-xl p-4 border bg-blue-50 border-blue-200 space-y-2"
               >
@@ -1381,6 +1560,7 @@ function PayoutPageInner() {
                   aria-valuemin={0}
                   aria-valuemax={utrJob.total || 100}
                   aria-valuenow={utrJob.stage === 'APPLYING' ? Math.min(utrJob.processed, utrJob.total) : undefined}
+                  aria-valuetext={utrJobProgressText(utrJob)}
                 >
                   <div className="h-full bg-blue-600 transition-all" style={{ width: `${utrJobPercent(utrJob)}%` }} />
                 </div>
@@ -1388,7 +1568,9 @@ function PayoutPageInner() {
                   {utrJobResumed && utrJob.requestedBy ? `Started by ${utrJob.requestedBy}. ` : ''}
                   Nothing is changed until the whole file is applied — it is all applied together, or not at all. {UTR_JOB_CLOSE_PAGE_NOTE}
                 </p>
-                {utrMsg && <p className="text-xs text-amber-800" data-testid="utr-job-note">{utrMsg}</p>}
+                {utrJobStallText(utrJob) && (
+                  <p className="text-xs text-amber-800 font-medium" data-testid="utr-job-stall">{utrJobStallText(utrJob)}</p>
+                )}
                 {utrJobPollTrouble && (
                   <p className="text-xs text-amber-700" data-testid="utr-job-poll-trouble">
                     Couldn&apos;t check the progress just now (connection) — the apply keeps running on the server; still checking…
@@ -1397,10 +1579,19 @@ function PayoutPageInner() {
               </div>
             )}
 
+            {/* B2: the other admin's apply finished — its figures; my preview stays below (Apply paused until I re-upload). */}
+            {utrJob && utrJob.status === 'DONE' && utrForeignNotice && (
+              <p className="text-xs text-gray-700" data-testid="utr-foreign-done">
+                The apply by {utrJob.requestedBy || 'another admin'} finished:{' '}
+                {Number(utrJob.result?.paidCount) || 0} paid · {Number(utrJob.result?.failedCount) || 0} failed ·{' '}
+                {Number(utrJob.result?.skippedCount) || 0} skipped.
+              </p>
+            )}
+
             {utrJob && utrJob.status === 'FAILED' && (
               <div role="alert" data-testid="utr-job-failed" className="rounded-xl p-4 border bg-red-50 border-red-200 space-y-1">
                 <p className="text-sm font-semibold text-red-800 flex items-center gap-2">
-                  <XCircle className="w-4 h-4 flex-shrink-0" />
+                  <XCircle className="w-4 h-4 flex-shrink-0" aria-hidden="true" />
                   UTR results were not applied{utrJob.downloadCode ? ` (${utrJob.downloadCode})` : ''}
                 </p>
                 <p className="text-xs text-red-700">{utrJob.error ?? 'The apply failed. No reason was recorded.'}</p>
@@ -1413,9 +1604,10 @@ function PayoutPageInner() {
               </div>
             )}
 
-            {utrJob && utrJob.status === 'DONE' && utrJobResumed && utrJob.finishedAt && (
+            {utrJob && !isActiveJob(utrJob) && utrJobResumed && utrJob.finishedAt && (
               <p className="text-xs text-gray-500" data-testid="utr-job-resumed-note">
-                Result of the apply{utrJob.requestedBy ? ` by ${utrJob.requestedBy}` : ''} that finished{' '}
+                {utrJob.status === 'DONE' ? 'Result of the apply' : 'The apply'}{utrJob.requestedBy ? ` by ${utrJob.requestedBy}` : ''}{' '}
+                {utrJob.status === 'DONE' ? 'that finished' : 'that failed'} at{' '}
                 {new Date(utrJob.finishedAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}
                 {utrJob.fileName ? ` (${utrJob.fileName})` : ''}.
               </p>
@@ -1656,6 +1848,38 @@ function PayoutPageInner() {
               <InvoiceGstFlags flags={utrApplyResult.tdsGstFlags} context="tds" />
             )}
 
+            {/* S10: the background apply's "payout credited" messages (sent by the outbox drain, not by the apply). */}
+            {utrApplied && utrJob?.status === 'DONE' && !utrForeignNotice && (
+              <div data-testid="utr-job-messages" className="rounded-xl p-3 border bg-gray-50 border-gray-200 text-xs text-gray-700 space-y-1">
+                {utrNotify == null ? (
+                  <p>Checking the payout messages… {UTR_MESSAGES_NEXT_MINUTE_NOTE}</p>
+                ) : utrNotify.total === 0 ? (
+                  <p>No payout messages were queued by this apply (nothing newly paid, or no owner login / phone on file).</p>
+                ) : (
+                  <>
+                    <p>
+                      Payout messages: {utrNotify.sent.toLocaleString('en-IN')} sent · {utrNotify.failed.toLocaleString('en-IN')} failed
+                      {utrNotify.skipped > 0 ? ` · ${utrNotify.skipped.toLocaleString('en-IN')} not sent (WhatsApp/SMS off or no phone)` : ''}
+                      {' '}· {utrNotify.pending.toLocaleString('en-IN')} waiting.
+                    </p>
+                    {utrNotify.pending > 0 && <p>{UTR_MESSAGES_NEXT_MINUTE_NOTE}</p>}
+                    {utrNotify.resendable > 0 && (
+                      <button
+                        type="button"
+                        onClick={resendJobNotifications}
+                        disabled={utrNotifyBusy}
+                        data-testid="utr-job-messages-resend"
+                        className="px-3 py-1 rounded-lg border border-gray-300 text-gray-700 hover:bg-white disabled:opacity-50"
+                      >
+                        {utrNotifyBusy ? 'Resending…' : `Resend failed (${utrNotify.resendable.toLocaleString('en-IN')})`}
+                      </button>
+                    )}
+                  </>
+                )}
+                {utrNotifyMsg && <p role="status">{utrNotifyMsg}</p>}
+              </div>
+            )}
+
             {utrApplied && utrApplyResult?.noop && (
               // Nothing changed (every row was already applied) — a neutral note with the server's own
               // message, never the green "UTR results applied · 0 paid · 0 failed · N skipped" banner.
@@ -1664,7 +1888,7 @@ function PayoutPageInner() {
                 data-testid="utr-apply-noop"
                 className="rounded-xl p-4 flex items-center gap-3 border bg-gray-50 border-gray-200"
               >
-                <CheckCircle className="w-5 h-5 text-gray-500 flex-shrink-0" />
+                <CheckCircle className="w-5 h-5 text-gray-500 flex-shrink-0" aria-hidden="true" />
                 <p className="text-sm text-gray-700">{utrApplyResult.message ?? 'Already applied — nothing to change'}</p>
                 <button onClick={resetUtrForm} className="ml-auto text-xs text-gray-600 hover:underline">
                   Upload another
@@ -1679,12 +1903,12 @@ function PayoutPageInner() {
               // Rows the apply could NOT record are an issue too — never a green banner alone.
               const hasIssues = utrApplyResult.failedCount > 0 || utrApplyResult.notApplied.length > 0;
               return (
-                <div className={`rounded-xl p-4 flex items-center gap-3 border ${
+                <div role="status" data-testid="utr-apply-summary" className={`rounded-xl p-4 flex items-center gap-3 border ${
                   hasIssues ? 'bg-amber-50 border-amber-200' : 'bg-emerald-50 border-emerald-200'
                 }`}>
                   {hasIssues
-                    ? <AlertTriangle className="w-5 h-5 text-amber-600 flex-shrink-0" />
-                    : <CheckCircle className="w-5 h-5 text-emerald-600 flex-shrink-0" />}
+                    ? <AlertTriangle className="w-5 h-5 text-amber-600 flex-shrink-0" aria-hidden="true" />
+                    : <CheckCircle className="w-5 h-5 text-emerald-600 flex-shrink-0" aria-hidden="true" />}
                   <div>
                     <p className={`text-sm font-semibold ${hasIssues ? 'text-amber-800' : 'text-emerald-800'}`}>
                       {hasIssues ? 'Applied with issues' : 'UTR results applied'}

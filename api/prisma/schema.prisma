@@ -4017,6 +4017,7 @@ model PayoutUtrApplyJob {
   clientId        String
   downloadId      String
   downloadCode    String
+  requestId       String? // the page's per-click id (a lost start answer is found by it)
   fileName        String?
   fileSha256      String
   fileBytes       Bytes? // the uploaded file; cleared when the job ends
@@ -4034,9 +4035,11 @@ model PayoutUtrApplyJob {
   error           String?
   lastError       String?
   createdAt       DateTime  @default(now())
+  queuedAt        DateTime  @default(now()) // last time it became QUEUED: the 30-min expiry clock
   startedAt       DateTime?
   finishedAt      DateTime?
 
+  @@unique([clientId, requestId])
   @@index([status, createdAt])
   @@index([clientId, downloadId, createdAt])
   @@map("payout_utr_apply_jobs")
