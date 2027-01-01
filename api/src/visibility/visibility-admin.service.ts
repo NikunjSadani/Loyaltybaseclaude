@@ -127,6 +127,19 @@ export class VisibilityAdminService {
       );
     }
 
+    // Approve-override GRACE (tenant-scoped, owner 2027-01-01): same shape as the switch — ABSENT → carry the stored
+    // value; present → as sent (DTO: integer 0–10). OWNER-ONLY to change (it widens the same money-path control) with a
+    // dedicated audit row. Stored ONLY when > 0, so a tenant that never sets it keeps exactly today's JSON.
+    const graceBefore = current.visibilityConfig.overrideGraceDays ?? 0;
+    const overrideGraceDays =
+      dto.overrideGraceDays === undefined || dto.overrideGraceDays === null ? graceBefore : dto.overrideGraceDays;
+    const graceChanged = overrideGraceDays !== graceBefore;
+    if (graceChanged && user.role !== 'GIFSY_ADMIN') {
+      throw new ForbiddenException(
+        'Only a Gifsy Admin can change "Override grace period (days after the window closes)". Nothing was changed.',
+      );
+    }
+
     const value: Prisma.InputJsonValue = {
       outletScope: dto.outletScope,
       frequencyPerMonth: dto.frequencyPerMonth,
@@ -136,6 +149,7 @@ export class VisibilityAdminService {
       ...(lists.subPrograms.length ? { subPrograms: lists.subPrograms } : {}),
       ...(photoLevels.length ? { salesPhotoViewLevels: photoLevels } : {}),
       ...(allowApproveOverride ? { allowApproveOverride: true } : {}),
+      ...(overrideGraceDays > 0 ? { overrideGraceDays } : {}),
     };
 
     const setting = await this.prisma.programSetting.upsert({
@@ -172,6 +186,25 @@ export class VisibilityAdminService {
             key: 'visibilityConfig.allowApproveOverride',
             before: overrideBefore,
             after: allowApproveOverride,
+            actorRole: user.role,
+            actorName: user.name ?? null,
+          },
+        },
+      });
+    }
+
+    // A DEDICATED audit row for the owner-only override grace whenever it changes (before → after, who).
+    if (graceChanged) {
+      await this.prisma.auditLog.create({
+        data: {
+          action: 'UPDATE',
+          entityType: 'PROGRAM_SETTINGS',
+          entityId: setting.id,
+          actorId: user.sub,
+          metadata: {
+            key: 'visibilityConfig.overrideGraceDays',
+            before: graceBefore,
+            after: overrideGraceDays,
             actorRole: user.role,
             actorName: user.name ?? null,
           },

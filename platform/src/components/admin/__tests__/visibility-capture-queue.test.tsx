@@ -1006,6 +1006,62 @@ describe('VISQ — VisibilityCaptureQueue', () => {
       expect(approveCapture).not.toHaveBeenCalled();
     });
 
+    // ── Owner 2027-01-01: not allowed → VISIBLY disabled; grace period keeps it allowed with a dated message ───────
+    it('closed window (no grace) → the button is visibly disabled: aria-disabled, described by the reason, grey, no hover', async () => {
+      getCapture.mockResolvedValue({ success: true, data: { capture: { ...SINGLE_REJECTED, allowApproveOverride: true, windowClosed: true } } });
+      render(<VisibilityCaptureQueue />);
+      fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+      const btn = await screen.findByTestId('capture-approve-override');
+      expect(btn).toBeDisabled();
+      expect(btn).toHaveAttribute('aria-disabled', 'true');
+      expect(btn).toHaveAttribute('aria-describedby', 'override-window-closed');
+      expect(btn.className).toContain('cursor-not-allowed');
+      expect(btn.className).toContain('text-gray-400');
+      expect(btn.className).not.toContain('hover:bg-green-50');
+      expect(screen.queryByTestId('capture-override-grace')).toBeNull();
+    });
+
+    it('closed window INSIDE the grace → enabled, grace message with the dates, confirm works', async () => {
+      getCapture.mockResolvedValue({ success: true, data: { capture: {
+        ...SINGLE_REJECTED, allowApproveOverride: true, windowClosed: true,
+        overrideGrace: { windowClosedOn: '2026-12-31', allowedUntil: '2027-01-03' },
+      } } });
+      render(<VisibilityCaptureQueue />);
+      fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+      const btn = await screen.findByTestId('capture-approve-override');
+      expect(btn).not.toBeDisabled();
+      expect(btn).not.toHaveAttribute('aria-disabled');
+      expect(screen.getByTestId('capture-override-grace')).toHaveTextContent(
+        'This window closed on 31 Dec — override allowed until 3 Jan, 11:59 pm IST (grace period).',
+      );
+      expect(screen.queryByTestId('capture-override-closed')).toBeNull();
+      fireEvent.click(btn);
+      fireEvent.click(within(await screen.findByTestId('capture-override-confirm')).getByRole('button', { name: /Confirm/i }));
+      await waitFor(() => expect(approveCapture).toHaveBeenCalledTimes(1));
+    });
+
+    it('multi-photo inside the grace → the rejected photo\'s per-photo "Approve anyway" is enabled (confirm step)', async () => {
+      getCapture.mockResolvedValue({ success: true, data: { capture: {
+        ...MULTI_ON, windowClosed: true, overrideGrace: { windowClosedOn: '2026-12-31', allowedUntil: '2027-01-03' },
+      } } });
+      render(<VisibilityCaptureQueue />);
+      fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+      fireEvent.click(await screen.findByTestId('photo-approve-override-ph2'));
+      expect(await screen.findByTestId('capture-override-confirm')).toBeInTheDocument();
+    });
+
+    it('multi-photo, switch ON + closed window → per-photo Approve anyway is visibly disabled (aria + grey)', async () => {
+      getCapture.mockResolvedValue({ success: true, data: { capture: { ...MULTI_ON, windowClosed: true } } });
+      render(<VisibilityCaptureQueue />);
+      fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+      const card = await screen.findByTestId('photo-card-ph2');
+      const btn = within(card).getByRole('button', { name: /Approve anyway/i });
+      expect(btn).toHaveAttribute('aria-disabled', 'true');
+      expect(btn).toHaveAttribute('aria-describedby', 'photo-override-closed-ph2');
+      expect(btn.className).toContain('cursor-not-allowed');
+      expect(btn.className).not.toContain('bg-green-600');
+    });
+
     it('multi-photo, switch ON + closed window → the rejected photo\'s per-photo Approve is disabled with the reason', async () => {
       getCapture.mockResolvedValue({ success: true, data: { capture: { ...MULTI_ON, windowClosed: true } } });
       render(<VisibilityCaptureQueue />);

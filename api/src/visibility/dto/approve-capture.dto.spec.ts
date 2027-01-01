@@ -61,3 +61,18 @@ describe('SetVisibilityConfigDto.allowApproveOverride', () => {
     await expect(run({ ...base, allowApproveOverride: 'false' }, SetVisibilityConfigDto)).rejects.toThrow();
   });
 });
+
+describe('SetVisibilityConfigDto.overrideGraceDays (owner 2027-01-01)', () => {
+  const base = { outletScope: [], frequencyPerMonth: 1, allowedSalesLevels: [], geoFence: { enabled: false, radiusMeters: 50 } };
+  it('accepts integers 0–10 and an absent key', async () => {
+    for (const g of [0, 1, 3, 10]) {
+      await expect(run({ ...base, overrideGraceDays: g }, SetVisibilityConfigDto)).resolves.toMatchObject({ overrideGraceDays: g });
+    }
+    expect(((await run(base, SetVisibilityConfigDto)) as { overrideGraceDays?: unknown }).overrideGraceDays).toBeUndefined();
+  });
+  it('refuses out-of-range, fractional, string and boolean values', async () => {
+    for (const g of [-1, 11, 2.5, '3', true]) {
+      await expect(run({ ...base, overrideGraceDays: g }, SetVisibilityConfigDto)).rejects.toThrow();
+    }
+  });
+});

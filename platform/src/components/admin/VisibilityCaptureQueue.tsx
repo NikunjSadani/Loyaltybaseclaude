@@ -41,6 +41,7 @@ import {
   IMPORTED_REVIEW_ACTOR_LABEL,
   APPROVE_OVERRIDE_REASON_CODE,
   OVERRIDE_WINDOW_CLOSED_TEXT,
+  overrideGraceText,
   hasRejectedPhoto,
   type Pagination,
   type PhotoFenceStatus,
@@ -703,13 +704,20 @@ function PhotoReviewControls({
               }}
               disabled={spin || disabled || approveBlocked}
               title={approveBlocked ? blockedReason ?? undefined : undefined}
+              aria-disabled={approveBlocked ? true : undefined}
+              aria-describedby={approveBlocked ? `photo-override-closed-${fieldId}` : undefined}
               data-testid={approveViaConfirm ? `photo-approve-override-${fieldId}` : undefined}
-              className="flex items-center gap-1 px-2 py-1 text-[11px] font-medium bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-60">
+              // Blocked → visibly disabled (grey, no hover, not-allowed cursor).
+              className={`flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-lg disabled:opacity-60 ${
+                approveBlocked
+                  ? 'bg-gray-200 text-gray-500 cursor-not-allowed'
+                  : 'bg-green-600 text-white hover:bg-green-700 disabled:cursor-not-allowed'
+              }`}>
               {spin ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />} {approveViaConfirm || approveBlocked ? 'Approve anyway' : 'Approve'}
             </button>
           )}
           {approveBlocked && (
-            <span className="text-[10px] text-gray-600 self-center" data-testid={`photo-override-closed-${fieldId}`}>
+            <span id={`photo-override-closed-${fieldId}`} className="text-[10px] text-gray-600 self-center" data-testid={`photo-override-closed-${fieldId}`}>
               {blockedReason}
             </span>
           )}
@@ -1021,13 +1029,17 @@ function CaptureReview({
     (detail.status === 'CHANGES_REQUESTED' || detail.status === 'REJECTED');
   // Owner 2026-12-23: the override is allowed ONLY while the window is open — `windowClosed` is the API's own flag
   // (the same rule as "Not approved — window closed"). Closed → the button shows disabled with the reason.
-  const overrideWindowClosed = canOverride && detail?.windowClosed === true;
+  // Owner 2027-01-01: a tenant may have an override GRACE — the API sends `overrideGrace` ONLY while it is running (the
+  // window closed but the override is still allowed), so the button state always matches what the server enforces.
+  const overrideGrace = detail?.windowClosed === true ? detail.overrideGrace ?? null : null;
+  const overrideBlocked = detail?.windowClosed === true && overrideGrace == null;
+  const overrideWindowClosed = canOverride && overrideBlocked;
   // Per-photo Approve of a REJECTED photo (owner 2026-12-23): switch OFF → hidden; ON → behind the confirm step (or
-  // disabled with the reason once the window closed).
+  // disabled with the reason once the window — and any grace — closed).
   const rejectedApprove: RejectedApprove =
     detail?.allowApproveOverride !== true
       ? HIDDEN_REJECTED_APPROVE
-      : detail.windowClosed === true
+      : overrideBlocked
         ? { mode: 'blocked', reason: OVERRIDE_WINDOW_CLOSED_TEXT }
         : { mode: 'confirm', onRequest: (fieldId: string) => { setActionError(null); setOverrideTarget({ kind: 'photo', fieldId }); } };
   // The confirm copy names what is being overridden: one photo → its label; a whole capture → the rejected photos.
@@ -1465,6 +1477,11 @@ function CaptureReview({
                       Or use &quot;Approve anyway&quot; to override the rejection — it is recorded in the review history.
                     </p>
                   )}
+                  {canOverride && overrideGrace && (
+                    <p className="text-[11px] text-orange-700 mt-0.5" data-testid="capture-override-grace">
+                      {overrideGraceText(overrideGrace)}
+                    </p>
+                  )}
                   {overrideWindowClosed && (
                     <p id="override-window-closed" className="text-[11px] text-gray-600 mt-0.5" data-testid="capture-override-closed">
                       {OVERRIDE_WINDOW_CLOSED_TEXT}
@@ -1482,8 +1499,14 @@ function CaptureReview({
                     <button ref={overrideBtnRef} onClick={() => { setActionError(null); setOverrideTarget({ kind: 'all' }); }}
                       disabled={busy || photoBusy != null || overrideWindowClosed} data-testid="capture-approve-override"
                       title={overrideWindowClosed ? OVERRIDE_WINDOW_CLOSED_TEXT : undefined}
+                      aria-disabled={overrideWindowClosed ? true : undefined}
                       aria-describedby={overrideWindowClosed ? 'override-window-closed' : undefined}
-                      className="flex items-center justify-center gap-2 py-2.5 px-5 border border-green-300 text-green-700 rounded-lg text-sm font-semibold hover:bg-green-50 transition-colors disabled:opacity-60">
+                      // Not allowed → visibly disabled (grey, no hover, not-allowed cursor), never a clickable-looking button.
+                      className={`flex items-center justify-center gap-2 py-2.5 px-5 border rounded-lg text-sm font-semibold transition-colors disabled:opacity-60 ${
+                        overrideWindowClosed
+                          ? 'border-gray-200 bg-gray-100 text-gray-400 cursor-not-allowed'
+                          : 'border-green-300 text-green-700 hover:bg-green-50 disabled:cursor-not-allowed'
+                      }`}>
                       <CheckCircle2 className="w-4 h-4" /> Approve anyway (override rejection)
                     </button>
                   )}

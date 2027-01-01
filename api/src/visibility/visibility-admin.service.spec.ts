@@ -216,6 +216,52 @@ describe('VisibilityAdminService', () => {
         expect(stored()).not.toHaveProperty('allowApproveOverride');
       });
     });
+
+    describe('overrideGraceDays (override grace, tenant-scoped — owner 2027-01-01)', () => {
+      const stored = () => mockPrisma.programSetting.upsert.mock.calls[0][0].update.settingValue;
+      const auditRows = () =>
+        mockPrisma.auditLog.create.mock.calls.map((c: [{ data: { metadata: Record<string, unknown> } }]) => c[0].data.metadata);
+      beforeEach(() => mockPrisma.programSetting.upsert.mockResolvedValue({ id: 'ps1' }));
+
+      it('3 is stored + a dedicated audit row; 0 / absent-with-nothing-stored stores NO key (byte-identical JSON)', async () => {
+        await service.setConfig(user, { ...defaultConfig, overrideGraceDays: 3 } as never);
+        expect(stored().overrideGraceDays).toBe(3);
+        expect(auditRows()).toEqual(expect.arrayContaining([
+          expect.objectContaining({ key: 'visibilityConfig.overrideGraceDays', before: 0, after: 3 }),
+        ]));
+        mockPrisma.programSetting.upsert.mockClear();
+        mockPrisma.auditLog.create.mockClear();
+        await service.setConfig(user, { ...defaultConfig, overrideGraceDays: 0 } as never);
+        expect(stored()).not.toHaveProperty('overrideGraceDays');
+        expect(mockPrisma.auditLog.create).toHaveBeenCalledTimes(1); // unchanged (0 → 0): generic row only
+        mockPrisma.programSetting.upsert.mockClear();
+        await service.setConfig(user, defaultConfig as never);
+        expect(stored()).not.toHaveProperty('overrideGraceDays');
+      });
+
+      it('an ABSENT key carries the stored value; an explicit 0 clears it (audited 3 → 0)', async () => {
+        mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: { ...defaultConfig, overrideGraceDays: 3 } });
+        await service.setConfig(user, defaultConfig as never);
+        expect(stored().overrideGraceDays).toBe(3);
+        mockPrisma.programSetting.upsert.mockClear();
+        mockPrisma.auditLog.create.mockClear();
+        await service.setConfig(user, { ...defaultConfig, overrideGraceDays: 0 } as never);
+        expect(stored()).not.toHaveProperty('overrideGraceDays');
+        expect(auditRows()).toEqual(expect.arrayContaining([
+          expect.objectContaining({ key: 'visibilityConfig.overrideGraceDays', before: 3, after: 0 }),
+        ]));
+      });
+
+      it('a non-owner (GIFSY_STAFF) changing it → 403, nothing written; unchanged / absent is fine', async () => {
+        const staff = { ...user, role: 'GIFSY_STAFF' } as never;
+        await expect(service.setConfig(staff, { ...defaultConfig, overrideGraceDays: 3 } as never))
+          .rejects.toThrow('Only a Gifsy Admin can change');
+        expect(mockPrisma.programSetting.upsert).not.toHaveBeenCalled();
+        await service.setConfig(staff, { ...defaultConfig, overrideGraceDays: 0 } as never);
+        await service.setConfig(staff, defaultConfig as never);
+        expect(mockPrisma.programSetting.upsert).toHaveBeenCalledTimes(2);
+      });
+    });
   });
 
   // ── Versioned form ───────────────────────────────────────────────────────────
