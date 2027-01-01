@@ -212,6 +212,16 @@ export function withPayoutNotOnFile(flags: ReKycFlags, payoutNotOnFile: boolean)
   return out;
 }
 
+/**
+ * Audit #11 (owner 2027-01-01): may THIS viewer act on the KYC at its CURRENT stage? The server's live-approval view
+ * (`canAct`) decides field stages (SO / ASM / RSM); the Gifsy stage (PENDING_GIFSY) is actioned by Gifsy operators.
+ * The reviewer warning is shown only when this is true.
+ */
+export function viewerCanActNow(status: string | null | undefined, canAct: boolean | undefined, role: string | null | undefined): boolean {
+  if (canAct === true) return true;
+  return status === 'PENDING_GIFSY' && typeof role === 'string' && role.startsWith('GIFSY');
+}
+
 /** Reviewer warning (server getOne payoutMissingAfterApproval): approval leaves the outlet unpayable. */
 export const PAYOUT_MISSING_REVIEW_WARNING =
   'Approving leaves this outlet unable to receive payouts. Reject it and ask the rep to add bank or UPI in the remark.';
@@ -236,7 +246,7 @@ export const PAYOUT_NOT_ON_FILE_BANNER = `${PAYOUT_GROUP_LABEL} — none on file
 
 /** Lock note (audit #8): a payout captured at redemption and not yet verified IS on file (hidden from the rep). */
 export const PAYOUT_HIDDEN_ON_FILE_NOTE =
-  'Payment details captured at redemption (not yet verified) are on file for this outlet, so payment can’t be changed in this re-KYC.';
+  'This outlet has a payout on file that is not yet verified, so payment can’t be changed in this re-KYC.';
 
 /**
  * The flagged keys (booleans that are true), in canonical order — THE single place the payment group is expanded:

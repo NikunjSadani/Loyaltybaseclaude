@@ -11,7 +11,7 @@ import {
   resolveGroupCarryForwardDocs,
   type GroupIdentity,
 } from '../common/partner-group.helper';
-import type { OutletPaymentType, Prisma } from '@prisma/client';
+import type { Prisma } from '@prisma/client';
 import {
   isSelfOrDescendant,
   descendantSalesUserIds,
@@ -44,8 +44,7 @@ import {
   type GovRegistrationDocType,
 } from '../common/gov-registration';
 import { hasReKycFlags, reKycTextIssues, type ReKycFlags } from '../common/rekyc-fields';
-import { isPayoutMissingOnFile } from '../common/payout-rail.helper';
-import { isPaymentModeAllowed } from '../common/payment-type.helper';
+import { isCompletePayoutRail, isPayoutMissingOnFile } from '../common/payout-rail.helper';
 import { loadGovRegistrationDocs } from '../kyc/gov-registration-scope';
 import {
   SS_SUBMITTER_MESSAGE, SUBSTOCKIST_POLICY, isSubstockistSubmitterLevel, substockistPanIssueOnFile,
@@ -3592,19 +3591,6 @@ export class SalesService {
       pendingKycUnavailable = true;
     }
 
-    // "Nothing on file" respects the rails the outlet may be paid on (audit #3): the tenant UPI gate, read once and only
-    // when a field-flagged re-KYC row exists. A read failure → null → the raw reading (any complete rail counts); if that
-    // disagrees with create()'s live judgement the server refuses loudly ("go back to the KYC list, reopen the outlet").
-    let listUpiEnabled: boolean | null = null;
-    if (filtered.some((a) => hasReKycFlags(a.outlet!.reKycFlags as ReKycFlags))) {
-      try {
-        const s = await this.tenantSettings.getEffectiveSettings(clientId);
-        listUpiEnabled = typeof s?.salesApp?.upiEnabled === 'boolean' ? s.salesApp.upiEnabled : null;
-      } catch (err) {
-        this.logger.warn(`re-KYC payout rails unavailable: ${(err as Error)?.message ?? err}`);
-      }
-    }
-
     return (
       filtered
         .map((a) => {
@@ -3710,16 +3696,11 @@ export class SalesService {
                   // KycService.create() applies) → the wizard opens the payment group (rekyc-fields withPayoutNotOnFile)
                   // and requires it. Key absent otherwise (every other payload unchanged).
                   ...(hasReKycFlags(outlet.reKycFlags as ReKycFlags) &&
-                  isPayoutMissingOnFile(
-                    {
-                      upiId: partner.upiId,
-                      accountNumber: partner.bankAccountNumber,
-                      ifscCode: partner.ifscCode,
-                    },
-                    listUpiEnabled === null
-                      ? undefined
-                      : (r) => isPaymentModeAllowed(outlet.requiredPaymentType ?? ('BANK' as OutletPaymentType), r, listUpiEnabled!),
-                  )
+                  isPayoutMissingOnFile({
+                    upiId: partner.upiId,
+                    accountNumber: partner.bankAccountNumber,
+                    ifscCode: partner.ifscCode,
+                  })
                     ? { payoutNotOnFile: true as const }
                     : {}),
                   // Audit #8: a payout captured at redemption and NOT yet verified IS on file but is hidden from the rep
@@ -3732,6 +3713,11 @@ export class SalesService {
                     ifscCode: partner.ifscCode,
                   })
                     ? { payoutHiddenOnFile: true as const }
+                    : {}),
+                  // Audit #7 (cheque-wording parity): a COMPLETE bank account (account + IFSC) is on file — RAW columns,
+                  // so a hidden / unverified one counts — exactly the server's hadAccount rule for the cheque message.
+                  ...(isCompletePayoutRail('bank', { accountNumber: partner.bankAccountNumber, ifscCode: partner.ifscCode })
+                    ? { bankOnFile: true as const }
                     : {}),
                   ...(govRegDocsBySubmission
                     ? {

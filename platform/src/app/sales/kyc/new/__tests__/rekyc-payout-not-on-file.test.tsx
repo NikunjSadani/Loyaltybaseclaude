@@ -15,6 +15,7 @@ import { render, screen, fireEvent, waitFor, within } from '@testing-library/rea
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import {
   withPayoutNotOnFile, isPayoutGroupOpen, PAYOUT_NOT_ON_FILE_NOTICE, PAYOUT_HIDDEN_ON_FILE_NOTE, flaggedLabels,
+  viewerCanActNow,
 } from '@/lib/rekyc-fields';
 import { decidePayoutRail, isPayoutFieldEditable } from '@/lib/payout-rail';
 
@@ -193,6 +194,17 @@ describe('wizard — stale page: a payout saved while the form was open', () => 
   }, 30000);
 });
 
+describe('lib — viewerCanActNow (audit #11: reviewer warning only for whoever can act now)', () => {
+  it('field stage → the server canAct; Gifsy stage → Gifsy operators only', () => {
+    expect(viewerCanActNow('PENDING_ASM_APPROVAL', true, 'SALES_ASM')).toBe(true);
+    expect(viewerCanActNow('PENDING_ASM_APPROVAL', false, 'GIFSY_ADMIN')).toBe(false); // Gifsy can't act at a field stage
+    expect(viewerCanActNow('PENDING_GIFSY', false, 'GIFSY_ADMIN')).toBe(true);
+    expect(viewerCanActNow('PENDING_GIFSY', false, 'GIFSY_STAFF')).toBe(true);
+    expect(viewerCanActNow('PENDING_GIFSY', false, 'CLIENT_ADMIN')).toBe(false);
+    expect(viewerCanActNow('APPROVED', false, 'GIFSY_ADMIN')).toBe(false);
+  });
+});
+
 describe('lib — withPayoutNotOnFile', () => {
   it('mobile-only flags + nothing on file → payment group open, both rails free; on file → unchanged', () => {
     const eff = withPayoutNotOnFile(MOBILE_ONLY, true);
@@ -240,6 +252,14 @@ describe('wizard — nothing on file ⇒ payment opens', () => {
     expect(gateItems()).not.toContain('A new cancelled cheque for the changed bank account');
     expect(screen.getByTestId('rekyc-bank-notice')).toHaveTextContent('Please upload a cancelled cheque for this bank account.');
     expect(screen.getByTestId('rekyc-bank-notice')).not.toHaveTextContent(/changed/);
+  }, 30000);
+
+  it('cheque parity (audit #7): a HIDDEN bank on file (server bankOnFile) → "changed account" wording, like the server', async () => {
+    // admin flagged payment; the bank on file is hidden (blank prefill) but the server says a complete bank IS on file
+    await gotoBank({ ...outlet({ ...NOTHING, payoutNotOnFile: undefined, bankOnFile: true }), reKycFlags: { accountNumber: true } });
+    fireEvent.change(screen.getByPlaceholderText('Account number'), { target: { value: '998877665544' } });
+    fireEvent.change(screen.getByPlaceholderText('HDFC0001234'), { target: { value: 'SBIN0001234' } });
+    await waitFor(() => expect(gateItems()).toContain('A new cancelled cheque for the changed bank account'));
   }, 30000);
 
   it('HIDDEN payout on file (captured at redemption, not verified): payment stays locked WITH a lock note (audit #8)', async () => {

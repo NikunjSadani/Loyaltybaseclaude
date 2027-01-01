@@ -404,13 +404,21 @@ Detailed runbooks: [`runbooks/PROD-CUTOVER-RECORD.md`](runbooks/PROD-CUTOVER-REC
   `reKycOpenedFields`; if a payout was saved meanwhile (payment locked again) the server refuses ("Payment details were
   added for this outlet while you had this form open — nothing was saved. Go back to the KYC list, reopen the outlet and
   submit again.") — never a silent drop; an old cached page gets the same reload wording. Owner 2027-01-01 (audit):
-  "nothing on file" respects the allowed rails (a stored UPI with UPI off / a BANK mandate, or a bank under a UPI-only
-  mandate, counts as MISSING) in create, the outlets list and getOne; payment is required for every client incl. Bajaj
-  (captureBankAtRedemption does not exempt); approval refuses (409) if a payout was saved after submission (proposal
-  snapshot `payoutOnFileAtSubmit`, stripped from every surface); the reviewer warning is computed only for KYCs awaiting
-  review, never for the submitting rep, and shown only beside Approve. ONE payment column only (cheque-only requests
+  **ANY payout on file counts** — a UPI ID or a complete bank account on file = payment details, regardless of mandate /
+  upiEnabled (the allowed-rails reading was built then REVERTED by the owner); the method for a NEW entry still follows
+  the mandate + UPI gate. Payment is required for every client incl. Bajaj (captureBankAtRedemption does not exempt);
+  ANY re-KYC submitted with nothing on file (admin-flagged payment, blanket, or the nothing-on-file opening) records
+  `payoutOnFileAtSubmit` and approval refuses (409) if a payout was saved since (stripped from every surface); the
+  reviewer warning is computed only for KYCs awaiting review, never for the submitting rep, shown only beside Approve and
+  only to a viewer who can act now (Gifsy at PENDING_GIFSY / the server's canAct at field stages); the bulk-verify
+  preview warns per approving row (a read failure → a loud "couldn't check" row warning). ONE payment column only (cheque-only requests
   accepted as lost; an old "Cancelled Cheque = Yes" row is shown as "Payment details = Yes" with a warning). Re-KYC Excel: ONE "Payment details (Bank or UPI)" column (Yes = the
   five payout text flags → whole group); old files with the six per-field payment columns are still accepted (OR'd).
+- ⚠️ **Known, accepted (owner 2027-01-01, not fixed) — re-KYC payment wording/race edges:** (a) the re-KYC Excel template
+  + in-app guide choose "Bank OR UPI" vs "bank details" from the browser SESSION's Gifsy settings (`getGifsySettings`),
+  not a fresh server read — a just-toggled upiEnabled shows stale wording until reload; per-outlet mandates are enforced
+  by the KYC form, not the template text. (b) A payout saved in the milliseconds between create()'s partner read and its
+  draft write is not caught at draft time; the approval-time `payoutOnFileAtSubmit` 409 is the backstop.
 - ⚠️ **Known issue, OPEN (not fixed) — re-KYC for a multi-outlet partner:** the on-file docs are computed per
   PARTNER, not per outlet; and approval writes the staged address to the
   partner's **PRIMARY** outlet, not necessarily the outlet being re-KYC'd. → [`PARTNER-MULTI-OUTLET.md`](PARTNER-MULTI-OUTLET.md) §2.5b

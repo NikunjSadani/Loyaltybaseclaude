@@ -245,21 +245,16 @@ export function livePayoutRail(stored: PayoutRailValues): PayoutRail | null {
  * Pass the RAW partner columns (never the display-hidden copy). Mirror: platform/src/lib/payout-rail.ts (the wizard
  * reads the server's verdict, existingKyc.payoutNotOnFile — it never re-judges).
  */
-export function isPayoutMissingOnFile(
-  stored: PayoutRailValues | null | undefined,
-  isRailAllowed?: (rail: PayoutRail) => boolean,
-): boolean {
-  const s = stored ?? {};
-  // Owner 2027-01-01 (audit #3): a stored method the outlet may NOT use (UPI with the tenant UPI gate off / a BANK
-  // mandate; bank under a UPI-only mandate) can never be paid on → it counts as MISSING. Without a predicate, any
-  // complete rail counts (the raw reading).
-  if (!isRailAllowed) return livePayoutRail(s) === null;
-  return !(['bank', 'upi'] as const).some((r) => isRailAllowed(r) && isCompletePayoutRail(r, s));
+export function isPayoutMissingOnFile(stored: PayoutRailValues | null | undefined): boolean {
+  // OWNER DECISION 2027-01-01 ("any payout on file counts"): a UPI ID or a complete bank account on file counts as
+  // payment details REGARDLESS of the outlet mandate / tenant UPI gate (the allowed-rails reading was reverted). The
+  // rail a NEW entry may use still follows the mandate + UPI gate (resolveReKycPayout / the wizard).
+  return livePayoutRail(stored ?? {}) === null;
 }
 
 /**
- * Approval race (owner 2027-01-01): a re-KYC whose payment group opened ONLY because no (usable) payout method was on
- * file records the live routing values it saw (canonical) under this proposal key. Approval REFUSES (409) when the
+ * Approval race (owner 2027-01-01): ANY re-KYC submitted while NO payout method was on file (admin-flagged payment,
+ * blanket re-KYC, or the nothing-on-file opening) records the live routing values it saw (canonical) under this key. Approval REFUSES (409) when the
  * row-locked partner's routing differs — a payout saved after submission is never silently overwritten. Internal
  * bookkeeping: never written to the partner, stripped from every outward surface (stripPayoutCarried).
  */
@@ -364,7 +359,7 @@ export function resolveReKycPayout(input: ReKycPayoutInput): ReKycPayoutDecision
     const usable = (['bank', 'upi'] as const).filter(
       (r) => input.isRailAllowed(r) && isPayoutRailReachable(r, input.editable, input.stored),
     );
-    if (usable.length > 0 && isPayoutMissingOnFile(input.stored, input.isRailAllowed)) {
+    if (usable.length > 0 && isPayoutMissingOnFile(input.stored)) {
       return { rail: null, stageFields: [], payoutRail: null, error: noPayoutOnFileMessage(usable) };
     }
     return { rail: null, stageFields: [], payoutRail: null, error: null };

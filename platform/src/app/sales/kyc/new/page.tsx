@@ -172,6 +172,9 @@ interface AssignedOutlet {
     /** FIELD-FLAGGED re-KYC only: a payout captured at redemption and NOT yet verified is on file (hidden from the rep,
      *  so payment stays locked) → the wizard shows a lock note instead of empty greyed fields with no reason. */
     payoutHiddenOnFile?: boolean;
+    /** Server-judged: a COMPLETE bank account (account + IFSC) is on file, hidden / unverified included — drives the
+     *  cheque wording ("new cheque for the changed account" vs "a cheque for this bank account"). */
+    bankOnFile?: boolean;
   };
   reKycRemarks?: string;
   /** Wave-3 grouped-before-KYC child: present ONLY when this outlet has an APPROVED
@@ -3186,10 +3189,13 @@ export default function NewKYCPage() {
       : undefined;
   /** A complete bank account (account number + IFSC) was on file — else a bank entered now is the FIRST one (audit #7:
    *  "new cheque for the changed account" wording would be wrong). Mirrors the server's hadAccount. */
-  const hadBankOnFile =
-    !!selectedOutlet?.existingKyc
-    && normTrim(selectedOutlet.existingKyc.accountNumber) !== ''
-    && normTrim(selectedOutlet.existingKyc.ifscCode) !== '';
+  // Server-judged (existingKyc.bankOnFile — RAW columns, so a hidden / unverified bank counts), the SAME rule as the
+  // server's hadAccount. An older server without the key → the visible prefill (previous behaviour).
+  const hadBankOnFile = selectedOutlet?.existingKyc?.bankOnFile !== undefined
+    ? selectedOutlet.existingKyc.bankOnFile === true
+    : !!selectedOutlet?.existingKyc
+      && normTrim(selectedOutlet.existingKyc.accountNumber) !== ''
+      && normTrim(selectedOutlet.existingKyc.ifscCode) !== '';
   /** The bank step's checklist item for a cheque the (new / first) bank account needs. */
   const newChequeItem = hadBankOnFile
     ? 'A new cancelled cheque for the changed bank account'

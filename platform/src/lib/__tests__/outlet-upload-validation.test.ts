@@ -670,8 +670,8 @@ describe('re-KYC template — single Payment details column + old-template compa
     const text = getReKYCFlagTemplateData().dosAndDonts.map(r => r.join(' ')).join('\n');
     expect(text).toMatch(/Bank OR UPI/);
     expect(text).toMatch(/new cancelled cheque/);
-    expect(text).toMatch(/no usable bank account or UPI ID on file/);
-    expect(text).toMatch(/captured at redemption and not yet verified counts as on file/);
+    expect(text).toMatch(/no bank account or UPI ID on file/);
+    expect(text).toMatch(/Any payout on file counts, including one that is not yet verified/);
     expect(text).toMatch(/Bank Name \/ Account Holder Name \/ Account Number/);
     expect(text).toMatch(/older template/i);
     expect(text).toMatch(/except payment details when none are on file/); // no contradiction with AUTOMATIC
@@ -692,8 +692,8 @@ describe('re-KYC template — single Payment details column + old-template compa
     expect(html).toContain('Payment details (Bank or UPI)');
     expect(html).toMatch(/picks <strong>Bank<\/strong> or <strong>UPI<\/strong>/);
     expect(html).toMatch(/new cancelled cheque/);
-    expect(html).toMatch(/no usable bank account or UPI ID on file/);
-    expect(html).toMatch(/not yet verified<\/strong> counts as on file/);
+    expect(html).toMatch(/no bank account or UPI ID on file/);
+    expect(html).toMatch(/Any payout on file counts, including one that is <strong>not yet verified<\/strong>/);
     expect(html).toMatch(/Only the exact word <code>Yes<\/code>/);
   });
 
@@ -707,6 +707,7 @@ describe('re-KYC template — single Payment details column + old-template compa
     expect(res.notices).toEqual([REKYC_OLD_TEMPLATE_NOTICE]);
     expect(res.notices?.[0]).toMatch(/older template — download the new one/);
     expect(res.rows[0].warnings).toEqual([REKYC_CHEQUE_MERGED_WARNING]);
+    expect(REKYC_CHEQUE_MERGED_WARNING).toMatch(/a new cancelled cheque will be required/); // matches the wizard's behaviour
     expect(res.rows[1].warnings).toBeUndefined();
     const report = buildReKYCErrorReport(res, rows);
     expect(report.rows[0]['Payment details (Bank or UPI)']).toBe('Yes');
