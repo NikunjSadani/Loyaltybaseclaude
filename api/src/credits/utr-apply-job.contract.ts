@@ -51,6 +51,8 @@ export const UTR_APPLY_MAX_ATTEMPTS = 3;
 export const UTR_APPLY_STALE_HEARTBEAT_MINUTES = 10;
 /** Heartbeat + progress write interval while running. */
 export const UTR_APPLY_HEARTBEAT_MS = 15_000;
+/** After a hand-back (temporary error / busy lock) the worker tries the job again after this pause (one retry pass per run). */
+export const UTR_APPLY_RETRY_PAUSE_MS = 30_000;
 /**
  * A job still QUEUED this long after it was queued never started (the worker is not running): it is marked FAILED with a
  * plain reason, its file dropped, and it is never claimed afterwards — no silent "queued forever", no surprise apply
@@ -89,7 +91,12 @@ export interface UtrApplyJobDto {
   secondsSinceUpdate: number;
   /** Seconds since it finished (null while queued / running) — the page shows a result finished in the last 24 h. */
   secondsSinceFinished: number | null;
+  /** Claims so far (an attempt that was handed back counts; a stop does not). */
   attempts: number;
+  /** After this many attempts without finishing the job is FAILED. */
+  maxAttempts: number;
+  /** QUEUED again after an attempt (temporary error / busy lock) — it retries automatically. */
+  retrying: boolean;
   /** DONE: the apply's answer (same fields as the old synchronous apply response). */
   result: UtrApplyResult | null;
   /** FAILED: why, in plain words (nothing of that attempt was written). */

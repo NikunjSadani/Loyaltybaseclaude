@@ -25,6 +25,10 @@ export interface UtrApplyJob {
   secondsSinceUpdate: number;
   /** Server-clock seconds since it finished (null while queued / running). */
   secondsSinceFinished: number | null;
+  /** Attempts so far / the limit; `retrying` = handed back after an attempt, waiting for the next one. */
+  attempts: number;
+  maxAttempts: number;
+  retrying: boolean;
   /** DONE: the apply's answer — the same fields the old synchronous apply returned. */
   result: Record<string, unknown> | null;
   /** FAILED: the server's reason (it already says nothing of that attempt was applied). */
@@ -74,6 +78,10 @@ export function newRequestId(): string {
 
 /** "QUEUED for 3+ min" / "no progress for 1+ min" notes — from the server-clock age, never the browser's clock. */
 export function utrJobStallText(j: UtrApplyJob): string | null {
+  // Handed back after an attempt (temporary error / busy lock): it retries by itself — never "worker may not be running".
+  if (j.status === 'QUEUED' && j.attempts > 0) {
+    return `Retrying automatically (attempt ${Math.min(j.attempts + 1, j.maxAttempts)} of ${j.maxAttempts}) — nothing has been applied yet.`;
+  }
   if (j.status === 'QUEUED' && j.secondsSinceUpdate >= UTR_JOB_NOT_STARTED_AFTER_SECONDS) {
     return `The apply hasn't started yet — the background worker may not be running. Contact Gifsy tech (job id ${j.id}).`;
   }
@@ -141,6 +149,9 @@ export function readUtrJob(v: unknown): UtrApplyJob | null {
     finishedAt: str(o.finishedAt),
     secondsSinceUpdate: num(o.secondsSinceUpdate),
     secondsSinceFinished: typeof o.secondsSinceFinished === 'number' && Number.isFinite(o.secondsSinceFinished) ? Math.max(0, o.secondsSinceFinished) : null,
+    attempts: num(o.attempts),
+    maxAttempts: num(o.maxAttempts) || 3,
+    retrying: o.retrying === true || (o.status === 'QUEUED' && num(o.attempts) > 0),
     result: o.result && typeof o.result === 'object' ? (o.result as Record<string, unknown>) : null,
     error: str(o.error),
   };
@@ -200,4 +211,7 @@ export function isMissingRoute(status: number, json: unknown): boolean {
 }
 
 /** A lookup that can fail: found / definitely none / could not tell. */
-export type JobLookup = { kind: 'found'; job: UtrApplyJob } | { kind: 'none' } | { kind: 'unknown' };
+export type JobLookup =
+  | { kind: 'found'; job: UtrApplyJob; /** latest only: the newest DONE in 24 h when the newest job is not DONE */ recentDone?: UtrApplyJob | null }
+  | { kind: 'none' }
+  | { kind: 'unknown' };
