@@ -5,11 +5,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Plus, Search } from 'lucide-react';
 import { isIdentityChanged } from '@/lib/page-identity';
-import { formatCampaignMonth as monthLabel, formatCampaignMonthRange as monthRangeLabel } from '@/lib/visibility-campaigns-shared';
+import {
+  formatCampaignCount as fmt, formatCampaignMonth as monthLabel, formatCampaignMonthRange as monthRangeLabel,
+} from '@/lib/visibility-campaigns-shared';
 import {
   visibilityCampaignsApi, type CampaignDto, type CampaignStatus, type Pagination,
 } from '@/lib/visibility-campaigns';
-import { ErrorBlock, LoadingBlock, StatusBadge } from './campaign-ui';
+import { ErrorBlock, LoadingBlock, StatusBadge, outletsText } from './campaign-ui';
 
 const STATUS_FILTERS: Array<{ value: '' | CampaignStatus; label: string }> = [
   { value: '', label: 'All' },
@@ -117,12 +119,12 @@ export function CampaignList({ onOpen, onCreate }: { onOpen: (id: string) => voi
                   </td>
                   <td className="px-3 py-2"><StatusBadge status={c.status} label={c.statusLabel} /></td>
                   <td className="px-3 py-2 text-gray-700 whitespace-nowrap">{monthRangeLabel(c.startMonth, c.endMonth)}</td>
-                  <td className="px-3 py-2 text-right tabular-nums">{c.outletCount}</td>
+                  <td className="px-3 py-2 text-right tabular-nums">{fmt(c.outletCount)}</td>
                   <td className="px-3 py-2 text-[11px] text-gray-600">
                     {c.progress && c.status === 'LIVE' ? (
                       <span>
-                        {monthLabel(c.progress.month)}: {c.progress.outletsThisMonth} outlets · {c.progress.approved} approved ·{' '}
-                        {c.progress.submitted} waiting · {c.progress.onHold} on hold · {c.progress.rejected + c.progress.changesRequested} rejected / re-take
+                        {monthLabel(c.progress.month)}: {outletsText(c.progress.outletsThisMonth)} · {fmt(c.progress.approved)} approved ·{' '}
+                        {fmt(c.progress.submitted)} waiting · {fmt(c.progress.onHold)} on hold · {fmt(c.progress.rejected + c.progress.changesRequested)} rejected / re-take
                       </span>
                     ) : <span className="text-gray-400">—</span>}
                   </td>
@@ -142,7 +144,7 @@ export function CampaignList({ onOpen, onCreate }: { onOpen: (id: string) => voi
         <div className="flex items-center justify-end gap-2 text-xs text-gray-600">
           <button type="button" disabled={page <= 1 || loading} onClick={() => setPage((p) => p - 1)}
             className="px-2.5 py-1 border border-gray-300 rounded-lg disabled:opacity-40">Previous</button>
-          <span>Page {pagination.page} of {pagination.pages} · {pagination.total} campaigns</span>
+          <span>Page {fmt(pagination.page)} of {fmt(pagination.pages)} · {fmt(pagination.total)} campaigns</span>
           <button type="button" disabled={page >= pagination.pages || loading} onClick={() => setPage((p) => p + 1)}
             className="px-2.5 py-1 border border-gray-300 rounded-lg disabled:opacity-40">Next</button>
         </div>

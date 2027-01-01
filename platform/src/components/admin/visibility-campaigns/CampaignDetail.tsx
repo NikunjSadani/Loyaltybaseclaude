@@ -6,13 +6,13 @@
  * Every refusal is the server's own words (an un-archive clash names the outlets + other campaigns).
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Loader2 } from 'lucide-react';
 import { isIdentityChanged } from '@/lib/page-identity';
 import { currentIstMonth } from '@/lib/visibility-report';
 import { formatCampaignMonth as monthLabel, formatCampaignMonthRange as monthRangeLabel } from '@/lib/visibility-campaigns-shared';
 import { visibilityCampaignsApi, type CampaignDto, type CampaignWriteFailure } from '@/lib/visibility-campaigns';
-import { ErrorBlock, LoadingBlock, RefusalNote, StatusBadge } from './campaign-ui';
+import { ErrorBlock, LoadingBlock, RefusalNote, StatusBadge, outletsText } from './campaign-ui';
 import { CampaignEditor } from './CampaignEditor';
 import { CampaignOutlets } from './CampaignOutlets';
 import { CampaignFormPanel } from './CampaignFormPanel';
@@ -28,21 +28,40 @@ const TABS: Array<{ key: Tab; label: string }> = [
 
 type Action = 'end' | 'archive' | 'unarchive';
 
-export function CampaignDetail({ campaignId, onBack }: { campaignId: string; onBack: () => void }) {
+export const UNSAVED_FORM_TEXT = 'You have unsaved photo form changes — leave without saving?';
+export const UNSAVED_DETAILS_TEXT = 'You have unsaved changes to this campaign’s details — leave without saving?';
+
+export function CampaignDetail({
+  campaignId, onBack, onDirtyChange,
+}: {
+  campaignId: string;
+  onBack: () => void;
+  /** Whether this campaign has unsaved edits (details or photo form) — the caller guards its own exits with it. */
+  onDirtyChange?: (dirty: boolean) => void;
+}) {
   const [campaign, setCampaign] = useState<CampaignDto | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>('details');
-  // Unsaved photo-form draft edits — ask before leaving the Photo form tab / the campaign.
+  // Unsaved edits on the Details tab / the Photo form tab — ask before leaving that tab or the campaign.
+  const [detailsDirty, setDetailsDirty] = useState(false);
   const [formDirty, setFormDirty] = useState(false);
-  const leaveFormOk = () => !formDirty || window.confirm('You have unsaved photo form changes — leave without saving?');
+  const tabDirty = (t: Tab) => (t === 'details' && detailsDirty) || (t === 'form' && formDirty);
+  /** True when it is fine to leave the current tab (nothing unsaved, or the admin said leave). */
+  const leaveTabOk = () => !tabDirty(tab) || window.confirm(tab === 'form' ? UNSAVED_FORM_TEXT : UNSAVED_DETAILS_TEXT);
   const selectTab = (next: Tab) => {
     if (next === tab) return;
-    if (tab === 'form' && !leaveFormOk()) return;
+    if (!leaveTabOk()) return;
     if (tab === 'form') setFormDirty(false);
+    if (tab === 'details') setDetailsDirty(false);
     setTab(next);
   };
-  const back = () => { if (tab === 'form' && !leaveFormOk()) return; onBack(); };
+  const back = () => { if (!leaveTabOk()) return; onBack(); };
+  const dirty = detailsDirty || formDirty;
+  const dirtyCb = useRef(onDirtyChange);
+  dirtyCb.current = onDirtyChange;
+  useEffect(() => { dirtyCb.current?.(dirty); }, [dirty]);
+  useEffect(() => () => { dirtyCb.current?.(false); }, []);
   const [busy, setBusy] = useState<Action | null>(null);
   const [refusal, setRefusal] = useState<CampaignWriteFailure | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -68,7 +87,9 @@ export function CampaignDetail({ campaignId, onBack }: { campaignId: string; onB
         : a === 'archive'
           ? `Archive "${campaign.name}"? It has not started, so no rep has captured it. You can un-archive it before its start month.`
           : `Un-archive "${campaign.name}"?`;
-    if (!window.confirm(question)) return;
+    // The action reloads the details from the server — unsaved edits there would be lost, so say so.
+    const lost = tab === 'details' && detailsDirty ? '\n\nYour unsaved changes to the details will be lost.' : '';
+    if (!window.confirm(question + lost)) return;
     setBusy(a);
     setRefusal(null);
     setNotice(null);
@@ -111,7 +132,7 @@ export function CampaignDetail({ campaignId, onBack }: { campaignId: string; onB
             <StatusBadge status={campaign.status} label={campaign.statusLabel} />
           </div>
           <p className="text-xs text-gray-600">
-            {monthRangeLabel(campaign.startMonth, campaign.endMonth)} · {campaign.outletCount === 1 ? '1 outlet' : `${campaign.outletCount} outlets`} ·{' '}
+            {monthRangeLabel(campaign.startMonth, campaign.endMonth)} · {outletsText(campaign.outletCount)} ·{' '}
             {campaign.formVersion != null
               ? `Photo form version ${campaign.formVersion}`
               : <span className="text-red-600">Photo form not published — reps cannot capture</span>}
@@ -133,9 +154,10 @@ export function CampaignDetail({ campaignId, onBack }: { campaignId: string; onB
       {refusal && <RefusalNote error={refusal.error} clashes={refusal.clashes} totalClashes={refusal.totalClashes} testId="campaign-action-refusal" />}
       {notice && <p role="status" className="text-xs text-green-700">{notice}</p>}
 
-      <div className="flex gap-1 border-b border-gray-200 overflow-x-auto" role="tablist" aria-label="Campaign sections">
+      {/* Same pattern as the /admin/visibility tabs: plain buttons, the open one aria-pressed. */}
+      <div className="flex gap-1 border-b border-gray-200 overflow-x-auto" role="group" aria-label="Campaign sections">
         {TABS.map((t) => (
-          <button key={t.key} type="button" role="tab" aria-selected={tab === t.key} onClick={() => selectTab(t.key)}
+          <button key={t.key} type="button" aria-pressed={tab === t.key} onClick={() => selectTab(t.key)}
             className={`shrink-0 px-4 py-2 text-sm font-medium border-b-2 -mb-px ${tab === t.key ? 'border-[var(--brand-primary)] text-[var(--brand-primary)]' : 'border-transparent text-gray-500 hover:text-gray-700'}`}>
             {t.label}
           </button>
@@ -144,7 +166,7 @@ export function CampaignDetail({ campaignId, onBack }: { campaignId: string; onB
 
       {/* Keyed on updatedAt: any change (save, End now, un-archive) re-seeds the fields from the server's values. */}
       {tab === 'details' && (
-        <CampaignEditor key={`${campaign.id}-${campaign.updatedAt}`} campaign={campaign}
+        <CampaignEditor key={`${campaign.id}-${campaign.updatedAt}`} campaign={campaign} onDirtyChange={setDetailsDirty}
           onSaved={(c) => { changed(c); setRefusal(null); setNotice('Campaign saved.'); }} />
       )}
       {tab === 'outlets' && <CampaignOutlets campaign={campaign} onCampaignChange={changed} />}

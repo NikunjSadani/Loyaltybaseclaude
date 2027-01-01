@@ -37,6 +37,8 @@ import { MatchingOutletCount, ScopeOptionsStatus } from '@/components/admin/appl
 import { useScopeOptions, valueOptions } from '@/lib/kpi-scope';
 import { useIsGifsyAdmin } from '@/lib/use-is-gifsy-admin';
 import { refreshGifsySettings } from '@/lib/gifsy-settings';
+import { visibilityCampaignsApi, type CampaignSwitchSummary } from '@/lib/visibility-campaigns';
+import { formatCampaignCount } from '@/lib/visibility-campaigns-shared';
 
 const SALES_LEVELS: SalesRole[] = ['XSR', 'SO', 'ASM', 'RSM', 'ZNM', 'NSM'];
 
@@ -62,6 +64,49 @@ export function describeWindows(freq: number): string {
       return `[${start}–${end}]`;
     })
     .join(' ');
+}
+
+/** The summary only when every number is really there (anything else = "could not be loaded", never "0"). */
+function validSwitchSummary(s: unknown): CampaignSwitchSummary | null {
+  if (!s || typeof s !== 'object') return null;
+  const o = s as Record<string, unknown>;
+  const ok = ['liveCampaigns', 'liveOutlets', 'heldCaptures'].every((k) => typeof o[k] === 'number' && Number.isFinite(o[k]));
+  return ok ? (o as unknown as CampaignSwitchSummary) : null;
+}
+
+/**
+ * The question asked before a save that turns visibility campaigns on / off. `summary` null = the numbers could not be
+ * loaded (the question is still asked, and says so).
+ */
+export function campaignsSwitchQuestion(turningOn: boolean, summary: CampaignSwitchSummary | null): string {
+  const n = formatCampaignCount;
+  const noNumbers = 'The current numbers could not be loaded.';
+  if (turningOn) {
+    const live = !summary
+      ? noNumbers
+      : summary.liveCampaigns === 0
+        ? 'There are no live campaigns yet — reps will see no outlets until you add one.'
+        : `Right now ${summary.liveCampaigns === 1 ? '1 live campaign has' : `${n(summary.liveCampaigns)} live campaigns have`} ${summary.liveOutlets === 1 ? '1 outlet' : `${n(summary.liveOutlets)} outlets`}.`;
+    return [
+      'Turn ON visibility campaigns for this client?',
+      'From this month on, reps will only see outlets that are in a live campaign.',
+      live,
+      'The month you first turn this on is recorded; months before it are not affected.',
+    ].join('\n\n');
+  }
+  const held = !summary
+    ? `${noNumbers} Captures on hold will be hidden too.`
+    : summary.heldCaptures === 0
+      ? 'No captures are on hold.'
+      : `${summary.heldCaptures === 1 ? '1 capture on hold' : `${n(summary.heldCaptures)} captures on hold`} will be hidden too.`;
+  return [
+    'Turn OFF visibility campaigns for this client?',
+    'The campaign screens and the visibility audit queue will be hidden.',
+    held,
+    // Owner decision 2027-01-01 (server: campaignRuleApplies): switched off, every month uses the normal visibility scope
+    // again; the first switch-on month is kept, so turning campaigns on later keeps the original campaign months.
+    'Reports and points then use the normal visibility scope for every month. The month campaigns were first turned on is kept, so turning them on again later keeps the campaign months.',
+  ].join('\n\n');
 }
 
 export function VisibilityConfigEditor() {
@@ -198,6 +243,14 @@ export function VisibilityConfigEditor() {
       return;
     }
     setSaving(true);
+    // Turning the campaigns switch on / off changes what reps see — confirm it first, with the live numbers (only when
+    // the switch itself changed; a save that leaves it alone — every other tenant — asks nothing). At 2× a month the
+    // server refuses the switch anyway (warned above), so nothing would change → no question then.
+    if (campaignsChanged && !campaignsFrequencyClash) {
+      const summary = await visibilityCampaignsApi.switchSummary().catch(() => null);
+      const ok = window.confirm(campaignsSwitchQuestion(config.campaigns === true, validSwitchSummary(summary?.success ? summary.data : null)));
+      if (!ok) { setSaving(false); return; }
+    }
     const res = await visibilityApi.setConfig({
       outletScope: config.outletScope,
       frequencyPerMonth: config.frequencyPerMonth,

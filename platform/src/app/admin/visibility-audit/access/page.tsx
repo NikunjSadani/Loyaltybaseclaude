@@ -28,6 +28,7 @@ import {
   type AuditorGrantRow,
 } from '@/lib/visibility-audit';
 import { formatISTDateTime } from '@/lib/ist-date';
+import { formatCampaignCount } from '@/lib/visibility-campaigns-shared';
 
 type ListState =
   | { status: 'loading' }
@@ -52,9 +53,9 @@ export default function AuditorAccessPage() {
         </h1>
       </div>
       {session.loading ? (
-        <div className="flex items-center justify-center py-16" role="status">
+        <div className="flex items-center justify-center gap-2 py-16 text-sm text-gray-500" role="status" aria-live="polite">
           <Loader2 className="h-6 w-6 animate-spin text-gray-300" aria-hidden />
-          <span className="sr-only">Loading…</span>
+          <span>Loading…</span>
         </div>
       ) : role !== 'CLIENT_ADMIN' && role !== 'GIFSY_ADMIN' ? (
         <p role="status" data-testid="access-role-note" className="rounded-2xl border border-gray-200 bg-white px-4 py-6 text-sm text-gray-700">
@@ -157,9 +158,9 @@ function AuditorAccess({ gifsy }: { gifsy: boolean }) {
       )}
 
       {list.status === 'loading' && (
-        <div className="flex items-center justify-center py-12" role="status">
+        <div className="flex items-center justify-center gap-2 py-12 text-sm text-gray-500" role="status" aria-live="polite" data-testid="access-loading">
           <Loader2 className="h-6 w-6 animate-spin text-gray-300" aria-hidden />
-          <span className="sr-only">Loading auditors…</span>
+          <span>Loading auditors…</span>
         </div>
       )}
       {list.status === 'error' && (
@@ -181,7 +182,7 @@ function AuditorAccess({ gifsy }: { gifsy: boolean }) {
             </p>
           )}
           {list.refreshing && (
-            <p role="status" className="text-xs text-gray-500">
+            <p role="status" aria-live="polite" className="text-xs text-gray-500">
               <Loader2 className="mr-1 inline h-3 w-3 animate-spin" aria-hidden /> Checking the latest state…
             </p>
           )}
@@ -224,7 +225,7 @@ function AuditorAccess({ gifsy }: { gifsy: boolean }) {
 
           <section aria-labelledby="current-auditors" className="space-y-2">
             <h2 id="current-auditors" className="text-sm font-semibold text-gray-900">
-              Visibility Auditors ({live.length})
+              Visibility Auditors ({formatCampaignCount(live.length)})
             </h2>
             {live.length === 0 ? (
               <p className="rounded-xl border border-gray-200 bg-white px-4 py-4 text-sm text-gray-600" data-testid="access-none">
@@ -259,7 +260,7 @@ function AuditorAccess({ gifsy }: { gifsy: boolean }) {
           {past.length > 0 && (
             <section aria-labelledby="past-auditors" className="space-y-2">
               <h2 id="past-auditors" className="text-sm font-semibold text-gray-900">
-                Access turned off ({past.length})
+                Access turned off ({formatCampaignCount(past.length)})
               </h2>
               <ul className="space-y-1.5" aria-label="Access turned off">
                 {past.map((g) => (
@@ -289,6 +290,7 @@ function AuditorAccess({ gifsy }: { gifsy: boolean }) {
             setOutcome({ tone: 'bad', text });
             void load();
           }}
+          onRefused={() => void load()}
         />
       )}
     </div>
@@ -300,27 +302,45 @@ function ConfirmDialog({
   onClose,
   onDone,
   onFailed,
+  onRefused,
 }: {
   pending: NonNullable<Pending>;
   onClose: () => void;
   onDone: (text: string) => void;
   onFailed: (text: string) => void;
+  /** A refusal shown inside the dialog (turn-off) — the page re-reads the list meanwhile. */
+  onRefused: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState('');
+  // A refused turn-off keeps the dialog (and the typed note) open with the server's words — never a lost note.
+  const [revokeError, setRevokeError] = useState<string | null>(null);
+  const revokeErrorRef = useRef<HTMLParagraphElement>(null);
   const sending = useRef(false);
   const isGrant = pending.kind === 'grant';
   const person = isGrant ? pending.user : pending.grant;
   const name = who(person);
 
+  useEffect(() => {
+    if (revokeError) revokeErrorRef.current?.focus();
+  }, [revokeError]);
+
   const confirm = async () => {
     if (sending.current) return;
     sending.current = true;
     setBusy(true);
+    setRevokeError(null);
     const r = isGrant ? await visibilityAuditApi.grant(pending.user.userId) : await visibilityAuditApi.revoke(pending.grant.userId, note);
     sending.current = false;
     setBusy(false);
-    if (!r.ok) return onFailed(`Nothing was changed for ${name}: ${r.message}`);
+    if (!r.ok) {
+      if (!isGrant) {
+        setRevokeError(`Nothing was changed for ${name}: ${r.message}`);
+        onRefused();
+        return;
+      }
+      return onFailed(`Nothing was changed for ${name}: ${r.message}`);
+    }
     onDone(isGrant ? `${name} is now a Visibility Auditor.` : `${name} is no longer a Visibility Auditor.`);
   };
 
@@ -352,11 +372,22 @@ function ConfirmDialog({
             />
           </div>
         )}
+        {revokeError && (
+          <p
+            ref={revokeErrorRef}
+            tabIndex={-1}
+            role="alert"
+            data-testid="revoke-error"
+            className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800 focus:outline-none"
+          >
+            {revokeError} Your note is kept — try again or cancel.
+          </p>
+        )}
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" onClick={onClose} disabled={busy}>
             Cancel
           </Button>
-          <Button type="button" onClick={() => void confirm()} disabled={busy}>
+          <Button type="button" variant={isGrant ? 'default' : 'destructive'} onClick={() => void confirm()} disabled={busy}>
             {busy ? <Loader2 className="mr-1 h-4 w-4 animate-spin" aria-hidden /> : null}
             {isGrant ? 'Give access' : 'Turn off access'}
           </Button>

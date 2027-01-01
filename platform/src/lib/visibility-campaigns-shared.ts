@@ -28,6 +28,29 @@ export function formatCampaignMonthRange(fromMonth: string, toMonth: string): st
     : `${formatCampaignMonth(fromMonth)} – ${formatCampaignMonth(toMonth)}`;
 }
 
+/** A count in Indian digit grouping (1,23,456) — every campaign / audit / sales-campaign number goes through this. */
+export function formatCampaignCount(n: number | null | undefined): string {
+  if (typeof n !== 'number' || !Number.isFinite(n)) return '0';
+  return n.toLocaleString('en-IN');
+}
+
+/** An ISO instant as an IST date + time ("1 Jan 2027, 2:05 pm IST"); bad input → '—'. */
+export function formatCampaignIstDateTime(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  const s = d.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  });
+  return `${s} IST`;
+}
+
 /** Backend view paths are `/v1/…`; the browser calls the same-origin `/api/…` proxy. Idempotent. */
 export function toBrowserPath(p: string): string {
   return p.replace(/^\/v1\//, '/api/');

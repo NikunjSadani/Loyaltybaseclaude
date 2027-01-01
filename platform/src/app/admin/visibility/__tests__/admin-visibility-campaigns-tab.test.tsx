@@ -22,7 +22,15 @@ vi.mock('@/components/admin/VisibilityCaptureQueue', () => ({ VisibilityCaptureQ
 vi.mock('@/components/admin/VisibilityReportView', () => ({ VisibilityReportView: () => <div data-testid="stub-report" /> }));
 vi.mock('@/components/admin/VisibilityAmountUploadPanel', () => ({ VisibilityAmountUploadPanel: () => <div /> }));
 vi.mock('@/components/admin/VisibilityGuideEditor', () => ({ VisibilityGuideEditor: () => <div data-testid="stub-guide" /> }));
-vi.mock('@/components/admin/visibility-campaigns/CampaignsManager', () => ({ CampaignsManager: () => <div data-testid="stub-campaigns" /> }));
+vi.mock('@/components/admin/visibility-campaigns/CampaignsManager', () => ({
+  UNSAVED_CAMPAIGN_TEXT: 'You have unsaved campaign changes — leave without saving?',
+  // The stub reports unsaved edits through the real prop, like the manager does.
+  CampaignsManager: ({ onDirtyChange }: { onDirtyChange?: (d: boolean) => void }) => (
+    <div data-testid="stub-campaigns">
+      <input aria-label="stub make dirty" type="checkbox" onChange={(e) => onDirtyChange?.(e.target.checked)} />
+    </div>
+  ),
+}));
 
 import VisibilityAdminPage from '../page';
 
@@ -56,5 +64,25 @@ describe('AVC — Campaigns tab', () => {
     expect(screen.queryByTestId('stub-campaigns')).not.toBeInTheDocument();
     expect(screen.getByTestId('stub-config')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /campaigns/i })).not.toBeInTheDocument();
+  });
+
+  it('AVC4 (U5): unsaved campaign edits → leaving the Campaigns tab asks; Cancel stays, OK leaves; clean → no question', () => {
+    mockSettings = { ...BASE, visibilityConfig: { ...CFG, campaigns: true } };
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    render(<VisibilityAdminPage />);
+    fireEvent.click(screen.getByRole('button', { name: /campaigns/i }));
+    fireEvent.click(screen.getByLabelText('stub make dirty'));
+    fireEvent.click(screen.getByRole('button', { name: 'Form' }));
+    expect(confirmSpy).toHaveBeenCalledWith('You have unsaved campaign changes — leave without saving?');
+    expect(screen.getByTestId('stub-campaigns')).toBeInTheDocument();
+    confirmSpy.mockReturnValue(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Form' }));
+    expect(screen.getByTestId('stub-form')).toBeInTheDocument();
+    // Back on Campaigns with nothing unsaved → leaving asks nothing.
+    confirmSpy.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: /campaigns/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Config' }));
+    expect(confirmSpy).not.toHaveBeenCalled();
+    confirmSpy.mockRestore();
   });
 });

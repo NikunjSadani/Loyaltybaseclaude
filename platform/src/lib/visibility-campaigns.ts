@@ -154,7 +154,29 @@ export interface CampaignOutletRow {
   removedAt: string | null;
   removedBy: ActorRef | null;
 }
-export interface CampaignOutletListResponse { outlets: CampaignOutletRow[]; pagination: Pagination }
+export interface CampaignOutletListResponse {
+  outlets: CampaignOutletRow[];
+  pagination: Pagination;
+  /**
+   * Active memberships matching the current `q` that "Remove" would act on (not removed AND still in the campaign this
+   * month or later; ignores `includeRemoved`). Drives "Select all N matching outlets". Absent on an older server.
+   */
+  removableTotal?: number;
+}
+
+/** Remove by explicit ids, or every removable outlet matching the search (the server re-counts; 409 if it changed). */
+export type OutletRemoveTarget = string[] | { matching: { q?: string }; expectedTotal: number };
+
+/** The most outlets one "remove all matching" may act on (the server refuses more with a 400). */
+export const REMOVE_MATCHING_MAX = 10_000;
+
+/** GET /campaigns/switch-summary — what turning the campaigns switch on / off would touch (Gifsy, assumed). */
+export interface CampaignSwitchSummary {
+  campaignsOn: boolean;
+  liveCampaigns: number;
+  liveOutlets: number;
+  heldCaptures: number;
+}
 
 export interface CampaignHistoryEvent {
   id: string;
@@ -298,8 +320,14 @@ export const visibilityCampaignsApi = {
       `${BASE}/${encodeURIComponent(id)}/outlets${qs({ ...q, includeRemoved: q.includeRemoved ? 'true' : undefined })}`,
     );
   },
-  removeOutlets(id: string, outletIds: string[]) {
-    return writeJson<OutletRemoveResponse>('POST', `${BASE}/${encodeURIComponent(id)}/outlets/remove`, { outletIds });
+  /** `string[]` = those outlet ids; `{ matching, expectedTotal }` = every removable outlet matching the search. */
+  removeOutlets(id: string, target: OutletRemoveTarget) {
+    const body = Array.isArray(target) ? { outletIds: target } : { matching: target.matching, expectedTotal: target.expectedTotal };
+    return writeJson<OutletRemoveResponse>('POST', `${BASE}/${encodeURIComponent(id)}/outlets/remove`, body);
+  },
+  /** What turning the switch on / off touches (numbers for the confirm). Works with the switch on or off. */
+  switchSummary() {
+    return api.get<CampaignSwitchSummary>(`${BASE}/switch-summary`);
   },
   /** Download the refused rows of a preview (`refusedDownloadUrl` from the server). */
   async downloadRefused(refusedDownloadUrl: string): Promise<{ success: true } | { success: false; error: string }> {

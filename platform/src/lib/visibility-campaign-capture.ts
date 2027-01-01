@@ -14,7 +14,7 @@
  * wording identical.
  */
 import type { SalesEligibleOutlet, SalesEligibleResponse } from '@/lib/visibility-types';
-import { toBrowserPath } from '@/lib/visibility-campaigns-shared';
+import { formatCampaignCount, toBrowserPath } from '@/lib/visibility-campaigns-shared';
 
 /** One live campaign as the sales app shows it (api `SalesCampaignCard`). */
 export interface SalesCampaignCard {
@@ -54,7 +54,7 @@ export function isCampaignEligible(res: object | null | undefined): boolean {
 export function notInCampaignBanner(count: number): string {
   return count === 1
     ? '1 outlet in your team is not in a campaign this month.'
-    : `${count} outlets in your team are not in a campaign this month.`;
+    : `${formatCampaignCount(count)} outlets in your team are not in a campaign this month.`;
 }
 
 /**

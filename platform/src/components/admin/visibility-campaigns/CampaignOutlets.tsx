@@ -12,14 +12,14 @@ import { Download, FileSpreadsheet, Filter, Loader2, Plus, Search, Trash2, X } f
 import { isIdentityChanged } from '@/lib/page-identity';
 import { useScopeOptions, typeOptions, valueOptions } from '@/lib/kpi-scope';
 import { ScopeMultiSelect } from '@/components/admin/scope-multi-select';
-import { formatCampaignMonthRange as monthRangeLabel } from '@/lib/visibility-campaigns-shared';
+import { formatCampaignCount as fmt, formatCampaignMonthRange as monthRangeLabel } from '@/lib/visibility-campaigns-shared';
 import {
-  visibilityCampaignsApi, OUTLET_PREVIEW_ADDABLE,
+  visibilityCampaignsApi, OUTLET_PREVIEW_ADDABLE, REMOVE_MATCHING_MAX,
   type CampaignDto, type CampaignOutletRow, type CampaignRemoveOutcome, type CampaignWriteFailure,
   type OutletConfirmResponse, type OutletFilter, type OutletPreviewResponse, type OutletPreviewRow,
   type OutletPreviewStatus, type OutletRemoveResponse, type Pagination,
 } from '@/lib/visibility-campaigns';
-import { ErrorBlock, LoadingBlock, RefusalNote } from './campaign-ui';
+import { ErrorBlock, LoadingBlock, RefusalNote, outletsText } from './campaign-ui';
 
 const PAGE_SIZE = 50;
 
@@ -47,6 +47,11 @@ function splitList(s: string): string[] {
   return s.split(',').map((x) => x.trim()).filter(Boolean);
 }
 
+/** The server's "this filter matches nothing" refusal (400) — not an error, an empty result. */
+export function isFilterNoMatch(r: { status?: number; error?: string }): boolean {
+  return r.status === 400 && /no outlets in visibility scope match/i.test(r.error ?? '');
+}
+
 export function CampaignOutlets({ campaign, onCampaignChange }: { campaign: CampaignDto; onCampaignChange: (c: CampaignDto) => void }) {
   const readOnly = campaign.status === 'ENDED' || campaign.status === 'ARCHIVED';
 
@@ -60,6 +65,10 @@ export function CampaignOutlets({ campaign, onCampaignChange }: { campaign: Camp
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  // "Select all N matching outlets" (Gmail-style): Remove then acts on every removable outlet matching the search,
+  // server-side, instead of the ticked rows.
+  const [allMatching, setAllMatching] = useState(false);
+  const [removableTotal, setRemovableTotal] = useState<number | null>(null);
   const seq = useRef(0);
 
   const load = useCallback(async () => {
@@ -68,24 +77,38 @@ export function CampaignOutlets({ campaign, onCampaignChange }: { campaign: Camp
     setError(null);
     const res = await visibilityCampaignsApi.listOutlets(campaign.id, { q: q || undefined, includeRemoved, page, limit: PAGE_SIZE });
     if (my !== seq.current) return;
-    setLoading(false);
     if (res.success) {
+      const p = res.data?.pagination ?? null;
+      const lastPage = Math.max(1, p?.pages ?? 1);
+      // The list shrank under this page (a remove / another admin) → go to the last page that exists; the page change
+      // re-runs this load. The stale rows stay greyed (loading) meanwhile instead of flashing "no outlets".
+      if (page > lastPage) { setPage(lastPage); return; }
+      setLoading(false);
       setRows(res.data?.outlets ?? []);
-      setPagination(res.data?.pagination ?? null);
-    } else if (!isIdentityChanged(res)) {
-      setError(res.error || "Couldn't load this campaign's outlets.");
+      setPagination(p);
+      setRemovableTotal(typeof res.data?.removableTotal === 'number' ? res.data.removableTotal : null);
+    } else {
+      setLoading(false);
+      if (!isIdentityChanged(res)) setError(res.error || "Couldn't load this campaign's outlets.");
     }
   }, [campaign.id, q, includeRemoved, page]);
   useEffect(() => { void load(); }, [load]);
-  useEffect(() => { setSelected(new Set()); }, [campaign.id, q, includeRemoved, page]);
+  useEffect(() => { setSelected(new Set()); setAllMatching(false); }, [campaign.id, q, includeRemoved, page]);
 
   const activeRows = useMemo(() => (rows ?? []).filter((r) => !r.removedAt), [rows]);
   const allSelected = activeRows.length > 0 && activeRows.every((r) => selected.has(r.outletId));
-  const toggle = (id: string) => setSelected((s) => {
-    const n = new Set(s);
-    if (n.has(id)) n.delete(id); else n.add(id);
-    return n;
-  });
+  const toggle = (id: string) => {
+    setAllMatching(false);
+    setSelected((s) => {
+      const n = new Set(s);
+      if (n.has(id)) n.delete(id); else n.add(id);
+      return n;
+    });
+  };
+  // Offer "all N matching" only when the whole page is ticked and more outlets than this page match.
+  const canSelectAllMatching = !readOnly && allSelected && removableTotal != null && removableTotal > selected.size;
+  const tooManyToRemove = removableTotal != null && removableTotal > REMOVE_MATCHING_MAX;
+  const removeCount = allMatching && removableTotal != null ? removableTotal : selected.size;
 
   // ── Remove ────────────────────────────────────────────────────────────────────
   const [removing, setRemoving] = useState(false);
@@ -93,23 +116,31 @@ export function CampaignOutlets({ campaign, onCampaignChange }: { campaign: Camp
   const [removeResult, setRemoveResult] = useState<OutletRemoveResponse | null>(null);
 
   const removeSelected = async () => {
-    if (removing || selected.size === 0) return;
-    const n = selected.size;
-    if (!window.confirm(
-      `Remove ${n === 1 ? '1 outlet' : `${n} outlets`} from "${campaign.name}"? An outlet already photographed this month stays until the end of this month.`,
-    )) return;
+    if (removing || removeCount === 0) return;
+    const matching = allMatching && removableTotal != null;
+    const what = outletsText(removeCount);
+    const question = matching
+      ? `Remove all ${what}${q ? ` matching "${q}"` : ''} from "${campaign.name}"? This is every outlet in the list${q ? ' for this search' : ''}, not only this page. An outlet already photographed this month stays until the end of this month.`
+      : `Remove ${what} from "${campaign.name}"? An outlet already photographed this month stays until the end of this month.`;
+    if (!window.confirm(question)) return;
     setRemoving(true);
     setRemoveRefusal(null);
     setRemoveResult(null);
-    const r = await visibilityCampaignsApi.removeOutlets(campaign.id, [...selected]);
+    const r = await visibilityCampaignsApi.removeOutlets(
+      campaign.id,
+      matching ? { matching: { q: q || undefined }, expectedTotal: removableTotal! } : [...selected],
+    );
     setRemoving(false);
     if (r.success) {
       setRemoveResult(r.data);
       setSelected(new Set());
+      setAllMatching(false);
       onCampaignChange(r.data.campaign);
       void load();
     } else if (!isIdentityChanged(r)) {
       setRemoveRefusal(r);
+      // 409 = the list changed since it was counted (nothing was removed) → show the new list to check.
+      if (r.status === 409) { setSelected(new Set()); setAllMatching(false); void load(); }
     }
   };
 
@@ -134,7 +165,9 @@ export function CampaignOutlets({ campaign, onCampaignChange }: { campaign: Camp
   const [downloading, setDownloading] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const resetPreview = () => { setPreview(null); setPreviewRefusal(null); setConfirmRefusal(null); setShowAllRows(false); };
+  // A filter that matches no outlet in visibility scope: a plain empty state, the filters kept for editing (U10).
+  const [filterNoMatch, setFilterNoMatch] = useState(false);
+  const resetPreview = () => { setPreview(null); setPreviewRefusal(null); setConfirmRefusal(null); setShowAllRows(false); setFilterNoMatch(false); };
 
   const runPreview = async () => {
     if (previewing) return;
@@ -150,6 +183,7 @@ export function CampaignOutlets({ campaign, onCampaignChange }: { campaign: Camp
       : await visibilityCampaignsApi.previewOutletsFilter(campaign.id, filter);
     setPreviewing(false);
     if (r.success) setPreview(r.data);
+    else if (mode === 'filter' && isFilterNoMatch(r)) setFilterNoMatch(true);
     else if (!isIdentityChanged(r)) setPreviewRefusal(r);
   };
 
@@ -201,8 +235,8 @@ export function CampaignOutlets({ campaign, onCampaignChange }: { campaign: Camp
         <div role="status" data-testid="remove-outcomes" className="bg-green-50 border border-green-200 rounded-xl p-3 space-y-2">
           <div className="flex items-start justify-between gap-2">
             <p className="text-xs font-semibold text-green-800">
-              Done: {removeResult.removed} removed · {removeResult.endedAtPreviousMonth} left from this month ·{' '}
-              {removeResult.endsAfterThisMonth} stay this month and leave from next month.
+              Done: {fmt(removeResult.removed)} removed · {fmt(removeResult.endedAtPreviousMonth)} left from this month ·{' '}
+              {fmt(removeResult.endsAfterThisMonth)} stay this month and leave from next month.
             </p>
             <button type="button" onClick={() => setRemoveResult(null)} aria-label="Dismiss" className="text-green-700"><X className="w-3.5 h-3.5" aria-hidden /></button>
           </div>
@@ -211,13 +245,13 @@ export function CampaignOutlets({ campaign, onCampaignChange }: { campaign: Camp
             if (list.length === 0) return null;
             return (
               <div key={o} data-testid={`remove-outcome-${o}`}>
-                <p className="text-[11px] font-medium text-gray-800">{OUTCOME_HEADING[o]} — {list.length}</p>
+                <p className="text-[11px] font-medium text-gray-800">{OUTCOME_HEADING[o]} — {fmt(list.length)}</p>
                 <ul className="pl-4 list-disc">
                   {list.slice(0, 50).map((x) => (
                     <li key={x.outletId} className="text-[11px] text-gray-700"><span className="font-mono">{x.outletCode}</span> — {x.message}</li>
                   ))}
                 </ul>
-                {list.length > 50 && <p className="text-[11px] text-gray-500 pl-4">…and {list.length - 50} more.</p>}
+                {list.length > 50 && <p className="text-[11px] text-gray-500 pl-4">…and {fmt(list.length - 50)} more.</p>}
               </div>
             );
           })}
@@ -229,12 +263,12 @@ export function CampaignOutlets({ campaign, onCampaignChange }: { campaign: Camp
       {confirmResult && (
         <div role="status" data-testid="confirm-result" className="bg-green-50 border border-green-200 rounded-xl p-3 space-y-1.5">
           <p className="text-xs font-semibold text-green-800">
-            Added {confirmResult.added === 1 ? '1 outlet' : `${confirmResult.added} outlets`}.
+            Added {outletsText(confirmResult.added)}.
           </p>
           {confirmResult.refused.length > 0 && (
             <>
               <p className="text-xs text-red-700">
-                {confirmResult.refused.length === 1 ? '1 outlet was' : `${confirmResult.refused.length} outlets were`} not added:
+                {confirmResult.refused.length === 1 ? '1 outlet was' : `${fmt(confirmResult.refused.length)} outlets were`} not added:
               </p>
               <ul className="pl-4 list-disc">
                 {confirmResult.refused.slice(0, 50).map((x, i) => (
@@ -243,6 +277,9 @@ export function CampaignOutlets({ campaign, onCampaignChange }: { campaign: Camp
                   </li>
                 ))}
               </ul>
+              {confirmResult.refused.length > 50 && (
+                <p className="text-[11px] text-red-700 pl-4">…and {fmt(confirmResult.refused.length - 50)} more.</p>
+              )}
               {confirmResult.refusedDownloadUrl && (
                 <button type="button" onClick={() => void download(confirmResult.refusedDownloadUrl!)} disabled={downloading}
                   className="flex items-center gap-1 text-[11px] text-[var(--brand-primary)] hover:underline disabled:opacity-50">
@@ -324,6 +361,15 @@ export function CampaignOutlets({ campaign, onCampaignChange }: { campaign: Camp
             </div>
 
             {previewRefusal && <RefusalNote error={previewRefusal.error} testId="preview-refusal" />}
+            {filterNoMatch && (
+              <div role="status" data-testid="preview-no-match"
+                className="bg-gray-50 border border-dashed border-gray-300 rounded-lg px-3 py-4 text-center">
+                <p className="text-sm font-medium text-gray-700">No outlets match these filters</p>
+                <p className="text-[11px] text-gray-500 mt-0.5">
+                  No outlet in visibility scope has all of these. Change or clear a filter above and preview again — nothing was added.
+                </p>
+              </div>
+            )}
 
             {preview && (
               <div className="space-y-2" data-testid="outlet-preview">
@@ -334,7 +380,7 @@ export function CampaignOutlets({ campaign, onCampaignChange }: { campaign: Camp
                   {PREVIEW_ORDER.filter((s) => (preview.counts[s] ?? 0) > 0).map((s) => (
                     <span key={s} data-testid={`preview-count-${s}`}
                       className={`text-[11px] px-2 py-0.5 rounded-full border ${OUTLET_PREVIEW_ADDABLE.has(s) ? 'bg-green-50 border-green-200 text-green-800' : 'bg-red-50 border-red-200 text-red-700'}`}>
-                      {PREVIEW_COUNT_LABEL[s]}: {preview.counts[s]}
+                      {PREVIEW_COUNT_LABEL[s]}: {fmt(preview.counts[s])}
                     </span>
                   ))}
                 </div>
@@ -370,7 +416,7 @@ export function CampaignOutlets({ campaign, onCampaignChange }: { campaign: Camp
                     </table>
                   </div>
                 )}
-                {preview.rows.length > 500 && <p className="text-[11px] text-gray-500">Showing the first 500 rows — download the refused rows for the full list.</p>}
+                {preview.rows.length > 500 && <p className="text-[11px] text-gray-500">Showing the first 500 of {fmt(preview.rows.length)} rows — download the refused rows for the full list.</p>}
                 {preview.refusedDownloadUrl && (
                   <button type="button" onClick={() => void download(preview.refusedDownloadUrl!)} disabled={downloading}
                     className="flex items-center gap-1 text-[11px] text-[var(--brand-primary)] hover:underline disabled:opacity-50">
@@ -383,7 +429,7 @@ export function CampaignOutlets({ campaign, onCampaignChange }: { campaign: Camp
                   <button type="button" onClick={() => void confirm()} disabled={confirming || addableCount === 0}
                     className="flex items-center gap-1.5 px-4 py-2 text-sm font-medium bg-[var(--brand-primary)] text-white rounded-lg disabled:opacity-50">
                     {confirming && <Loader2 className="w-4 h-4 animate-spin" aria-hidden />}
-                    {confirming ? 'Adding…' : `Add ${addableCount === 1 ? '1 outlet' : `${addableCount} outlets`}`}
+                    {confirming ? 'Adding…' : `Add ${outletsText(addableCount)}`}
                   </button>
                 </div>
               </div>
@@ -413,19 +459,63 @@ export function CampaignOutlets({ campaign, onCampaignChange }: { campaign: Camp
               Show removed
             </label>
             {!readOnly && (
-              <button type="button" onClick={() => void removeSelected()} disabled={removing || selected.size === 0}
+              <button type="button" onClick={() => void removeSelected()} disabled={removing || removeCount === 0}
                 className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-red-300 text-red-600 rounded-lg disabled:opacity-40">
                 {removing ? <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden /> : <Trash2 className="w-3.5 h-3.5" aria-hidden />}
-                {removing ? 'Removing…' : `Remove selected${selected.size ? ` (${selected.size})` : ''}`}
+                {removing
+                  ? 'Removing…'
+                  : allMatching
+                    ? `Remove all matching (${fmt(removeCount)})`
+                    : `Remove selected${selected.size ? ` (${fmt(selected.size)})` : ''}`}
               </button>
             )}
           </div>
         </div>
 
+        {/* Gmail-style: the whole page is ticked → offer every matching outlet (server-side), or show that it is on. */}
+        {!readOnly && (canSelectAllMatching || allMatching) && !error && (
+          <div role="status" data-testid="select-all-matching"
+            className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 bg-blue-50 border border-blue-100 rounded-lg px-3 py-2 text-xs text-gray-700">
+            {allMatching ? (
+              <>
+                <span>
+                  All <strong>{outletsText(removableTotal ?? 0)}</strong>{q ? <> matching &quot;{q}&quot;</> : ' in this campaign'} are selected.
+                </span>
+                <button type="button" onClick={() => { setAllMatching(false); setSelected(new Set()); }}
+                  className="font-medium text-[var(--brand-primary)] hover:underline">Clear selection</button>
+              </>
+            ) : (
+              <>
+                <span>All {outletsText(selected.size)} on this page are selected.</span>
+                {tooManyToRemove ? (
+                  <span className="text-amber-800" data-testid="select-all-matching-too-many">
+                    {fmt(removableTotal)} outlets match — more than {fmt(REMOVE_MATCHING_MAX)} can&apos;t be removed at once. Narrow the search to remove them in parts.
+                  </span>
+                ) : (
+                  <button type="button" onClick={() => setAllMatching(true)}
+                    className="font-medium text-[var(--brand-primary)] hover:underline">
+                    Select all {outletsText(removableTotal ?? 0)}{q ? ` matching "${q}"` : ' in this campaign'}
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
         {loading && !rows ? (
           <LoadingBlock label="Loading outlets" />
         ) : error ? (
           <ErrorBlock message={error} onRetry={() => void load()} retrying={loading} />
+        ) : rows && rows.length === 0 && pagination && pagination.total > 0 ? (
+          // This page is empty but the list is not (a page past the end is moved back by the load; this covers the rest).
+          <div role="status" className="text-sm text-gray-500 text-center py-6" data-testid="campaign-outlets-page-empty">
+            <p>No outlets on this page — the list has {outletsText(pagination.total)}.</p>
+            {page > 1 && (
+              <button type="button" onClick={() => setPage(1)} className="mt-2 text-xs text-[var(--brand-primary)] hover:underline">
+                Go to the first page
+              </button>
+            )}
+          </div>
         ) : rows && rows.length === 0 ? (
           <p className="text-sm text-gray-500 text-center py-6" data-testid="campaign-outlets-empty">
             {q ? 'No outlets match this search.' : 'No outlets in this campaign yet. Use "Add outlets" to add them.'}
@@ -438,7 +528,7 @@ export function CampaignOutlets({ campaign, onCampaignChange }: { campaign: Camp
                   {!readOnly && (
                     <th scope="col" className="px-2 py-1.5 w-8">
                       <input type="checkbox" aria-label="Select all outlets on this page" checked={allSelected}
-                        onChange={() => setSelected(allSelected ? new Set() : new Set(activeRows.map((r) => r.outletId)))} />
+                        onChange={() => { setAllMatching(false); setSelected(allSelected ? new Set() : new Set(activeRows.map((r) => r.outletId))); }} />
                     </th>
                   )}
                   <th scope="col" className="text-left px-2 py-1.5">Outlet code</th>
@@ -478,7 +568,7 @@ export function CampaignOutlets({ campaign, onCampaignChange }: { campaign: Camp
           <div className="flex items-center justify-end gap-2 text-xs text-gray-600">
             <button type="button" disabled={page <= 1 || loading} onClick={() => setPage((p) => p - 1)}
               className="px-2.5 py-1 border border-gray-300 rounded-lg disabled:opacity-40">Previous</button>
-            <span>Page {pagination.page} of {pagination.pages} · {pagination.total} outlets</span>
+            <span>Page {fmt(pagination.page)} of {fmt(pagination.pages)} · {outletsText(pagination.total)}</span>
             <button type="button" disabled={page >= pagination.pages || loading} onClick={() => setPage((p) => p + 1)}
               className="px-2.5 py-1 border border-gray-300 rounded-lg disabled:opacity-40">Next</button>
           </div>

@@ -6,11 +6,13 @@
  * VCS2: Gifsy Admin turns it on at frequency 1 → `campaigns: true` sent; settings refreshed so the tab appears.
  * VCS3: on at frequency ≠ 1 → warning shown, and the server's refusal is shown in its own words.
  * VCS4: not the owner → toggle disabled with the reason.
+ * VCS5–9 (U7): a save that changes the switch asks first, with the live numbers from /campaigns/switch-summary (or says
+ *   they could not be loaded); Cancel saves nothing; a save that leaves the switch alone asks nothing.
  */
 
 import React from 'react';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { vi, describe, it, expect, beforeEach } from 'vitest';
+import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 
 const v = vi.hoisted(() => ({ getConfig: vi.fn(), setConfig: vi.fn(), getForm: vi.fn(), getSalesLevels: vi.fn() }));
 vi.mock('@/lib/visibility', () => ({
@@ -63,6 +65,7 @@ describe('VCS — campaigns switch', () => {
   });
 
   it('VCS2: turning it on sends campaigns: true and refreshes the settings', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
     fireEvent.click(await toggle());
     save();
     await screen.findByText('Visibility configuration saved.');
@@ -98,5 +101,82 @@ describe('VCS — campaigns switch', () => {
     isOwner = false;
     expect(await toggle()).toBeDisabled();
     expect(screen.getByTestId('campaigns-owner-only')).toHaveTextContent('Only a Gifsy Admin can turn this on or off.');
+  });
+});
+
+describe('VCS — confirm before the switch changes (U7)', () => {
+  const summary = (s: Record<string, unknown>) => {
+    apiGet.mockImplementation(async (url: string) =>
+      url === '/api/visibility/campaigns/switch-summary'
+        ? { success: true, data: s }
+        : url === '/api/admin/kpis/scope-options'
+          ? { success: true, data: { outletTypes: [], programs: [], subPrograms: [] } }
+          : { success: true, data: { count: 1 } });
+  };
+  const summaryCalls = () => apiGet.mock.calls.filter((c) => c[0] === '/api/visibility/campaigns/switch-summary').length;
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('VCS5: turning ON with live campaigns → the numbers (en-IN), the switch-on month note; Cancel saves nothing', async () => {
+    summary({ campaignsOn: false, liveCampaigns: 3, liveOutlets: 12345, heldCaptures: 0 });
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    fireEvent.click(await toggle());
+    save();
+    await waitFor(() => expect(confirmSpy).toHaveBeenCalledTimes(1));
+    const q = confirmSpy.mock.calls[0][0] as string;
+    expect(q).toContain('Turn ON visibility campaigns');
+    expect(q).toContain('reps will only see outlets that are in a live campaign');
+    expect(q).toContain('3 live campaigns have 12,345 outlets');
+    expect(q).toContain('months before it are not affected');
+    await waitFor(() => expect(screen.getByRole('button', { name: /save configuration/i })).toBeEnabled());
+    expect(v.setConfig).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Turn on visibility campaigns' })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('VCS6: turning ON with no live campaign → "reps will see no outlets until you add one"', async () => {
+    summary({ campaignsOn: false, liveCampaigns: 0, liveOutlets: 0, heldCaptures: 0 });
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    fireEvent.click(await toggle());
+    save();
+    await screen.findByText('Visibility configuration saved.');
+    expect(confirmSpy.mock.calls[0][0]).toContain('There are no live campaigns yet — reps will see no outlets until you add one.');
+    expect(v.setConfig.mock.calls[0][0].campaigns).toBe(true);
+  });
+
+  it('VCS7: turning OFF → campaign screens, audit queue and N held captures hidden; reports keep the rule', async () => {
+    v.getConfig.mockResolvedValue({ success: true, data: { ...BASE, campaigns: true } });
+    summary({ campaignsOn: true, liveCampaigns: 2, liveOutlets: 40, heldCaptures: 1500 });
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    fireEvent.click(await toggle());
+    save();
+    await screen.findByText('Visibility configuration saved.');
+    const q = confirmSpy.mock.calls[0][0] as string;
+    expect(q).toContain('Turn OFF visibility campaigns');
+    expect(q).toContain('The campaign screens and the visibility audit queue will be hidden.');
+    expect(q).toContain('1,500 captures on hold will be hidden too.');
+    expect(q).toContain('use the normal visibility scope for every month');
+    expect(v.setConfig.mock.calls[0][0].campaigns).toBe(false);
+  });
+
+  it('VCS8: the numbers fail to load → still asked, and says they could not be loaded', async () => {
+    apiGet.mockImplementation(async (url: string) =>
+      url === '/api/visibility/campaigns/switch-summary'
+        ? { success: false, error: 'Server error' }
+        : { success: true, data: { outletTypes: [], programs: [], subPrograms: [], count: 1 } });
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    fireEvent.click(await toggle());
+    save();
+    await screen.findByText('Visibility configuration saved.');
+    const q = confirmSpy.mock.calls[0][0] as string;
+    expect(q).toContain('The current numbers could not be loaded.');
+    expect(q).not.toMatch(/\b0 live campaigns/);
+  });
+
+  it('VCS9: switch untouched (every other tenant) or refused anyway (2×) → no question, no summary request', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm');
+    await toggle();
+    save();
+    await screen.findByText('Visibility configuration saved.');
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(summaryCalls()).toBe(0);
   });
 });

@@ -93,6 +93,16 @@ describe('VISFORM — VisibilityFormBuilder', () => {
     expect(await screen.findByLabelText('Upload sample image')).toBeInTheDocument();
   });
 
+  it('VISFORM3b: the tenant Form tab (no campaign source) never gets the read-only fieldset — every control editable', async () => {
+    render(<VisibilityFormBuilder />);
+    fireEvent.click(await screen.findByRole('button', { name: /add field/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Camera Rear-camera capture/i }));
+    expect(await screen.findByLabelText('Camera instruction')).toBeEnabled();
+    expect(screen.queryByTestId('form-builder-read-only-fields')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Capture GPS on submit' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: /add field/i })).toBeEnabled();
+  });
+
   it('VISFORM5: the local validator accepts a clause keyed on the reserved Outlet Sub-Program source', () => {
     const schema: VisibilityFormSchema = {
       captureGpsOnSubmit: false,

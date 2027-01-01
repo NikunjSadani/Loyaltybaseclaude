@@ -116,6 +116,35 @@ describe('/admin/visibility-audit/access', () => {
     expect(JSON.parse(String((del[1] as RequestInit).body))).toEqual({ reason: 'Moved team' });
   });
 
+  it('turn off refused: the dialog stays open with the server words, the typed note is KEPT, the list is re-read; the confirm is red', async () => {
+    fetchMock.mockImplementation(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'DELETE') return fail('Something went wrong (error 500). Please try again.', 500);
+      return ok(listOf([grant()]));
+    });
+    render(<Page />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Turn off access: Meera' }));
+    const dialog = await screen.findByRole('dialog');
+    const confirm = within(dialog).getByRole('button', { name: 'Turn off access' });
+    expect(confirm.className).toMatch(/red/);
+    fireEvent.change(within(dialog).getByLabelText(/Why \(optional/), { target: { value: 'Moved team' } });
+    const listReadsBefore = fetchMock.mock.calls.filter(([, i]) => !(i as RequestInit | undefined)?.method).length;
+    fireEvent.click(confirm);
+    const err = await within(dialog).findByTestId('revoke-error');
+    expect(err).toHaveAttribute('role', 'alert');
+    expect(err).toHaveTextContent('Nothing was changed for Meera: Something went wrong');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(within(dialog).getByLabelText(/Why \(optional/)).toHaveValue('Moved team');
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([, i]) => !(i as RequestInit | undefined)?.method).length).toBeGreaterThan(listReadsBefore));
+  });
+
+  it('loading is announced with readable text', async () => {
+    fetchMock.mockImplementation(() => new Promise(() => undefined));
+    render(<Page />);
+    const loading = await screen.findByTestId('access-loading');
+    expect(loading).toHaveAttribute('aria-live', 'polite');
+    expect(loading).toHaveTextContent('Loading auditors…');
+  });
+
   it('a refusal is loud (alert, nothing changed + server words) and the list is re-read', async () => {
     fetchMock.mockImplementation(async (_url: string, init?: RequestInit) => {
       if (init?.method === 'POST') return fail('This user already has Visibility Auditor access.', 409);

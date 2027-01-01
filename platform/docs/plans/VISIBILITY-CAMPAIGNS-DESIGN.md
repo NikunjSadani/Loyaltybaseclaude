@@ -1,4 +1,4 @@
-# Visibility campaigns + client Visibility Auditor (Deoleo) — DESIGN (backend Phase 1+2 + FE lanes A/B/C built and integrated on `feat/visibility-campaigns`, unpushed; audits + staging still to do)
+# Visibility campaigns + client Visibility Auditor (Deoleo) — DESIGN (backend Phase 1+2 + FE lanes A/B/C built and integrated on `feat/visibility-campaigns`; audit fix round + owner from-month decision on `feat/vc-fix` — both unpushed; staging still to do)
 
 Status: ✅ APPROVED by owner 2026-12-31 ("yes, approve as recommended") as a PLATFORM-WIDE change, with ONE change:
 open question 4 → **per-campaign photo form** (each campaign has its own form, created as a copy of the tenant form
@@ -225,7 +225,57 @@ carry; each refusal has exactly one wording; nothing in it repeats a contract me
 | GET `/` · POST `/` | as Phase 1; **phones are masked to the last 4 digits** (`XXXXXX3210`) in every grants reply (list, eligible users, grant, revoke) |
 | DELETE `/:userId` | **optional JSON body `{ reason? }`** (≤ 500 chars, recorded on the revoke); 404 no live grant |
 
+## Audit fix round (2027-01-01 — branch `feat/vc-fix`, unpushed)
+
+### Owner decision 2027-01-01 — the campaign rule applies only from the switch-on month
+- `visibilityConfig.campaignsFromMonth` ('YYYY-MM', IST) is SERVER-SET on PUT `/visibility/config` the first time the
+  switch goes off → on (never from the request); KEPT when switched off; NOT moved when switched on again (the original
+  earliest month stays, so the campaign months stay campaign months). The generic Gifsy Settings writer carries it and
+  refuses any change (403). The settings reader returns it only when a valid month is stored (Bajaj never has it).
+- `campaignRuleApplies(cfg, month)` (contract) = switch on AND month ≥ campaignsFromMonth (no valid from-month with the
+  switch on → every month, the pre-decision behaviour). Used by the scope helper (`withVisibilityProgramWhere`, the
+  out-of-scope reason + its select) — so the rep list, report screen, Excel, dashboards, metrics and reminders all follow
+  it — and by the points loader's `scopeCfg` (per compute month). Months before it: exactly the switch-off queries.
+- Switched OFF: every month uses the normal scope again (the design's "switch off ⇒ identical" guarantee is unchanged).
+  ⚠️ Interpretation to confirm with the owner: after a switch-off the earlier campaign months are NOT re-scoped to
+  campaign members in reports (the alternative — keep the campaign rule for the months that ran under campaigns while
+  off — needs a list of on/off periods; not built). A gap between switch-off and a later switch-on is treated as
+  campaign months once the switch is back on (the earliest from-month is kept, as decided).
+
+### Fixes
+- S1 campaign capture: the in-transaction membership re-check runs under `pg_advisory_xact_lock_shared(hashtext('viscamp:'
+  || clientId))` — the same key the campaign service takes exclusively for every membership write.
+- S2 submit / resubmit / sales form read the switch fresh (settings cache busted first).
+- S4 `visibility_campaign_outlets.endedEarlyAt / endedEarlyById` (migration `20270101100000_…_ended_early`): set by remove
+  (ends-after-this-month / ended-last-month); `refit` never extends a marked membership; putting the outlet back clears it.
+- S5 Gifsy approve / reject / per-photo responses strip campaignId + hold* when the switch is off (parity spec).
+- S6 a decision clears a hold only when the derived status leaves SUBMITTED.
+- S7 audit detail: `canApprove:false` + `approveBlockedReason` when a photo is already REJECTED.
+- S9 `campaignId` on report / export with the switch off → 400 "Visibility campaigns are not turned on for this client."
+  (the export KIND still ignores it at run time — the switch may change between queue and run).
+- S10 `FORM_DRAFT_SAVED` / `FORM_COPIED` campaign events (+ AuditLog).
+- S11 no second "Re-take needed" for a capture already REJECTED / CHANGES_REQUESTED; a rep without a login is logged.
+- S12 a campaign form's `sampleImageKey` must be a guide key of the client, or a sample key of the client's own photo
+  form (copied in at create); anything else → 400 on save draft and publish.
+- U3 remove at scale = "select all N matching": `GET /:id/outlets` returns `removableTotal`; `POST /:id/outlets/remove`
+  accepts `{ matching: { q }, expectedTotal }` (re-counted under the lock → 409 when it changed; > 10,000 → 400).
+- U7 `GET /v1/visibility/campaigns/switch-summary` (assumed GIFSY_ADMIN; answered with the switch on or off) →
+  `{ campaignsOn, liveCampaigns, liveOutlets, heldCaptures }` for the config editor's confirm dialog.
+- U14 `AuditQueueResponse.heldTotal` — every held campaign capture of the tenant, independent of the filters.
+
+### Cutover notes — migrations (S8)
+- Every campaigns migration is RETRY-SAFE: `CREATE TABLE/INDEX IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`, FKs in
+  `DO $$ … EXCEPTION WHEN duplicate_object` blocks; the enum value stays alone in its own file (`ADD VALUE IF NOT EXISTS`).
+  Guarded by `visibility-campaigns.migration.spec.ts` (runs every file twice → same shape).
+- Prisma sends each migration file to Postgres as ONE script (an implicit transaction on Postgres — which is why `CREATE
+  INDEX CONCURRENTLY` cannot be used in a Prisma migration; see prisma/prisma#9154 and Prisma's pgfence guide). A failed
+  file normally leaves nothing applied, but Prisma still records it as FAILED (P3009) and blocks later deploys.
+- Run `migrate deploy` in a QUIET WINDOW (no admin saving campaigns / config): `lock_timeout = '5s'` makes a blocked
+  ALTER give up instead of queueing behind traffic. If a file fails: read the error, fix the cause, then
+  `prisma migrate resolve --rolled-back <migration_name>` and re-run `migrate deploy` (safe — the files are idempotent).
+  Use `--applied` only after checking by hand that every object of that file exists.
+
 ### Existing routes touched (additive, campaigns-on tenants only)
 - `GET /v1/visibility/sales/form?outletId=` — `outletId` is read only on a campaigns tenant (the outlet's live campaign form).
-- `GET /v1/visibility/report`, `/report/outlets`, `/report/tenant`, `/report/tenant/outlets` + `GET /v1/visibility/report/export` — optional `campaignId` filter (ignored when the switch is off).
+- `GET /v1/visibility/report`, `/report/outlets`, `/report/tenant`, `/report/tenant/outlets` + `GET /v1/visibility/report/export` — optional `campaignId` filter (switch off → 400, audit fix S9).
 - Gifsy review detail (`GET /v1/visibility/captures/:id`) — adds `{ campaign, hold }` and renders against the campaign form; switch off → byte-identical payload.

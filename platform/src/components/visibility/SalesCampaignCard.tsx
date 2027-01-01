@@ -11,7 +11,7 @@
 import React, { useId, useState } from 'react';
 import { ChevronDown, Flag } from 'lucide-react';
 import { campaignImageUrl, type SalesCampaignCard as Campaign } from '@/lib/visibility-campaign-capture';
-import { formatCampaignMonthRange } from '@/lib/visibility-campaigns-shared';
+import { formatCampaignCount, formatCampaignMonthRange } from '@/lib/visibility-campaigns-shared';
 
 export function SalesCampaignCard({
   campaign,
@@ -44,7 +44,7 @@ export function SalesCampaignCard({
           <p className="text-sm font-bold text-gray-900 break-words">{campaign.name}</p>
           <p className="text-[11px] text-gray-500">
             {formatCampaignMonthRange(campaign.startMonth, campaign.endMonth)}
-            {typeof outletCount === 'number' ? ` · ${outletCount} outlet${outletCount === 1 ? '' : 's'}` : ''}
+            {typeof outletCount === 'number' ? ` · ${formatCampaignCount(outletCount)} outlet${outletCount === 1 ? '' : 's'}` : ''}
           </p>
         </div>
       </div>

@@ -46,10 +46,13 @@ const GRANTS = {
   eligibleUsers: [],
 };
 
-function installFetch() {
+function installFetch(grantsFail = false) {
   const calls: string[] = [];
   vi.stubGlobal('fetch', vi.fn((url: string) => {
     calls.push(url);
+    if (grantsFail && url.startsWith('/api/visibility/audit/grants')) {
+      return Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({ success: false, error: 'Server error' }) });
+    }
     const body = url.startsWith('/api/admin/users')
       ? { success: true, data: { users: USERS, pagination: { page: 1, limit: 20, total: USERS.length, pages: 1, hasNextPage: false, hasPrevPage: false } } }
       : url.startsWith('/api/visibility/audit/grants')
@@ -88,5 +91,22 @@ describe('User Accounts — Visibility Auditor badge', () => {
     render(<AdminUsersPage />);
     await screen.findByText('Mira');
     expect(calls.some((u) => u.startsWith('/api/visibility/audit'))).toBe(false);
+    expect(screen.queryByTestId('auditor-badge-error')).not.toBeInTheDocument();
+  });
+
+  it('AUD4: campaigns tenant + the grants read fails → a visible notice, not silently no badges', async () => {
+    const { calls } = installFetch(true);
+    render(<AdminUsersPage />);
+    expect(await screen.findByTestId('auditor-badge-error')).toHaveTextContent("Couldn't load Visibility Auditor badges");
+    expect(screen.queryByTestId('auditor-badge-m1')).not.toBeInTheDocument();
+    expect(calls.filter((u) => u.startsWith('/api/visibility/audit/grants'))).toHaveLength(1);
+  });
+
+  it('AUD5: switch off (Bajaj) → never the grants notice', async () => {
+    env.campaigns = false;
+    installFetch(true);
+    render(<AdminUsersPage />);
+    await screen.findByText('Mira');
+    expect(screen.queryByTestId('auditor-badge-error')).not.toBeInTheDocument();
   });
 });

@@ -353,11 +353,19 @@ export default function AdminUsersPage() {
     isCampaignsOnFor(gifsySettings) &&
     (session.role === 'CLIENT_ADMIN' || (session.role === 'GIFSY_ADMIN' && !!assumedBrand));
   const [auditorIds, setAuditorIds] = useState<ReadonlySet<string>>(() => new Set());
+  // A failed grants read is said on screen (never a silent "nobody is an auditor") — campaign tenants only.
+  const [auditorGrantsError, setAuditorGrantsError] = useState(false);
   useEffect(() => {
-    if (!canSeeAuditorGrants) { setAuditorIds(new Set()); return; }
+    if (!canSeeAuditorGrants) { setAuditorIds(new Set()); setAuditorGrantsError(false); return; }
     let live = true;
     void visibilityAuditApi.grants().then((r) => {
-      if (live && r.ok) setAuditorIds(new Set(r.data.grants.filter((g) => g.active).map((g) => g.userId)));
+      if (!live) return;
+      if (r.ok) {
+        setAuditorGrantsError(false);
+        setAuditorIds(new Set(r.data.grants.filter((g) => g.active && g.revokedAt == null).map((g) => g.userId)));
+      } else {
+        setAuditorGrantsError(true);
+      }
     });
     return () => { live = false; };
   }, [canSeeAuditorGrants]);
@@ -534,6 +542,13 @@ export default function AdminUsersPage() {
             Retry
           </button>
         </div>
+      )}
+
+      {canSeeAuditorGrants && auditorGrantsError && (
+        <p role="status" data-testid="auditor-badge-error" className="flex items-center gap-2 text-xs text-amber-800">
+          <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" aria-hidden />
+          Couldn&apos;t load Visibility Auditor badges — reload the page to try again.
+        </p>
       )}
 
       {/* Search */}

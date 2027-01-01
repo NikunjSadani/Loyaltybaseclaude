@@ -20,7 +20,7 @@
  * caller's load / save / upload functions. Without it (Gifsy Form tab, Bajaj) behaviour is unchanged.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Plus, Trash2, ChevronUp, ChevronDown, ChevronRight, Type, Hash, List,
   Calendar, Camera, MapPin, Info, AlertCircle, CheckSquare, ToggleRight,
@@ -513,6 +513,16 @@ function normaliseSourceSchema(fs: VisibilityFormSchema | null | undefined): Vis
 }
 
 /**
+ * Campaign source with a read-only reason: the expanded field settings go inside a DISABLED fieldset (every input,
+ * select, checkbox, upload and button in it is disabled natively). Otherwise the children render unwrapped — the tenant
+ * Form tab's markup is unchanged.
+ */
+function ReadOnlyFieldset({ readOnly, children }: { readOnly: boolean; children: ReactNode }) {
+  if (!readOnly) return <>{children}</>;
+  return <fieldset disabled className="contents" data-testid="form-builder-read-only-fields">{children}</fieldset>;
+}
+
+/**
  * Optional alternate form source (Visibility campaigns — each campaign has its own versioned photo form, edited in
  * THIS builder). Absent (the Gifsy Form tab) = the tenant form, loaded/saved exactly as before.
  */
@@ -620,6 +630,9 @@ export function VisibilityFormBuilder({ source }: { source?: VisibilityFormBuild
   const dirty = hasSource && savedJson !== null && JSON.stringify(value) !== savedJson;
   useEffect(() => { sourceRef.current?.onDirtyChange?.(dirty); }, [dirty]);
   const readOnlyReason = source?.readOnlyReason ?? null;
+  // Campaign source only (e.g. an ended campaign): every editing control is disabled, not just Save. Expanding a field
+  // to read its settings still works. Without a read-only reason (and always on the tenant Form tab) nothing changes.
+  const ro = !!readOnlyReason;
   // The geo-fence warning's way out, worded for who is editing (the tenant Form tab = Gifsy → its Config tab).
   const fenceOffHint = source?.geoFenceOffHint ?? 'disable the geo-fence on the Config tab';
 
@@ -724,7 +737,7 @@ export function VisibilityFormBuilder({ source }: { source?: VisibilityFormBuild
           {/* Global settings */}
           <div className="bg-white border border-gray-200 rounded-xl p-4">
             <label className="flex items-start gap-3 cursor-pointer">
-              <button type="button" aria-pressed={value.captureGpsOnSubmit} aria-label="Capture GPS on submit"
+              <button type="button" aria-pressed={value.captureGpsOnSubmit} aria-label="Capture GPS on submit" disabled={ro}
                 onClick={() => setValue((v) => ({ ...v, captureGpsOnSubmit: !v.captureGpsOnSubmit }))}
                 className={`w-9 h-5 rounded-full transition-colors flex-shrink-0 mt-0.5 relative ${value.captureGpsOnSubmit ? 'bg-[var(--brand-primary)]' : 'bg-gray-200'}`}>
                 <div className={`w-4 h-4 bg-white rounded-full absolute top-0.5 shadow transition-all ${value.captureGpsOnSubmit ? 'left-4' : 'left-0.5'}`} />
@@ -794,26 +807,27 @@ export function VisibilityFormBuilder({ source }: { source?: VisibilityFormBuild
               <div key={field.id} className="bg-white border border-gray-200 rounded-xl overflow-hidden">
                 <div className="flex items-center gap-2 px-3 py-2.5">
                   <div className="flex flex-col gap-0.5">
-                    <button onClick={() => move(idx, -1)} disabled={idx === 0} className="p-0.5 text-gray-300 hover:text-gray-500 disabled:opacity-20"><ChevronUp className="w-3.5 h-3.5" /></button>
-                    <button onClick={() => move(idx, 1)} disabled={idx === fields.length - 1} className="p-0.5 text-gray-300 hover:text-gray-500 disabled:opacity-20"><ChevronDown className="w-3.5 h-3.5" /></button>
+                    <button onClick={() => move(idx, -1)} disabled={ro || idx === 0} className="p-0.5 text-gray-300 hover:text-gray-500 disabled:opacity-20"><ChevronUp className="w-3.5 h-3.5" /></button>
+                    <button onClick={() => move(idx, 1)} disabled={ro || idx === fields.length - 1} className="p-0.5 text-gray-300 hover:text-gray-500 disabled:opacity-20"><ChevronDown className="w-3.5 h-3.5" /></button>
                   </div>
                   <div className="p-1.5 rounded-lg flex-shrink-0 bg-gray-100 text-gray-600">{meta.icon}</div>
-                  <input type="text" value={field.label} onChange={(e) => patch(field.id, { label: e.target.value })}
+                  <input type="text" value={field.label} onChange={(e) => patch(field.id, { label: e.target.value })} disabled={ro}
                     placeholder={`${meta.label} label…`}
                     className="flex-1 text-xs border-0 focus:outline-none text-gray-800 placeholder-gray-300 bg-transparent" />
                   <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-gray-100 text-gray-500 hidden sm:inline">{meta.label}</span>
                   {field.visibleWhen && <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-violet-50 text-violet-600 border border-violet-200">If</span>}
-                  <button type="button" onClick={() => patch(field.id, { required: !field.required })}
+                  <button type="button" onClick={() => patch(field.id, { required: !field.required })} disabled={ro}
                     className={`text-[10px] px-2 py-0.5 rounded-full font-medium flex-shrink-0 ${field.required ? 'bg-red-50 text-red-600 border border-red-200' : 'bg-gray-100 text-gray-400 border border-transparent'}`}>
                     {field.required ? 'Required' : 'Optional'}
                   </button>
                   <button type="button" onClick={() => setExpandedId(isExpanded ? null : field.id)} className="p-1 text-gray-400 hover:text-gray-600">
                     {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
                   </button>
-                  <button type="button" onClick={() => removeField(field.id)} className="p-1 text-gray-300 hover:text-red-500"><Trash2 className="w-4 h-4" /></button>
+                  <button type="button" onClick={() => removeField(field.id)} disabled={ro} className="p-1 text-gray-300 hover:text-red-500"><Trash2 className="w-4 h-4" /></button>
                 </div>
 
                 {isExpanded && (
+                  <ReadOnlyFieldset readOnly={ro}>
                   <div className="border-t border-gray-100 p-3 space-y-3 bg-gray-50">
                     {/* Placeholder + help */}
                     <div className="grid grid-cols-2 gap-3">
@@ -912,6 +926,7 @@ export function VisibilityFormBuilder({ source }: { source?: VisibilityFormBuild
                         onChange={(c) => patch(field.id, { requiredWhen: c })} />
                     )}
                   </div>
+                  </ReadOnlyFieldset>
                 )}
               </div>
             );
@@ -941,7 +956,7 @@ export function VisibilityFormBuilder({ source }: { source?: VisibilityFormBuild
               ))}
             </div>
           ) : (
-            <button type="button" onClick={() => setShowPicker(true)}
+            <button type="button" onClick={() => setShowPicker(true)} disabled={ro}
               className="w-full flex items-center justify-center gap-2 py-2.5 border-2 border-dashed border-gray-200 rounded-xl text-sm text-[var(--brand-primary)] font-medium hover:border-[var(--brand-primary)] hover:bg-green-50 transition-all">
               <Plus className="w-4 h-4" /> Add field
             </button>

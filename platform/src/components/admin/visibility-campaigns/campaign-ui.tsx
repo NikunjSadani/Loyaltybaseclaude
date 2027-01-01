@@ -4,12 +4,14 @@
 
 import { AlertCircle, Loader2 } from 'lucide-react';
 import { clashText, type CampaignClash, type CampaignStatus } from '@/lib/visibility-campaigns';
-import { formatISTDateTime } from '@/lib/ist-date';
+import { formatCampaignCount, formatCampaignIstDateTime } from '@/lib/visibility-campaigns-shared';
 
+/** A loading placeholder that screen readers announce ("Loading outlets…"). */
 export function LoadingBlock({ label = 'Loading' }: { label?: string }) {
   return (
-    <div className="flex items-center justify-center py-12" aria-busy="true">
-      <Loader2 className="w-6 h-6 text-gray-300 animate-spin" aria-label={label} />
+    <div role="status" aria-live="polite" aria-busy="true" className="flex items-center justify-center gap-2 py-12">
+      <Loader2 className="w-6 h-6 text-gray-300 animate-spin" aria-hidden />
+      <span className="sr-only">{label}…</span>
     </div>
   );
 }
@@ -45,7 +47,7 @@ export function RefusalNote({
         </ul>
       )}
       {clashes && typeof totalClashes === 'number' && totalClashes > clashes.length && (
-        <p className="text-[11px] text-red-700 pl-5">…and {totalClashes - clashes.length} more.</p>
+        <p className="text-[11px] text-red-700 pl-5">…and {formatCampaignCount(totalClashes - clashes.length)} more.</p>
       )}
     </div>
   );
@@ -66,6 +68,12 @@ export function StatusBadge({ status, label }: { status: CampaignStatus; label: 
   );
 }
 
+/** An instant as IST date + time — the one campaign-screen wording (visibility-campaigns-shared). */
 export function formatWhen(iso: string): string {
-  return formatISTDateTime(iso);
+  return formatCampaignIstDateTime(iso);
+}
+
+/** "1 outlet" / "1,234 outlets" (en-IN grouping). */
+export function outletsText(n: number): string {
+  return n === 1 ? '1 outlet' : `${formatCampaignCount(n)} outlets`;
 }

@@ -6,7 +6,8 @@
  *       routes are never called.
  * VCF2: edit → Publish disabled until the draft is saved; Save draft → saveFormDraft(schema); Publish → new version.
  * VCF3: publish refusal shown in the server words; load error shown with Retry.
- * VCF4: ended campaign → read-only (Save draft disabled, reason shown, no Publish).
+ * VCF4: ended campaign → read-only (Save draft disabled, reason shown, no Publish); U6: every editing control disabled.
+ * VCF6: unsaved edits reported up (and cleared on unmount) for the leave guard.
  */
 
 import React from 'react';
@@ -119,6 +120,42 @@ describe('VCF — campaign photo form', () => {
     expect(screen.getByTestId('form-builder-read-only')).toHaveTextContent('This campaign has ended');
     expect(screen.getByRole('button', { name: 'Save draft' })).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Publish' })).not.toBeInTheDocument();
+  });
+
+  it('VCF4b (U6): read-only → every editing control is disabled; a field can still be opened to read it', async () => {
+    render(<CampaignFormPanel campaign={campaign({ status: 'ARCHIVED', statusLabel: 'Archived' })} onPublished={vi.fn()} />);
+    const label = await screen.findByDisplayValue('Cooler photo');
+    expect(label).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Capture GPS on submit' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Required' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /add field/i })).toBeDisabled();
+    const row = label.closest('div')!;
+    const rowButtons = Array.from(row.querySelectorAll('button'));
+    // move up / move down / required / expand / remove — only expand stays usable.
+    const enabled = rowButtons.filter((b) => !b.disabled);
+    expect(enabled).toHaveLength(1);
+    fireEvent.click(enabled[0]);
+    const fields = await screen.findByTestId('form-builder-read-only-fields');
+    expect(fields.tagName).toBe('FIELDSET');
+    expect(fields).toBeDisabled();
+    expect(screen.getByLabelText('Camera instruction')).toBeDisabled();
+  });
+
+  it('VCF4c (U6): editable campaign → no read-only fieldset, controls enabled', async () => {
+    render(<CampaignFormPanel campaign={campaign()} onPublished={vi.fn()} />);
+    const label = await screen.findByDisplayValue('Cooler photo');
+    expect(label).toBeEnabled();
+    expect(screen.getByRole('button', { name: /add field/i })).toBeEnabled();
+    expect(screen.queryByTestId('form-builder-read-only-fields')).not.toBeInTheDocument();
+  });
+
+  it('VCF6 (U4): unsaved edits are reported to the caller, and "nothing unsaved" again on unmount', async () => {
+    const onDirty = vi.fn();
+    const { unmount } = render(<CampaignFormPanel campaign={campaign()} onPublished={vi.fn()} onDirtyChange={onDirty} />);
+    fireEvent.change(await screen.findByDisplayValue('Cooler photo'), { target: { value: 'Changed' } });
+    await waitFor(() => expect(onDirty).toHaveBeenLastCalledWith(true));
+    unmount();
+    expect(onDirty).toHaveBeenLastCalledWith(false);
   });
 
   it('VCF5: geo-fence on + a form with no location → the way out is worded for the role (client admin cannot reach Config)', async () => {

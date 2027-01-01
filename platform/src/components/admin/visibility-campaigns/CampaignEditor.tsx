@@ -6,7 +6,7 @@
  * outlets + campaigns named) is shown in its own words. On edit only CHANGED keys are sent (absent = unchanged).
  */
 
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ImagePlus, Loader2, Save, X } from 'lucide-react';
 import { isIdentityChanged } from '@/lib/page-identity';
 import { currentIstMonth } from '@/lib/visibility-report';
@@ -23,12 +23,14 @@ const INSTRUCTIONS_MAX = 2000;
 interface Img { key: string; url: string }
 
 export function CampaignEditor({
-  campaign, onSaved, onCancel,
+  campaign, onSaved, onCancel, onDirtyChange,
 }: {
   /** Absent = create. */
   campaign?: CampaignDto;
   onSaved: (c: CampaignDto) => void;
   onCancel?: () => void;
+  /** Told whether the fields differ from what is saved (or an image upload is in flight); false again on unmount. */
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const isEdit = !!campaign;
   const cur = currentIstMonth();
@@ -82,6 +84,15 @@ export function CampaignEditor({
     if (keys.join('|') !== campaign.sampleImageKeys.join('|')) out.sampleImageKeys = keys;
     return out;
   };
+
+  // Unsaved edits: an edit → any changed key; a new campaign → anything typed / picked beyond the defaults.
+  const dirty = !readOnly && (uploading || (campaign
+    ? Object.keys(buildInput()).length > 0
+    : !!name.trim() || !!instructions.trim() || images.length > 0 || startMonth !== cur || endMonth !== cur));
+  const dirtyRef = useRef(onDirtyChange);
+  dirtyRef.current = onDirtyChange;
+  useEffect(() => { dirtyRef.current?.(dirty); }, [dirty]);
+  useEffect(() => () => { dirtyRef.current?.(false); }, []);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();

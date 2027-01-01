@@ -253,7 +253,7 @@ describe('VCM6 — remove outlets: the three outcomes', () => {
       },
     });
     await openCampaign();
-    fireEvent.click(screen.getByRole('tab', { name: 'Outlets' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Outlets' }));
     fireEvent.click(await screen.findByLabelText('Select all outlets on this page'));
     fireEvent.click(screen.getByRole('button', { name: /Remove selected \(3\)/ }));
     const box = await screen.findByTestId('remove-outcomes');
@@ -268,7 +268,7 @@ describe('VCM6 — remove outlets: the three outcomes', () => {
     vi.spyOn(window, 'confirm').mockReturnValue(true);
     m.removeOutlets.mockResolvedValue({ success: false, status: 400, error: '1 of the selected outlets is not in this campaign any more. Nothing was changed. Refresh the list and try again.' });
     await openCampaign();
-    fireEvent.click(screen.getByRole('tab', { name: 'Outlets' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Outlets' }));
     fireEvent.click(await screen.findByLabelText('Select outlet A1'));
     fireEvent.click(screen.getByRole('button', { name: /Remove selected \(1\)/ }));
     expect(await screen.findByTestId('remove-refusal')).toHaveTextContent('not in this campaign any more');
@@ -277,7 +277,7 @@ describe('VCM6 — remove outlets: the three outcomes', () => {
   it('outlet list error → reason + Retry', async () => {
     m.listOutlets.mockResolvedValueOnce({ success: false, error: 'Visibility campaigns are not turned on for this client.', status: 403 });
     await openCampaign();
-    fireEvent.click(screen.getByRole('tab', { name: 'Outlets' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Outlets' }));
     expect(await screen.findByText('Visibility campaigns are not turned on for this client.')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(await screen.findByText('A1')).toBeInTheDocument();
@@ -306,7 +306,7 @@ describe('VCM7 — add outlets: preview → confirm', () => {
       },
     });
     await openCampaign();
-    fireEvent.click(screen.getByRole('tab', { name: 'Outlets' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Outlets' }));
     fireEvent.click(await screen.findByRole('button', { name: /add outlets/i }));
     // No file chosen → a plain refusal, no request.
     fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
@@ -333,16 +333,27 @@ describe('VCM7 — add outlets: preview → confirm', () => {
     expect(res).toHaveTextContent('already in the campaign "Rival"');
   });
 
-  it('filter preview refusal is shown; nothing addable disables confirm', async () => {
+  it('filter matches nothing → a plain "no outlets match" empty state (not an error), filters kept; nothing addable disables confirm', async () => {
     m.previewOutletsFilter.mockResolvedValueOnce({ success: false, status: 400, error: 'No outlets in visibility scope match this filter. Nothing to preview.' });
     await openCampaign();
-    fireEvent.click(screen.getByRole('tab', { name: 'Outlets' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Outlets' }));
     fireEvent.click(await screen.findByRole('button', { name: /add outlets/i }));
     fireEvent.click(screen.getByRole('button', { name: 'By filter' }));
     fireEvent.change(screen.getByLabelText(/States/), { target: { value: 'MH, GJ' } });
     fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
-    expect(await screen.findByTestId('preview-refusal')).toHaveTextContent('No outlets in visibility scope match this filter.');
+    expect(await screen.findByTestId('preview-no-match')).toHaveTextContent('No outlets match these filters');
+    expect(screen.queryByTestId('preview-refusal')).not.toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/States/)).toHaveValue('MH, GJ');
     expect(m.previewOutletsFilter).toHaveBeenCalledWith('c1', expect.objectContaining({ states: ['MH', 'GJ'] }));
+    // Editing a filter clears the empty state.
+    fireEvent.change(screen.getByLabelText(/States/), { target: { value: 'MH' } });
+    expect(screen.queryByTestId('preview-no-match')).not.toBeInTheDocument();
+
+    // A different 400 is still a refusal in the server's words.
+    m.previewOutletsFilter.mockResolvedValueOnce({ success: false, status: 400, error: 'Pick at most 50 states.' });
+    fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    expect(await screen.findByTestId('preview-refusal')).toHaveTextContent('Pick at most 50 states.');
 
     m.previewOutletsFilter.mockResolvedValueOnce({
       success: true,
@@ -362,7 +373,7 @@ describe('VCM8 — ended campaign is read-only', () => {
     expect(screen.getByText('This campaign has ended — it can no longer be changed.')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Save changes' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'End now' })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('tab', { name: 'Outlets' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Outlets' }));
     await waitFor(() => expect(m.listOutlets).toHaveBeenCalled());
     expect(screen.queryByRole('button', { name: /add outlets/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /remove selected/i })).not.toBeInTheDocument();

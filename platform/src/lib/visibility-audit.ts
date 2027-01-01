@@ -66,6 +66,11 @@ export interface AuditQueueResponse {
   captures: AuditQueueRow[];
   counts: Record<AuditReviewState, number>;
   pagination: { page: number; limit: number; total: number; pages: number };
+  /**
+   * Every held campaign capture of the tenant, REGARDLESS of the filters / month — head office's "N on hold — waiting
+   * for you" badge. Optional only so an older reply still renders (the screen then falls back to counts.ON_HOLD).
+   */
+  heldTotal?: number;
 }
 
 export interface AuditQueueQuery {
@@ -115,6 +120,8 @@ export interface AuditCaptureDetail extends AuditQueueRow {
   canReject: boolean;
   canHold: boolean;
   readOnlyReason: string | null;
+  /** Why Approve is not offered although the capture is otherwise decidable (a photo already rejected) — S7. */
+  approveBlockedReason?: string | null;
   monthEnded: boolean;
   /**
    * The capture version on screen — every decision sends it back as `expectedVersion`; a re-take meanwhile → 409 and

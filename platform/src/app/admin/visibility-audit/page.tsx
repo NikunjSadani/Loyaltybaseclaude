@@ -9,8 +9,10 @@
  *
  * Nav entry: wired by the navigation lane (VISIBILITY_AUDIT_ROUTE in lib/visibility-audit.ts).
  */
+import { useEffect, useState } from 'react';
 import { ClipboardCheck, Loader2 } from 'lucide-react';
 import { useAdminSession } from '@/lib/admin-session';
+import { getAssumedBrand } from '@/lib/auth-client';
 import { VisibilityAuditQueue, type AuditViewerRole } from '@/components/admin/VisibilityAuditQueue';
 
 const AUDIT_ROLES: readonly string[] = ['MIS_USER', 'CLIENT_ADMIN', 'GIFSY_ADMIN'];
@@ -18,11 +20,19 @@ const AUDIT_ROLES: readonly string[] = ['MIS_USER', 'CLIENT_ADMIN', 'GIFSY_ADMIN
 export default function VisibilityAuditPage() {
   const session = useAdminSession();
   const role = session.role as string;
+  // The client a Gifsy admin has assumed (the same display name the operator banner shows); read after mount.
+  const [assumedBrand, setAssumedBrand] = useState<string | null>(null);
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- localStorage read after mount (hydration-safe)
+    setAssumedBrand(getAssumedBrand());
+  }, []);
 
   const subtitle =
     role === 'MIS_USER'
       ? 'Check each campaign capture: approve it, reject it (the rep can take it again this month) or put it on hold for head office.'
-      : 'Check campaign captures. Captures put on hold by your Visibility Auditors wait here for your decision; you can decide waiting ones too.';
+      : role === 'GIFSY_ADMIN'
+        ? `You are reviewing as a Gifsy admin for ${assumedBrand?.trim() || 'this client'}. Captures put on hold by the client’s Visibility Auditors wait here for a head-office decision; you can decide waiting ones too.`
+        : 'Check campaign captures. Captures put on hold by your Visibility Auditors wait here for your decision; you can decide waiting ones too.';
 
   return (
     <div className="space-y-5 fade-in">
@@ -30,12 +40,16 @@ export default function VisibilityAuditPage() {
         <h1 className="flex items-center gap-2 text-lg font-bold text-gray-900">
           <ClipboardCheck className="h-5 w-5 text-[var(--brand-primary)]" aria-hidden /> Visibility audit
         </h1>
-        {!session.loading && AUDIT_ROLES.includes(role) && <p className="text-xs text-gray-600">{subtitle}</p>}
+        {!session.loading && AUDIT_ROLES.includes(role) && (
+          <p className="text-xs text-gray-600" data-testid="audit-subtitle">
+            {subtitle}
+          </p>
+        )}
       </div>
       {session.loading ? (
-        <div className="flex items-center justify-center py-16" role="status">
+        <div className="flex items-center justify-center gap-2 py-16 text-sm text-gray-500" role="status" aria-live="polite">
           <Loader2 className="h-6 w-6 animate-spin text-gray-300" aria-hidden />
-          <span className="sr-only">Loading…</span>
+          <span>Loading…</span>
         </div>
       ) : !AUDIT_ROLES.includes(role) ? (
         <p role="status" data-testid="audit-role-note" className="rounded-2xl border border-gray-200 bg-white px-4 py-6 text-sm text-gray-700">

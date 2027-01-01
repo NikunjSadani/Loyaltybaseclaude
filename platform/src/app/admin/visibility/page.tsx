@@ -23,7 +23,7 @@
 import { useState } from 'react';
 import { Settings2, ClipboardList, Camera, BarChart3, BookOpen, Flag } from 'lucide-react';
 import { useVisibilityCampaignsOn } from '@/lib/visibility-campaigns-gate';
-import { CampaignsManager } from '@/components/admin/visibility-campaigns/CampaignsManager';
+import { CampaignsManager, UNSAVED_CAMPAIGN_TEXT } from '@/components/admin/visibility-campaigns/CampaignsManager';
 import { useGifsySettings, useGifsySettingsReady } from '@/lib/gifsy-settings';
 import { VisibilityConfigEditor } from '@/components/admin/VisibilityConfigEditor';
 import { VisibilityFormBuilder } from '@/components/admin/VisibilityFormBuilder';
@@ -53,10 +53,15 @@ export default function VisibilityAdminPage() {
   const [tab, setTab] = useState<Tab>('config');
   // Unsaved guide edits (or an in-flight guide image upload) — ask before leaving the Guide tab.
   const [guideDirty, setGuideDirty] = useState(false);
+  // Unsaved campaign edits (details / photo form / a new campaign) — ask before leaving the Campaigns tab. Only a
+  // campaigns tenant ever has that tab, so every other tenant (Bajaj) is unaffected.
+  const [campaignsDirty, setCampaignsDirty] = useState(false);
   const selectTab = (next: Tab) => {
     if (next === tab) return;
     if (tab === 'guide' && !confirmLeaveGuide(guideDirty)) return;
     if (tab === 'guide') setGuideDirty(false);
+    if (tab === 'campaigns' && campaignsDirty && !window.confirm(UNSAVED_CAMPAIGN_TEXT)) return;
+    if (tab === 'campaigns') setCampaignsDirty(false);
     setTab(next);
   };
   // false only while hydrating (settings = SSR defaults, Visibility OFF) — never show the
@@ -119,7 +124,7 @@ export default function VisibilityAdminPage() {
       {activeTab === 'captures' && <VisibilityCaptureQueue />}
       {activeTab === 'report' && <VisibilityReportView variant="admin" />}
       {activeTab === 'guide' && <VisibilityGuideEditor audience="gifsy" onDirtyChange={setGuideDirty} />}
-      {activeTab === 'campaigns' && <CampaignsManager />}
+      {activeTab === 'campaigns' && <CampaignsManager onDirtyChange={setCampaignsDirty} />}
     </div>
   );
 }

@@ -6,7 +6,7 @@
  * of the client's form (`copiedFromTenantVersion`). Ended / archived campaigns: read-only (the server refuses too).
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, Upload } from 'lucide-react';
 import { isIdentityChanged } from '@/lib/page-identity';
 import { useGifsySettings } from '@/lib/gifsy-settings';
@@ -83,6 +83,10 @@ export function CampaignFormPanel({
 
   useEffect(() => { setPublished(null); setPublishRefusal(null); }, [campaign.id]);
   useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
+  // Leaving the panel drops its unsaved edits with it — tell the caller there is nothing unsaved any more.
+  const dirtyCb = useRef(onDirtyChange);
+  dirtyCb.current = onDirtyChange;
+  useEffect(() => () => { dirtyCb.current?.(false); }, []);
 
   const publish = async () => {
     if (publishing || dirty || readOnlyReason) return;

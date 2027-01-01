@@ -161,6 +161,21 @@ describe('/admin/visibility-audit — role matrix', () => {
     expect(within(drawer).queryByTestId('audit-actions')).not.toBeInTheDocument();
   });
 
+  it('S7: a photo already rejected by Gifsy → no Approve button, the reason is shown; Reject / hold still offered', async () => {
+    const why = 'Cannot approve: Gifsy rejected the photo "Shelf photo" — the rep must take it again first. You can still reject or put it on hold.';
+    route((u) => {
+      if (isList(u)) return ok(queue([row()], { PENDING: 1 }));
+      if (u === '/api/visibility/audit/captures/c1') return ok({ capture: detail({ canApprove: false, approveBlockedReason: why }) });
+      return fail('x', 500);
+    });
+    render(<Page />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Review Sharma Stores' }));
+    const drawer = await screen.findByTestId('audit-drawer');
+    expect(await within(drawer).findByTestId('drawer-approve-blocked')).toHaveTextContent(why);
+    expect(within(drawer).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
+    expect(within(drawer).getByRole('button', { name: 'Put on hold' })).toBeInTheDocument();
+  });
+
   it('head office: loud On hold badge, who held it on the row, badge opens the On hold list, Auditor access link', async () => {
     asRole('CLIENT_ADMIN');
     const held = row({ id: 'c9', reviewState: 'ON_HOLD', reviewLabel: 'On hold', hold: { heldAt: '2027-01-03T06:00:00.000Z', heldBy: { id: 'a2', name: 'Priya', role: 'MIS_USER' }, reason: 'Logo unclear' } });
@@ -431,19 +446,221 @@ describe('/admin/visibility-audit — list states', () => {
     route((u) => (isList(u) ? ok(queue([])) : fail('x', 500)));
     render(<Page />);
     expect(await screen.findByTestId('audit-empty')).toHaveTextContent('No captures in “Waiting for review”.');
+    expect(screen.getByTestId('audit-empty')).not.toHaveTextContent('match these filters');
     fireEvent.change(screen.getByLabelText('Month'), { target: { value: '2026-12' } });
     await waitFor(() => expect(calls((u) => u.includes('month=2026-12')).length).toBe(1));
-    expect(await screen.findByTestId('audit-empty')).toHaveTextContent('match these filters');
+    expect(await screen.findByTestId('audit-empty')).toHaveTextContent('No captures match these filters.');
   });
 
-  it('text filters apply on Apply (state / zone / outlet search go to the server)', async () => {
+  it('empty with filters: "Clear filters" inside the empty state clears them and re-reads', async () => {
+    route((u) => (isList(u) ? ok(queue([])) : fail('x', 500)));
+    render(<Page />);
+    await screen.findByTestId('audit-empty');
+    fireEvent.change(screen.getByLabelText('Month'), { target: { value: '2026-12' } });
+    fireEvent.click(await screen.findByTestId('audit-empty-clear'));
+    expect(screen.getByLabelText('Month')).toHaveValue('');
+    await waitFor(() => expect(screen.getByTestId('audit-empty')).toHaveTextContent('No captures in “Waiting for review”.'));
+    const last = String(calls(isList).at(-1)![0]);
+    expect(last).not.toContain('month=');
+  });
+
+  it('text filters apply by themselves after a short pause (no Apply button), back on page 1', async () => {
     route((u) => (isList(u) ? ok(queue([row()], { PENDING: 1 })) : fail('x', 500)));
     render(<Page />);
     await screen.findByTestId('audit-row-c1');
+    expect(screen.queryByRole('button', { name: 'Apply' })).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('State'), { target: { value: 'Goa' } });
     fireEvent.change(screen.getByLabelText('Zone'), { target: { value: 'West' } });
     fireEvent.change(screen.getByLabelText('Outlet code or name'), { target: { value: 'OUT' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    // not on every keystroke
+    expect(calls((u) => u.includes('state=Goa')).length).toBe(0);
     await waitFor(() => expect(calls((u) => u.includes('state=Goa') && u.includes('zone=West') && u.includes('q=OUT')).length).toBe(1));
+    expect(calls((u) => u.includes('state=Goa'))[0][0]).toContain('page=1');
+    // one request for the three boxes typed together (debounced), not three
+    expect(calls((u) => u.includes('state=Goa')).length).toBe(1);
+  });
+
+  it('a filter change goes back to page 1', async () => {
+    route((u) => {
+      if (!isList(u)) return fail('x', 500);
+      const onP2 = u.includes('page=2');
+      return ok({ ...queue([row({ id: onP2 ? 'c2' : 'c1' })], { PENDING: 30 }), pagination: { page: onP2 ? 2 : 1, limit: 25, total: 30, pages: 2 } });
+    });
+    render(<Page />);
+    await screen.findByTestId('audit-row-c1');
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await screen.findByTestId('audit-row-c2');
+    fireEvent.change(screen.getByLabelText('Month'), { target: { value: '2026-12' } });
+    await waitFor(() => expect(calls((u) => u.includes('month=2026-12')).length).toBe(1));
+    expect(calls((u) => u.includes('month=2026-12'))[0][0]).toContain('page=1');
+  });
+
+  it('a page that emptied (its rows were decided) clamps to the last page and re-reads — never "nothing to review"', async () => {
+    route((u) => {
+      if (!isList(u)) return fail('x', 500);
+      if (u.includes('page=2')) return ok({ ...queue([], { PENDING: 25 }), pagination: { page: 2, limit: 25, total: 25, pages: 1 } });
+      return ok({ ...queue([row()], { PENDING: 26 }), pagination: { page: 1, limit: 25, total: 26, pages: 2 } });
+    });
+    render(<Page />);
+    await screen.findByTestId('audit-row-c1');
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await waitFor(() => expect(calls((u) => u.includes('page=2')).length).toBe(1));
+    await waitFor(() => expect(calls((u) => u.includes('page=1')).length).toBe(2));
+    expect(await screen.findByTestId('audit-row-c1')).toBeInTheDocument();
+    expect(screen.queryByTestId('audit-empty')).not.toBeInTheDocument();
+  });
+
+  it('counts use Indian digit grouping (tabs, total, pagination)', async () => {
+    asRole('CLIENT_ADMIN');
+    route((u) =>
+      isList(u)
+        ? ok({ ...queue([row()], { PENDING: 123456, ON_HOLD: 1500 }), heldTotal: 123456, pagination: { page: 1, limit: 25, total: 123456, pages: 4939 } })
+        : fail('x', 500),
+    );
+    render(<Page />);
+    await screen.findByTestId('audit-row-c1');
+    expect(screen.getByRole('button', { name: /^Waiting for review/ })).toHaveTextContent('Waiting for review (1,23,456)');
+    expect(screen.getByRole('button', { name: /^All/ })).toHaveTextContent('All (1,24,956)');
+    expect(screen.getByTestId('audit-list-heading')).toHaveTextContent('(1,23,456)');
+    expect(screen.getByText(/Page 1 of 4,939/)).toHaveTextContent('1,23,456 captures');
+    expect(screen.getByTestId('audit-hold-badge')).toHaveTextContent('1,23,456 on hold — waiting for you');
+  });
+
+  it('head office: the on-hold badge uses heldTotal (all held, whatever the filters), not the filtered count', async () => {
+    asRole('CLIENT_ADMIN');
+    route((u) => (isList(u) ? ok({ ...queue([row()], { PENDING: 1, ON_HOLD: 0 }), heldTotal: 7 }) : fail('x', 500)));
+    render(<Page />);
+    expect(await screen.findByTestId('audit-hold-badge')).toHaveTextContent('7 on hold — waiting for you');
+  });
+
+  it('loading is announced with readable text', async () => {
+    fetchMock.mockImplementation(() => new Promise(() => undefined));
+    render(<Page />);
+    const loading = await screen.findByTestId('audit-loading');
+    expect(loading).toHaveAttribute('aria-live', 'polite');
+    expect(loading).toHaveTextContent('Loading captures…');
+  });
+});
+
+describe('/admin/visibility-audit — subtitle per role', () => {
+  afterEach(() => localStorage.removeItem('assumedBrand'));
+
+  it('assumed Gifsy admin: says they review as Gifsy admin for the client', async () => {
+    asRole('GIFSY_ADMIN');
+    localStorage.setItem('assumedBrand', 'Deoleo');
+    route((u) => (isList(u) ? ok(queue([])) : fail('x', 500)));
+    render(<Page />);
+    expect(await screen.findByTestId('audit-subtitle')).toHaveTextContent('reviewing as a Gifsy admin for Deoleo');
+    expect(screen.getByTestId('audit-subtitle')).not.toHaveTextContent('your Visibility Auditors');
+  });
+
+  it('head office keeps its own wording', async () => {
+    asRole('CLIENT_ADMIN');
+    route((u) => (isList(u) ? ok(queue([])) : fail('x', 500)));
+    render(<Page />);
+    expect(await screen.findByTestId('audit-subtitle')).toHaveTextContent('your Visibility Auditors');
+  });
+});
+
+describe('/admin/visibility-audit — drawer: typed text and focus', () => {
+  const openDrawer = async () => {
+    fireEvent.click(await screen.findByRole('button', { name: 'Review Sharma Stores' }));
+    const drawer = await screen.findByTestId('audit-drawer');
+    await within(drawer).findByRole('button', { name: 'Approve' });
+    return drawer;
+  };
+  const basic = () =>
+    route((u) => {
+      if (isList(u)) return ok(queue([row()], { PENDING: 1 }));
+      if (u === '/api/visibility/audit/captures/c1') return ok({ capture: detail() });
+      return fail('x', 500);
+    });
+
+  it('close (X) with a typed reject note asks first; Keep editing keeps the text; Discard closes', async () => {
+    basic();
+    render(<Page />);
+    const drawer = await openDrawer();
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Reject' }));
+    fireEvent.change(within(drawer).getByLabelText('Note for the rep (optional)'), { target: { value: 'too dark' } });
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Close' }));
+    expect(within(drawer).getByTestId('drawer-discard-confirm')).toHaveTextContent('Discard what you typed?');
+    expect(screen.getByTestId('audit-drawer')).toBeInTheDocument();
+    expect(within(drawer).getByRole('button', { name: 'Keep editing' })).toHaveFocus();
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Keep editing' }));
+    expect(within(drawer).queryByTestId('drawer-discard-confirm')).not.toBeInTheDocument();
+    expect(within(drawer).getByLabelText('Note for the rep (optional)')).toHaveValue('too dark');
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Close' }));
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Discard' }));
+    await waitFor(() => expect(screen.queryByTestId('audit-drawer')).not.toBeInTheDocument());
+  });
+
+  it('Escape with a typed hold reason asks first (form kept); Escape again keeps editing', async () => {
+    basic();
+    render(<Page />);
+    const drawer = await openDrawer();
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Put on hold' }));
+    const box = within(drawer).getByLabelText('Why put it on hold? (required)');
+    fireEvent.change(box, { target: { value: 'Logo unclear' } });
+    fireEvent.keyDown(box, { key: 'Escape' });
+    expect(within(drawer).getByTestId('drawer-discard-confirm')).toBeInTheDocument();
+    expect(within(drawer).getByLabelText('Why put it on hold? (required)')).toHaveValue('Logo unclear');
+    fireEvent.keyDown(within(drawer).getByRole('button', { name: 'Keep editing' }), { key: 'Escape' });
+    expect(within(drawer).queryByTestId('drawer-discard-confirm')).not.toBeInTheDocument();
+    expect(within(drawer).getByLabelText('Why put it on hold? (required)')).toHaveValue('Logo unclear');
+    // Discard from Escape closes only the form, not the drawer
+    fireEvent.keyDown(within(drawer).getByLabelText('Why put it on hold? (required)'), { key: 'Escape' });
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Discard' }));
+    expect(within(drawer).queryByLabelText('Why put it on hold? (required)')).not.toBeInTheDocument();
+    expect(screen.getByTestId('audit-drawer')).toBeInTheDocument();
+  });
+
+  it('an empty open form closes without asking', async () => {
+    basic();
+    render(<Page />);
+    const drawer = await openDrawer();
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Reject' }));
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Close' }));
+    await waitFor(() => expect(screen.queryByTestId('audit-drawer')).not.toBeInTheDocument());
+  });
+
+  it('after approve, focus moves to the result line (never <body>)', async () => {
+    let approved = false;
+    route((u, init) => {
+      if (isList(u)) return ok(queue(approved ? [] : [row()], { PENDING: approved ? 0 : 1 }));
+      if (init?.method === 'POST') {
+        approved = true;
+        return ok({ capture: row({ reviewState: 'APPROVED' }), warnings: [] });
+      }
+      if (u === '/api/visibility/audit/captures/c1')
+        return ok({
+          capture: approved
+            ? detail({ reviewState: 'APPROVED', reviewLabel: 'Approved', canApprove: false, canReject: false, canHold: false, readOnlyReason: 'This capture is approved — nothing left to review.' })
+            : detail(),
+        });
+      return fail('x', 500);
+    });
+    render(<Page />);
+    const drawer = await openDrawer();
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Approve' }));
+    const notice = await within(drawer).findByTestId('drawer-notice');
+    await waitFor(() => expect(notice).toHaveFocus());
+    // closing after the row left the list → focus on the list heading, not <body>
+    await waitFor(() => expect(screen.queryByTestId('audit-row-c1')).not.toBeInTheDocument());
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Close' }));
+    await waitFor(() => expect(screen.queryByTestId('audit-drawer')).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByTestId('audit-list-heading')).toHaveFocus());
+  });
+
+  it('drawer loading is announced with readable text', async () => {
+    route((u) => {
+      if (isList(u)) return ok(queue([row()], { PENDING: 1 }));
+      if (u === '/api/visibility/audit/captures/c1') return new Promise(() => undefined);
+      return fail('x', 500);
+    });
+    render(<Page />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Review Sharma Stores' }));
+    const loading = await screen.findByTestId('drawer-loading');
+    expect(loading).toHaveAttribute('aria-live', 'polite');
+    expect(loading).toHaveTextContent('Loading the capture…');
   });
 });

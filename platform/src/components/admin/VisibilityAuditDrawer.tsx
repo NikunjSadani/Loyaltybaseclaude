@@ -16,7 +16,11 @@
  * Races: one decision at a time (buttons disabled + a ref guard against a double click). A decision refused because
  * someone else already decided / held it (409, "already been reviewed", "already on hold", held-for-auditor) re-reads
  * the capture and says so plainly. Every server warning (e.g. "the rep can no longer re-take it") is shown loudly.
- * Keyboard: Radix dialog (focus moves in, Tab is trapped, Escape closes, focus returns to the row's Review button).
+ * Keyboard: Radix dialog (focus moves in, Tab is trapped, Escape closes, focus returns to the row's Review button —
+ * or the queue heading when the row left the list; the queue owns that via onCloseAutoFocus). After every decision
+ * focus moves to the result line (the drawer stays on the same capture; it does not advance).
+ * Typed text is never dropped silently: the close button, Escape and the backdrop ask "Discard what you typed?" while
+ * a reject / hold form holds a reason or note.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
@@ -39,6 +43,7 @@ import {
   type VisibilityRejectReasonCode,
 } from '@/lib/visibility-types';
 import { formatISTDateTime } from '@/lib/ist-date';
+import { formatCampaignCount } from '@/lib/visibility-campaigns-shared';
 
 export const STATE_STYLE: Record<AuditReviewState, string> = {
   PENDING: 'bg-amber-100 text-amber-800',
@@ -107,11 +112,14 @@ export function VisibilityAuditDrawer({
   captureId,
   onClose,
   onChanged,
+  onCloseAutoFocus,
 }: {
   captureId: string;
   onClose: () => void;
   /** A decision landed (or a stale refusal showed newer state) → the queue re-reads quietly. */
   onChanged: () => void;
+  /** Where focus goes when the drawer closes (Radix default: the element focused before it opened). */
+  onCloseAutoFocus?: (e: Event) => void;
 }) {
   const [detail, setDetail] = useState<AuditCaptureDetail | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -124,8 +132,29 @@ export function VisibilityAuditDrawer({
   const [rejectDetail, setRejectDetail] = useState('');
   const [holdReason, setHoldReason] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
+  /** "Discard what you typed?" — 'form' closes just the form, 'drawer' closes the drawer. */
+  const [confirmDiscard, setConfirmDiscard] = useState<'form' | 'drawer' | null>(null);
   const noticeRef = useRef<HTMLDivElement>(null);
+  const keepEditingRef = useRef<HTMLButtonElement>(null);
   const seq = useRef(0);
+
+  /** A reject / hold form with something typed or chosen in it. */
+  const dirty =
+    (mode === 'reject' && (!!reasonCode || rejectDetail.trim() !== '')) || (mode === 'hold' && holdReason.trim() !== '');
+
+  useEffect(() => {
+    if (confirmDiscard) keepEditingRef.current?.focus();
+  }, [confirmDiscard]);
+
+  /** Close (X / backdrop / Escape with no form open): asks first when typed text would be lost. */
+  const requestClose = () => {
+    if (busy) return;
+    if (dirty) {
+      setConfirmDiscard('drawer');
+      return;
+    }
+    onClose();
+  };
 
   const load = useCallback(async () => {
     const mine = ++seq.current;
@@ -156,6 +185,13 @@ export function VisibilityAuditDrawer({
     setRejectDetail('');
     setHoldReason('');
     setFormError(null);
+    setConfirmDiscard(null);
+  };
+
+  const discardConfirmed = () => {
+    const what = confirmDiscard;
+    resetForms();
+    if (what === 'drawer') onClose();
   };
 
   /** Run one decision; never two at once, whatever the clicks. */
@@ -225,7 +261,7 @@ export function VisibilityAuditDrawer({
     <Dialog.Root
       open
       onOpenChange={(o) => {
-        if (!o && !busy) onClose();
+        if (!o) requestClose();
       }}
     >
       <Dialog.Portal>
@@ -234,20 +270,35 @@ export function VisibilityAuditDrawer({
           className="fixed inset-y-0 right-0 z-50 flex w-full max-w-3xl flex-col bg-white shadow-2xl focus:outline-none"
           data-testid="audit-drawer"
           aria-describedby={undefined}
+          onCloseAutoFocus={onCloseAutoFocus}
           onEscapeKeyDown={(e) => {
-            // Escape while a reject / hold form is open closes only that form (never the drawer mid-typing), and
-            // never while a decision is saving.
+            // Escape: never while a decision is saving; with the discard question up it answers "keep editing"; with a
+            // reject / hold form open it closes only that form — asking first when something was typed.
             if (busy) {
               e.preventDefault();
               return;
             }
+            if (confirmDiscard) {
+              e.preventDefault();
+              setConfirmDiscard(null);
+              return;
+            }
             if (mode !== 'idle') {
               e.preventDefault();
-              resetForms();
+              if (dirty) setConfirmDiscard('form');
+              else resetForms();
             }
           }}
           onPointerDownOutside={(e) => {
-            if (busy || mode !== 'idle') e.preventDefault();
+            // Backdrop: never mid-save; typed text → ask first (the drawer stays open meanwhile).
+            if (busy) {
+              e.preventDefault();
+              return;
+            }
+            if (dirty) {
+              e.preventDefault();
+              setConfirmDiscard('drawer');
+            }
           }}
         >
           <header className="shrink-0 border-b border-gray-200 px-4 py-3 sm:px-6">
@@ -282,16 +333,15 @@ export function VisibilityAuditDrawer({
                   </div>
                 )}
               </div>
-              <Dialog.Close asChild>
-                <button
-                  type="button"
-                  disabled={busy}
-                  aria-label="Close"
-                  className="shrink-0 rounded-lg p-1.5 text-gray-500 hover:bg-gray-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)] disabled:opacity-50"
-                >
-                  <X className="h-5 w-5" />
-                </button>
-              </Dialog.Close>
+              <button
+                type="button"
+                disabled={busy}
+                aria-label="Close"
+                onClick={requestClose}
+                className="shrink-0 rounded-lg p-1.5 text-gray-500 hover:bg-gray-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)] disabled:opacity-50"
+              >
+                <X className="h-5 w-5" aria-hidden />
+              </button>
             </div>
           </header>
 
@@ -315,8 +365,8 @@ export function VisibilityAuditDrawer({
             )}
 
             {loading ? (
-              <div className="flex items-center justify-center py-16" role="status">
-                <Loader2 className="h-6 w-6 animate-spin text-gray-300" aria-hidden /> <span className="sr-only">Loading the capture…</span>
+              <div className="flex items-center justify-center gap-2 py-16 text-sm text-gray-500" role="status" aria-live="polite" data-testid="drawer-loading">
+                <Loader2 className="h-6 w-6 animate-spin text-gray-300" aria-hidden /> <span>Loading the capture…</span>
               </div>
             ) : !detail ? (
               <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-3 text-sm text-red-800">
@@ -351,9 +401,16 @@ export function VisibilityAuditDrawer({
                   </p>
                 )}
 
+                {/* S7: Approve is not offered because a photo was already rejected — said, never a silently missing button. */}
+                {detail.approveBlockedReason && (
+                  <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900" data-testid="drawer-approve-blocked">
+                    {detail.approveBlockedReason}
+                  </p>
+                )}
+
                 <section aria-labelledby="audit-photos">
                   <h3 id="audit-photos" className="mb-2 text-xs font-semibold text-gray-700">
-                    Photos ({detail.media.length})
+                    Photos ({formatCampaignCount(detail.media.length)})
                   </h3>
                   {detail.media.length === 0 ? (
                     <p className="text-sm text-amber-800">This capture has no photos.</p>
@@ -453,7 +510,7 @@ export function VisibilityAuditDrawer({
 
                 <section aria-labelledby="audit-history">
                   <h3 id="audit-history" className="mb-2 text-xs font-semibold text-gray-700">
-                    Review history ({detail.reviewHistory.length})
+                    Review history ({formatCampaignCount(detail.reviewHistory.length)})
                   </h3>
                   {detail.reviewHistory.length === 0 ? (
                     <p className="text-xs text-gray-600">Nothing yet.</p>
@@ -486,6 +543,35 @@ export function VisibilityAuditDrawer({
 
           {actionsVisible && detail && (
             <footer className="shrink-0 space-y-3 border-t border-gray-200 px-4 py-3 sm:px-6" data-testid="audit-actions">
+              {confirmDiscard && (
+                <div
+                  role="alert"
+                  data-testid="drawer-discard-confirm"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+                >
+                  <span>
+                    Discard what you typed?{' '}
+                    {confirmDiscard === 'drawer' ? 'Closing the review loses the reason and note.' : 'Closing the form loses the reason and note.'}
+                  </span>
+                  <span className="flex gap-2">
+                    <button
+                      ref={keepEditingRef}
+                      type="button"
+                      onClick={() => setConfirmDiscard(null)}
+                      className="rounded-lg border border-amber-300 bg-white px-3 py-1 text-sm font-medium text-amber-900 hover:bg-amber-100"
+                    >
+                      Keep editing
+                    </button>
+                    <button
+                      type="button"
+                      onClick={discardConfirmed}
+                      className="rounded-lg bg-red-600 px-3 py-1 text-sm font-medium text-white hover:bg-red-700"
+                    >
+                      Discard
+                    </button>
+                  </span>
+                </div>
+              )}
               {mode === 'reject' ? (
                 <div className="space-y-2">
                   <label htmlFor="audit-reject-code" className="block text-xs font-medium text-gray-700">

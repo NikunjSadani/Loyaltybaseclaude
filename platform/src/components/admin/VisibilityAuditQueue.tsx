@@ -11,7 +11,14 @@
  * the server's own refusal shown plainly — no queue, no silent empty list. Other roles get a plain note and no call.
  *
  * Races: every list read is sequenced (a slower older reply never overwrites a newer one); after a decision the list
- * re-reads quietly (rows stay on screen; a failed refresh says so).
+ * re-reads quietly (rows stay on screen; a failed refresh says so). A page that no longer exists after a refresh /
+ * decision (the last row was decided) clamps to the last real page and re-reads — never a false "nothing to review".
+ *
+ * Filters: ONE apply model — every filter applies instantly (month / campaign on change; state / zone / outlet text
+ * after a 300 ms pause in typing); every filter change goes back to page 1. No Apply button.
+ *
+ * Focus: closing the drawer returns focus to the row's Review button, or — when that row left the list (decided) — to
+ * the list heading; never lost to <body>.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
@@ -28,7 +35,11 @@ import {
   type CampaignOption,
 } from '@/lib/visibility-audit';
 import { formatISTDateTime } from '@/lib/ist-date';
+import { formatCampaignCount } from '@/lib/visibility-campaigns-shared';
 import { GeoFenceBadge, STATE_STYLE, VisibilityAuditDrawer } from './VisibilityAuditDrawer';
+
+/** Text filters (state / zone / outlet search) apply after this pause in typing. */
+export const AUDIT_TEXT_FILTER_DEBOUNCE_MS = 300;
 
 export type AuditViewerRole = 'MIS_USER' | 'CLIENT_ADMIN' | 'GIFSY_ADMIN';
 
@@ -56,6 +67,19 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
   const seq = useRef(0);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  /** The capture whose drawer just closed — if its row leaves the list on the refresh, focus goes to the heading. */
+  const focusAfterClose = useRef<string | null>(null);
+
+  // Text filters: typed into `draft`, applied to `text` after a pause (one instant model for every filter).
+  useEffect(() => {
+    if (draft.state === text.state && draft.zone === text.zone && draft.q === text.q) return;
+    const t = setTimeout(() => {
+      setText(draft);
+      setPage(1);
+    }, AUDIT_TEXT_FILTER_DEBOUNCE_MS);
+    return () => clearTimeout(t);
+  }, [draft, text]);
 
   // Campaign options: every audit caller (auditor included) reads GET /audit/campaigns (this tenant's campaigns). If
   // that read fails, the options fall back to the campaigns seen in the queue so far — and the screen says so.
@@ -112,6 +136,12 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
           });
         }
         setList({ status: 'ready', data: r.data });
+        // The page asked for no longer exists (its last rows were decided / the list shrank): go to the last real
+        // page — the query change re-reads it. Never show "nothing to review" while there is something.
+        const lastPage = Math.max(1, r.data.pagination.pages || 1);
+        if (r.data.captures.length === 0 && r.data.pagination.total > 0 && (query.page ?? 1) > lastPage) {
+          setPage(lastPage);
+        }
         return;
       }
       if (r.status === 403) {
@@ -130,8 +160,35 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
     void load(false);
   }, [load]);
 
+  // After the drawer closed: once the quiet refresh has landed, a focus left on <body> (the row left the list) moves
+  // to the list heading.
+  useEffect(() => {
+    if (openId || !focusAfterClose.current || refreshing) return;
+    const el = typeof document !== 'undefined' ? document.activeElement : null;
+    if (!el || el === document.body || !el.isConnected) headingRef.current?.focus();
+    focusAfterClose.current = null;
+  }, [list, refreshing, openId]);
+
+  const onDrawerCloseAutoFocus = useCallback((e: Event, id: string) => {
+    e.preventDefault();
+    focusAfterClose.current = id;
+    const btn = document.getElementById(`audit-review-${id}`);
+    if (btn) btn.focus();
+    else headingRef.current?.focus();
+  }, []);
+
   const resetPage = () => setPage(1);
-  const hasFilters = !!(month || campaignId || text.state || text.zone || text.q);
+  /** Filters actually applied to the list (the empty copy speaks about these). */
+  const hasFilters = !!(month || campaignId || text.state.trim() || text.zone.trim() || text.q.trim());
+  /** Anything in a filter box, applied or still being typed — shows "Clear filters". */
+  const anyFilterInput = hasFilters || !!(draft.state || draft.zone || draft.q);
+  const clearFilters = () => {
+    setMonth('');
+    setCampaignId('');
+    setDraft({ state: '', zone: '', q: '' });
+    setText({ state: '', zone: '', q: '' });
+    resetPage();
+  };
 
   if (list.status === 'refused') {
     return (
@@ -143,7 +200,11 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
 
   const data = list.status === 'ready' ? list.data : null;
   const counts = data?.counts;
-  const onHold = counts?.ON_HOLD ?? 0;
+  // Head office's "waiting for you" figure is ALL held captures of the tenant, whatever the filters (server heldTotal);
+  // an older reply without it falls back to the filtered count.
+  const onHold = typeof data?.heldTotal === 'number' ? data.heldTotal : (counts?.ON_HOLD ?? 0);
+  /** The page is past the end (being clamped) or emptied under us while rows still exist — never the empty copy. */
+  const pageGone = !!data && data.captures.length === 0 && data.pagination.total > 0;
   const allCount = counts ? AUDIT_STATES.reduce((n, s) => n + (counts[s] ?? 0), 0) : null;
   const options: Array<Pick<CampaignOption, 'id' | 'name'> & { statusLabel?: string }> = campaignOptions
     ? campaignOptions
@@ -155,7 +216,7 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
     <div className="space-y-4">
       {headOffice && (
         <div className="flex flex-wrap items-center gap-3">
-          {counts && (
+          {data && (
             <button
               type="button"
               onClick={() => {
@@ -168,7 +229,7 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
               }`}
             >
               <PauseCircle className="h-4 w-4" aria-hidden />
-              {onHold > 0 ? `${onHold.toLocaleString('en-IN')} on hold — waiting for you` : 'Nothing on hold'}
+              {onHold > 0 ? `${formatCampaignCount(onHold)} on hold — waiting for you` : 'Nothing on hold'}
             </button>
           )}
           <Link
@@ -199,19 +260,23 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
               }`}
             >
               {label}
-              {n != null ? ` (${n.toLocaleString('en-IN')})` : ''}
+              {n != null ? ` (${formatCampaignCount(n)})` : ''}
             </button>
           );
         })}
       </div>
 
-      {/* Filters */}
+      {/* Filters — all instant (text after a 300 ms pause); Enter applies the typed text at once. */}
       <form
+        role="search"
+        aria-label="Filter captures"
         className="flex flex-wrap items-end gap-3 rounded-xl border border-gray-200 bg-white p-3"
         onSubmit={(e) => {
           e.preventDefault();
-          setText(draft);
-          resetPage();
+          if (draft.state !== text.state || draft.zone !== text.zone || draft.q !== text.q) {
+            setText(draft);
+            resetPage();
+          }
         }}
       >
         <div>
@@ -269,21 +334,8 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
           </label>
           <input id="audit-q" value={draft.q} maxLength={100} onChange={(e) => setDraft({ ...draft, q: e.target.value })} className={inputCls} />
         </div>
-        <button type="submit" className="rounded-lg bg-[var(--brand-primary)] px-3 py-1.5 text-sm font-medium text-white hover:opacity-90">
-          Apply
-        </button>
-        {hasFilters && (
-          <button
-            type="button"
-            onClick={() => {
-              setMonth('');
-              setCampaignId('');
-              setDraft({ state: '', zone: '', q: '' });
-              setText({ state: '', zone: '', q: '' });
-              resetPage();
-            }}
-            className="px-1 pb-1.5 text-sm text-gray-600 underline"
-          >
+        {anyFilterInput && (
+          <button type="button" onClick={clearFilters} className="px-1 pb-1.5 text-sm text-gray-600 underline">
             Clear filters
           </button>
         )}
@@ -295,12 +347,12 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
       </form>
 
       <div className="flex flex-wrap items-center gap-2 text-sm">
-        <h2 className="font-semibold text-gray-800">
+        <h2 ref={headingRef} tabIndex={-1} data-testid="audit-list-heading" className="font-semibold text-gray-800 focus:outline-none">
           {tab === 'ALL' ? 'All captures' : AUDIT_STATE_LABEL[tab]}
-          {data ? ` (${data.pagination.total.toLocaleString('en-IN')})` : ''}
+          {data ? ` (${formatCampaignCount(data.pagination.total)})` : ''}
         </h2>
         {refreshing && list.status === 'ready' && (
-          <span role="status" className="inline-flex items-center gap-1 text-xs text-gray-500">
+          <span role="status" aria-live="polite" className="inline-flex items-center gap-1 text-xs text-gray-500">
             <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> Refreshing…
           </span>
         )}
@@ -315,9 +367,9 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
       </div>
 
       {list.status === 'loading' ? (
-        <div className="flex items-center justify-center py-16" role="status">
+        <div className="flex items-center justify-center gap-2 py-16 text-sm text-gray-500" role="status" aria-live="polite" data-testid="audit-loading">
           <Loader2 className="h-6 w-6 animate-spin text-gray-300" aria-hidden />
-          <span className="sr-only">Loading captures…</span>
+          <span>Loading captures…</span>
         </div>
       ) : list.status === 'error' ? (
         <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-4 py-6 text-center text-sm text-red-800">
@@ -326,16 +378,49 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
             Retry
           </button>
         </div>
+      ) : pageGone ? (
+        // Past the last page (its rows were decided): the clamp to the last real page is re-reading it.
+        <div className="rounded-xl border border-gray-200 bg-white px-6 py-10 text-center text-sm text-gray-600" data-testid="audit-page-gone">
+          {page > Math.max(1, data!.pagination.pages) ? (
+            <span role="status" aria-live="polite" className="inline-flex items-center gap-2">
+              <Loader2 className="h-4 w-4 animate-spin text-gray-400" aria-hidden /> This page is now empty — moving to the last page…
+            </span>
+          ) : (
+            <span role="status" aria-live="polite">
+              This page is now empty ({formatCampaignCount(data!.pagination.total)} captures are on other pages).{' '}
+              {page > 1 ? (
+                <button type="button" className="underline" onClick={() => setPage(1)}>
+                  Go to page 1
+                </button>
+              ) : (
+                <button type="button" className="underline" onClick={() => void load(true)}>
+                  Reload
+                </button>
+              )}
+            </span>
+          )}
+        </div>
       ) : data && data.captures.length === 0 ? (
         <div className="rounded-xl border border-gray-200 bg-white px-6 py-14 text-center" data-testid="audit-empty">
           <ClipboardList className="mx-auto mb-3 h-8 w-8 text-gray-300" aria-hidden />
-          <p className="text-sm font-semibold text-gray-700">
-            {tab === 'ALL' ? 'No captures' : `No captures in “${AUDIT_STATE_LABEL[tab]}”`}
-            {hasFilters ? ' match these filters' : ''}.
-          </p>
-          <p className="mt-1 text-xs text-gray-500">
-            {hasFilters ? 'Change or clear the filters above.' : 'Campaign captures appear here as reps send them.'}
-          </p>
+          {hasFilters ? (
+            <>
+              <p className="text-sm font-semibold text-gray-700">No captures match these filters.</p>
+              <p className="mt-1 text-xs text-gray-500">
+                Nothing in “{tab === 'ALL' ? 'All' : AUDIT_STATE_LABEL[tab]}” for the filters you chose.{' '}
+                <button type="button" onClick={clearFilters} className="font-medium text-[var(--brand-primary)] underline" data-testid="audit-empty-clear">
+                  Clear filters
+                </button>
+              </p>
+            </>
+          ) : (
+            <>
+              <p className="text-sm font-semibold text-gray-700">
+                {tab === 'ALL' ? 'No captures yet.' : `No captures in “${AUDIT_STATE_LABEL[tab]}”.`}
+              </p>
+              <p className="mt-1 text-xs text-gray-500">Campaign captures appear here as reps send them.</p>
+            </>
+          )}
         </div>
       ) : data ? (
         <div className="overflow-hidden rounded-xl border border-gray-200 bg-white">
@@ -386,6 +471,7 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
                     <td className="px-4 py-2.5 text-right">
                       <button
                         type="button"
+                        id={`audit-review-${r.id}`}
                         onClick={() => setOpenId(r.id)}
                         aria-label={`Review ${r.outletName || r.outletCode}`}
                         className="text-sm font-medium text-[var(--brand-primary)] hover:underline"
@@ -401,7 +487,8 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
           {data.pagination.pages > 1 && (
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-gray-100 px-4 py-3 text-xs text-gray-600">
               <span>
-                Page {data.pagination.page} of {data.pagination.pages} · {data.pagination.total.toLocaleString('en-IN')} captures
+                Page {formatCampaignCount(data.pagination.page)} of {formatCampaignCount(data.pagination.pages)} ·{' '}
+                {formatCampaignCount(data.pagination.total)} captures
               </span>
               <div className="flex gap-2">
                 <button
@@ -432,6 +519,7 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
           captureId={openId}
           onClose={() => setOpenId(null)}
           onChanged={() => void load(true)}
+          onCloseAutoFocus={(e) => onDrawerCloseAutoFocus(e, openId)}
         />
       )}
     </div>
