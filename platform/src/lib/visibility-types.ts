@@ -255,6 +255,11 @@ export interface VisibilityConfig {
    * when ON; absent = OFF.
    */
   allowApproveOverride?: boolean;
+  /**
+   * Override grace (tenant-scoped, owner 2027-01-01): "Approve anyway" stays allowed for this many whole IST days after a
+   * window closes. Present only when 1–10; absent = 0 (no grace).
+   */
+  overrideGraceDays?: number;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1101,6 +1106,22 @@ export const APPROVE_OVERRIDE_REASON_CODE = 'APPROVE_OVERRIDE';
 export const OVERRIDE_WINDOW_CLOSED_TEXT =
   'This window has closed — a rejected photo can no longer be approved by override.';
 
+/** 'YYYY-MM-DD' → "31 Dec" (pure calendar formatting, no timezone shift). */
+function shortDayMonth(ymd: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd);
+  if (!m) return ymd;
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return `${Number(m[3])} ${months[Number(m[2]) - 1] ?? m[2]}`;
+}
+
+/**
+ * Footer text while the override GRACE is running (owner 2027-01-01) — the dates come from the API's `overrideGrace`
+ * (IST), so the message always matches what the server enforces.
+ */
+export function overrideGraceText(g: { windowClosedOn: string; allowedUntil: string }): string {
+  return `This window closed on ${shortDayMonth(g.windowClosedOn)} — override allowed until ${shortDayMonth(g.allowedUntil)}, 11:59 pm IST (grace period).`;
+}
+
 /**
  * Plain-words description of a review-history action. A backfilled whole-capture row is a SUMMARY of
  * the capture's outcome rebuilt from earlier records (not a known "approved all photos" click), so it
@@ -1155,6 +1176,11 @@ export interface VisibilityCaptureDetail extends VisibilityCapture {
    * offers "Approve anyway". Absent for every other tenant (the dialog is unchanged).
    */
   allowApproveOverride?: boolean;
+  /**
+   * Override grace (tenant-scoped, owner 2027-01-01): present ONLY while the window has closed but the tenant's grace is
+   * still running — "Approve anyway" then stays enabled. IST dates 'YYYY-MM-DD'. Absent otherwise.
+   */
+  overrideGrace?: { windowClosedOn: string; allowedUntil: string };
   /** Permanent review timeline, newest first (absent on an older API). */
   reviewHistory?: VisibilityReviewEvent[];
   /** Per photo field, every photo it held this window (oldest → newest) + decision / reason / reviewer. */

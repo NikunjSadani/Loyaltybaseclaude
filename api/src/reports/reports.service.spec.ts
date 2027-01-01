@@ -5,7 +5,7 @@
 
 import { Test, TestingModule } from '@nestjs/testing';
 import { ForbiddenException } from '@nestjs/common';
-import { ReportsService } from './reports.service';
+import { ReportsService, appInstalledCell } from './reports.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { TenantService } from '../tenant/tenant.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
@@ -20,7 +20,8 @@ const mockPrisma = {
   tdsRecord: { findMany: jest.fn() },
   payoutTransaction: { findMany: jest.fn() },
   user: { count: jest.fn(), findMany: jest.fn() },
-  userActivityDay: { findMany: jest.fn() },
+  // findMany = active-day counts; groupBy = installed-app activity (the shared installed-users definition).
+  userActivityDay: { findMany: jest.fn(), groupBy: jest.fn() },
   kycSubmission: { findMany: jest.fn() },
   outlet: { findMany: jest.fn() },
   // kycStatus reads clients.features.gifsyRejectFastTrack (Bajaj "Routing" column). Default: no flag → OFF.
@@ -52,6 +53,7 @@ describe('ReportsService', () => {
     // default to no outlets so tests that don't care about enrichment still work.
     mockPrisma.outlet.findMany.mockResolvedValue([]);
     mockPrisma.pwaInstall.findMany.mockResolvedValue([]);
+    mockPrisma.userActivityDay.groupBy.mockResolvedValue([]);
     mockPrisma.salesHierarchyLevel.findMany.mockResolvedValue([]);
     mockPrisma.salesUser.findMany.mockResolvedValue([]);
     mockPrisma.salesUserAssignment.findMany.mockResolvedValue([]);
@@ -405,6 +407,61 @@ describe('ReportsService', () => {
           clientId: 'bajaj-co',
           user: { clientId: 'bajaj-co', deletedAt: null },
         });
+        // …unioned with installed-app activity: ONE grouped aggregate, same tenant-membership rule, appUsed only.
+        expect(mockPrisma.userActivityDay.groupBy).toHaveBeenCalledTimes(1);
+        expect(mockPrisma.userActivityDay.groupBy.mock.calls[0][0].where).toEqual({
+          clientId: 'bajaj-co',
+          appUsed: true,
+          user: { clientId: 'bajaj-co', deletedAt: null },
+        });
+      });
+
+      it('App Installed: a user seen only using the installed app (no install row) is "Yes" with no platform; counted once with both', async () => {
+        seedBajaj();
+        const at = new Date(Date.now() - 2 * 86_400_000);
+        // The fake honours the where: only appUsed rows of this tenant's own, non-deleted users come back.
+        const tenantUsers = new Set(['uIsr', 'uSo', 'uAsm', 'uSm', 'uZh', 'uR1', 'uR2', 'uAdmin']);
+        const days = [
+          { userId: 'uSo', clientId: 'bajaj-co', appUsed: true }, // activity only → Yes (no platform)
+          { userId: 'uIsr', clientId: 'bajaj-co', appUsed: true }, // both sources → once, platforms kept
+          { userId: 'uAsm', clientId: 'bajaj-co', appUsed: false }, // browser only → No
+          { userId: 'uZh', clientId: 'other-co', appUsed: true }, // stamped with another tenant → No
+          { userId: 'uOther', clientId: 'bajaj-co', appUsed: true }, // not this tenant's user → never a row
+        ];
+        mockPrisma.userActivityDay.groupBy.mockImplementation(
+          async ({ where }: { where: { clientId: string; appUsed: boolean } }) =>
+            days
+              .filter((d) => d.clientId === where.clientId && d.appUsed === where.appUsed && tenantUsers.has(d.userId))
+              .map((d) => ({ userId: d.userId, _min: { activityDate: at }, _max: { activityDate: at } })),
+        );
+        const { byId, rows } = await jsonOf();
+        expect(byId.get('uSo')).toMatchObject({ appInstalled: true, appPlatforms: [] });
+        expect(byId.get('uIsr')).toMatchObject({ appInstalled: true, appPlatforms: ['Android', 'iOS'] });
+        expect(rows.filter((r) => r.userId === 'uIsr')).toHaveLength(1);
+        expect(byId.get('uAsm')).toMatchObject({ appInstalled: false });
+        expect(byId.get('uZh')).toMatchObject({ appInstalled: false });
+        expect(byId.has('uOther')).toBe(false);
+
+        const res = await service.sessionReport(bajajAdmin, { format: ReportFormat.XLSX });
+        if (res.kind !== 'xlsx') throw new Error('expected xlsx');
+        const wb = XLSX.read(res.buffer, { type: 'buffer' });
+        const aoa = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets['Session Report'], { header: 1, defval: '' });
+        expect((aoa.find((r) => r[1] === 'uSo') as unknown[])[6]).toBe('Yes');
+        expect((aoa.find((r) => r[1] === 'uAsm') as unknown[])[6]).toBe('No');
+        const about = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets['About'], { header: 1, defval: '' }) as string[][];
+        const note = about.find((r) => r[0] === 'App Installed')![1];
+        expect(note).toMatch(/"Yes" \(no platform\)/);
+        expect(note).toMatch(/seen by the server opening the installed app/);
+        // Same RULE as the App Adoption page — not the same count (this report lists no deactivated logins).
+        expect(note).toMatch(/the same rule as "Installed to home screen"/);
+        expect(note).toMatch(/deactivated logins are not listed in this report/);
+      });
+
+      it('appInstalledCell wording', () => {
+        expect(appInstalledCell(['Android', 'iOS'])).toBe('Yes — Android, iOS');
+        expect(appInstalledCell([], true)).toBe('Yes');
+        expect(appInstalledCell([])).toBe('No');
+        expect(appInstalledCell([], false)).toBe('No');
       });
 
       it('level-ID headers = the tenant level names ranked 1..5 + " ID" (Bajaj ISR/SO/ASM/SM/ZH)', async () => {
@@ -497,6 +554,7 @@ describe('ReportsService', () => {
         expect(idHeaders).toEqual([]);
         expect(rows[0]).toMatchObject({ appInstalled: false, levelIds: [] });
         expect(mockPrisma.pwaInstall.findMany).not.toHaveBeenCalled();
+        expect(mockPrisma.userActivityDay.groupBy).not.toHaveBeenCalled();
         expect(mockPrisma.salesUser.findMany).not.toHaveBeenCalled();
         expect(mockPrisma.channelPartner.findMany).not.toHaveBeenCalled();
         expect(rows[0]).toMatchObject({ outletIds: '', outletNames: '' });

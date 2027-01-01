@@ -95,6 +95,18 @@ export class SetVisibilityConfigDto {
   @Transform(({ obj }) => (obj as Record<string, unknown>).allowApproveOverride)
   @IsBoolean()
   allowApproveOverride?: boolean;
+
+  /**
+   * Approve-override GRACE (TENANT-SCOPED, owner 2027-01-01): whole IST days after a window closes during which the
+   * override is still allowed. Integer 0–10 (0 = none). OPTIONAL — an ABSENT key carries over the stored value; stored
+   * only when > 0. Strict integer: the RAW value (a string "3" is refused, never implicitly converted).
+   */
+  @IsOptional()
+  @Transform(({ obj }) => (obj as Record<string, unknown>).overrideGraceDays)
+  @IsInt()
+  @Min(0)
+  @Max(10)
+  overrideGraceDays?: number;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

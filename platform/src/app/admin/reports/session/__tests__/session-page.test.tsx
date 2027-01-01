@@ -3,7 +3,7 @@
  * Admin Session Report page — App Installed + level-ID columns (owner 2026-11-24, platform-wide).
  *
  *  - SR1: header order User · Role · Mobile · App Installed · <tenant level> ID × 5 · Last Login · months
- *  - SR2: cells — "Yes — Android, iOS" / "No", ID codes (multi-rep " | " kept whole, full value on hover), admin blank
+ *  - SR2: cells — "Yes — Android, iOS" / "Yes" (installed, platform not recorded) / "No", ID codes (multi-rep " | " kept whole, full value on hover), admin blank
  *  - SR3: a payload without the new fields (older API) still renders (no ID columns, App Installed "No", outlets "—")
  *  - SR6: info note says deactivated logins are not listed (owner 2026-12-24)
  *  - SR4: Outlet ID / Outlet Name right after Mobile (owner 2026-12-23) — single, multi ("; "-joined, a comma inside a name stays one entry, full list on hover), staff "—"
@@ -84,6 +84,27 @@ describe('Session Report page — App Installed + level IDs', () => {
 
     const admin = screen.getByText('Adi Admin').closest('tr')!
     expect(within(admin).getAllByRole('cell').slice(5, 11).map(c => c.textContent)).toEqual(['No', '', '', '', '', ''])
+  })
+
+  it('SR2b: installed but no recorded platform (seen using the installed app only) → plain "Yes", never "No"', async () => {
+    const payload = {
+      ...PAYLOAD,
+      rows: [
+        ...PAYLOAD.rows,
+        {
+          userId: 'u4', name: 'Seen Only', phone: '9000000004', outletIds: '', outletNames: '', role: 'SALES_SO',
+          appInstalled: true, appPlatforms: [],
+          levelIds: ['', 'S1', 'A1', 'M1', 'Z1'],
+          lastLoginAt: null, activeDays: {},
+        },
+      ],
+    }
+    stubFetch(payload)
+    render(<SessionReportPage />)
+    const row = (await screen.findByText('Seen Only')).closest('tr')!
+    const cell = within(row).getAllByRole('cell')[5]
+    expect(cell.textContent).toBe('Yes')
+    expect(cell.className).toMatch(/text-green-700/)
   })
 
   it('SR3: an older payload without the new fields still renders', async () => {

@@ -5,7 +5,7 @@
  * Wired to GET /api/push/adoption. These tests prove:
  *  - AD1: subscribed user + device counts render from the fetched payload
  *  - AD2: a role breakdown row and an OS breakdown row render
- *  - AD3: installed user count + a platform breakdown row render
+ *  - AD3: installed user count + a platform breakdown row render ("Not recorded" bucket for activity-only users)
  *  - AD4: empty state ("No installs or subscriptions yet") when all zeros
  *  - AD5: on fetch failure an explicit error state shows (no fabricated numbers)
  *  - AD6–AD9: "Download installed users (Excel)" — button + note, filters in the URL, loading
@@ -97,6 +97,24 @@ describe('Admin App Adoption page — real data', () => {
     expect(screen.getAllByText('By OS')).toHaveLength(2);
     expect(screen.queryByText('ANDROID')).not.toBeInTheDocument();
     expect(screen.queryByText('By platform')).not.toBeInTheDocument();
+  });
+
+  it('AD3c: users seen only via the installed app show as a "Not recorded" OS bucket, with an explanation', async () => {
+    mockFetchOk({
+      ...PAYLOAD,
+      installed: { ...PAYLOAD.installed, byPlatform: [...PAYLOAD.installed.byPlatform, { platform: 'NOT_RECORDED', users: 7 }] },
+    });
+    render(<AppAdoptionPage />);
+    expect(await screen.findByText('Not recorded')).toBeInTheDocument();
+    expect(screen.queryByText('NOT_RECORDED')).not.toBeInTheDocument();
+    expect(screen.getByText(/seen using the installed app, but the phone type was not recorded/)).toBeInTheDocument();
+  });
+
+  it('AD3d: no "Not recorded" bucket → no explanation line', async () => {
+    mockFetchOk(PAYLOAD);
+    render(<AppAdoptionPage />);
+    await screen.findByText('64');
+    expect(screen.queryByText(/phone type was not recorded/)).not.toBeInTheDocument();
   });
 
   it('AD3b: an older API without devices/byRole still renders the installed card', async () => {

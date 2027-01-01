@@ -13,7 +13,35 @@ import {
   windowKeyForDate,
   currentWindowKey,
   isWindowClosed,
+  isOverrideGraceOver,
+  overrideGraceDates,
 } from './visibility-window.helper';
+
+describe('override grace (owner 2027-01-01)', () => {
+  it('grace dates: Dec window + 3 → closed 31 Dec, allowed until 3 Jan (rolls the year)', () => {
+    expect(overrideGraceDates('2026-12-P1', 1, 3)).toEqual({ closedOn: '2026-12-31', graceUntil: '2027-01-03' });
+    expect(overrideGraceDates('2026-12-P1', 1, 0)).toEqual({ closedOn: '2026-12-31', graceUntil: '2026-12-31' });
+    // Non-last window at freq 2 (1–15) and a leap February last window.
+    expect(overrideGraceDates('2027-03-P1', 2, 2)).toEqual({ closedOn: '2027-03-15', graceUntil: '2027-03-17' });
+    expect(overrideGraceDates('2028-02-P1', 1, 1)).toEqual({ closedOn: '2028-02-29', graceUntil: '2028-03-01' });
+  });
+
+  it('IST boundary: 3 Jan 23:59 IST allowed, 4 Jan 00:00 IST over', () => {
+    expect(isOverrideGraceOver('2026-12-P1', new Date('2027-01-03T18:29:59.999Z'), 1, 3)).toBe(false);
+    expect(isOverrideGraceOver('2026-12-P1', new Date('2027-01-03T18:30:00.000Z'), 1, 3)).toBe(true);
+  });
+
+  it('grace 0 equals isWindowClosed exactly (around the close instant)', () => {
+    for (const iso of ['2026-12-31T18:29:59.999Z', '2026-12-31T18:30:00.000Z', '2026-12-15T00:00:00.000Z', '2027-02-01T00:00:00.000Z']) {
+      const now = new Date(iso);
+      expect(isOverrideGraceOver('2026-12-P1', now, 1, 0)).toBe(isWindowClosed('2026-12-P1', now, 1));
+    }
+  });
+
+  it('throws on a key the frequency does not have (like isWindowClosed)', () => {
+    expect(() => isOverrideGraceOver('2026-12-P3', new Date(), 1, 3)).toThrow();
+  });
+});
 
 describe('visibility-window.helper', () => {
   describe('WINDOW_STARTS (D6 cutoffs)', () => {

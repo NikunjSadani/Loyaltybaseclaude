@@ -1,22 +1,18 @@
 import { Injectable } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { PwaPlatform } from './dto/push.dto';
+import { loadTenantInstalledUsers } from './installed-users';
+
+// The ONE definition of "an installed user of this tenant" (install beacon ∪ installed-app activity) lives in
+// ./installed-users.ts — shared by this page, the installed-users Excel and the Session Report. Re-exported here for
+// existing importers.
+export { tenantInstallWhere, tenantAppActivityWhere, loadTenantInstalledUsers } from './installed-users';
 
 /**
- * The ONE definition of "an installed user of this tenant" — shared by the App Adoption page count
- * (PwaAdoptionService.adoption) and the "Download installed users" Excel (app-installed-users export kind), so the
- * number on the page and the file's row count (no filters) always match.
- *
- *   • the install row is stamped with this tenant (pwa_install.clientId), AND
- *   • the user BELONGS to this tenant (user.clientId) — a Gifsy operator who opened the app while assumed into the
- *     tenant leaves an install row stamped with it, but is not one of the tenant's users, AND
- *   • the user is not soft-deleted (owner policy: removed users' phone numbers must not circulate). Inactive /
- *     suspended users still count — they did install the app.
+ * byPlatform bucket for users counted only via installed-app activity (no install beacon → the platform was never
+ * recorded; activity rows store no User-Agent). Never guessed as Android.
  */
-export function tenantInstallWhere(clientId: string): Prisma.PwaInstallWhereInput {
-  return { clientId, user: { clientId, deletedAt: null } };
-}
+export const PLATFORM_NOT_RECORDED = 'NOT_RECORDED';
 
 /** OS bucket derived from a stored userAgent. */
 type OsBucket = 'Android' | 'iOS' | 'Desktop' | 'Other';
@@ -30,8 +26,8 @@ export interface AdoptionReport {
     byOs: { os: OsBucket; users: number }[];
   };
   installed: {
-    users: number; // distinct users of this tenant (not deleted) who launched the installed PWA — see tenantInstallWhere
-    devices: number; // pwa_install rows (one per user × platform)
+    users: number; // distinct users of this tenant (not deleted) who opened the installed app — see installed-users.ts
+    devices: number; // pwa_install rows (one per user × platform) + 1 per activity-only user (device not recorded)
     byRole: { role: string; users: number }[];
     byPlatform: { platform: string; users: number }[];
   };
@@ -43,7 +39,8 @@ export interface AdoptionReport {
  * Two independent signals:
  *   • "Notifications enabled"  → push_subscription rows (who granted push permission).
  *   • "Installed to home screen" → pwa_install rows (a client beacon fired when the app
- *     was launched standalone). A user can do one without the other.
+ *     was launched standalone) ∪ users the server saw using the installed app
+ *     (user_activity_day.appUsed) — see installed-users.ts. A user can do one without the other.
  *
  * All reads are TENANT-SCOPED by the caller's clientId (CLIENT_ADMIN sees their own
  * tenant; a GIFSY_ADMIN sees whichever tenant they've assumed — mirrors every other
@@ -88,19 +85,31 @@ export class PwaAdoptionService {
       (osUsers.get(os) ?? osUsers.set(os, new Set()).get(os)!).add(s.userId);
     }
 
-    // ── Installed to home screen (pwa_install) — same population as the installed-users Excel. ──
-    const installs = await this.prisma.pwaInstall.findMany({
-      where: tenantInstallWhere(clientId),
-      select: { userId: true, platform: true, user: { select: { role: true } } },
-    });
-    const installUsers = new Set<string>();
+    // ── Installed to home screen — the shared definition (install beacon ∪ installed-app activity), the same
+    //    population as the installed-users Excel and the Session Report's "App Installed". ──
+    const installed = await loadTenantInstalledUsers(this.prisma, clientId);
+    // Activity-only users carry no role from the install read: ONE users read for all of them (never per user).
+    const needRole = [...installed.values()].filter((u) => u.role === null).map((u) => u.userId);
+    if (needRole.length) {
+      const roles = await this.prisma.user.findMany({
+        where: { id: { in: needRole }, clientId, deletedAt: null },
+        select: { id: true, role: true },
+      });
+      for (const r of roles) {
+        const u = installed.get(r.id);
+        if (u) u.role = r.role;
+      }
+    }
     const platformUsers = new Map<string, Set<string>>();
     const installRoleUsers = new Map<string, Set<string>>();
-    for (const i of installs) {
-      installUsers.add(i.userId);
-      (platformUsers.get(i.platform) ?? platformUsers.set(i.platform, new Set()).get(i.platform)!).add(i.userId);
-      const role = i.user?.role ?? 'UNKNOWN';
-      (installRoleUsers.get(role) ?? installRoleUsers.set(role, new Set()).get(role)!).add(i.userId);
+    let devices = 0;
+    for (const u of installed.values()) {
+      // Activity-only → "Not recorded" (one device: we know they used the installed app somewhere, not on what).
+      const platforms = u.platforms.size ? [...u.platforms] : [PLATFORM_NOT_RECORDED];
+      devices += u.platforms.size ? u.installRows : 1;
+      for (const p of platforms) (platformUsers.get(p) ?? platformUsers.set(p, new Set()).get(p)!).add(u.userId);
+      const role = u.role ?? 'UNKNOWN';
+      (installRoleUsers.get(role) ?? installRoleUsers.set(role, new Set()).get(role)!).add(u.userId);
     }
 
     return {
@@ -116,9 +125,10 @@ export class PwaAdoptionService {
           .sort((a, b) => b.users - a.users),
       },
       installed: {
-        users: installUsers.size,
-        // One pwa_install row per (user, platform) → "across N devices" like the notifications card.
-        devices: installs.length,
+        users: installed.size,
+        // One pwa_install row per (user, platform) → "across N devices" like the notifications card; an activity-only
+        // user (platform not recorded) counts as one device.
+        devices,
         byRole: [...installRoleUsers.entries()]
           .map(([role, set]) => ({ role, users: set.size }))
           .sort((a, b) => b.users - a.users),

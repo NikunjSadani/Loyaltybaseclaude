@@ -1,17 +1,19 @@
 /**
  * App Adoption → "Download installed users (Excel)" — GET /v1/push/adoption/installed-users (owner 2026-11-16).
  *
- * One row per user who has ≥ 1 `pwa_install` row (i.e. opened the app as an installed/home-screen app), newest first
- * install first. Columns: Name · Phone · Role · Role Group · Zone · State · City · Employee ID · <level> ID × (≤ 5, the
+ * One row per INSTALLED user (push/installed-users.ts: a `pwa_install` row OR ≥ 1 installed-app activity day — i.e.
+ * opened the app as an installed/home-screen app), newest first install first. A user seen only via activity has
+ * Platforms Installed = "Not recorded" and First Installed / Last Seen = the first / last IST DAY they were seen using
+ * the installed app (date only, "YYYY-MM-DD"); everyone else keeps their exact install-beacon times. Columns: Name · Phone · Role · Role Group · Zone · State · City · Employee ID · <level> ID × (≤ 5, the
  * tenant's levels ranked 1..5 by `level`, lowest first — Bajaj: ISR · SO · ASM · SM · ZH) · Outlet Code · Outlet Name ·
  * Platforms Installed · First Installed · Last Seen · Notifications Enabled · User Status, plus an "About" sheet explaining
  * the area and level-ID columns (reports/area/user-area.ts — owner 2026-11-20). Owner 2026-11-23 (platform-wide): the
  * ASM (name) column was REMOVED and replaced by the employee-ID-only level columns (`UserAreaResolver.resolveIds`).
  *
- * Population — the SAME as the App Adoption page's "Installed to home screen" number (`tenantInstallWhere` in
- * push/pwa-adoption.service.ts is the one definition both use), so the page number and the unfiltered file's row
- * count always match: install rows of this tenant whose user BELONGS to this tenant (a Gifsy operator who opened the
- * app while assumed in is excluded) and is NOT soft-deleted (owner policy: removed users' phone numbers must not
+ * Population — the SAME as the App Adoption page's "Installed to home screen" number (`loadTenantInstalledUsers` in
+ * push/installed-users.ts is the one definition both use), so the page number and the unfiltered file's row
+ * count always match: install / installed-app activity rows of this tenant whose user BELONGS to this tenant (a Gifsy
+ * operator who opened the app while assumed in is excluded) and is NOT soft-deleted (owner policy: removed users' phone numbers must not
  * circulate). Inactive / suspended users are kept (status column says so).
  *
  * Scope (isolation-critical) — EXACTLY like GET /v1/push/adoption (PwaAdoptionService.adoption): every read is pinned
@@ -19,8 +21,8 @@
  * assumed; an un-assumed GIFSY_ADMIN → their home tenant, NEVER all tenants). No clientId param exists. A caller with
  * no tenant is refused before any read.
  *
- * Build order (audit before bytes): one grouped read of the tenant's installs (one small row per installed user — a
- * few thousand at most), then users / platforms / push subscriptions ≤ 1,000 users at a time; ALL rows are built in
+ * Build order (audit before bytes): two tenant-wide reads of the installed population (install rows + ONE grouped
+ * activity aggregate — a few thousand small rows at most), then users / push subscriptions ≤ 1,000 users at a time; ALL rows are built in
  * memory first. Then:
  *   • 0 rows → 404 "0 users matched these filters." — no file, no audit row (no personal data left the system).
  *   • otherwise ONE AuditLog row (action EXPORT, entityType APP_ADOPTION: who, tenant, exact row count, filters) is
@@ -35,7 +37,7 @@
  */
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import type { UserRole } from '@prisma/client';
-import { istDateTimeCell } from '../../../common/ist-date';
+import { istDateKey, istDateTimeCell } from '../../../common/ist-date';
 import { rungDisplayLabel } from '../../../common/hierarchy-labels';
 import { normalizePhoneLast10 } from '../../../common/partner-group.helper';
 import { isSyntheticPlaceholderPhone } from '../../../admin-core/hierarchy-persistence';
@@ -44,7 +46,7 @@ import {
   InstalledUsersQueryDto,
   type InstalledUsersRoleGroup,
 } from '../../../push/dto/push.dto';
-import { tenantInstallWhere } from '../../../push/pwa-adoption.service';
+import { loadTenantInstalledUsers } from '../../../push/installed-users';
 import { ExportNothingMatchedException, type ExportKindDef, type ExportRunContext } from '../../export-kinds';
 import type { XlsxCell, XlsxStreamWriter } from '../../../common/xlsx-stream';
 import { parseQueryDto } from './kind-support';
@@ -255,6 +257,19 @@ export function platformLabels(platforms: Iterable<string>): string[] {
     .map((p) => PLATFORM_LABEL[p] ?? p);
 }
 
+/** Platforms Installed cell for a user seen only via installed-app activity (no install beacon → platform unknown). */
+export const PLATFORM_NOT_RECORDED_LABEL = 'Not recorded';
+
+/** About-sheet row explaining who is listed and how to read Platforms Installed / First Installed / Last Seen. */
+export const INSTALLED_USERS_WHO_NOTE: [string, string] = [
+  'Who is listed',
+  'Everyone who has opened the app as an installed (home-screen) app — recorded by the app when it starts installed, OR ' +
+    'seen by the server using the installed app. The same users counted as "Installed to home screen" on the App ' +
+    `Adoption page. "${PLATFORM_NOT_RECORDED_LABEL}" in Platforms Installed = seen using the installed app, but the ` +
+    'phone type was not recorded. For users whose install was not recorded by the app, First Installed / Last Seen are ' +
+    'the first / last DAY they were seen using the installed app (date only, no time).',
+];
+
 function platformsLabel(platforms: Set<string>): string {
   return platformLabels(platforms).join(', ');
 }
@@ -266,17 +281,12 @@ async function buildRows(
   p: InstalledUsersParams,
 ): Promise<{ rows: XlsxCell[][]; fullAreas: string[][]; area: UserAreaResolver | null }> {
   const { prisma } = ctx;
-  // ── 1. One row per installed user: first install + last seen (tenant-pinned, shared population). ──
-  const groups = await prisma.pwaInstall.groupBy({
-    by: ['userId'],
-    where: tenantInstallWhere(clientId),
-    _min: { installedAt: true },
-    _max: { lastSeenAt: true },
-  });
+  // ── 1. One row per installed user: first install + last seen (tenant-pinned, the SHARED population — install
+  //       beacon ∪ installed-app activity, push/installed-users.ts; two tenant-wide reads, never per user). ──
+  const installed = await loadTenantInstalledUsers(prisma, clientId);
   const since = p.since ? istDayStart(p.since) : null;
-  const ordered = groups
-    .map((g) => ({ userId: g.userId, first: g._min.installedAt, last: g._max.lastSeenAt }))
-    .filter((g): g is { userId: string; first: Date; last: Date | null } => !!g.first)
+  const ordered = [...installed.values()]
+    .map((g) => ({ userId: g.userId, first: g.firstAt, last: g.lastAt, platforms: g.platforms, daysOnly: g.activityOnly }))
     .filter((g) => !since || g.first.getTime() >= since.getTime())
     .sort((a, b) => b.first.getTime() - a.first.getTime() || a.userId.localeCompare(b.userId));
   if (!ordered.length) return { rows: [], fullAreas: [], area: null };
@@ -304,9 +314,9 @@ async function buildRows(
   for (let i = 0; i < ordered.length; i += INSTALLED_USERS_CHUNK) {
     const chunk = ordered.slice(i, i + INSTALLED_USERS_CHUNK);
     const ids = chunk.map((c) => c.userId);
-    const [users, installs, subs] = await Promise.all([
+    const [users, subs] = await Promise.all([
       prisma.user.findMany({
-        // clientId + deletedAt pinned again (defence in depth, same as tenantInstallWhere): an install row can never
+        // clientId + deletedAt pinned again (defence in depth, same as the shared population's rule): an install row can never
         // surface another tenant's user or a removed user's phone number.
         where: { id: { in: ids }, clientId, deletedAt: null, ...roleFilter },
         select: {
@@ -331,12 +341,9 @@ async function buildRows(
           },
         },
       }) as unknown as Promise<UserRow[]>,
-      prisma.pwaInstall.findMany({ where: { clientId, userId: { in: ids } }, select: { userId: true, platform: true } }),
       prisma.pushSubscription.groupBy({ by: ['userId'], where: { clientId, userId: { in: ids } } }),
     ]);
     const byId = new Map(users.map((u) => [u.id, u]));
-    const platforms = new Map<string, Set<string>>();
-    for (const r of installs) (platforms.get(r.userId) ?? platforms.set(r.userId, new Set()).get(r.userId)!).add(r.platform);
     const notified = new Set(subs.map((s) => s.userId));
 
     for (const c of chunk) {
@@ -362,9 +369,11 @@ async function buildRows(
         ...area.resolveIds({ id: u.id, role: u.role }), // level IDs (same tenant-wide load — no extra query)
         outlet?.outletCode ?? (group === 'partner' ? u.channelPartner?.partnerCode ?? '' : ''),
         outlet?.name ?? '',
-        platformsLabel(platforms.get(u.id) ?? new Set()),
-        istDateTimeCell(c.first),
-        c.last ? istDateTimeCell(c.last) : '',
+        // Seen only via installed-app activity → the platform was never recorded (never guessed).
+        c.platforms.size ? platformsLabel(c.platforms) : PLATFORM_NOT_RECORDED_LABEL,
+        // Activity-only: first / last IST DAY seen using the installed app (00:00 IST instants) → date only, no time.
+        c.daysOnly ? istDateKey(c.first) : istDateTimeCell(c.first),
+        c.last ? (c.daysOnly ? istDateKey(c.last) : istDateTimeCell(c.last)) : '',
         notified.has(u.id) ? 'Yes' : 'No',
         STATUS_LABEL[u.status] ?? u.status,
       ]);
@@ -411,6 +420,7 @@ async function run(ctx: ExportRunContext, p: InstalledUsersParams, out: XlsxStre
   const about = await out.addSheet(INSTALLED_USERS_ABOUT_SHEET, ['About this report', ''], { widths: [22, 120] });
   // This file's own wording (it has three area columns and no ASM name column) — the Usage report keeps area.notes.
   const [geoNote, blankNote] = installedUsersAreaNotes(area.asmHeader);
+  await about.addRow(INSTALLED_USERS_WHO_NOTE);
   await about.addRow(['Zone / State / City', geoNote]);
   await about.addRow(['Not set / Not in hierarchy', blankNote]);
   await about.addRow(['"N cities" / "N states"', area.notes[3] ?? '']);

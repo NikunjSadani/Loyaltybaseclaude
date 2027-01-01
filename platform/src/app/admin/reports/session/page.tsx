@@ -41,9 +41,9 @@ interface SessionRow {
   /** Outlet names in the SAME order as `outletIds`. */
   outletNames?: string
   role: string
-  /** Opened the app as an installed (home-screen) app — same population as App Adoption's "Installed". */
+  /** Opened the app as an installed (home-screen) app — same rule as App Adoption's "Installed" (this report omits deactivated logins). */
   appInstalled?: boolean
-  /** Display labels, fixed order ("Android", "iOS", …). */
+  /** Display labels, fixed order ("Android", "iOS", …). Empty with appInstalled = platform not recorded. */
   appPlatforms?: string[]
   /** One cell per `idHeaders` entry ('' = blank). */
   levelIds?: string[]
@@ -80,10 +80,14 @@ function roleLabel(role: string): string {
   return role.replace(/_/g, ' ')
 }
 
-/** "Yes — Android, iOS" / "No" — same wording as the Excel's App Installed column. */
+/**
+ * "Yes — Android, iOS" / "Yes" / "No" — same wording as the Excel's App Installed column. Plain "Yes" = seen using the
+ * installed app, but the platform was never recorded (no install beacon).
+ */
 function appInstalledLabel(row: SessionRow): string {
+  if (!row.appInstalled) return 'No'
   const p = row.appPlatforms ?? []
-  return row.appInstalled && p.length ? `Yes — ${p.join(', ')}` : 'No'
+  return p.length ? `Yes — ${p.join(', ')}` : 'Yes'
 }
 
 // ─── Component ────────────────────────────────────────────────────────────────
@@ -168,7 +172,8 @@ export default function SessionReportPage() {
           &quot;Active&quot; counts days the user actually used the app — not logins (one login can
           span many active days). Active-day tracking is greenfield: it begins when this feature
           ships, so months before launch read 0 (there is no historical backfill). &quot;App
-          Installed&quot; = opened as a home-screen app (same users as App Adoption). ID columns show
+          Installed&quot; = opened as a home-screen app (same rule as App Adoption); a plain &quot;Yes&quot; = seen
+          using the installed app, phone type not recorded. ID columns show
           employee codes up the sales hierarchy — see the Excel&apos;s About sheet for how to read them.
           {' '}Outlet ID / Outlet Name list every outlet the login operates, separated by &quot;;&quot; in the same
           order (the Nth ID is the Nth name); blank for staff, sales, admin and parent (group-owner) logins.
