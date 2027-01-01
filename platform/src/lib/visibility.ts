@@ -264,9 +264,15 @@ export const visibilityApi = {
   getSalesEligible() {
     return api.get<SalesEligibleResponse>(`${BASE}/sales/eligible`);
   },
-  /** Sales-safe read of the ACTIVE capture form schema (GIFSY owns authoring). */
-  getSalesForm() {
-    return api.get<VisibilityFormRecord | null>(`${BASE}/sales/form`);
+  /**
+   * Sales-safe read of the ACTIVE capture form schema (GIFSY owns authoring). `outletId` — visibility campaigns tenants
+   * ONLY (required there: each campaign has its own form, the response is the outlet's live campaign form + its
+   * `campaignId`). Every other tenant calls it without an outlet — exactly the request of before.
+   */
+  getSalesForm(outletId?: string) {
+    return api.get<(VisibilityFormRecord & { campaignId?: string }) | null>(
+      `${BASE}/sales/form${outletId ? `?outletId=${encodeURIComponent(outletId)}` : ''}`,
+    );
   },
   /** One outlet: all windows of the current month, each with its capture status (D13). */
   getOutletStatus(outletId: string) {
@@ -339,8 +345,9 @@ export const visibilityApi = {
    * Browser-facing URL of the xlsx Visibility report (auth-gated). `windowKey` = one window; `month` (`YYYY-MM`) = a
    * whole month; neither = the current month (server default).
    */
-  exportUrl(windowKey?: string, month?: string): string {
-    return `${BASE}/report/export${qs({ windowKey, month })}`;
+  exportUrl(windowKey?: string, month?: string, campaignId?: string): string {
+    // `campaignId` (visibility campaigns tenants only) is dropped by qs() when absent → the URL of before.
+    return `${BASE}/report/export${qs({ windowKey, month, campaignId })}`;
   },
   /**
    * Download the xlsx export: a small one saves straight away; a big one (HTTP 202) is prepared in
@@ -349,11 +356,13 @@ export const visibilityApi = {
   async downloadExport(
     windowKey?: string,
     month?: string,
+    /** Visibility campaigns tenants only: the report's campaign filter (absent = every campaign, the file of before). */
+    campaignId?: string,
   ): Promise<
     | { success: true; queued?: { message: string; exportRequestId: string } }
     | { success: false; error: string }
   > {
-    const out = await downloadOrQueue(this.exportUrl(windowKey, month), {
+    const out = await downloadOrQueue(this.exportUrl(windowKey, month, campaignId), {
       fallbackFileName: `visibility_report${windowKey ? `_${windowKey}` : month ? `_${month}` : ''}.xlsx`,
     });
     if (out.kind === 'queued') return { success: true, queued: { message: out.message, exportRequestId: out.exportRequestId } };

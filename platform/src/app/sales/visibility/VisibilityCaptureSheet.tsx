@@ -56,6 +56,10 @@ import { getSalesMe } from '@/lib/cached-reads';
 import { GuideRepNotice, guideShownFieldIds } from '@/components/visibility/GuideExpectation';
 import { istMonthKey } from '@/lib/ist-date';
 import { useLastCapturePhotos } from '@/components/visibility/RecapturePhotos';
+import { useGifsySettings } from '@/lib/gifsy-settings';
+import { isVisibilityCampaignsOn } from '@/lib/visibility-campaigns-access';
+import { hasCampaignKey, type CampaignAwareOutlet } from '@/lib/visibility-campaign-capture';
+import { SalesCampaignCard } from '@/components/visibility/SalesCampaignCard';
 
 /** Human labels for the non-blocking server flags surfaced on a successful capture. */
 const FLAG_LABELS: Record<string, string> = {
@@ -231,12 +235,20 @@ export function VisibilityCaptureSheet({
   onCaptured,
   onClose,
 }: {
-  outlet: SalesEligibleOutlet;
+  /** On a visibility campaigns tenant the row also carries its live `campaign` (see lib/visibility-campaign-capture). */
+  outlet: SalesEligibleOutlet | CampaignAwareOutlet;
   /** Called after a successful submit so the list can reflect the new window state. */
   onCaptured: (outletId: string, state: CaptureUiState) => void;
   onClose: () => void;
 }) {
   const [view, setView] = useState<View>('form');
+  // VISIBILITY CAMPAIGNS (switch on only): each campaign has its own photo form, so the form is asked for THIS outlet
+  // (the server answers with the outlet's live campaign form — the one submit validates against). The row carries the
+  // `campaign` key only on a campaigns tenant; the settings switch covers a row loaded just before it was turned on.
+  // Every other tenant (Bajaj): campaignMode false → exactly the form request and screens of before.
+  const campaignsSwitch = isVisibilityCampaignsOn(useGifsySettings());
+  const campaignMode = hasCampaignKey(outlet) || campaignsSwitch;
+  const campaign = (outlet as CampaignAwareOutlet).campaign ?? null;
   // Geo-fence tenants (Bajaj, features.outletMasterGeo) use the timed high-accuracy acquire for
   // each photo's GPS fix; every other tenant (Deoleo) keeps the single getCurrentPosition call.
   const { features, loading: featuresLoading, error: featuresError, serverSkewMs, refetchClock } = useTenantFeatures('/api/sales/me', { clock: true });
@@ -335,8 +347,7 @@ export function VisibilityCaptureSheet({
     const reqId = ++reqIdRef.current;
     setSchema(undefined);
     setLoadError(null);
-    visibilityApi
-      .getSalesForm()
+    (campaignMode ? visibilityApi.getSalesForm(outletId) : visibilityApi.getSalesForm())
       .then((r) => {
         if (reqId !== reqIdRef.current) return;
         if (r.success) {
@@ -351,7 +362,7 @@ export function VisibilityCaptureSheet({
         if (reqId !== reqIdRef.current) return;
         setLoadError('Could not load the capture form.');
       });
-  }, []);
+  }, [campaignMode, outletId]);
 
   useEffect(() => {
     loadForm();
@@ -419,6 +430,11 @@ export function VisibilityCaptureSheet({
                 {outlet.outletCode}
                 {changesRequested ? ' · Re-capture flagged photos' : isResubmit ? ' · Re-capture after rejection' : ''}
               </p>
+              {campaign && (
+                <p data-testid="sheet-campaign-name" className="text-[12px] font-semibold text-[var(--brand-primary)] mt-0.5 break-words">
+                  Campaign: {campaign.name}
+                </p>
+              )}
             </div>
             <button
               onClick={onClose}
@@ -433,6 +449,12 @@ export function VisibilityCaptureSheet({
         {/* ── VIEW: capture form ─────────────────────────────────────────────── */}
         {view === 'form' && (
           <div className="overflow-y-auto flex-1 px-5 pt-4 pb-8">
+            {/* Visibility campaigns: what this campaign asks for (instructions + reference images), above the form. */}
+            {campaign && (
+              <div className="mb-4">
+                <SalesCampaignCard campaign={campaign} testId="sheet-campaign-card" />
+              </div>
+            )}
             {/* CHANGES_REQUESTED banner: the per-photo partial form renders its own
                 "re-capture only the marked photos" note, so here we only show a generic
                 banner when we have no per-photo detail to drive the partial form. */}
@@ -557,8 +579,18 @@ export function VisibilityCaptureSheet({
               <div className="text-center">
                 <h3 className="text-lg font-bold text-gray-900">Capture submitted</h3>
                 <p className="text-[13px] text-gray-500 mt-1">
-                  <span className="font-semibold text-gray-700">{outlet.outletName}</span> is now
-                  awaiting Gifsy approval for this window.
+                  {campaignMode ? (
+                    // Campaigns: the client's own reviewers decide, once a month — never "Gifsy approval".
+                    <>
+                      <span className="font-semibold text-gray-700">{outlet.outletName}</span> is now
+                      waiting for review for this month{campaign ? ` (${campaign.name})` : ''}.
+                    </>
+                  ) : (
+                    <>
+                      <span className="font-semibold text-gray-700">{outlet.outletName}</span> is now
+                      awaiting Gifsy approval for this window.
+                    </>
+                  )}
                 </p>
               </div>
             </div>

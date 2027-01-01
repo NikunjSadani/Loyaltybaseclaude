@@ -22,7 +22,7 @@ import React, { Suspense, useEffect, useMemo, useState } from 'react';
 import Link from '@/components/navigation/no-prefetch-link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
-  ArrowLeft, Camera, CheckCircle, Clock, Eye, AlertTriangle, XCircle, Loader2, Search, Image as ImageIcon,
+  ArrowLeft, Camera, CheckCircle, Clock, Eye, AlertTriangle, XCircle, Loader2, Search, Image as ImageIcon, Info,
 } from 'lucide-react';
 import { SalesCapturePhotosSheet } from '@/components/visibility/SalesPhotoViewer';
 import { VisibilityRejectionNote } from '@/components/visibility/VisibilityRejectionNote';
@@ -37,6 +37,15 @@ import {
 import { useGifsySettings, useGifsySettingsReady } from '@/lib/gifsy-settings';
 import { VisibilityCaptureSheet } from './VisibilityCaptureSheet';
 import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
+import { SalesCampaignCard } from '@/components/visibility/SalesCampaignCard';
+import {
+  groupByCampaign,
+  isCampaignEligible,
+  notInCampaignBanner,
+  type CampaignAwareEligible,
+  type CampaignAwareOutlet,
+  type SalesCampaignCard as SalesCampaignCardData,
+} from '@/lib/visibility-campaign-capture';
 
 /* ─── Window-state presentation ──────────────────────────────────────────────── */
 
@@ -297,6 +306,20 @@ function SalesVisibilityContent() {
 
   const activeOutlet = eligible?.outlets.find((o) => o.outletId === activeOutletId) ?? null;
 
+  // VISIBILITY CAMPAIGNS (switch on only — the server sends `notInCampaign` + a `campaign` per row only then): the
+  // list is grouped by live campaign. Every other tenant: one plain section (the list of before).
+  const campaignList = isCampaignEligible(eligible);
+  const notInCampaign = campaignList ? Number((eligible as CampaignAwareEligible).notInCampaign ?? 0) : 0;
+  const sections: Array<{ key: string; campaignList: boolean; campaign: SalesCampaignCardData | null; rows: SalesEligibleOutlet[] }> =
+    campaignList
+      ? groupByCampaign(outlets as CampaignAwareOutlet[]).map((g) => ({
+          key: g.campaign?.id ?? 'none',
+          campaignList: true,
+          campaign: g.campaign,
+          rows: g.rows,
+        }))
+      : [{ key: 'all', campaignList: false, campaign: null, rows: outlets }];
+
   const header = (
     <div className="flex items-center gap-3 mb-5">
       <Link href="/sales/dashboard" className="p-2 -ml-2 rounded-xl hover:bg-gray-100 transition-colors text-gray-500">
@@ -380,6 +403,21 @@ function SalesVisibilityContent() {
         </div>
       )}
 
+      {/* Visibility campaigns: team outlets in scope but in no live campaign this month are NOT listed — say how many. */}
+      {campaignList && notInCampaign > 0 && (
+        <div
+          role="status"
+          data-testid="not-in-campaign-banner"
+          className="mb-4 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-800"
+        >
+          <Info className="h-3.5 w-3.5 mt-0.5 shrink-0 text-amber-500" aria-hidden="true" />
+          <span>
+            {notInCampaignBanner(notInCampaign)} {notInCampaign === 1 ? 'It is' : 'They are'} not listed here and cannot be
+            captured until head office adds {notInCampaign === 1 ? 'it' : 'them'} to a campaign.
+          </span>
+        </div>
+      )}
+
       {/* Search */}
       {(eligible?.outlets.length ?? 0) > 0 && (
         <div className="relative mb-4">
@@ -456,7 +494,11 @@ function SalesVisibilityContent() {
         <div className="flex flex-col items-center gap-2 py-12 text-center text-gray-400 bg-white rounded-2xl border border-gray-100">
           <Eye className="h-8 w-8" />
           <p className="text-sm">
-            {anyFilter ? 'No outlets match the selected filters' : 'No visibility outlets in your scope for this window'}
+            {anyFilter
+              ? 'No outlets match the selected filters'
+              : campaignList
+                ? 'None of your outlets is in a live visibility campaign this month'
+                : 'No visibility outlets in your scope for this window'}
           </p>
           {anyFilter && (
             <button
@@ -468,8 +510,12 @@ function SalesVisibilityContent() {
           )}
         </div>
       ) : (
-        <div className="bg-white rounded-2xl border border-gray-100 overflow-hidden shadow-sm divide-y divide-gray-50">
-          {outlets.map((o) => {
+        // One section per live campaign on a visibility campaigns tenant (card + its outlets); every other tenant gets a
+        // single section without a card → exactly the list of before.
+        sections.map((sec) => {
+          const rowsEl = (
+        <div key={sec.key} className="bg-white rounded-2xl border border-gray-100 overflow-hidden shadow-sm divide-y divide-gray-50">
+          {sec.rows.map((o) => {
             const state = stateOf(o);
             const cfg = STATE_CONFIG[state];
             const actionable = isActionable(state, o.canCapture);
@@ -558,6 +604,20 @@ function SalesVisibilityContent() {
             );
           })}
         </div>
+          );
+          if (!sec.campaignList) return rowsEl;
+          return (
+            <div key={sec.key} className="mb-4 space-y-2" data-testid={`campaign-section-${sec.key}`}>
+              {sec.campaign ? (
+                <SalesCampaignCard campaign={sec.campaign} compact outletCount={sec.rows.length} />
+              ) : (
+                // Should not happen (the server lists campaign members only) — said plainly, never hidden.
+                <p className="text-xs font-semibold text-amber-700 px-1">Not in a campaign this month</p>
+              )}
+              {rowsEl}
+            </div>
+          );
+        })
       )}
 
       {photosFor && (

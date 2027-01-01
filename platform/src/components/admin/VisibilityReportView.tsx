@@ -42,6 +42,45 @@ import {
 } from '@/lib/visibility-report';
 import { downloadButtonLabel, useDownloadAction } from '@/lib/exports/use-download-action';
 import { DownloadActionStatus } from '@/components/exports/download-action-status';
+import { useGifsySettings } from '@/lib/gifsy-settings';
+import {
+  CAMPAIGN_OPTIONS_LIMIT,
+  isVisibilityCampaignsOn,
+  listCampaignOptions,
+  type CampaignOption,
+} from '@/lib/visibility-campaigns-access';
+import { formatCampaignMonthRange } from '@/lib/visibility-campaign-capture';
+
+type CampaignOptionsState =
+  | { status: 'idle' | 'loading' }
+  | { status: 'ready'; options: CampaignOption[]; total: number }
+  | { status: 'error'; error: string };
+
+/**
+ * Visibility campaigns tenants only: the campaigns behind the report's Campaign filter. Switch off → no request
+ * ('idle'), so every other tenant (Bajaj) gets exactly the report of before.
+ */
+function useCampaignOptions(on: boolean) {
+  const [state, setState] = useState<CampaignOptionsState>({ status: 'idle' });
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    if (!on) { setState({ status: 'idle' }); return; }
+    let live = true;
+    setState({ status: 'loading' });
+    void listCampaignOptions().then((r) => {
+      if (!live) return;
+      if (r.success && Array.isArray(r.data?.campaigns)) {
+        const options = [...r.data.campaigns].sort((a, b) => a.name.localeCompare(b.name));
+        setState({ status: 'ready', options, total: r.data.pagination?.total ?? options.length });
+      } else {
+        setState({ status: 'error', error: r.success ? 'no campaigns were returned' : r.error });
+      }
+    });
+    return () => { live = false; };
+  }, [on, attempt]);
+  const retry = useCallback(() => setAttempt((a) => a + 1), []);
+  return { state, retry };
+}
 
 type Variant = 'admin' | 'tenant';
 
@@ -126,6 +165,15 @@ export function VisibilityReportView({ variant }: { variant: Variant }) {
   const exportAction = useDownloadAction();
   const monthAction = useDownloadAction();
   const reqId = useRef(0);
+  // Visibility campaigns (switch on only): the Campaign filter. '' = every campaign. Off → never sent anywhere.
+  const campaignsOn = isVisibilityCampaignsOn(useGifsySettings());
+  const campaignOptions = useCampaignOptions(campaignsOn);
+  const [pickedCampaignId, setPickedCampaignId] = useState('');
+  const campaignId = campaignsOn ? pickedCampaignId : '';
+  const pickedCampaign =
+    campaignId && campaignOptions.state.status === 'ready'
+      ? campaignOptions.state.options.find((c) => c.id === campaignId) ?? null
+      : null;
 
   const months = useMemo(() => monthOptions(), []);
 
@@ -133,7 +181,11 @@ export function VisibilityReportView({ variant }: { variant: Variant }) {
     const id = ++reqId.current;
     setLoading(true);
     setError(null);
-    const res = await visibilityReportApi.getReport(variant, { month, windowKey: windowKey || undefined });
+    const res = await visibilityReportApi.getReport(variant, {
+      month,
+      windowKey: windowKey || undefined,
+      ...(campaignId ? { campaignId } : {}),
+    });
     if (id !== reqId.current) return; // a newer selection superseded this response
     if (res.success) setReport(res.data);
     else {
@@ -141,7 +193,7 @@ export function VisibilityReportView({ variant }: { variant: Variant }) {
       setError(res.error);
     }
     setLoading(false);
-  }, [variant, month, windowKey]);
+  }, [variant, month, windowKey, campaignId]);
 
   useEffect(() => { void load(); }, [load]);
 
@@ -152,7 +204,10 @@ export function VisibilityReportView({ variant }: { variant: Variant }) {
   const handleExport = () => {
     if (!exportWindow) return;
     void exportAction.run(async () => {
-      const res = await visibilityApi.downloadExport(exportWindow);
+      // The campaign filter travels with the file (campaigns tenants only; otherwise exactly the call of before).
+      const res = campaignId
+        ? await visibilityApi.downloadExport(exportWindow, undefined, campaignId)
+        : await visibilityApi.downloadExport(exportWindow);
       if (!res.success) return { kind: 'error', message: res.error };
       if (res.queued) return { kind: 'queued', ...res.queued };
       return { kind: 'downloaded', fileName: '' };
@@ -162,7 +217,9 @@ export function VisibilityReportView({ variant }: { variant: Variant }) {
   // The whole selected month's Visibility report (always prepared in the background → Downloads page).
   const handleMonthExport = () => {
     void monthAction.run(async () => {
-      const res = await visibilityApi.downloadExport(undefined, month);
+      const res = campaignId
+        ? await visibilityApi.downloadExport(undefined, month, campaignId)
+        : await visibilityApi.downloadExport(undefined, month);
       if (!res.success) return { kind: 'error', message: res.error };
       if (res.queued) return { kind: 'queued', ...res.queued };
       return { kind: 'downloaded', fileName: '' };
@@ -228,6 +285,14 @@ export function VisibilityReportView({ variant }: { variant: Variant }) {
               </select>
             </label>
           )}
+          {campaignsOn && (
+            <CampaignFilter
+              state={campaignOptions.state}
+              onRetry={campaignOptions.retry}
+              value={campaignId}
+              onChange={(v) => { setPickedCampaignId(v); setList(null); }}
+            />
+          )}
           {report && !multiWindow && (
             <span className="text-[11px] px-2 py-0.5 mb-1.5 rounded-full bg-gray-100 text-gray-600">
               {report.windowClosed ? 'Window closed' : 'Window open'}
@@ -258,6 +323,11 @@ export function VisibilityReportView({ variant }: { variant: Variant }) {
               {downloadButtonLabel(monthAction, `Export ${monthLabel(month)}`)}
             </button>
             <DownloadActionStatus action={monthAction} className="mt-1 max-w-sm" />
+            {campaignId && (
+              <p data-testid="report-export-campaign-note" className="text-[11px] text-gray-500 max-w-xs text-right">
+                Both files include only the campaign {pickedCampaign ? `“${pickedCampaign.name}”` : 'you picked'}.
+              </p>
+            )}
           </div>
         )}
       </div>
@@ -345,6 +415,7 @@ export function VisibilityReportView({ variant }: { variant: Variant }) {
               <BarChart3 className="w-4 h-4 text-[var(--brand-primary)]" aria-hidden="true" />
               <p className="text-xs font-semibold text-gray-700">
                 Coverage — {monthLabel(report.month)}{windowKey ? ` · ${windowShortLabel(windowKey)}` : ''}
+                {pickedCampaign ? ` · Campaign: ${pickedCampaign.name}` : ''}
               </p>
             </div>
             {imported ? (
@@ -416,10 +487,11 @@ export function VisibilityReportView({ variant }: { variant: Variant }) {
           {list && (
             <OutletList
               // A new tile / row / period remounts the list → it starts again at page 1.
-              key={`${report.month}|${windowKey}|${list.status ?? ''}|${list.group ?? ''}|${list.groupKey ?? ''}`}
+              key={`${report.month}|${windowKey}|${campaignId}|${list.status ?? ''}|${list.group ?? ''}|${list.groupKey ?? ''}`}
               variant={variant}
               month={report.month}
               windowKey={windowKey}
+              campaignId={campaignId}
               filter={list}
               showWindow={showWindowCol}
               onClose={() => setList(null)}
@@ -428,6 +500,53 @@ export function VisibilityReportView({ variant }: { variant: Variant }) {
         </div>
       )}
     </div>
+  );
+}
+
+/**
+ * The Campaign filter (visibility campaigns tenants only). Loading → a disabled picker; a failed list → a plain
+ * error with Retry (the report keeps showing every campaign — said so, never silently).
+ */
+function CampaignFilter({ state, onRetry, value, onChange }: {
+  state: CampaignOptionsState; onRetry: () => void; value: string; onChange: (v: string) => void;
+}) {
+  if (state.status === 'error') {
+    return (
+      <div role="alert" data-testid="report-campaign-filter-error" className="flex items-center gap-2 mb-1 text-xs text-red-600">
+        <span>Couldn&apos;t load the campaign list — {state.error}. The report shows every campaign.</span>
+        <button type="button" onClick={onRetry} className="text-[var(--brand-primary)] font-medium hover:underline">Retry</button>
+      </div>
+    );
+  }
+  const options = state.status === 'ready' ? state.options : [];
+  const truncated = state.status === 'ready' && state.total > options.length;
+  return (
+    <label className="flex flex-col gap-1">
+      <span className="text-xs text-gray-500">Campaign</span>
+      <select
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        aria-label="Report campaign"
+        disabled={state.status !== 'ready'}
+        aria-busy={state.status === 'loading' || undefined}
+        className="border border-gray-300 rounded-lg px-3 py-1.5 text-sm bg-white max-w-[280px] focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary)] disabled:opacity-60"
+      >
+        <option value="">{state.status === 'ready' ? 'All campaigns' : 'Loading campaigns…'}</option>
+        {options.map((c) => (
+          <option key={c.id} value={c.id}>
+            {c.name} · {formatCampaignMonthRange(c.startMonth, c.endMonth)} ({c.statusLabel})
+          </option>
+        ))}
+      </select>
+      {state.status === 'ready' && options.length === 0 && (
+        <span className="text-[11px] text-gray-500">No campaigns yet.</span>
+      )}
+      {truncated && (
+        <span className="text-[11px] text-amber-700">
+          Only the {CAMPAIGN_OPTIONS_LIMIT} campaigns with the latest start months are listed here.
+        </span>
+      )}
+    </label>
   );
 }
 
@@ -537,8 +656,11 @@ function BreakdownTable({ rows, firstCol, imported, onPick }: {
   );
 }
 
-function OutletList({ variant, month, windowKey, filter, showWindow, onClose }: {
-  variant: Variant; month: string; windowKey: string; filter: ListFilter; showWindow: boolean; onClose: () => void;
+function OutletList({ variant, month, windowKey, campaignId, filter, showWindow, onClose }: {
+  variant: Variant; month: string; windowKey: string;
+  /** Visibility campaigns tenants only ('' = every campaign / switch off → not sent). */
+  campaignId: string;
+  filter: ListFilter; showWindow: boolean; onClose: () => void;
 }) {
   const [page, setPage] = useState(1);
   const [data, setData] = useState<ReportOutletsPage | null>(null);
@@ -559,6 +681,7 @@ function OutletList({ variant, month, windowKey, filter, showWindow, onClose }: 
         groupKey: filter.groupKey,
         page,
         pageSize: PAGE_SIZE,
+        ...(campaignId ? { campaignId } : {}),
       })
       .then((res) => {
         if (id !== reqId.current) return;
@@ -566,7 +689,7 @@ function OutletList({ variant, month, windowKey, filter, showWindow, onClose }: 
         else { setData(null); setError(res.error); }
         setLoading(false);
       });
-  }, [variant, month, windowKey, filter, page]);
+  }, [variant, month, windowKey, campaignId, filter, page]);
 
   const pg = data?.pagination;
 
