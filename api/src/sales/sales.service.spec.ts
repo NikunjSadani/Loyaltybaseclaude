@@ -1182,6 +1182,26 @@ describe('SalesService', () => {
           .toBeUndefined();
         // not a field-flagged re-KYC → never sent
         expect((await flagged({}, null))?.payoutNotOnFile).toBeUndefined();
+        // audit #8: a hidden (unverified, captured at redemption) payout IS on file → the lock-note key instead
+        expect((await flagged({ upiId: 'a@upi', paymentDetailsStatus: 'UNVERIFIED' }, { mobileNumber: true }))?.payoutHiddenOnFile)
+          .toBe(true);
+        expect((await flagged({ upiId: 'a@upi' }, { mobileNumber: true }))?.payoutHiddenOnFile).toBeUndefined();
+      });
+
+      it('ALLOWED RAILS (audit #3): a stored UPI on a UPI-OFF tenant counts as missing → payoutNotOnFile', async () => {
+        const mockTenantSettingsUpi = (on: boolean) =>
+          mockTenantSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: VIS_CONFIG, salesApp: { upiEnabled: on } });
+        mockTenantSettingsUpi(false);
+        primeReentryPartner({ upiId: 'a@upi' });
+        const assign = await mockPrisma.salesUserAssignment.findMany();
+        assign[0].outlet.reKycFlags = { mobileNumber: true };
+        assign[0].outlet.requiredPaymentType = 'ANY';
+        mockPrisma.salesUserAssignment.findMany.mockResolvedValue(assign);
+        let res = await service.getMyOutlets(caller);
+        expect((res.outlets[0].existingKyc as Record<string, unknown>).payoutNotOnFile).toBe(true);
+        mockTenantSettingsUpi(true);
+        res = await service.getMyOutlets(caller);
+        expect((res.outlets[0].existingKyc as Record<string, unknown>).payoutNotOnFile).toBeUndefined();
       });
 
       it("a visible UPI → 'upi' (UPI-first, even when a bank account is also on file)", async () => {

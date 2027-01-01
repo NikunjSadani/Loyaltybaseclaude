@@ -28,6 +28,7 @@ import { VisibilityRejectionNote } from '@/components/visibility/VisibilityRejec
 import {
   hasReKycFlags, isReKycActionable, reKycRemarks, flaggedLabels, flaggedDocTypes, type ReKycFlags,
   NEWLY_CAPTURED_TAG, NOT_ON_FILE_FIELD_LABELS, NOT_ON_FILE_DOC_LABELS, PAYOUT_MISSING_REVIEW_WARNING,
+  PAYOUT_NOT_ON_FILE_BANNER,
 } from '@/lib/rekyc-fields';
 import { SignaturePad, SignatureClearButton, type SignaturePadHandle } from '@/components/signature-pad';
 import { SoDeclarationView } from '@/components/so-declaration-view';
@@ -95,6 +96,8 @@ interface KYCDetail {
   reKycNotOnFile?: { fields: string[]; docTypes: string[] };
   // Server getOne: approving leaves the outlet with NO payout method (bank or UPI) → loud reviewer warning.
   payoutMissingAfterApproval?: boolean;
+  // Server getOne: the outlet's re-KYC opens payment because nothing (usable) is on file.
+  payoutNotOnFile?: boolean;
   gstNumber?: string;
   panNumber?: string;
   bankName?: string;
@@ -1522,6 +1525,7 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
           reKycFlags:      s.reKycFlags                        ?? undefined,
           reKycNotOnFile:  s.reKycNotOnFile                    ?? undefined,
           payoutMissingAfterApproval: s.payoutMissingAfterApproval === true,
+          payoutNotOnFile: s.payoutNotOnFile === true,
           gstNumber:       s.partner?.gstNumber,
           panNumber:       s.partner?.panNumber,
           bankName:        s.partner?.bankName,
@@ -1623,6 +1627,15 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
   // check the approve / reject endpoints apply — so an escalated approver at ANY level (incl. an NSM / SALES_HO) gets
   // the buttons and a non-live manager never does. No role-vs-status guess on the client.
   const canApprove = kyc.canAct === true;
+  /* Audit #2 (owner 2027-01-01): the "no payout method" warning — ONLY inside the approve/reject cards, which render
+   * only for the live approver (canApprove). The server sends the key only for a KYC awaiting review and never to the
+   * submitting rep. */
+  const payoutMissingWarning = canApprove && kyc.payoutMissingAfterApproval ? (
+    <p role="alert" data-testid="payout-missing-warning"
+      className="text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2 mb-3">
+      {PAYOUT_MISSING_REVIEW_WARNING}
+    </p>
+  ) : null;
 
   const handleApprove = async () => {
     setApproving(true);
@@ -1887,6 +1900,10 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
             <p className="text-xs text-amber-700 mt-0.5">
               The following {flaggedLabels(kyc.reKycFlags, { govReg: !!kyc.govRegistration }).length === 1 ? 'field needs' : 'fields need'} re-capture:{' '}
               <span className="font-medium">{flaggedLabels(kyc.reKycFlags, { govReg: !!kyc.govRegistration }).join(', ')}</span>
+              {/* Audit #6: payment opens because nothing (usable) is on file (server getOne payoutNotOnFile). */}
+              {kyc.payoutNotOnFile && (
+                <span data-testid="rekyc-payment-not-on-file-banner" className="font-medium"> + {PAYOUT_NOT_ON_FILE_BANNER}</span>
+              )}
             </p>
             {reKycRemarks(kyc.reKycFlags) && (
               <p className="text-xs text-amber-700 mt-1 italic">{reKycRemarks(kyc.reKycFlags)}</p>
@@ -1902,14 +1919,6 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
           <p className="mt-0.5">
             {[...newlyCapturedFieldLabels, ...(kyc.reKycNotOnFile?.docTypes ?? []).map((t) => NOT_ON_FILE_DOC_LABELS[t] ?? t)].join(', ')}
           </p>
-        </div>
-      )}
-
-      {/* No silent pass-through (owner 2027-01-01): approving leaves the outlet with NO payout method. */}
-      {kyc.payoutMissingAfterApproval && (
-        <div role="alert" data-testid="payout-missing-warning"
-          className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-xs text-red-800">
-          <p className="font-semibold">{PAYOUT_MISSING_REVIEW_WARNING}</p>
         </div>
       )}
 
@@ -2001,6 +2010,7 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
             <p className="text-xs text-amber-700 font-medium mb-3">
               This KYC requires your review before it proceeds to Gifsy validation.
             </p>
+            {payoutMissingWarning}
             {actionError && (
               <p className="text-xs text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2 mb-3">
                 {actionError}
@@ -2058,6 +2068,7 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
               </span>
             </label>
 
+            {payoutMissingWarning}
             {actionError && (
               <p className="text-xs text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
                 {actionError}

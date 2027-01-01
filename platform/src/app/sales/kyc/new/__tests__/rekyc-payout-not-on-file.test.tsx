@@ -13,7 +13,9 @@
 import React from 'react';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { withPayoutNotOnFile, isPayoutGroupOpen, PAYOUT_NOT_ON_FILE_NOTICE, flaggedLabels } from '@/lib/rekyc-fields';
+import {
+  withPayoutNotOnFile, isPayoutGroupOpen, PAYOUT_NOT_ON_FILE_NOTICE, PAYOUT_HIDDEN_ON_FILE_NOTE, flaggedLabels,
+} from '@/lib/rekyc-fields';
 import { decidePayoutRail, isPayoutFieldEditable } from '@/lib/payout-rail';
 
 vi.mock('@/lib/location-required', () => ({ isLocationRequired: () => false }));
@@ -224,8 +226,27 @@ describe('wizard — nothing on file ⇒ payment opens', () => {
     expect(screen.getByTestId('rekyc-bank-notice')).toHaveTextContent(PAYOUT_NOT_ON_FILE_NOTICE);
     // opened by "nothing on file", not by the admin → never "Re-enter required"
     expect(screen.getByTestId('payout-note-accountNumber')).toHaveTextContent('Open in this re-KYC');
-    // the summary banner still lists only what the ADMIN asked for
-    expect(screen.getByTestId('rekyc-summary-banner')).toHaveTextContent('Re-KYC requested for: Mobile Number.');
+    // the summary banner lists what the ADMIN asked for + tells the rep up front that payment is required (audit #6)
+    expect(screen.getByTestId('rekyc-summary-banner')).toHaveTextContent(
+      'Re-KYC requested for: Mobile Number. + Payment details (Bank or UPI) — none on file, required.',
+    );
+  }, 30000);
+
+  it('FIRST bank account (none on file): cheque wording says "for this bank account", never "changed / new"', async () => {
+    await gotoBank(outlet(NOTHING));
+    fireEvent.change(screen.getByPlaceholderText('Account number'), { target: { value: '998877665544' } });
+    fireEvent.change(screen.getByPlaceholderText('HDFC0001234'), { target: { value: 'SBIN0001234' } });
+    await waitFor(() => expect(gateItems()).toContain('A cancelled cheque for this bank account'));
+    expect(gateItems()).not.toContain('A new cancelled cheque for the changed bank account');
+    expect(screen.getByTestId('rekyc-bank-notice')).toHaveTextContent('Please upload a cancelled cheque for this bank account.');
+    expect(screen.getByTestId('rekyc-bank-notice')).not.toHaveTextContent(/changed/);
+  }, 30000);
+
+  it('HIDDEN payout on file (captured at redemption, not verified): payment stays locked WITH a lock note (audit #8)', async () => {
+    await gotoBank(outlet({ ...NOTHING, payoutNotOnFile: undefined, payoutHiddenOnFile: true }));
+    expect(screen.getByTestId('rekyc-payment-hidden-note')).toHaveTextContent(PAYOUT_HIDDEN_ON_FILE_NOTE);
+    expect(screen.queryByTestId('rekyc-payment-not-on-file-banner')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('rekyc-bank-notice')).not.toBeInTheDocument();
   }, 30000);
 
   it('ANY mandate: switching to UPI → the UPI ID is editable + REQUIRED, no cheque needed', async () => {
@@ -237,8 +258,10 @@ describe('wizard — nothing on file ⇒ payment opens', () => {
     expect(screen.getByTestId('rekyc-bank-notice')).toHaveTextContent('No cancelled cheque is needed for UPI.');
   }, 30000);
 
-  it('BANK mandate: no toggle (bank only), bank fields editable + required', async () => {
+  it('BANK mandate: no toggle (bank only), bank fields editable + required; the notice names only bank (audit #5)', async () => {
     await gotoBank(outlet(NOTHING, 'BANK'));
+    expect(screen.getByTestId('rekyc-bank-notice')).toHaveTextContent('No payment details are on file for this outlet — enter the bank details.');
+    expect(screen.getByTestId('rekyc-bank-notice')).not.toHaveTextContent(/choose Bank or UPI/);
     expect(screen.queryByTestId('payment-mode-toggle')).not.toBeInTheDocument();
     expect(screen.queryByTestId('rekyc-rail-lock-note')).not.toBeInTheDocument();
     expect(screen.getByPlaceholderText('Account number')).not.toBeDisabled();

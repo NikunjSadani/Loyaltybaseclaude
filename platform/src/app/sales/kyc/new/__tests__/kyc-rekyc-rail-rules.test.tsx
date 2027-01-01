@@ -219,8 +219,9 @@ describe('Re-KYC payout rail — reachability rules (mirrors the backend)', () =
     fireEvent.change(screen.getByPlaceholderText('As printed on the passbook'), { target: { value: 'Suresh Verma' } });
     fireEvent.change(screen.getByPlaceholderText('Account number'), { target: { value: '998877665544' } });
     fireEvent.change(screen.getByPlaceholderText('HDFC0001234'), { target: { value: 'ICIC0000001' } });
-    // M1: a NEW bank account needs a NEW cancelled cheque (the carried one verifies the old account)
-    await waitFor(() => expect(screen.getByText('A new cancelled cheque for the changed bank account')).toBeInTheDocument());
+    // M1: a bank account needs a cancelled cheque. This live-UPI partner had NO bank account on file → the FIRST-cheque
+    // wording (audit #7, 2027-01-01), never "changed account" (the server's hadAccount agrees).
+    await waitFor(() => expect(screen.getByText('A cancelled cheque for this bank account')).toBeInTheDocument());
     // the cheque upload re-captures the payment location — answer it immediately
     Object.defineProperty(navigator, 'geolocation', {
       configurable: true,
@@ -228,7 +229,7 @@ describe('Re-KYC payout rail — reachability rules (mirrors the backend)', () =
     });
     const chequeInput = container.querySelector('input[type="file"]') as HTMLInputElement;
     fireEvent.change(chequeInput, { target: { files: [new File(['%PDF-1.4'], 'cheque.pdf', { type: 'application/pdf' })] } });
-    await waitFor(() => expect(screen.queryByText('A new cancelled cheque for the changed bank account')).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByText('A cancelled cheque for this bank account')).not.toBeInTheDocument());
     await signConsentSubmit(container, posted);
     expect(posted[0].paymentMode).toBe('bank');
     expect(posted[0].accountNumber).toBe('998877665544');

@@ -115,6 +115,7 @@ const REKYC_PAYMENT_ROW_PROPS = [
   'ifscCode',
   'upiId',
   'cancelledCheque',
+  'paymentDetails',
 ] as const;
 
 /** "Yes" when the row opens the payment group (any payment property "Yes"), else '' — the Payment column's value. */
@@ -284,9 +285,37 @@ export function parseReKYCFlagRows(rawRows: Record<string, unknown>[]): ReKYCFla
       // Legacy column only — the new Payment column opens the cheque slot through the payment group instead.
       cancelledCheque: cell(raw['Cancelled Cheque (Document)']),
       selfDeclaration: cell(raw['Self Declaration (Document)']),
+      // Raw new-template cell (also ORed server-side) — kept so a non-"Yes" value can be WARNED about, never lost.
+      paymentDetails:  cell(raw[REKYC_PAYMENT_COLUMN]),
       remarks:         cell(raw['Remarks']),
     };
   });
+}
+
+/** Notice shown when a file uses the older (per-field payment columns) template (audit #12). */
+export const REKYC_OLD_TEMPLATE_NOTICE =
+  `This file uses the older template — download the new one. Its Bank Name / Account Holder Name / Account Number / IFSC Code / UPI ID / Cancelled Cheque columns are read as "${REKYC_PAYMENT_COLUMN}".`;
+/** Row warning: an old-template row whose only payment flag is the cheque now opens the whole payment section (#4). */
+export const REKYC_CHEQUE_MERGED_WARNING =
+  `The old "Cancelled Cheque" column is now part of "${REKYC_PAYMENT_COLUMN}" — this opens the outlet's whole payment section (Payment details = Yes).`;
+
+/** Header → ReKYCFlagRow property for every flag column a file may carry (new + old template). */
+const REKYC_ROW_PROP_BY_HEADER: Readonly<Record<string, keyof ReKYCFlagRow>> = {
+  ...(REKYC_KEY_TO_FLAG as Record<string, keyof ReKYCFlagRow>),
+  [REKYC_PAYMENT_COLUMN]: 'paymentDetails',
+};
+
+/** Per-row warnings: non-"Yes" flag values (ignored, audit #10) + a cheque-only old-template row (audit #4). */
+function reKycRowWarnings(row: ReKYCFlagRow): string[] {
+  const out: string[] = [];
+  const rec = row as unknown as Record<string, unknown>;
+  for (const [header, prop] of Object.entries(REKYC_ROW_PROP_BY_HEADER)) {
+    const v = String(rec[prop] ?? '').trim();
+    if (v && !isYes(v)) out.push(`"${header}" has "${v}" — only "Yes" flags a field, so it was ignored`);
+  }
+  const textPayYes = (['bankName', 'accountHolderName', 'accountNumber', 'ifscCode', 'upiId'] as const).some((p) => isYes(row[p]));
+  if (isYes(row.cancelledCheque) && !textPayYes && !isYes(row.paymentDetails ?? '')) out.push(REKYC_CHEQUE_MERGED_WARNING);
+  return out;
 }
 
 /**
@@ -637,6 +666,8 @@ export function validateOutletUpload(
 export function validateReKYCFlagUpload(
   rows:            ReKYCFlagRow[],
   existingOutlets: Pick<OutletRecord, 'outletId' | 'kycStatus'>[],
+  /** The file's header row — drives the older-template notice (audit #12). Omitted → no file-level notice. */
+  headers?:        readonly string[],
 ): ReKYCFlagValidationResult {
   const existingMap  = new Map(existingOutlets.map(o => [o.outletId, o]));
   const seenInUpload = new Map<string, number>();
@@ -678,20 +709,24 @@ export function validateReKYCFlagUpload(
       errors.push('At least one field must be marked "Yes" for re-KYC to be triggered');
     }
 
+    const warnings = reKycRowWarnings(row);
     rowResults.push({
       rowNum:    row.rowNum,
       outletId:  row.outletId,
       status:    errors.length > 0 ? 'ERROR' : 'OK',
       errors,
+      ...(warnings.length ? { warnings } : {}),
       flagCount,
     });
   }
 
   const hasErrors = rowResults.some(r => r.status === 'ERROR');
   const flagged   = rowResults.filter(r => r.status === 'OK').length;
+  const notices   = headers && LEGACY_REKYC_PAYMENT_COLUMNS.some((c) => headers.includes(c)) ? [REKYC_OLD_TEMPLATE_NOTICE] : [];
 
   return {
     headerError: null,
+    ...(notices.length ? { notices } : {}),
     rows:        rowResults,
     hasErrors,
     canProceed:  !hasErrors && rowResults.length > 0,
@@ -808,8 +843,29 @@ export function getOutletAdditionTemplateData(
   return { headers: headers.map(cellSafe), exampleRows: safeMatrix(exampleRows), dosAndDonts: safeMatrix(dosAndDonts) };
 }
 
+/**
+ * Payment wording built from the rails this programme allows (audit #5): the tenant UPI gate decides whether the sales
+ * team may pick UPI at all (per-outlet mandates narrow it further, which the KYC form enforces).
+ */
+function reKycPaymentWording(upiEnabled: boolean): { what: string; short: string; must: string; guide: string } {
+  return upiEnabled
+    ? {
+        what: 'The sales team chooses Bank OR UPI (as the outlet\'s payout method allows) and enters it.',
+        short: 'the sales team picks Bank or UPI and enters it',
+        must: 'add bank or UPI',
+        guide: 'The ISR/SO picks <strong>Bank</strong> or <strong>UPI</strong> (as the outlet\'s payout method allows) — you don\'t choose which.',
+      }
+    : {
+        what: 'The sales team enters the bank details (UPI is not enabled for this programme).',
+        short: 'the sales team enters the bank details',
+        must: 'enter the bank details',
+        guide: 'The ISR/SO enters the <strong>bank details</strong> (UPI is not enabled for this programme).',
+      };
+}
+
 export function getReKYCFlagTemplateData(): OutletTemplateData {
   const headers = [...REKYC_FLAG_HEADERS];
+  const pay = reKycPaymentWording(getGifsySettings().salesApp?.upiEnabled === true);
 
   // Built FROM the headers so every example value sits under its own column (the old hand-written row had 21 cells
   // for 22 headers — every value after 'Bank Name' was shifted one column left).
@@ -830,23 +886,23 @@ export function getReKYCFlagTemplateData(): OutletTemplateData {
     ['', ''],
     ['COLUMN REFERENCE', ''],
     ['Outlet ID', 'The outlet whose KYC needs refreshing — must exist in the system'],
-    ['Each field column', 'Enter "Yes" to flag that field for re-capture. Leave blank to keep existing data.'],
-    ['Payment details (Bank or UPI)', '"Yes" opens the outlet\'s payment details. The sales team chooses Bank OR UPI (as the outlet\'s payout method allows) and enters it. If the bank account changes, they must upload a new cancelled cheque.'],
+    ['Each field column', 'Enter "Yes" to flag that field for re-capture. Leave blank to keep existing data (see AUTOMATIC below for the one exception).'],
+    [REKYC_PAYMENT_COLUMN, `"Yes" opens the outlet's payment details. ${pay.what} If the bank account changes, they must upload a new cancelled cheque.`],
     ['Remarks', 'Optional note to the sales team explaining why re-KYC is needed'],
     ['', ''],
     ['FIELD TYPE GUIDE', ''],
     ['Text fields', 'Owner Name, Mobile, GST, PAN, Address, City, Pincode, State — sales team re-types these'],
-    ['Payment details', 'One column for bank account AND UPI — the sales team picks one and enters it (cancelled cheque for a new bank account)'],
+    [REKYC_PAYMENT_COLUMN, `One column for all payment details — ${pay.short} (a cancelled cheque for a new bank account). The cheque can't be requested on its own.`],
     ['Document fields (marked "Document")', 'Sales team must re-upload the actual file/photo via the KYC form'],
     ['', ''],
     ['AUTOMATIC', ''],
-    ['No payment details on file', 'If an outlet has no bank account or UPI ID on file, its payment details ALWAYS open on any re-KYC (even when "Payment details" is blank) — the sales team must add bank or UPI before submitting.'],
-    ['Older template', 'Files from the older template (separate Bank Name / Account Number / IFSC Code / UPI ID / Cancelled Cheque columns) are still accepted — "Yes" in any of them opens the payment details the same way.'],
+    ['No payment details on file', `If an outlet has no usable bank account or UPI ID on file, its payment details ALWAYS open on any re-KYC (even when "${REKYC_PAYMENT_COLUMN}" is blank) — the sales team must ${pay.must} before submitting. A payout captured at redemption and not yet verified counts as on file.`],
+    ['Older template', `Files from the older template (separate Bank Name / Account Holder Name / Account Number / IFSC Code / UPI ID / Cancelled Cheque columns) are still accepted — "Yes" in any of them opens "${REKYC_PAYMENT_COLUMN}" the same way. Download the new template for future uploads.`],
     ['', ''],
     ['✓ DOs', ''],
-    ['DO', 'Enter "Yes" (exactly) in the columns that need to be refreshed'],
+    ['DO', 'Enter "Yes" (exactly) in the columns that need to be refreshed — any other value (Y, TRUE, 1…) is ignored and shown as a warning'],
     ['DO', 'Add a clear note in the Remarks column so the sales team understands what to re-capture and why'],
-    ['DO', 'Flag the minimum necessary fields — unflagged fields retain their current values'],
+    ['DO', 'Flag the minimum necessary fields — unflagged fields keep their current values (except payment details when none are on file, see AUTOMATIC)'],
     ['', ''],
     ['✗ DON\'Ts', ''],
     ['DON\'T', 'Leave all field columns blank — at least one must be "Yes" or the row is rejected'],
@@ -1323,22 +1379,23 @@ export function generateOutletGuideHtml(validOutletTypes: (string | OutletTypeOp
 </div>
 
 <h3>Template columns</h3>
-<p>The template has one column for each KYC field. Enter <code>Yes</code> in any column where the data needs to be re-captured. Leave blank for fields that are fine as-is. Add a <strong>Remarks</strong> note to explain to the sales team why re-KYC is happening.</p>
+<p>The template has one column for each KYC field (one shared column for all payment details). Enter <code>Yes</code> in any column where the data needs to be re-captured. Leave blank for fields that are fine as-is (payment details with nothing on file are the one exception — see below). Add a <strong>Remarks</strong> note to explain to the sales team why re-KYC is happening.</p>
 
 <h3>Text fields vs Document fields</h3>
 <table>
   <tr><th>Type</th><th>Fields</th><th>What the sales team does</th></tr>
   <tr><td><span class="badge badge-blue">Text</span></td><td>Owner Name, Mobile, GST, PAN, Address, City, Pincode, State</td><td>Re-types the value in the KYC form</td></tr>
-  <tr><td><span class="badge badge-blue">Payment</span></td><td>Payment details (Bank or UPI) — one column</td><td>Chooses Bank <strong>or</strong> UPI (as the outlet's payout method allows) and enters it; a changed bank account needs a new cancelled cheque</td></tr>
+  <tr><td><span class="badge badge-blue">Payment</span></td><td>Payment details (Bank or UPI) — one column</td><td>${reKycPaymentWording(getGifsySettings().salesApp?.upiEnabled === true).guide} A changed bank account needs a new cancelled cheque.</td></tr>
   <tr><td><span class="badge badge-amber">Document</span></td><td>GST Certificate, Owner Photo, Address Proof, Store Board Photo, Self Declaration</td><td>Re-uploads the file or retakes the photo via the KYC form camera</td></tr>
 </table>
 
 <h3>Payment details (Bank or UPI)</h3>
 <ul>
-  <li><code>Yes</code> in <strong>Payment details (Bank or UPI)</strong> opens the outlet's whole payment section. The ISR/SO picks <strong>Bank</strong> or <strong>UPI</strong> — you don't choose which.</li>
-  <li>If they enter a <strong>different bank account</strong>, they must upload a <strong>new cancelled cheque</strong> for it. No cheque is needed for UPI.</li>
-  <li>An outlet with <strong>no bank account or UPI ID on file</strong> always gets its payment details opened on any re-KYC — even if this column is blank — and the KYC can't be submitted until bank or UPI is added.</li>
-  <li>Files made from the older template (separate Bank Name / Account Holder Name / Account Number / IFSC Code / UPI ID / Cancelled Cheque columns) are still accepted — <code>Yes</code> in any of them works the same way.</li>
+  <li><code>Yes</code> in <strong>Payment details (Bank or UPI)</strong> opens the outlet's whole payment section. ${reKycPaymentWording(getGifsySettings().salesApp?.upiEnabled === true).guide}</li>
+  <li>If they enter a <strong>different bank account</strong>, they must upload a <strong>new cancelled cheque</strong> for it. No cheque is needed for UPI. The cheque can't be requested on its own — use this column.</li>
+  <li>An outlet with <strong>no usable bank account or UPI ID on file</strong> always gets its payment details opened on any re-KYC — even if this column is blank — and the KYC can't be submitted until payment details are added. A payout captured at redemption and <strong>not yet verified</strong> counts as on file (payment then stays locked unless this column is <code>Yes</code>).</li>
+  <li>Files made from the older template (separate Bank Name / Account Holder Name / Account Number / IFSC Code / UPI ID / Cancelled Cheque columns) are still accepted — <code>Yes</code> in any of them works the same way, and the upload shows a notice asking you to download the new template.</li>
+  <li>Only the exact word <code>Yes</code> flags a field. Any other value (Y, TRUE, 1…) is ignored and listed as a warning on that row.</li>
 </ul>
 
 <div class="warn">⚠ <strong>Documents cannot be submitted via Excel.</strong> Flagging a document column as "Yes" means the ISR/SO must re-upload or re-photograph that document via the KYC form when they visit the outlet.</div>
@@ -1458,7 +1515,9 @@ export function buildReKYCErrorReport(
       row[key] = pRec?.[prop] ?? '';
     }
     row['Remarks'] = p?.remarks ?? '';
-    row.__errors = r.errors;
+    // Warnings are written too (prefixed) so nothing changes silently — e.g. an old "Cancelled Cheque = Yes" row now
+    // shows "Payment details (Bank or UPI) = Yes" plus the reason (audit #4), a non-"Yes" value that was ignored (#10).
+    row.__errors = [...r.errors, ...(r.warnings ?? []).map((w) => `Warning: ${w}`)];
     return row;
   });
   return { columns: ['Row', ...REKYC_FLAG_HEADERS], rows, errorHeader: 'Validation Errors' };

@@ -28,7 +28,8 @@ import {
   hasReKycFlags, isReKycActionable, reKycRemarks, flaggedLabels,
   isWizardFieldFlagged, isWizardFieldEditable, isWizardFieldMissingOnFile, isDocOnFile, wizardTextIssue, REKYC_FIELDS,
   isWizardFieldFlaggedItself, isPayoutGroupOpen, PAYOUT_GROUP_LABEL,
-  withPayoutNotOnFile, PAYOUT_NOT_ON_FILE_NOTICE, REKYC_PAYMENT_OPENED_FIELD,
+  withPayoutNotOnFile, payoutNotOnFileNotice, PAYOUT_NOT_ON_FILE_BANNER, PAYOUT_HIDDEN_ON_FILE_NOTE,
+  REKYC_PAYMENT_OPENED_FIELD,
   type ReKycFlags, type ReKycOnFile, type TextIssue,
 } from '@/lib/rekyc-fields';
 import { useTenantFeatures, normalizeFeatures } from '@/lib/tenant-features';
@@ -168,6 +169,9 @@ interface AssignedOutlet {
     /** FIELD-FLAGGED re-KYC only, server-judged: the partner has NO payout method on file (no UPI ID and no account
      *  number + IFSC) → the payment group opens and is required (owner 2027-01-01). Absent otherwise. */
     payoutNotOnFile?: boolean;
+    /** FIELD-FLAGGED re-KYC only: a payout captured at redemption and NOT yet verified is on file (hidden from the rep,
+     *  so payment stays locked) → the wizard shows a lock note instead of empty greyed fields with no reason. */
+    payoutHiddenOnFile?: boolean;
   };
   reKycRemarks?: string;
   /** Wave-3 grouped-before-KYC child: present ONLY when this outlet has an APPROVED
@@ -3180,6 +3184,18 @@ export default function NewKYCPage() {
           ]),
         )
       : undefined;
+  /** A complete bank account (account number + IFSC) was on file — else a bank entered now is the FIRST one (audit #7:
+   *  "new cheque for the changed account" wording would be wrong). Mirrors the server's hadAccount. */
+  const hadBankOnFile =
+    !!selectedOutlet?.existingKyc
+    && normTrim(selectedOutlet.existingKyc.accountNumber) !== ''
+    && normTrim(selectedOutlet.existingKyc.ifscCode) !== '';
+  /** The bank step's checklist item for a cheque the (new / first) bank account needs. */
+  const newChequeItem = hadBankOnFile
+    ? 'A new cancelled cheque for the changed bank account'
+    : 'A cancelled cheque for this bank account';
+  /** Rails the rep can pick here (mandate ∩ tenant UPI gate ∩ reachable) — the notice names only those (audit #5). */
+  const pickableRails = railDecision?.allowed ?? [];
   const bankFlagNotice: string | null = (() => {
     if (!paymentGroupOpen) return null;
     const bankMode = paymentMode === 'bank';
@@ -3187,6 +3203,10 @@ export default function NewKYCPage() {
     if (bankMode && chequeEditable && !isSubmitted) {
       cheque = chequeFlaggedItself
         ? ' Please upload a new cancelled cheque.'
+        : bankRoutingChanged && !hadBankOnFile
+          ? (newChequeNeeded
+            ? ' Please upload a cancelled cheque for this bank account.'
+            : ' Cancelled cheque added for this bank account.')
         : bankRoutingChanged
           ? (newChequeNeeded
             ? ' The bank account has changed — please upload a new cancelled cheque for it.'
@@ -3199,7 +3219,7 @@ export default function NewKYCPage() {
     } else if (!bankMode) {
       cheque = ' No cancelled cheque is needed for UPI.';
     }
-    if (payoutOpenedNotOnFile) return `${PAYOUT_NOT_ON_FILE_NOTICE}${cheque}`;
+    if (payoutOpenedNotOnFile) return `${payoutNotOnFileNotice(pickableRails)}${cheque}`;
     return `${PAYOUT_GROUP_LABEL} can be changed in this re-KYC — check or update the highlighted payment fields.${cheque}`;
   })();
   if (paymentMode === 'bank') {
@@ -3213,7 +3233,7 @@ export default function NewKYCPage() {
       if (!form.ifscCode) bankMissing.push('IFSC code');
       else if (!isValidIfsc(form.ifscCode)) bankMissing.push('A valid IFSC code');
     }
-    if (newChequeNeeded) bankMissing.push('A new cancelled cheque for the changed bank account');
+    if (newChequeNeeded) bankMissing.push(newChequeItem);
     else if (chequeEditable && !docs.cheque && !chequeInherited && !chequeKeptByGroup) bankMissing.push('Cancelled cheque');
   } else if (isPayoutEditable('upiId')) {
     // Trim first: a whitespace-only manual entry blocks as the REQUIRED item, not "valid".
@@ -3391,7 +3411,14 @@ export default function NewKYCPage() {
                     // A non-GST registration document hides the GST field → don't list what the rep can't act on.
                     .filter((l) => !(govRegNonGst && l === REKYC_FIELDS.gstNumber.label))
                     .join(', ')}.
+                  {/* Audit #6: payment opened because nothing is on file — say so up front. */}
+                  {payoutOpenedNotOnFile && (
+                    <span data-testid="rekyc-payment-not-on-file-banner"> + {PAYOUT_NOT_ON_FILE_BANNER}.</span>
+                  )}
                 </p>
+                {!paymentGroupOpen && selectedOutlet?.existingKyc?.payoutHiddenOnFile && (
+                  <p className="text-xs text-amber-700 mt-0.5" data-testid="rekyc-payment-hidden-note">{PAYOUT_HIDDEN_ON_FILE_NOTE}</p>
+                )}
                 {reKycFieldLockApplies ? (
                   <p className="text-xs text-amber-700 mt-0.5">
                     Every other field is pre-filled and locked for reference —{' '}

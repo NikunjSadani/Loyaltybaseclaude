@@ -1913,14 +1913,6 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
             </div>
           )}
 
-          {kyc.payoutMissingAfterApproval && (
-            <div role="alert" data-testid="payout-missing-warning"
-              className="flex gap-2.5 items-start bg-red-50 border border-red-200 rounded-xl p-3 text-[12.5px] text-red-800">
-              <AlertTriangle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" aria-hidden="true" />
-              <span>{PAYOUT_MISSING_REVIEW_WARNING}</span>
-            </div>
-          )}
-
           <div className="bg-white rounded-xl border border-gray-200 p-4">
             <h2 className="text-sm font-semibold text-gray-800 mb-4">Document Review</h2>
             <KYCReviewer
@@ -1937,6 +1929,8 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
               newlyCapturedFieldLabels={kyc.reKycNotOnFile?.fields.map((f) => NOT_ON_FILE_FIELD_LABELS[f] ?? f)}
               approveDisabled={approveBlocked}
               approveDisabledReason={approveBlockedReason}
+              // Server getOne payoutMissingAfterApproval (awaiting review only) — shown beside the Approve action.
+              approveWarning={kyc.payoutMissingAfterApproval ? PAYOUT_MISSING_REVIEW_WARNING : undefined}
             />
           </div>
 
