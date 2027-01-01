@@ -171,3 +171,38 @@ describe('WalletsInDebtSection — UPLOAD_DEDUCTION source (negative-points uplo
     expect(r.slice(9, 11)).toEqual(['Target Achievement', '2026-10']);
   });
 });
+
+describe('WalletsInDebtSection — October points correction source (Bajaj one-off, from its audit rows)', () => {
+  const OC = {
+    kind: 'OCT_POINTS_CORRECTION' as const, batchId: 'CB-2026-10-001', runId: 'r564557c37277',
+    reducedPoints: 1250, at: '2026-12-31T10:00:00.000Z', outletCode: 'O4',
+  };
+  const WC: DebtWallet[] = [
+    { walletId: 'w4', partnerName: 'Shop Four', outletCodes: ['O4'], balance: -300, debtPoints: 300, owedPoints: 300, note: null,
+      sources: [{ ...SRC, allocationId: 'al7', owedPoints: 40 }, OC] },
+    { walletId: 'w5', partnerName: 'Shop Five', outletCodes: ['O5'], balance: -10, debtPoints: 10, owedPoints: 10, note: null,
+      sources: [{ ...OC, reducedPoints: null, outletCode: 'O5' }] },
+  ];
+
+  it('shows "October points correction" with the points taken off, alongside existing reasons; no amount → just the reason', async () => {
+    stub(() => ({ success: true, data: { total: 2, totalOwedPoints: 310, limit: 1000, anyNegative: true, program: null, wallets: WC } }));
+    render(<WalletsInDebtSection />);
+    await screen.findByTestId('wallets-in-debt-summary');
+    fireEvent.click(screen.getByRole('button', { name: 'Show' }));
+    const lines = screen.getByTestId('debt-wallet-w4').querySelectorAll('li');
+    expect(lines).toHaveLength(2);
+    expect(lines[0].textContent).toContain('Reversal took more than the wallet held — 40 pts');
+    expect(lines[1].textContent).toBe('October points correction · −1,250 pts');
+    expect(screen.getByTestId('debt-wallet-w5').querySelector('li')?.textContent).toBe('October points correction');
+    expect(screen.getByTestId('debt-wallet-w5').textContent).not.toContain('imported');
+  });
+
+  it('the Excel row: Source "October points correction", points, outlet, no reversal, dated; blank points when unknown', () => {
+    const wb = XLSX.read(buildWalletsInDebtXlsx(WC), { type: 'array', cellDates: true });
+    const rows = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets['Wallets below zero'], { header: 1, defval: '' });
+    const r = rows[2] as unknown[];
+    expect(r.slice(4, 8)).toEqual(['October points correction', 1250, 'O4', '']);
+    expect(r[8]).toBeInstanceOf(Date);
+    expect((rows[3] as unknown[]).slice(4, 7)).toEqual(['October points correction', '', 'O5']);
+  });
+});
