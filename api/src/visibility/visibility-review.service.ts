@@ -53,6 +53,8 @@ import {
   PhotoAttemptHistory,
 } from './visibility-photo-history';
 import { windowClosedSafe } from './visibility-metrics';
+import { isOverrideGraceOver, overrideGraceDates } from './visibility-window.helper';
+import { OVERRIDE_GRACE_DAYS_MAX } from '../tenant/tenant-settings.service';
 import { guidePhotoFields } from './visibility-guide.read';
 import { VisibilityGuideService } from './visibility-guide.service';
 import { isGuideMonth } from './visibility-guide.resolve';
@@ -82,6 +84,21 @@ export const OVERRIDE_MISSING_PHOTO_MESSAGE =
 /** 400 text: per-photo approve of a REJECTED photo while the tenant's override switch is OFF (owner 2026-12-23). */
 export const PHOTO_REJECTED_NO_OVERRIDE_MESSAGE =
   'This photo was rejected — the rep must re-take it before it can be approved.';
+
+/** The tenant's override grace in whole days (0 unless an integer 1–10 is configured). */
+function overrideGraceDaysOf(cfg: { overrideGraceDays?: unknown } | null | undefined): number {
+  const g = cfg?.overrideGraceDays;
+  return Number.isInteger(g) && (g as number) >= 1 && (g as number) <= OVERRIDE_GRACE_DAYS_MAX ? (g as number) : 0;
+}
+
+/** isOverrideGraceOver that never throws (a key the current frequency does not have → over, like windowClosedSafe). */
+function overrideGraceOverSafe(windowKey: string, now: Date, freq: number, graceDays: number): boolean {
+  try {
+    return isOverrideGraceOver(windowKey, now, freq, graceDays);
+  } catch {
+    return true;
+  }
+}
 
 /** What the reviewer saw — REQUIRED for any override (approve-all or per-photo); any mismatch → 409. */
 export interface OverrideViewOptions {
@@ -193,19 +210,26 @@ export class VisibilityReviewService {
    * The tenant's approve-override switch (`visibilityConfig.allowApproveOverride`, strict `=== true`). Read FRESH (cache
    * busted) — it gates a money path, so turning it OFF must take effect at once on every API instance.
    */
-  private async approveOverrideConfig(clientId: string): Promise<{ allowed: boolean; frequencyPerMonth: number }> {
+  private async approveOverrideConfig(
+    clientId: string,
+  ): Promise<{ allowed: boolean; frequencyPerMonth: number; graceDays: number }> {
     this.tenantSettings.invalidate(clientId);
     const cfg = (await this.tenantSettings.getEffectiveSettings(clientId)).visibilityConfig;
-    return { allowed: cfg?.allowApproveOverride === true, frequencyPerMonth: cfg?.frequencyPerMonth ?? 1 };
+    return {
+      allowed: cfg?.allowApproveOverride === true,
+      frequencyPerMonth: cfg?.frequencyPerMonth ?? 1,
+      graceDays: overrideGraceDaysOf(cfg),
+    };
   }
 
   /**
    * Owner 2026-12-23: an override is allowed ONLY while the capture's window is open. "Closed" = the SAME rule the
    * queue / report / Excel use for "Not approved — window closed" (`windowClosedSafe`, IST, the tenant's frequency; a
-   * key the current frequency does not have counts as closed).
+   * key the current frequency does not have counts as closed). Owner 2027-01-01: PLUS the tenant's override grace
+   * (`visibilityConfig.overrideGraceDays`, 0–10 IST days after the window's last day; 0 / absent = exactly the old rule).
    */
-  private assertOverrideWindowOpen(windowKey: string, frequencyPerMonth: number): void {
-    if (windowClosedSafe(windowKey, new Date(), frequencyPerMonth)) {
+  private assertOverrideWindowOpen(windowKey: string, frequencyPerMonth: number, graceDays: number): void {
+    if (overrideGraceOverSafe(windowKey, new Date(), frequencyPerMonth, graceDays)) {
       throw new BadRequestException(OVERRIDE_WINDOW_CLOSED_MESSAGE);
     }
   }
@@ -404,7 +428,7 @@ export class VisibilityReviewService {
         throw new BadRequestException(PHOTO_REJECTED_NO_OVERRIDE_MESSAGE);
       }
       this.assertOverrideViewCurrent(capture, schema, merged, readPhotoReviews(capture.photoReviews), view);
-      this.assertOverrideWindowOpen(capture.windowKey, ov.frequencyPerMonth);
+      this.assertOverrideWindowOpen(capture.windowKey, ov.frequencyPerMonth, ov.graceDays);
       overridesRejection = true;
     }
 
@@ -495,7 +519,7 @@ export class VisibilityReviewService {
       }
       this.assertOverrideViewCurrent(capture, schema, merged, reviews, opts);
       // Owner 2026-12-23: only while the capture's window is still open (same closed rule as the queue / report).
-      this.assertOverrideWindowOpen(capture.windowKey, ov.frequencyPerMonth);
+      this.assertOverrideWindowOpen(capture.windowKey, ov.frequencyPerMonth, ov.graceDays);
       overridden = rejectedPresent;
     }
 
@@ -774,6 +798,19 @@ export class VisibilityReviewService {
         // offers "Approve anyway"); absent for every other tenant → byte-identical detail. Display only — approve()
         // re-checks the switch fresh.
         ...(config?.allowApproveOverride === true ? { allowApproveOverride: true } : {}),
+        // Additive, tenant-scoped (owner 2027-01-01): present ONLY when the switch is ON, the window has closed and the
+        // tenant's override grace is still running — the dialog then keeps "Approve anyway" enabled and says until when
+        // (IST dates 'YYYY-MM-DD'). Absent otherwise → byte-identical detail. approve() re-checks fresh.
+        ...(() => {
+          if (config?.allowApproveOverride !== true) return {};
+          const freq = config.frequencyPerMonth ?? 1;
+          const grace = overrideGraceDaysOf(config);
+          const now = new Date();
+          if (grace === 0 || !windowClosedSafe(capture.windowKey, now, freq)) return {};
+          if (overrideGraceOverSafe(capture.windowKey, now, freq, grace)) return {};
+          const d = overrideGraceDates(capture.windowKey, freq, grace);
+          return { overrideGrace: { windowClosedOn: d.closedOn, allowedUntil: d.graceUntil } };
+        })(),
       },
     };
   }

@@ -1074,3 +1074,18 @@ Bajaj only; every other tenant (LIVE Deoleo) byte-identical.
   must re-take it before it can be approved." on every tenant without the switch (incl. Deoleo); the per-photo Approve is
   hidden on rejected photos. With the switch ON it is an override (stale-view guard, window open, marked, behind the same
   confirm as "Approve anyway"). Approving a pending photo and rejecting are unchanged.
+- **Override grace period (owner 2027-01-01, TENANT-SCOPED — Bajaj = 3, `feat/override-grace`):**
+  `visibilityConfig.overrideGraceDays` (integer 0–10, default 0; the effective config carries the key ONLY when 1–10 is
+  stored, so every other tenant is byte-identical). The override (approve-all AND per-photo, switch ON only) stays allowed
+  until the END of IST day `window last day + N` — e.g. the December window (last day 31 Dec) with N=3 → allowed through
+  3 Jan 23:59:59.999 IST, refused from 4 Jan 00:00 IST with the same 400 text. N=0 = exactly the rule above. Helpers:
+  `overrideGraceDates` / `isOverrideGraceOver` in `visibility-window.helper.ts` (reuse `windowBoundsForKey`, the same window
+  end as `isWindowClosed`). `windowClosed` (queue / report / Excel "Not approved — window closed") is UNCHANGED; rep
+  re-take / resubmit rules are UNCHANGED (they never used this check). `adminGetCapture` adds `overrideGrace:
+  { windowClosedOn, allowedUntil }` (IST dates) ONLY while the switch is ON, the window closed and the grace is running;
+  the dialog then keeps "Approve anyway" enabled with "This window closed on 31 Dec — override allowed until 3 Jan, 11:59
+  pm IST (grace period)." Setting: Admin → Visibility → Config → Review card "Override grace period (days after the window
+  closes)" — owner-only (GIFSY_ADMIN; 403 otherwise), dedicated audit row `visibilityConfig.overrideGraceDays`, sent only
+  when changed; the generic `PUT /admin/settings` refuses a change and carries an absent key. No points-calc change —
+  compute the month's points only after the grace ends (help text says so). Also fixed: a not-allowed "Approve anyway"
+  (footer + per-photo) is now visibly disabled (grey, no hover, not-allowed cursor, `aria-disabled`, described by the reason).

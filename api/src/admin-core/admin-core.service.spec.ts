@@ -1804,6 +1804,30 @@ describe('AdminCoreService', () => {
         }
       });
 
+      it('overrideGraceDays: ABSENT carries a stored value; unchanged passes; a CHANGE is refused; nothing stored → untouched', async () => {
+        mockPrisma.programSetting.findUnique.mockResolvedValueOnce({ settingValue: { ...base, overrideGraceDays: 3 } });
+        await service.upsertSetting(gifsy, { key: 'visibilityConfig', value: { ...base, frequencyPerMonth: 2 } });
+        expect(written()).toEqual({ ...base, frequencyPerMonth: 2, overrideGraceDays: 3 });
+        mockPrisma.programSetting.upsert.mockClear();
+        mockPrisma.programSetting.findUnique.mockResolvedValueOnce({ settingValue: { ...base, overrideGraceDays: 3 } });
+        await service.upsertSetting(gifsy, { key: 'visibilityConfig', value: { ...base, overrideGraceDays: 3 } });
+        expect(written().overrideGraceDays).toBe(3);
+        for (const [storedVal, sent] of [[undefined, 3], [3, 0], [3, 5]] as const) {
+          mockPrisma.programSetting.upsert.mockClear();
+          mockPrisma.programSetting.findUnique.mockResolvedValueOnce({
+            settingValue: storedVal === undefined ? base : { ...base, overrideGraceDays: storedVal },
+          });
+          await expect(
+            service.upsertSetting(gifsy, { key: 'visibilityConfig', value: { ...base, overrideGraceDays: sent } }),
+          ).rejects.toThrow('The override grace period can only be changed by a Gifsy Admin');
+          expect(mockPrisma.programSetting.upsert).not.toHaveBeenCalled();
+        }
+        mockPrisma.programSetting.upsert.mockClear();
+        mockPrisma.programSetting.findUnique.mockResolvedValueOnce({ settingValue: base });
+        await service.upsertSetting(gifsy, { key: 'visibilityConfig', value: base });
+        expect(written()).toBe(base);
+      });
+
       it('salesPhotoViewLevels: a present list is checked against the tenant levels (case-insensitive); unknown → 400', async () => {
         mockPrisma.salesHierarchyLevel.findMany.mockResolvedValue([
           { code: 'XSR', name: 'ISR', level: 1 }, { code: 'SO', name: 'SO', level: 2 },

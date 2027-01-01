@@ -2150,6 +2150,23 @@ export class AdminCoreService {
       ) {
         dto.value = { ...curAfter, allowApproveOverride: true } as typeof dto.value;
       }
+      // Approve-override GRACE (owner 2027-01-01, tenant-scoped): same owner-only rule as the switch — a CHANGE is
+      // refused here (only Admin → Visibility → Config may change it, GIFSY_ADMIN-checked + audited); an ABSENT key
+      // carries the stored value; an unchanged value passes. 0 / absent are the same ("no grace").
+      const storedGrace = isPlainObj(stored?.settingValue)
+        ? (stored!.settingValue as { overrideGraceDays?: unknown }).overrideGraceDays
+        : undefined;
+      const graceOf = (g: unknown): number => (Number.isInteger(g) && (g as number) > 0 ? (g as number) : 0);
+      const curGrace = dto.value as Record<string, unknown>;
+      const sentGrace = curGrace.overrideGraceDays;
+      if (sentGrace !== undefined && sentGrace !== null && graceOf(sentGrace) !== graceOf(storedGrace)) {
+        throw new ForbiddenException(
+          'The override grace period can only be changed by a Gifsy Admin on Admin → Visibility → Config. Nothing was changed.',
+        );
+      }
+      if ((sentGrace === undefined || sentGrace === null) && graceOf(storedGrace) > 0) {
+        dto.value = { ...curGrace, overrideGraceDays: storedGrace } as typeof dto.value;
+      }
     }
 
     // For the TDS policy (a money-path config), capture the PRIOR value BEFORE the write so
