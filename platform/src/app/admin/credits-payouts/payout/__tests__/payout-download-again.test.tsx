@@ -12,7 +12,8 @@
  * DA7: a 409 with a fresh preview → new counts + re-confirm; other errors show the server text, never "Nothing was saved"
  * DA8: Close is labelled with the code and returns focus to the trigger
  * DA9: unmarked REBUILT copy (owner 2027-01-01) → case note + double-payment warning + notes; record-only confirm →
- *      acknowledgeRecordOnly=true; a 409 with a now-marked preview → re-confirm
+ *      acknowledgeRecordOnly=true; next step shown after saving; a 409 with a now-marked preview → re-confirm
+ * DA10: a 409 with an UNCHANGED fresh preview (ack refused, e.g. ACK_MISMATCH) → the server's message, not RECHECK_NOTE
  */
 
 import React from 'react';
@@ -193,6 +194,8 @@ describe('Download again', () => {
     await userEvent.click(screen.getByRole('button', { name: /Download copy/ }));
     await waitFor(() => expect(downloadBlob).toHaveBeenCalledTimes(1));
     expect(calls.at(-1)).toEqual({ url: '/api/admin/credits/payout-downloads/d1/file?acknowledgeRecordOnly=true', method: 'GET' });
+    // The next step is spelled out after the record-only copy is saved.
+    expect(await screen.findByText(/Fill in UTR \/ Success\/Failure and upload it on this download's UTR upload\. Do NOT send it to the bank\./)).toBeInTheDocument();
     unmount();
     vi.unstubAllGlobals();
     downloadBlob.mockReset();
@@ -210,6 +213,19 @@ describe('Download again', () => {
     expect(await screen.findByText(/statuses changed while the copy was being prepared/)).toBeInTheDocument();
     expect(screen.getByText(/It cannot be used to upload UTRs\./)).toBeInTheDocument();
     expect(screen.getByRole('checkbox', { name: /must NOT be uploaded/ })).not.toBeChecked();
+    expect(downloadBlob).not.toHaveBeenCalled();
+  });
+
+  it('DA10: a 409 whose fresh preview is the SAME state (ack refused, e.g. ACK_MISMATCH) shows the server message, not the "statuses changed" note', async () => {
+    const serverMsg = 'No copy was made — a confirmation that does not apply to this copy was also sent. Reload the page and confirm again.';
+    install([UNCHANGED], () => json({ success: false, error: serverMsg, details: { code: 'ACK_MISMATCH', preview: UNCHANGED } }, 409));
+    render(<DownloadAgain downloadId="d1" downloadCode="PD-2026-11-003" />);
+    await openIt();
+    await userEvent.click(await screen.findByRole('checkbox', { name: /checked with finance/ }));
+    await userEvent.click(screen.getByRole('button', { name: /Download copy/ }));
+    expect(await screen.findByText(/a confirmation that does not apply to this copy was also sent/)).toBeInTheDocument();
+    expect(screen.queryByText(/statuses changed while the copy was being prepared/)).not.toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: /checked with finance/ })).not.toBeChecked();
     expect(downloadBlob).not.toHaveBeenCalled();
   });
 

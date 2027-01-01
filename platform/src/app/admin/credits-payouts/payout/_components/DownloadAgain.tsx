@@ -83,6 +83,21 @@ function requiredAckOf(p: PayoutCopyPreview): CopyAck {
   return p.requiredAck ?? (isMarked(p) ? 'acknowledgeChanged' : 'acknowledgeSent');
 }
 
+/** Did the copy's state move between two previews (what it needs confirming, or its counts / total)? */
+function stateDiffers(a: PayoutCopyPreview, b: PayoutCopyPreview): boolean {
+  return (
+    requiredAckOf(a) !== requiredAckOf(b) ||
+    isMarked(a) !== isMarked(b) ||
+    a.changed.total !== b.changed.total ||
+    a.totalPaise !== b.totalPaise ||
+    a.rowCount !== b.rowCount
+  );
+}
+
+/** Shown after a record-only copy is saved — what to do with it next. */
+export const RECORD_ONLY_NEXT_STEP =
+  "Fill in UTR / Success/Failure and upload it on this download's UTR upload. Do NOT send it to the bank.";
+
 /** "3 rows have since been marked PAID (2) / marked FAILED (1)". */
 export function changedSummary(changed: PayoutCopyPreview['changed']): string {
   const parts = (Object.keys(STATE_WORDS) as ChangedState[])
@@ -160,11 +175,15 @@ export default function DownloadAgain({ downloadId, downloadCode }: { downloadId
       const type = res.headers?.get?.('Content-Type') ?? '';
       if (!res.ok || type.includes('application/json')) {
         const json = await readJsonSafe(res);
-        // 409 = the state changed (or the confirmation no longer fits it): show the fresh counts, confirm again.
+        // 409 with the fresh preview. If the state changed since the preview the operator confirmed → show the fresh
+        // counts + RECHECK_NOTE, confirm again. If the state is the SAME, the confirmation itself was refused (e.g.
+        // ACK_MISMATCH from a stale tab) → show the server's own message instead, never "the statuses changed".
         const fresh = (json as { details?: { preview?: unknown } } | null)?.details?.preview;
         if (res.status === 409 && isPreview(fresh)) {
+          const changed = stateDiffers(preview, fresh);
           showPreview(fresh);
-          setRecheck(true);
+          if (changed) setRecheck(true);
+          else setError(responseErrorMessage(res, json, NO_COPY_NOTE));
           return;
         }
         setError(responseErrorMessage(res, json, NO_COPY_NOTE));
@@ -322,6 +341,11 @@ export default function DownloadAgain({ downloadId, downloadCode }: { downloadId
                     </button>
                     {done && <span role="status">Copy downloaded — {preview.fileName}</span>}
                   </div>
+                  {done && recordOnly && (
+                    <p role="note" className="flex items-start gap-1.5 font-medium">
+                      <Info className="w-3.5 h-3.5 mt-0.5 shrink-0 text-gray-500" /> Next: {RECORD_ONLY_NEXT_STEP}
+                    </p>
+                  )}
                 </>
               )}
             </>

@@ -9,7 +9,7 @@ import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import { ROLES_KEY } from '../common/decorators/roles.decorator';
 import { PERMISSION_KEY } from '../common/decorators/require-permission.decorator';
 import { CreditsController } from './credits.controller';
-import { parseUtrUpload } from './credits.helpers';
+import { PAYOUT_FILE_HEADERS, PAYOUT_RECORD_COPY_LABEL, parseUtrUpload } from './credits.helpers';
 import {
   PAYOUT_FILE_COPY_ENTITY,
   PAYOUT_FILE_SNAPSHOT_ENTITY,
@@ -106,6 +106,7 @@ describe('payout file "Download again"', () => {
     expect(p).toMatchObject({ source: 'EXACT', marked: false, requiredAck: 'acknowledgeSent', rowCount: 2, totalPaise: 17500, blocked: false });
     await expect(payoutDownloadCopyFile(prisma, gifsyA, 'dA')).rejects.toBeInstanceOf(ConflictException);
     await expect(payoutDownloadCopyFile(prisma, gifsyA, 'dA', { acknowledgeChanged: true })).rejects.toBeInstanceOf(ConflictException);
+    await expect(payoutDownloadCopyFile(prisma, gifsyA, 'dA', { acknowledgeSent: true, acknowledgeChanged: true })).rejects.toThrow(/does not apply to this copy/);
     expect(auditCreate).not.toHaveBeenCalled();
     const { buffer, fileName } = await payoutDownloadCopyFile(prisma, gifsyA, 'dA', { acknowledgeSent: true });
     const aoa = sheet(buffer);
@@ -201,15 +202,31 @@ describe('payout file "Download again"', () => {
     await expect(payoutDownloadCopyFile(prisma, gifsyA, 'dA')).rejects.toBeInstanceOf(ConflictException);
     await expect(payoutDownloadCopyFile(prisma, gifsyA, 'dA', { acknowledgeChanged: true })).rejects.toBeInstanceOf(ConflictException);
     await expect(payoutDownloadCopyFile(prisma, gifsyA, 'dA', { acknowledgeSent: true })).rejects.toThrow(/only to record bank results \(UTRs\).*NOT send it to the bank/);
+    // The right flag PLUS another one → ACK_MISMATCH (never "tick everything").
+    const mismatch = await payoutDownloadCopyFile(prisma, gifsyA, 'dA', { acknowledgeRecordOnly: true, acknowledgeSent: true }).catch((e) => e);
+    expect(mismatch).toBeInstanceOf(ConflictException);
+    expect(mismatch.getResponse()).toMatchObject({ details: { code: 'ACK_MISMATCH' } });
+    expect(mismatch.message).toMatch(/does not apply to this copy.*Reload the page/);
+    // Only a DIFFERENT flag → ACK_MISMATCH with the needed wording; no flag at all → ACK_REQUIRED.
+    const wrong = await payoutDownloadCopyFile(prisma, gifsyA, 'dA', { acknowledgeSent: true }).catch((e) => e);
+    expect(wrong.getResponse()).toMatchObject({ details: { code: 'ACK_MISMATCH', preview: { requiredAck: 'acknowledgeRecordOnly' } } });
+    const none = await payoutDownloadCopyFile(prisma, gifsyA, 'dA', {}).catch((e) => e);
+    expect(none.getResponse()).toMatchObject({ details: { code: 'ACK_REQUIRED' } });
     expect(auditCreate).not.toHaveBeenCalled();
 
     const { buffer, preview } = await payoutDownloadCopyFile(prisma, gifsyA, 'dA', { acknowledgeRecordOnly: true });
     expect(preview.marked).toBe(false);
     const aoa = sheet(buffer);
-    expect(String(aoa[0][0])).toBe('Payout File — October 2026 (Visibility) — PD-2026-10-002');
+    // Human RECORD COPY label — NOT the machine "COPY of " prefix, and no "Status now" column.
+    expect(String(aoa[0][0])).toBe(
+      'Payout File — October 2026 (Visibility) — PD-2026-10-002 — RECORD COPY: for entering UTR results only — do NOT send to the bank',
+    );
+    expect(String(aoa[0][0]).startsWith('COPY of ')).toBe(false);
     expect(aoa[1]).toHaveLength(15);
     expect(aoa[1]).not.toContain('Status now');
     expect(aoa.slice(2).map((r) => [r[1], r[10]])).toEqual([['O2', 75], ['O1', 100]]);
+    // Bank details are KEPT (owner 2027-01-01) — the frozen ones.
+    expect(aoa.slice(2).map((r) => [r[1], r[4], r[5], r[6]])).toEqual([['O2', 'SBI', '222', 'SBIN0002'], ['O1', 'HDFC', '111', 'HDFC0001']]);
     expect(writes).toEqual([]);
     expect(auditCreate).toHaveBeenCalledTimes(1);
     expect((auditCreate.mock.calls[0] as any)[0].data).toMatchObject({
@@ -217,8 +234,61 @@ describe('payout file "Download again"', () => {
       metadata: {
         source: 'REBUILT', marked: false, copyKind: 'REBUILT_UNMARKED', rebuiltUnmarked: true, acknowledged: 'acknowledgeRecordOnly',
         rowCount: 2, totalPaise: 17500, originalTotalPaise: 17500, originalRowCount: null,
+        // The rows handed out — ids + amounts only, same shape as the file snapshot.
+        rows: [
+          { outletId: 'O2', entryIds: ['e2'], amountPaise: 7500 },
+          { outletId: 'O1', entryIds: ['e1'], amountPaise: 10000 },
+        ],
       },
     });
+    expect(JSON.stringify((auditCreate.mock.calls[0] as any)[0].data.metadata)).not.toMatch(/9900000001|HDFC|111|SBIN/);
+  });
+
+  it('REBUILT unmarked: an outlet with SEVERAL entries is one summed row; a HELD outlet in bankSnapshots is neither a row nor blocking', async () => {
+    const { prisma, auditCreate } = fakePrisma({
+      downloads: [{
+        ...DL, totalAmountPaise: BigInt(188208100),
+        // O3 was HELD at download (e.g. KYC) — recorded in bankSnapshots, never linked, never in the bank file.
+        bankSnapshots: [...DL.bankSnapshots, { outletId: 'O3', bankName: '', accountNumber: '', ifscCode: '', upiId: '', phone: '', isDeactivated: false }],
+      }],
+      snapshot: null,
+      linkedEntries: [
+        { id: 'e1', outletId: 'O1', outletName: 'Alpha', amountPaise: BigInt(100000000), tdsDeductedPaise: BigInt(0), status: 'PROCESSING', utr: null },
+        { id: 'e2', outletId: 'O2', outletName: 'Beta', amountPaise: BigInt(60000000), tdsDeductedPaise: BigInt(1000000), status: 'PROCESSING', utr: null },
+        { id: 'e3', outletId: 'O2', outletName: 'Beta', amountPaise: BigInt(29208100), tdsDeductedPaise: BigInt(0), status: 'PROCESSING', utr: null },
+      ],
+      movedEntries: [], // O3: nothing of it in a later file
+      liveEntries: [
+        { id: 'e1', status: 'PROCESSING', downloadId: 'dA' }, { id: 'e2', status: 'PROCESSING', downloadId: 'dA' }, { id: 'e3', status: 'PROCESSING', downloadId: 'dA' },
+      ],
+    });
+    const p = await payoutDownloadCopyPreview(prisma, gifsyA, 'dA');
+    expect(p).toMatchObject({ rowCount: 2, totalPaise: 188208100, marked: false, rebuiltUnmarked: true, requiredAck: 'acknowledgeRecordOnly' });
+    // Indian grouping in the case note.
+    expect(p.caseNote).toContain('(2 rows, ₹18,82,081.00)');
+    const { buffer } = await payoutDownloadCopyFile(prisma, gifsyA, 'dA', { acknowledgeRecordOnly: true });
+    const rows = sheet(buffer).slice(2);
+    expect(rows.map((r) => [r[1], r[10]])).toEqual([['O1', 1000000], ['O2', 882081]]);
+    expect((auditCreate.mock.calls[0] as any)[0].data.metadata.rows).toEqual([
+      { outletId: 'O1', entryIds: ['e1'], amountPaise: 100000000 },
+      { outletId: 'O2', entryIds: ['e2', 'e3'], amountPaise: 88208100 },
+    ]);
+  });
+
+  it('parseUtrUpload: accepts the RECORD COPY title; still refuses a "COPY of …" title or a "Status now" column', () => {
+    const file = (title: string, extraHeader?: string) => {
+      const headers = extraHeader ? [...PAYOUT_FILE_HEADERS, extraHeader] : PAYOUT_FILE_HEADERS;
+      const row = ['PD-2026-10-002', 'O1', 'Alpha', '', '', '', '', '', 'APPROVED', 'NO', 100, 'UTRALPHA0001', '', 'Success', ''];
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([[title], headers, extraHeader ? [...row, 'x'] : row]), 'Payout');
+      return new Uint8Array(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' })).buffer;
+    };
+    const opts = { downloadCode: 'PD-2026-10-002', batchRows: [{ outletId: 'O1', utrStatus: 'PENDING' as const, settled: null }], knownUtrs: new Map() };
+    const record = `Payout File — October 2026 — PD-2026-10-002 — ${PAYOUT_RECORD_COPY_LABEL}`;
+    expect(parseUtrUpload(file(record), opts)).toMatchObject({ headerError: null, canProceed: true, summary: { paidCount: 1 } });
+    expect(parseUtrUpload(file('COPY of PD-2026-10-002 — rebuilt copy, not the original file, do NOT upload to the bank as-is'), opts).headerError)
+      .toMatch(/could not be rebuilt exactly.*If the original file is lost, contact Gifsy tech — the 'Download again' panel shows why this copy is marked\./);
+    expect(parseUtrUpload(file(record, 'Status now'), opts).canProceed).toBe(false);
   });
 
   it('UTR upload ACCEPTS the unmarked rebuilt copy and matches each UTR to the right outlet though the row order differs', async () => {
@@ -295,7 +365,7 @@ describe('payout file "Download again"', () => {
     });
     const p = await payoutDownloadCopyPreview(prisma, gifsyA, 'dA');
     expect(p).toMatchObject({ blocked: true, incomplete: true, marked: true, rebuiltUnmarked: false });
-    await expect(payoutDownloadCopyFile(prisma, gifsyA, 'dA', { acknowledgeRecordOnly: true, acknowledgeChanged: true })).rejects.toThrow(/totals MORE/);
+    await expect(payoutDownloadCopyFile(prisma, gifsyA, 'dA', { acknowledgeChanged: true })).rejects.toThrow(/totals MORE/);
   });
 
   it('REBUILT: net of TDS, frozen cells, withheld lines left out, ₹0-TDS settled rows noted, INCOMPLETE when lower (allowed with ack)', async () => {
@@ -329,7 +399,11 @@ describe('payout file "Download again"', () => {
       liveEntries: [{ id: 'e1', status: 'PROCESSING', downloadId: 'dA' }, { id: 'e2', status: 'PROCESSING', downloadId: 'dLATER' }],
     });
     const p = await payoutDownloadCopyPreview(prisma, gifsyA, 'dA');
-    expect(p).toMatchObject({ rowCount: 2, totalPaise: 17500, incomplete: false, marked: true, changed: { total: 1, byState: { MOVED: 1 } } });
+    expect(p).toMatchObject({
+      rowCount: 2, totalPaise: 17500, incomplete: false, marked: true, rebuiltUnmarked: false, requiredAck: 'acknowledgeChanged',
+      changed: { total: 1, byState: { MOVED: 1 } },
+    });
+    expect(p.caseNote).toBe('Rebuilt copy — marked as a COPY because 1 row has changed since. It cannot be used to upload UTRs.');
     expect(p.rebuildNotes.join(' ')).toMatch(/1 row was added back from a LATER payout file/);
     // The re-sent query is scoped: same tenant, period, scope, later file, not reversed/cancelled.
     const movedWhere = prisma.creditPayoutEntry.findMany.mock.calls.find((c: any[]) => c[0].where.outletId)[0].where;
@@ -347,8 +421,8 @@ describe('payout file "Download again"', () => {
     });
     const p = await payoutDownloadCopyPreview(prisma, gifsyA, 'dA');
     expect(p).toMatchObject({ blocked: true, incomplete: true });
-    await expect(payoutDownloadCopyFile(prisma, gifsyA, 'dA', { acknowledgeChanged: true, acknowledgeSent: true }))
-      .rejects.toThrow(/totals MORE than the original/);
+    await expect(payoutDownloadCopyFile(prisma, gifsyA, 'dA', { acknowledgeChanged: true }))
+      .rejects.toThrow(/totals MORE than the original file \(₹200\.00 vs ₹175\.00\)/);
     expect(auditCreate).not.toHaveBeenCalled();
   });
 
