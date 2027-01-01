@@ -217,6 +217,10 @@ export const PAYOUT_MISSING_REVIEW_WARNING =
   'No payment details — this outlet has no bank account or UPI ID on file, and this KYC does not add one. ' +
   'Approving leaves it unable to receive payouts. Reject it for Payment details so the rep captures bank or UPI.';
 
+/** reKycOpenedFields entry the wizard sends when the payment group opened ONLY because nothing was on file — the server
+ *  refuses (stale page) if a payout method was saved meanwhile. MUST equal api kyc.service REKYC_PAYMENT_NOT_ON_FILE_FIELD. */
+export const REKYC_PAYMENT_OPENED_FIELD = 'paymentDetails';
+
 /** Rep notice when the payment group opened ONLY because no payout method is on file. */
 export const PAYOUT_NOT_ON_FILE_NOTICE =
   'No payment details are on file for this outlet — choose Bank or UPI and enter the payment details.';

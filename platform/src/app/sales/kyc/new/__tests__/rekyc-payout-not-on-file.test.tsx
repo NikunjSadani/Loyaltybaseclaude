@@ -68,9 +68,16 @@ function outlet(existing: Json, requiredPaymentType: 'ANY' | 'BANK' | 'UPI' = 'A
   };
 }
 
+const posted: Json[] = [];
+let submitReply: { ok: boolean; body: unknown } = { ok: true, body: { success: true, data: { submissionId: 'S1' } } };
+
 function install(o: Json) {
-  vi.stubGlobal('fetch', vi.fn((url: string) => {
+  vi.stubGlobal('fetch', vi.fn((url: string, opts?: RequestInit) => {
     const u = String(url);
+    if (u === '/api/kyc' && opts?.method === 'POST') {
+      posted.push(JSON.parse(String(opts.body)));
+      return Promise.resolve({ ok: submitReply.ok, status: submitReply.ok ? 200 : 400, json: () => Promise.resolve(submitReply.body) });
+    }
     if (u.includes('/api/sales/outlets')) return ok({ success: true, data: { outlets: [o] } });
     if (u.includes('/api/kyc/K1')) {
       return ok({ success: true, data: { submission: {
@@ -109,13 +116,80 @@ async function gotoBank(o: Json) {
   await screen.findByText('Bank Details');
 }
 
+const origGetContext = HTMLCanvasElement.prototype.getContext;
+const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
+const ctxStub = {
+  beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(), clearRect: vi.fn(), drawImage: vi.fn(), fillRect: vi.fn(),
+  getImageData: vi.fn(() => ({ data: new Uint8ClampedArray([0, 0, 0, 255]), width: 1, height: 1 })),
+  fillStyle: '', lineWidth: 0, lineCap: '', strokeStyle: '',
+};
+
 beforeEach(() => {
   vi.clearAllMocks();
   upi.enabled = true;
+  posted.length = 0;
+  submitReply = { ok: true, body: { success: true, data: { submissionId: 'S1' } } };
   localStorage.setItem('token', 'tok');
   window.history.replaceState({}, '', '/sales/kyc/new?outletId=OUT1');
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  HTMLCanvasElement.prototype.getContext = vi.fn(() => ctxStub) as any;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  HTMLCanvasElement.prototype.toDataURL = vi.fn(() => 'data:image/png;base64,SIG') as any;
+  // A NEW UPI needs a fresh payment location — grant one.
+  Object.defineProperty(navigator, 'geolocation', {
+    configurable: true,
+    value: {
+      getCurrentPosition: (ok: PositionCallback) =>
+        ok({ coords: { latitude: 18.52, longitude: 73.85, accuracy: 10 }, timestamp: Date.now() } as GeolocationPosition),
+      watchPosition: () => 1,
+      clearWatch: () => undefined,
+    },
+  });
 });
-afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); });
+afterEach(() => {
+  vi.unstubAllGlobals();
+  localStorage.clear();
+  HTMLCanvasElement.prototype.getContext = origGetContext;
+  HTMLCanvasElement.prototype.toDataURL = origToDataURL;
+});
+
+async function signAndSubmit() {
+  const canvas = document.querySelector('canvas') as HTMLCanvasElement;
+  fireEvent.mouseDown(canvas, { clientX: 5, clientY: 5 });
+  fireEvent.mouseMove(canvas, { clientX: 30, clientY: 30 });
+  fireEvent.mouseUp(canvas);
+  fireEvent.click(screen.getByRole('checkbox', { name: /I agree to the/i }));
+  fireEvent.click(screen.getByRole('checkbox', { name: /programme communications/i }));
+  const submit = await screen.findByRole('button', { name: /send otp to outlet owner/i });
+  await waitFor(() => expect(submit).not.toBeDisabled(), { timeout: 15_000 });
+  fireEvent.click(submit);
+}
+
+describe('wizard — stale page: a payout saved while the form was open', () => {
+  it('declares paymentDetails in reKycOpenedFields and shows the server refusal verbatim (never advances to OTP)', async () => {
+    const MSG = 'Payment details were added for this outlet while you had this form open — reload the outlet to see them; nothing was saved.';
+    submitReply = { ok: false, body: { success: false, error: MSG } };
+    await gotoBank(outlet(NOTHING));
+    fireEvent.click(await screen.findByRole('button', { name: /upi id/i }));
+    fireEvent.change(await screen.findByTestId('manual-upi-input'), { target: { value: 'verma@okaxis' } });
+    await signAndSubmit();
+    await waitFor(() => expect(posted.length).toBe(1));
+    expect(posted[0].paymentMode).toBe('upi');
+    expect(posted[0].upiId).toBe('verma@okaxis');
+    expect(posted[0].reKycOpenedFields).toEqual(['paymentDetails']);
+    expect(await screen.findByText(MSG)).toBeInTheDocument();
+    expect(screen.queryByText(/enter the otp/i)).not.toBeInTheDocument();
+  }, 30000);
+
+  it('CONTROL — the ADMIN flagged payment itself → paymentDetails is NOT declared', async () => {
+    submitReply = { ok: false, body: { success: false, error: 'stop' } };
+    await gotoBank({ ...outlet({ ...NOTHING, payoutNotOnFile: true }), reKycFlags: { mobileNumber: true, upiId: true } });
+    fireEvent.change(await screen.findByTestId('manual-upi-input'), { target: { value: 'verma@okaxis' } });
+    await signAndSubmit();
+    await waitFor(() => expect(posted.length).toBe(1));
+    expect(posted[0].reKycOpenedFields ?? []).not.toContain('paymentDetails');
+  }, 30000);
+});
 
 describe('lib — withPayoutNotOnFile', () => {
   it('mobile-only flags + nothing on file → payment group open, both rails free; on file → unchanged', () => {

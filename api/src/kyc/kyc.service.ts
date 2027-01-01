@@ -100,6 +100,7 @@ import {
   applyReKycTextLock,
   isNotOnFileRuleInScope,
   isReKycFlagSet,
+  isPayoutGroupOpen,
   notOnFileDocTypes,
   withPayoutNotOnFile,
   REKYC_OPENED_META_KEY,
@@ -356,6 +357,9 @@ const REKYC_TEXT_LABELS: Record<string, string> = {
 };
 /** reKycNotOnFile.fields entry: the payment group was opened because no payout method was on file. */
 export const REKYC_PAYMENT_NOT_ON_FILE_FIELD = 'paymentDetails';
+/** Stale page: payment was opened because nothing was on file, but a payout method was saved while the form was open. */
+export const REKYC_PAYMENT_STALE_MESSAGE =
+  'Payment details were added for this outlet while you had this form open — reload the outlet to see them; nothing was saved.';
 /** Rep-facing names of document types (stale-list refusal for an upload the server can no longer accept). */
 const REKYC_DOC_LABELS: Record<string, string> = {
   SELFIE: 'Owner photo',
@@ -2911,6 +2915,15 @@ export class KycService {
         throw new BadRequestException(
           `${staleText.map((f) => REKYC_TEXT_LABELS[f] ?? f).join(', ')} is already on file for this outlet and can't be changed in this re-KYC — go back to the KYC list, reopen the outlet and submit again.`,
         );
+      }
+      // Stale page — PAYMENT (owner 2027-01-01, no silent pass-through): the wizard opened the payment group ONLY because
+      // no payout method was on file (it declares REKYC_PAYMENT_NOT_ON_FILE_FIELD), but one has been saved since → payment
+      // is LOCKED again and the bank / UPI the rep entered would be silently dropped. Refuse before anything is written.
+      if (
+        (dto.reKycOpenedFields ?? []).includes(REKYC_PAYMENT_NOT_ON_FILE_FIELD) &&
+        !isPayoutGroupOpen(reKycFlags)
+      ) {
+        throw new BadRequestException(REKYC_PAYMENT_STALE_MESSAGE);
       }
       if (lock.blocked.length) {
         // Pin (not 400) — avoids false positives from formatting drift; the FE pre-fills
