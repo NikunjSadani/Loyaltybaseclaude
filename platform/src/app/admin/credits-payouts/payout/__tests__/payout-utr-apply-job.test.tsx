@@ -4,8 +4,8 @@
  *
  * Bajaj PD-2026-10-001 (2,887 rows): the synchronous apply outlived the browser's request, the answer was lost and the
  * page showed "couldn't confirm". Now Apply only STARTS a job (202) and the page polls it: progress "Applying… N /
- * total", the final summary (same figures + notices as before), the server's reason on failure, and the job is resumed
- * after a reload. The "couldn't confirm" state is not reachable on this path.
+ * total", the final summary (same figures + notices as before) + its payout messages, the server's reason on failure,
+ * and the job is resumed after a reload / shown when the payout file is selected (24 h). Audit fixes B1–B4, S5–S10.
  */
 
 import React from 'react';
@@ -37,6 +37,7 @@ const DOWNLOAD = {
   id: 'd1', downloadCode: 'PD-2026-10-001', period: '2026-10', groupType: 'STANDARD', status: 'PARTIALLY_PAID',
   downloadedAt: '2026-10-26T00:00:00.000Z', totalAmountPaise: 1000000, _count: { entries: 2887 },
 };
+const PAID_DOWNLOAD = { ...DOWNLOAD, id: 'd2', downloadCode: 'PD-2026-10-002', status: 'PAID' };
 const PREVIEW = {
   headerError: null, problemRows: [] as unknown[], problemRowCount: 0, problemRowsTruncated: false, hasErrors: false,
   canProceed: true, summary: { total: 2887, ok: 2887, skipped: 0, errors: 0, paidCount: 2880, failedCount: 7 },
@@ -44,52 +45,84 @@ const PREVIEW = {
 
 type Job = Record<string, unknown>;
 const job = (over: Job = {}): Job => ({
-  id: 'job-1', downloadId: 'd1', downloadCode: 'PD-2026-10-001', status: 'QUEUED', stage: 'QUEUED', processed: 0,
-  total: 2887, fileName: 'utr.xlsx', fileSha256: 'x', requestedBy: 'Gifsy Ops', createdAt: new Date().toISOString(),
-  startedAt: null, finishedAt: null, attempts: 0, result: null, error: null, ...over,
+  id: 'job-1', downloadId: 'd1', downloadCode: 'PD-2026-10-001', requestId: null, status: 'QUEUED', stage: 'QUEUED',
+  processed: 0, total: 2887, fileName: 'utr.xlsx', fileSha256: 'x', requestedBy: 'Gifsy Ops', createdAt: '2027-01-01T10:00:00.000Z',
+  startedAt: null, finishedAt: null, heartbeatAt: null, secondsSinceUpdate: 1, secondsSinceFinished: null, attempts: 0,
+  result: null, error: null, ...over,
 });
+const done = (result: Job, over: Job = {}) =>
+  job({ status: 'DONE', stage: 'DONE', processed: 2887, finishedAt: '2027-01-01T10:05:00.000Z', secondsSinceFinished: 5, result, ...over });
 
 const ok = (payload: unknown, status = 200) =>
   Promise.resolve({ ok: status < 400, status, json: async () => payload, blob: async () => new Blob() });
 
-/**
- * A fetch router: `polls` is the sequence of job states GET utr-apply-jobs/:id returns (the last one repeats).
- * `start` answers POST …/utr-apply-jobs; `latest` answers GET …/utr-apply-jobs/latest.
- */
-function mockFetch(o: { start?: () => Promise<unknown>; polls?: Job[]; latest?: Job | null | Array<Job | null> }) {
+interface Opts {
+  start?: (body: FormData) => Promise<unknown>;
+  polls?: Array<Job | (() => Promise<unknown>)>;
+  latest?: Array<Job | null | 'error'>;
+  byRequest?: 'echo' | 'none' | 'error';
+  notify?: Job[];
+  resend?: () => Promise<unknown>;
+  downloads?: unknown[];
+}
+
+/** A fetch router. `polls` = the sequence GET utr-apply-jobs/:id returns (the last repeats). */
+function mockFetch(o: Opts) {
   const calls: Array<{ url: string; method: string }> = [];
-  let i = 0;
+  let pi = 0;
   let li = 0;
-  const latestNext = () => {
-    if (!Array.isArray(o.latest)) return o.latest ?? null;
-    return o.latest[Math.min(li++, o.latest.length - 1)] ?? null;
-  };
+  let ni = 0;
+  let lastRequestId = '';
   global.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const method = init?.method ?? 'GET';
     calls.push({ url, method });
     if (url.includes('/reversals')) return ok({ success: true, data: { reversals: [], pagination: null } });
     if (url.includes('/fields')) return ok({ success: true, data: [] });
-    if (url.includes('/utr-apply-jobs/latest')) return ok({ success: true, data: { job: latestNext() } });
+    if (url.includes('/utr-apply-jobs/latest')) {
+      const list = o.latest ?? [null];
+      const v = list[Math.min(li++, list.length - 1)];
+      if (v === 'error') return Promise.reject(new TypeError('Failed to fetch'));
+      return ok({ success: true, data: { job: v } });
+    }
+    if (url.includes('/utr-apply-jobs?requestId=')) {
+      const rid = decodeURIComponent(url.split('requestId=')[1]);
+      if (o.byRequest === 'error') return Promise.reject(new TypeError('Failed to fetch'));
+      return ok({ success: true, data: { job: o.byRequest === 'echo' ? job({ requestId: rid, status: 'RUNNING', stage: 'APPLYING', processed: 5 }) : null } });
+    }
     if (url.includes('/payout-downloads/d1/utr-apply-jobs') && method === 'POST') {
-      return (o.start ?? (() => ok({ success: true, data: { job: job(), alreadyRunning: false, sameFile: true } }, 202)))();
+      const body = init?.body as FormData;
+      lastRequestId = String(body.get('requestId') ?? '');
+      return (o.start ?? (() => ok({ success: true, data: { job: job({ requestId: lastRequestId }), alreadyRunning: false, sameFile: true, kicked: 'job' } }, 202)))(body);
+    }
+    if (url.includes('/notifications/resend')) return (o.resend ?? (() => ok({ success: true, data: { requeued: 1 } })))();
+    if (url.includes('/notifications')) {
+      const list = o.notify ?? [{ jobId: 'job-1', total: 0, sent: 0, failed: 0, skipped: 0, pending: 0, resendable: 0, done: true }];
+      return ok({ success: true, data: list[Math.min(ni++, list.length - 1)] });
     }
     if (url.includes('/utr-apply-jobs/')) {
       const list = o.polls ?? [job()];
-      const j = list[Math.min(i++, list.length - 1)];
-      return ok({ success: true, data: j });
+      const v = list[Math.min(pi++, list.length - 1)];
+      return typeof v === 'function' ? v() : ok({ success: true, data: v });
     }
     if (url.includes('/utr?apply=true')) throw new Error('the synchronous apply must not be called');
     if (url.includes('/utr')) return ok({ success: true, data: { parseResult: PREVIEW } });
-    if (url.includes('/payout-downloads')) return ok({ success: true, data: [DOWNLOAD] });
+    if (url.includes('/payout-downloads')) return ok({ success: true, data: o.downloads ?? [DOWNLOAD] });
     return ok({ success: true, data: [] });
   }) as unknown as typeof fetch;
-  return calls;
+  return { calls, requestId: () => lastRequestId };
 }
 
+async function select(id = 'd1') {
+  fireEvent.change(await screen.findByRole('combobox'), { target: { value: id } });
+}
 async function selectAndPreview(container: HTMLElement) {
-  fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'd1' } });
-  const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+  await select();
+  const fileInput = await waitFor(() => {
+    const el = container.querySelector('input[type="file"]') as HTMLInputElement | null;
+    if (!el) throw new Error('no file input yet');
+    return el;
+  });
   fireEvent.change(fileInput, { target: { files: [new File([new Uint8Array([1])], 'utr.xlsx')] } });
   return (await screen.findByText('Apply UTR Results')).closest('button') as HTMLButtonElement;
 }
@@ -111,46 +144,84 @@ describe('Payout UTR — background apply job', () => {
     } as ReturnType<typeof useAdminSession>);
   });
 
-  it('Apply STARTS a job (never the synchronous apply) and shows progress "Applying… N / total", then the final summary', async () => {
-    const calls = mockFetch({
+  it('Apply STARTS a job with a requestId (never the synchronous apply), shows "Applying… N / total", then the summary + its payout messages', async () => {
+    const m = mockFetch({
       polls: [
         job({ status: 'RUNNING', stage: 'CHECKING' }),
         job({ status: 'RUNNING', stage: 'APPLYING', processed: 1200 }),
         job({ status: 'RUNNING', stage: 'FINISHING', processed: 2887 }),
-        job({ status: 'DONE', stage: 'DONE', processed: 2887, finishedAt: new Date().toISOString(), result: DONE_RESULT }),
+        done(DONE_RESULT),
+      ],
+      notify: [
+        { jobId: 'job-1', total: 2880, sent: 2000, failed: 3, skipped: 0, pending: 877, resendable: 2, done: false },
       ],
     });
     const { container } = render(<PayoutDownloadPage />);
     fireEvent.click(await selectAndPreview(container));
 
-    // Progress while it runs — the file picker and the Apply button are gone (no second apply from this page).
     const progress = await screen.findByTestId('utr-job-progress');
     expect(progress.textContent).toMatch(/PD-2026-10-001: Waiting for the apply to start/);
-    expect(progress.textContent).toMatch(/You can leave this page/);
+    expect(progress.textContent).toMatch(/results are shown for 24 hours/);
     await waitFor(() => expect(screen.getByTestId('utr-job-progress').textContent).toMatch('Applying… 1,200 / 2,887'));
-    expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('1200');
+    const bar = screen.getByRole('progressbar');
+    expect(bar.getAttribute('aria-valuenow')).toBe('1200');
+    expect(bar.getAttribute('aria-valuetext')).toBe('Applying… 1,200 / 2,887');
+    // NIT11: the live region announces the stage, never the counts; the progress box itself is not live.
+    expect(screen.getByTestId('utr-job-announce').textContent).toBe('Applying UTR results.');
+    expect(progress.getAttribute('aria-live')).toBeNull();
     expect(screen.queryByText('Apply UTR Results')).toBeNull();
     expect(container.querySelector('input[type="file"]')).toBeNull();
-    // Remembered, so a reload resumes it.
     expect(JSON.parse(window.localStorage.getItem(UTR_JOB_STORAGE_KEY)!)).toEqual({ downloadId: 'd1', jobId: 'job-1' });
 
     // Final summary: the same figures + notices the synchronous apply showed.
     expect(await screen.findByText('Applied with issues')).toBeTruthy();
+    expect(screen.getByTestId('utr-apply-summary').getAttribute('role')).toBe('status');
     expect(screen.getByText('2880 paid · 7 failed · 0 skipped')).toBeTruthy();
     expect(screen.getByTestId('utr-not-applied').textContent).toMatch(/Row 44 · O-9/);
     expect(screen.getByTestId('utr-tds-raised-on-paid').textContent).toMatch(/3 TDS invoices, 2 recovery rows/);
     expect(screen.getByTestId('utr-tds-credit-released').textContent).toMatch('₹50.00 TDS credit returned');
+    expect(screen.getByTestId('utr-job-announce').textContent).toBe('UTR apply finished.');
+    // S10: the payout messages of THIS job + resend of the definite failures.
+    const msgs = await screen.findByTestId('utr-job-messages');
+    await waitFor(() => expect(msgs.textContent).toMatch('Payout messages: 2,000 sent · 3 failed · 877 waiting.'));
+    expect(msgs.textContent).toMatch('Payout messages are sent in the next minute or so.');
+    fireEvent.click(screen.getByTestId('utr-job-messages-resend'));
+    await waitFor(() => expect(screen.getByTestId('utr-job-messages').textContent).toMatch('1 message put back in the queue'));
+    expect(m.calls.some((c) => c.method === 'POST' && c.url.includes('/utr-apply-jobs/job-1/notifications/resend'))).toBe(true);
+    // S6: a finished result, once shown, is no longer remembered (it is found again by the 24 h rule).
+    expect(window.localStorage.getItem(UTR_JOB_STORAGE_KEY)).toBeNull();
+    // ONE start POST (multipart with a requestId); the old "couldn't confirm" state never appears.
+    expect(m.calls.filter((c) => c.method === 'POST' && c.url.endsWith('/utr-apply-jobs'))).toHaveLength(1);
+    expect(m.requestId()).toMatch(/^[A-Za-z0-9_-]{8,64}$/);
+    expect(m.calls.some((c) => c.url.includes('/utr?apply=true'))).toBe(false);
+    expect(screen.queryByText(/couldn't confirm whether the UTRs/i)).toBeNull();
+  });
+
+  it('B1: START refused with 503 (no background worker) → the server text, nothing followed', async () => {
+    mockFetch({ start: () => ok({ success: false, error: "The background worker isn't available — nothing was applied. Contact Gifsy tech." }, 503) });
+    const { container } = render(<PayoutDownloadPage />);
+    fireEvent.click(await selectAndPreview(container));
+    expect((await screen.findByRole('alert')).textContent).toBe("The background worker isn't available — nothing was applied. Contact Gifsy tech.");
     expect(screen.queryByTestId('utr-job-progress')).toBeNull();
-    // The start was ONE multipart POST to the job route; the old "couldn't confirm" state never appears.
-    expect(calls.filter((c) => c.method === 'POST' && c.url.includes('/utr-apply-jobs'))).toHaveLength(1);
-    expect(calls.some((c) => c.url.includes('/utr?apply=true'))).toBe(false);
-    expect(screen.queryByText(/couldn't confirm/i)).toBeNull();
+    expect(window.localStorage.getItem(UTR_JOB_STORAGE_KEY)).toBeNull();
+  });
+
+  it('B1/S8: QUEUED for 3+ min (server clock) → "hasn\'t started — contact Gifsy tech (job id)"; RUNNING with no heartbeat → "no progress for N min"', async () => {
+    mockFetch({ polls: [job({ secondsSinceUpdate: 200 }), job({ status: 'RUNNING', stage: 'APPLYING', processed: 50, secondsSinceUpdate: 130 })] });
+    const { container } = render(<PayoutDownloadPage />);
+    fireEvent.click(await selectAndPreview(container));
+    expect((await screen.findByTestId('utr-job-stall')).textContent).toBe(
+      "The apply hasn't started yet — the background worker may not be running. Contact Gifsy tech (job id job-1).",
+    );
+    await waitFor(() => expect(screen.getByTestId('utr-job-stall').textContent).toBe(
+      'No progress for 2 min — the worker may have restarted; it will retry automatically.',
+    ));
   });
 
   it('a FAILED job shows the server\'s reason (incl. "re-applying is safe") and Apply is available again', async () => {
     const reason = 'UTR apply race on outlet O7: expected 1 entries still awaiting a result but updated 0. Nothing was applied — re-check the file and retry. '
       + 'Nothing of this attempt was applied. Re-applying the same file is safe: rows already applied are skipped and no one is notified twice.';
-    mockFetch({ polls: [job({ status: 'RUNNING', stage: 'APPLYING', processed: 10 }), job({ status: 'FAILED', error: reason })] });
+    mockFetch({ polls: [job({ status: 'RUNNING', stage: 'APPLYING', processed: 10 }), job({ status: 'FAILED', error: reason, finishedAt: '2027-01-01T10:02:00.000Z', secondsSinceFinished: 1 })] });
     const { container } = render(<PayoutDownloadPage />);
     fireEvent.click(await selectAndPreview(container));
 
@@ -159,11 +230,10 @@ describe('Payout UTR — background apply job', () => {
     expect(failed.textContent).toMatch('UTR results were not applied (PD-2026-10-001)');
     expect(failed.textContent).toMatch(reason);
     expect(failed.textContent).toMatch(/You can press Apply again/);
-    // Never a success banner; Apply is back (the server re-checks the file at start).
     expect(screen.queryByText('UTR results applied')).toBeNull();
     const btn = (await screen.findByText('Apply UTR Results')).closest('button') as HTMLButtonElement;
     expect(btn.disabled).toBe(false);
-    expect(screen.queryByText(/couldn't confirm/i)).toBeNull();
+    expect(window.localStorage.getItem(UTR_JOB_STORAGE_KEY)).toBeNull();
   });
 
   it('a refusal at START (400 parse errors) shows the server text; nothing is followed', async () => {
@@ -172,77 +242,144 @@ describe('Payout UTR — background apply job', () => {
     fireEvent.click(await selectAndPreview(container));
     expect((await screen.findByRole('alert')).textContent).toBe('Cannot apply — parse result has errors or no valid rows');
     expect(screen.queryByTestId('utr-job-progress')).toBeNull();
-    expect(window.localStorage.getItem(UTR_JOB_STORAGE_KEY)).toBeNull();
   });
 
-  it('the START answer is lost (network): the page looks the job up instead of guessing — and follows it', async () => {
-    mockFetch({
+  it('NIT12: a real 404 ("Payout download not found") is an answer — never a fallback to the synchronous apply', async () => {
+    const m = mockFetch({ start: () => ok({ success: false, error: 'Payout download not found' }, 404) });
+    const { container } = render(<PayoutDownloadPage />);
+    fireEvent.click(await selectAndPreview(container));
+    expect((await screen.findByRole('alert')).textContent).toBe('Payout download not found');
+    expect(m.calls.some((c) => c.url.includes('/utr?apply=true'))).toBe(false);
+  });
+
+  it('B3: the START answer is lost → the page asks for the job of THIS click (requestId) and follows it', async () => {
+    const m = mockFetch({
       start: () => Promise.reject(new TypeError('Failed to fetch')),
-      // Nothing when the file is selected; the job the lost start created when the page looks it up.
-      latest: [null, job({ status: 'RUNNING', stage: 'APPLYING', processed: 5 })],
+      byRequest: 'echo',
       polls: [job({ status: 'RUNNING', stage: 'APPLYING', processed: 5 })],
     });
     const { container } = render(<PayoutDownloadPage />);
     fireEvent.click(await selectAndPreview(container));
     expect((await screen.findByTestId('utr-job-progress')).textContent).toMatch('Applying… 5 / 2,887');
-    expect(screen.queryByText(/couldn't confirm/i)).toBeNull();
+    const lookup = m.calls.find((c) => c.url.includes('/utr-apply-jobs?requestId='))!;
+    expect(decodeURIComponent(lookup.url.split('requestId=')[1])).toBe(m.requestId());
   });
 
-  it('the START answer is lost and NO job exists → "didn\'t start — nothing was applied" (honest, Apply available)', async () => {
-    mockFetch({ start: () => Promise.reject(new TypeError('Failed to fetch')), latest: null });
+  it.each([
+    ['no job for this click yet', 'none' as const],
+    ['the lookup itself failed', 'error' as const],
+  ])('B3/B4: the START answer is lost and %s → "couldn\'t confirm — select the payout file again" (never "nothing was applied")', async (_l, byRequest) => {
+    mockFetch({ start: () => Promise.reject(new TypeError('Failed to fetch')), byRequest });
     const { container } = render(<PayoutDownloadPage />);
     fireEvent.click(await selectAndPreview(container));
-    expect((await screen.findByRole('alert')).textContent).toMatch("The apply didn't start (the server couldn't be reached) — nothing was applied.");
-    expect(((await screen.findByText('Apply UTR Results')).closest('button') as HTMLButtonElement).disabled).toBe(false);
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toBe("Couldn't confirm whether the apply started — select the payout file again to check.");
+    expect(alert.textContent).not.toMatch(/nothing was applied/i);
   });
 
-  it('a second Start while one is running shows THAT job (the server returns it — no duplicate)', async () => {
+  it('B2: a second admin\'s DIFFERENT file while one runs → "Started by X" + a persistent "your file was NOT applied" notice; my preview stays, Apply paused', async () => {
     mockFetch({
-      start: () => ok({ success: true, data: { job: job({ status: 'RUNNING', stage: 'APPLYING', processed: 700, requestedBy: 'Asha' }), alreadyRunning: true, sameFile: false } }, 202),
-      polls: [job({ status: 'RUNNING', stage: 'APPLYING', processed: 700 })],
+      start: () => ok({ success: true, data: { job: job({ status: 'RUNNING', stage: 'APPLYING', processed: 700, requestedBy: 'Asha' }), alreadyRunning: true, sameFile: false, kicked: 'job' } }, 202),
+      polls: [job({ status: 'RUNNING', stage: 'APPLYING', processed: 900, requestedBy: 'Asha' }), done({ paidCount: 2887, failedCount: 0, skippedCount: 0 }, { requestedBy: 'Asha' })],
     });
     const { container } = render(<PayoutDownloadPage />);
     fireEvent.click(await selectAndPreview(container));
-    const progress = await screen.findByTestId('utr-job-progress');
-    expect(progress.textContent).toMatch('Applying… 700 / 2,887');
-    expect(screen.getByTestId('utr-job-note').textContent).toMatch(/already running \(started with a different file\)/);
+    expect((await screen.findByTestId('utr-job-progress')).textContent).toMatch('Started by Asha.');
+    const notice = 'Your file was NOT applied — an apply by Asha was already running. Re-upload your file after it finishes.';
+    expect(screen.getByTestId('utr-foreign-notice').textContent).toBe(notice);
+    // Through DONE: the other apply's figures, my notice kept, MY preview back — Apply paused until I upload again.
+    expect((await screen.findByTestId('utr-foreign-done')).textContent).toMatch('The apply by Asha finished: 2887 paid · 0 failed · 0 skipped.');
+    expect(screen.getByTestId('utr-foreign-notice').textContent).toBe(notice);
+    expect(screen.queryByText('UTR results applied')).toBeNull();
+    const btn = (await screen.findByText('Apply UTR Results')).closest('button') as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+    expect(screen.getByTestId('utr-apply-paused-hint')).toBeTruthy();
+    // Someone else's job is not remembered as mine.
+    expect(window.localStorage.getItem(UTR_JOB_STORAGE_KEY)).toBeNull();
   });
 
-  it('RESUME after a reload: the remembered job is fetched and its progress shown, then its result', async () => {
+  it('RESUME after a reload: the remembered job is fetched and its progress shown, then its result (and then forgotten)', async () => {
     window.localStorage.setItem(UTR_JOB_STORAGE_KEY, JSON.stringify({ downloadId: 'd1', jobId: 'job-1' }));
     mockFetch({
       polls: [
         job({ status: 'RUNNING', stage: 'APPLYING', processed: 2000 }),
         job({ status: 'RUNNING', stage: 'APPLYING', processed: 2500 }),
-        job({ status: 'DONE', stage: 'DONE', processed: 2887, finishedAt: '2027-01-01T10:05:00.000Z', result: { ...DONE_RESULT, failedCount: 0, notApplied: [], tdsCreditReleased: [] } }),
+        done({ ...DONE_RESULT, failedCount: 0, notApplied: [], tdsCreditReleased: [] }),
       ],
     });
     render(<PayoutDownloadPage />);
-    expect((await screen.findByTestId('utr-job-progress')).textContent).toMatch(/Applying… 2,000 \/ 2,887|Applying… 2,500 \/ 2,887/);
+    expect((await screen.findByTestId('utr-job-progress')).textContent).toMatch(/Applying… 2,[05]00 \/ 2,887/);
     expect(screen.getByTestId('utr-job-progress').textContent).toMatch('Started by Gifsy Ops.');
     expect(await screen.findByText('UTR results applied')).toBeTruthy();
     expect(screen.getByText('2880 paid · 0 failed · 0 skipped')).toBeTruthy();
-    expect(screen.getByTestId('utr-job-resumed-note').textContent).toMatch(/Result of the apply by Gifsy Ops that finished/);
-    // "Upload another" forgets it.
-    fireEvent.click(screen.getByText('Upload another'));
+    expect(screen.getByTestId('utr-job-resumed-note').textContent).toMatch(/Result of the apply by Gifsy Ops that finished at/);
     expect(window.localStorage.getItem(UTR_JOB_STORAGE_KEY)).toBeNull();
   });
 
-  it('RESUME on selecting the payout file: a running apply of it (started elsewhere / before) is shown', async () => {
-    mockFetch({ latest: job({ status: 'RUNNING', stage: 'APPLYING', processed: 42 }), polls: [job({ status: 'RUNNING', stage: 'APPLYING', processed: 43 })] });
+  it('S5: selecting a payout file shows its apply that finished in the last 24 h — by X at T — with NO local memory; an older one is not shown', async () => {
+    mockFetch({ latest: [done({ paidCount: 12, failedCount: 0, skippedCount: 0 }, { requestedBy: 'Asha', secondsSinceFinished: 3600 })] });
     render(<PayoutDownloadPage />);
-    fireEvent.change(await screen.findByRole('combobox'), { target: { value: 'd1' } });
+    await select();
+    expect(await screen.findByText('UTR results applied')).toBeTruthy();
+    expect(screen.getByText('12 paid · 0 failed · 0 skipped')).toBeTruthy();
+    expect(screen.getByTestId('utr-job-resumed-note').textContent).toMatch(/Result of the apply by Asha that finished at/);
+  });
+
+  it('S5: an apply that finished more than 24 h ago is not re-shown on selecting the file', async () => {
+    mockFetch({ latest: [done({ paidCount: 12 }, { secondsSinceFinished: 90_000 })] });
+    const { container } = render(<PayoutDownloadPage />);
+    await select();
+    await waitFor(() => expect(container.querySelector('input[type="file"]')).not.toBeNull());
+    expect(screen.queryByText('UTR results applied')).toBeNull();
+  });
+
+  it('S5/S6: a PAID payout file stays selectable (its result can be seen)', async () => {
+    mockFetch({ downloads: [DOWNLOAD, PAID_DOWNLOAD], latest: [done({ paidCount: 3 }, { downloadId: 'd2', downloadCode: 'PD-2026-10-002' })] });
+    render(<PayoutDownloadPage />);
+    const select2 = (await screen.findByRole('combobox')) as HTMLSelectElement;
+    await waitFor(() => expect([...select2.options].map((o) => o.value)).toContain('d2'));
+    fireEvent.change(select2, { target: { value: 'd2' } });
+    expect(await screen.findByText('3 paid · 0 failed · 0 skipped')).toBeTruthy();
+  });
+
+  it('B4: the selected file\'s apply state can\'t be read → a "couldn\'t check" note (never silence)', async () => {
+    mockFetch({ latest: ['error'] });
+    render(<PayoutDownloadPage />);
+    await select();
+    expect((await screen.findByTestId('utr-job-stop')).textContent).toMatch("Couldn't check whether an apply of this payout file is running or just finished");
+  });
+
+  it('RESUME on selecting the payout file: a running apply of it (started elsewhere / before) is shown', async () => {
+    mockFetch({ latest: [job({ status: 'RUNNING', stage: 'APPLYING', processed: 42 })], polls: [job({ status: 'RUNNING', stage: 'APPLYING', processed: 43 })] });
+    render(<PayoutDownloadPage />);
+    await select();
     expect((await screen.findByTestId('utr-job-progress')).textContent).toMatch(/Applying… 4[23] \/ 2,887/);
   });
 
-  it('a progress read that fails says so — and keeps checking (the apply runs on the server regardless)', async () => {
+  it('S9: polling stops on 404 ("can\'t be found") and on 403 (sign-in / access) with the reason', async () => {
+    mockFetch({ polls: [() => ok({ success: false, error: 'This UTR apply was not found.' }, 404)] });
+    const a = render(<PayoutDownloadPage />);
+    fireEvent.click(await selectAndPreview(a.container));
+    expect((await screen.findByTestId('utr-job-stop')).textContent).toMatch("This apply can't be found");
+    expect(screen.queryByTestId('utr-job-progress')).toBeNull();
+    a.unmount();
+
+    const m = mockFetch({ polls: [() => ok({ success: false, error: 'Forbidden' }, 403)] });
+    const b = render(<PayoutDownloadPage />);
+    fireEvent.click(await selectAndPreview(b.container));
+    expect((await screen.findByTestId('utr-job-stop')).textContent).toMatch('Your session has ended or you no longer have access');
+    const polls = m.calls.filter((c) => /\/utr-apply-jobs\/job-1$/.test(c.url)).length;
+    await new Promise((r) => setTimeout(r, 80));
+    expect(m.calls.filter((c) => /\/utr-apply-jobs\/job-1$/.test(c.url)).length).toBe(polls); // stopped
+  });
+
+  it('S9: a progress read that fails (network) says so — and keeps checking with a back-off', async () => {
     let n = 0;
-    mockFetch({ polls: [job({ status: 'RUNNING', stage: 'APPLYING', processed: 1 })] });
-    const base = global.fetch as unknown as (i: RequestInfo | URL, init?: RequestInit) => Promise<unknown>;
-    global.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).includes('/utr-apply-jobs/job-1') && n++ === 0) return Promise.reject(new TypeError('Failed to fetch'));
-      return base(input, init);
-    }) as unknown as typeof fetch;
+    mockFetch({
+      polls: [
+        () => (n++ === 0 ? Promise.reject(new TypeError('Failed to fetch')) : ok({ success: true, data: job({ status: 'RUNNING', stage: 'APPLYING', processed: 1 }) })),
+      ],
+    });
     const { container } = render(<PayoutDownloadPage />);
     fireEvent.click(await selectAndPreview(container));
     expect(await screen.findByTestId('utr-job-poll-trouble')).toBeTruthy();

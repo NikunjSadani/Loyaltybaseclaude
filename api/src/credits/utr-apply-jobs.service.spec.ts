@@ -4,9 +4,18 @@ import { HTTP_CODE_METADATA } from '@nestjs/common/constants';
 import { ROLES_KEY } from '../common/decorators/roles.decorator';
 import { PERMISSION_KEY } from '../common/decorators/require-permission.decorator';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
-import { UTR_ACTIVE_DOWNLOAD_INDEX, UTR_REAPPLY_SAFE_NOTE, UtrApplyJobsService, UtrClaimLostError, sha256Hex, type UtrJobRow } from './utr-apply-jobs.service';
+import { ServiceUnavailableException } from '@nestjs/common';
+import {
+  UTR_ACTIVE_DOWNLOAD_INDEX, UTR_LOCK_BUSY_TEXT, UTR_QUEUED_EXPIRED_MESSAGE, UTR_REAPPLY_SAFE_NOTE, UtrApplyJobsService,
+  UtrClaimLostError, sha256Hex, type UtrJobRow,
+} from './utr-apply-jobs.service';
 import { UtrApplyJobsController } from './utr-apply-jobs.controller';
-import { UTR_APPLY_MAX_ATTEMPTS, UTR_APPLY_STALE_HEARTBEAT_MINUTES, type UtrApplyHooks } from './utr-apply-job.contract';
+import { GifsyTenantGrantService } from '../common/rbac/gifsy-tenant-grant.service';
+import { SalesImportRunnerService } from '../sales-import/ingest/sales-import-runner.service';
+import {
+  UTR_APPLY_MAX_ATTEMPTS, UTR_APPLY_QUEUED_EXPIRY_MINUTES, UTR_APPLY_STALE_HEARTBEAT_MINUTES, UTR_WORKER_UNAVAILABLE_MESSAGE,
+  type UtrApplyHooks,
+} from './utr-apply-job.contract';
 
 const sqlText = (s: Prisma.Sql) => s.sql.replace(/\s+/g, ' ');
 const gifsy: JwtPayload = { sub: 'g1', role: 'GIFSY_ADMIN', clientId: 'bajaj', phone: '', name: 'Gifsy Ops' };
@@ -14,7 +23,7 @@ const file = (text = 'xlsx-bytes') => ({ buffer: Buffer.from(text), originalname
 
 function row(over: Partial<UtrJobRow> = {}): UtrJobRow {
   return {
-    id: 'job-1', clientId: 'bajaj', downloadId: 'd1', downloadCode: 'PD-2026-10-001', fileName: 'f.xlsx',
+    id: 'job-1', clientId: 'bajaj', downloadId: 'd1', downloadCode: 'PD-2026-10-001', requestId: null, fileName: 'f.xlsx',
     fileSha256: sha256Hex(Buffer.from('xlsx-bytes')), requestedById: 'g1', requestedByName: 'Gifsy Ops',
     requestedByRole: 'GIFSY_ADMIN', status: 'QUEUED', stage: 'QUEUED', processed: 0, total: 2887, claimToken: null,
     attempts: 0, result: null, error: null, lastError: null, createdAt: new Date('2027-01-01T10:00:00Z'), startedAt: null,
@@ -24,19 +33,31 @@ function row(over: Partial<UtrJobRow> = {}): UtrJobRow {
 
 function setup() {
   const queryRaw = jest.fn(async (_q: Prisma.Sql) => [] as unknown[]);
-  const executeRaw = jest.fn(async (_q: Prisma.Sql) => 1);
+  // Row counts: 0 by default (e.g. the expiry sweep found nothing); guarded run writes are not count-checked.
+  const executeRaw = jest.fn(async (_q: Prisma.Sql) => 0);
+  const tx = { auditLog: { create: jest.fn().mockResolvedValue({}) } };
   const prisma = {
     $queryRaw: queryRaw,
     $executeRaw: executeRaw,
-    user: { findUnique: jest.fn().mockResolvedValue({ status: 'ACTIVE', deletedAt: null, role: 'GIFSY_ADMIN' }) },
+    $transaction: jest.fn(async (cb: (t: typeof tx) => unknown) => cb(tx)),
+    user: { findUnique: jest.fn().mockResolvedValue({ status: 'ACTIVE', deletedAt: null, role: 'GIFSY_ADMIN', gifsyRoleId: null }) },
+    gifsyRole: { findFirst: jest.fn().mockResolvedValue(null) },
+    gifsyStaffTenantGrant: { findFirst: jest.fn().mockResolvedValue(null), findUnique: jest.fn().mockResolvedValue(null), count: jest.fn().mockResolvedValue(0) },
+    client: { findUnique: jest.fn().mockResolvedValue({ features: {} }) },
   };
   const credits = {
     precheckUtrApply: jest.fn().mockResolvedValue({ downloadId: 'd1', downloadCode: 'PD-2026-10-001', total: 2887 }),
     runUtrApplyJob: jest.fn(),
   };
-  const svc = new UtrApplyJobsService(prisma as never, credits as never);
-  return { svc, prisma, credits, queryRaw, executeRaw };
+  const outbox = {
+    summary: jest.fn().mockResolvedValue({ total: 3, sent: 1, failed: 1, skipped: 0, pending: 1, resendable: 1, done: false }),
+    resendDefiniteFailures: jest.fn().mockResolvedValue(1),
+  };
+  const svc = new UtrApplyJobsService(prisma as never, credits as never, outbox as never);
+  return { svc, prisma, credits, queryRaw, executeRaw, outbox, tx };
 }
+const sqlCalls = (m: jest.Mock) => m.mock.calls.map((c) => c[0] as Prisma.Sql);
+const insertOf = (m: jest.Mock) => sqlCalls(m).find((q) => sqlText(q).includes('INSERT INTO "payout_utr_apply_jobs"'));
 
 /** A transaction client whose DONE update reports `n` rows. */
 const txWith = (n: number) => ({ $executeRaw: jest.fn(async () => n) });
@@ -50,11 +71,68 @@ describe('UtrApplyJobsService — start (API side)', () => {
     const out = await svc.start(gifsy, 'd1', file());
     expect(credits.precheckUtrApply).toHaveBeenCalledWith(gifsy, 'd1', expect.objectContaining({ originalname: 'PD-2026-10-001 UTR.xlsx' }));
     expect(out).toMatchObject({ alreadyRunning: false, sameFile: true, job: { id: 'job-1', status: 'QUEUED', total: 2887, processed: 0, result: null, error: null } });
-    const insert = executeRaw.mock.calls[0][0];
-    expect(sqlText(insert)).toContain('INSERT INTO "payout_utr_apply_jobs"');
+    const insert = insertOf(executeRaw)!;
     expect(insert.values).toEqual(expect.arrayContaining(['bajaj', 'd1', 'PD-2026-10-001', sha256Hex(Buffer.from('xlsx-bytes')), 'g1', 'GIFSY_ADMIN', 2887]));
+    // Expired QUEUED jobs of this tenant are swept BEFORE the "already running?" check (a dead job never blocks a start).
+    expect(sqlText(sqlCalls(executeRaw)[0])).toContain('"status" = \'FAILED\'');
+    expect(sqlText(sqlCalls(executeRaw)[0])).toContain('"queuedAt" <=');
     // The poll DTO never carries the stored file bytes.
     expect(out.job).not.toHaveProperty('fileBytes');
+  });
+
+  it('B3: the page\'s requestId is stored; a resent start of the same click returns ITS job (never a second one)', async () => {
+    const { svc, credits, queryRaw, executeRaw } = setup();
+    queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce([]).mockResolvedValueOnce([row({ requestId: 'req-12345678' })]);
+    const first = await svc.start(gifsy, 'd1', file(), 'req-12345678');
+    expect(insertOf(executeRaw)!.values).toContain('req-12345678');
+    expect(first.job.requestId).toBe('req-12345678');
+    executeRaw.mockClear();
+    credits.precheckUtrApply.mockClear();
+    queryRaw.mockResolvedValueOnce([row({ requestId: 'req-12345678', status: 'RUNNING' })]);
+    await expect(svc.start(gifsy, 'd1', file(), 'req-12345678')).resolves.toMatchObject({ alreadyRunning: false, job: { requestId: 'req-12345678' } });
+    expect(insertOf(executeRaw)).toBeUndefined();
+    expect(credits.precheckUtrApply).not.toHaveBeenCalled();
+    // The lookup is tenant-scoped; a malformed id is ignored (stored as none).
+    expect(queryRaw.mock.calls.at(-1)![0].values).toEqual(['bajaj', 'req-12345678']);
+    queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce([row()]);
+    await svc.start(gifsy, 'd1', file(), 'x y;--');
+    expect(insertOf(executeRaw)!.values).toContain(null);
+  });
+
+  it('B1/S7: a QUEUED job older than 30 min is FAILED with a plain reason + file dropped, and the claim never takes it', async () => {
+    const { svc, executeRaw, queryRaw } = setup();
+    await svc.expireQueued(null);
+    const q = sqlCalls(executeRaw)[0];
+    expect(sqlText(q)).toContain('"fileBytes" = NULL');
+    expect(q.values).toEqual(expect.arrayContaining([UTR_QUEUED_EXPIRED_MESSAGE, UTR_APPLY_QUEUED_EXPIRY_MINUTES]));
+    await svc.claimNext('tok');
+    const claim = sqlText(queryRaw.mock.calls.at(-1)![0]);
+    expect(claim).toContain('"queuedAt" >'); // only a QUEUED job younger than the expiry is claimable
+    // abandonUnstarted: only while still QUEUED and unclaimed.
+    executeRaw.mockResolvedValueOnce(1);
+    await expect(svc.abandonUnstarted('bajaj', 'job-1')).resolves.toBe(true);
+    const ab = sqlText(sqlCalls(executeRaw).at(-1)!);
+    expect(ab).toContain('"status" = \'QUEUED\' AND "claimToken" IS NULL');
+    expect(ab).toContain('"fileBytes" = NULL');
+  });
+
+  it('S8: the DTO carries heartbeatAt + the server-clock ages (secondsSinceUpdate / secondsSinceFinished)', async () => {
+    const { svc, queryRaw } = setup();
+    queryRaw.mockResolvedValueOnce([row({ status: 'RUNNING', heartbeatAt: new Date('2027-01-01T10:01:00Z'), secondsSinceUpdate: 95 })]);
+    await expect(svc.getJob('bajaj', 'job-1')).resolves.toMatchObject({ heartbeatAt: '2027-01-01T10:01:00.000Z', secondsSinceUpdate: 95, secondsSinceFinished: null });
+    expect(sqlText(queryRaw.mock.calls[0][0])).toContain('AS "secondsSinceUpdate"');
+  });
+
+  it('S10: the job\'s payout messages (outbox counts) and "resend failed" (definite failures only, audited), tenant-scoped', async () => {
+    const { svc, queryRaw, outbox, tx } = setup();
+    queryRaw.mockResolvedValue([row({ status: 'DONE' })]);
+    await expect(svc.notifications('bajaj', 'job-1')).resolves.toEqual({ jobId: 'job-1', total: 3, sent: 1, failed: 1, skipped: 0, pending: 1, resendable: 1, done: false });
+    expect(outbox.summary).toHaveBeenCalledWith('bajaj', 'PAYOUT_UTR_APPLY', 'job-1', 0);
+    await expect(svc.resendNotifications(gifsy, 'job-1')).resolves.toEqual({ requeued: 1 });
+    expect(outbox.resendDefiniteFailures).toHaveBeenCalledWith(tx, 'bajaj', 'PAYOUT_UTR_APPLY', 'job-1');
+    expect(tx.auditLog.create.mock.calls[0][0].data).toMatchObject({ entityType: 'PAYOUT_UTR_APPLY', entityId: 'job-1', actorId: 'g1' });
+    queryRaw.mockResolvedValue([]);
+    await expect(svc.notifications('deoleo', 'job-1')).rejects.toBeInstanceOf(NotFoundException);
   });
 
   it('a second Start for the same download while one is QUEUED / RUNNING returns THAT job — no re-check, no second job', async () => {
@@ -63,7 +141,7 @@ describe('UtrApplyJobsService — start (API side)', () => {
     const out = await svc.start(gifsy, 'd1', file());
     expect(out).toMatchObject({ alreadyRunning: true, sameFile: true, job: { status: 'RUNNING', processed: 900 } });
     expect(credits.precheckUtrApply).not.toHaveBeenCalled();
-    expect(executeRaw).not.toHaveBeenCalled();
+    expect(insertOf(executeRaw)).toBeUndefined();
     // A different file → still the running job, flagged as not the same file.
     queryRaw.mockResolvedValueOnce([row({ status: 'RUNNING' })]);
     await expect(svc.start(gifsy, 'd1', file('other'))).resolves.toMatchObject({ alreadyRunning: true, sameFile: false });
@@ -72,6 +150,7 @@ describe('UtrApplyJobsService — start (API side)', () => {
   it('two Starts racing: the loser hits the partial unique index and gets the winner\'s job', async () => {
     const { svc, queryRaw, executeRaw } = setup();
     queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce([row({ id: 'job-winner' })]);
+    executeRaw.mockResolvedValueOnce(0); // the expiry sweep
     executeRaw.mockRejectedValueOnce(Object.assign(new Error(`duplicate key value violates unique constraint "${UTR_ACTIVE_DOWNLOAD_INDEX}"`), { code: 'P2010', meta: { code: '23505' } }));
     await expect(svc.start(gifsy, 'd1', file())).resolves.toMatchObject({ alreadyRunning: true, job: { id: 'job-winner' } });
   });
@@ -83,7 +162,7 @@ describe('UtrApplyJobsService — start (API side)', () => {
     await expect(svc.start(gifsy, 'd1', file())).rejects.toBeInstanceOf(BadRequestException);
     credits.precheckUtrApply.mockRejectedValueOnce(new NotFoundException('Payout download not found'));
     await expect(svc.start({ ...gifsy, clientId: 'deoleo' }, 'd1', file())).rejects.toBeInstanceOf(NotFoundException);
-    expect(executeRaw).not.toHaveBeenCalled();
+    expect(insertOf(executeRaw)).toBeUndefined();
   });
 
   it('tenant isolation: every read is scoped by the caller clientId; another tenant\'s job id → 404', async () => {
@@ -211,11 +290,57 @@ describe('UtrApplyJobsService — worker run', () => {
     prisma.user.findUnique.mockResolvedValueOnce({ status: 'INACTIVE', deletedAt: null, role: 'GIFSY_ADMIN' });
     await svc.runClaimed(claimed());
     expect(lastFailText(executeRaw)).toContain("Gifsy Ops's account is no longer active");
-    prisma.user.findUnique.mockResolvedValueOnce({ status: 'ACTIVE', deletedAt: null, role: 'CLIENT_ADMIN' });
+    prisma.user.findUnique.mockResolvedValueOnce({ status: 'ACTIVE', deletedAt: null, role: 'CLIENT_ADMIN', gifsyRoleId: null });
     executeRaw.mockClear();
     await svc.runClaimed(claimed());
-    expect(lastFailText(executeRaw)).toContain('is no longer a Gifsy admin');
+    expect(lastFailText(executeRaw)).toContain('is no longer allowed to apply UTR results for this client');
     expect(credits.runUtrApplyJob).not.toHaveBeenCalled();
+  });
+
+  it('money SF1: GIFSY_STAFF runs only with credits:mark_paid on its role AND a grant for this tenant (same rule as the route)', async () => {
+    const { svc, prisma, credits, executeRaw } = setup();
+    credits.runUtrApplyJob.mockImplementation(async (_u: unknown, _d: unknown, _b: unknown, hooks: UtrApplyHooks) => {
+      await hooks.inTx!(txWith(1) as never, {});
+      return {};
+    });
+    const staff = { status: 'ACTIVE', deletedAt: null, role: 'GIFSY_STAFF', gifsyRoleId: 'r1' };
+    const grant = jest.spyOn(GifsyTenantGrantService.prototype, 'hasGrantUncached');
+    // Permission + grant → runs.
+    prisma.user.findUnique.mockResolvedValueOnce(staff);
+    prisma.gifsyRole.findFirst.mockResolvedValueOnce({ permissions: ['credits:mark_paid'] });
+    grant.mockResolvedValueOnce(true);
+    await expect(svc.runClaimed(claimed({ requestedByRole: 'GIFSY_STAFF' }))).resolves.toBe('finished');
+    expect(credits.runUtrApplyJob).toHaveBeenCalledTimes(1);
+    expect(grant).toHaveBeenCalledWith('g1', 'bajaj');
+    // Permission but no grant for this tenant → refused with the reason.
+    prisma.user.findUnique.mockResolvedValueOnce(staff);
+    prisma.gifsyRole.findFirst.mockResolvedValueOnce({ permissions: ['credits:mark_paid'] });
+    grant.mockResolvedValueOnce(false);
+    executeRaw.mockClear();
+    await svc.runClaimed(claimed({ requestedByRole: 'GIFSY_STAFF' }));
+    expect(lastFailText(executeRaw)).toContain('is no longer allowed to apply UTR results for this client');
+    // No permission on the role → refused.
+    prisma.user.findUnique.mockResolvedValueOnce(staff);
+    prisma.gifsyRole.findFirst.mockResolvedValueOnce({ permissions: ['credits:read'] });
+    executeRaw.mockClear();
+    await svc.runClaimed(claimed({ requestedByRole: 'GIFSY_STAFF' }));
+    expect(lastFailText(executeRaw)).toContain('is no longer allowed');
+    expect(credits.runUtrApplyJob).toHaveBeenCalledTimes(1);
+    grant.mockRestore();
+  });
+
+  it('money NIT2: a lock timeout (another apply of this file still running) hands the job back — honest last error, no FAILED', async () => {
+    const { svc, credits, executeRaw } = setup();
+    credits.runUtrApplyJob.mockRejectedValueOnce(Object.assign(new Error('Raw query failed. Code: `55P03`. Message: `canceling statement due to lock timeout`'), { code: 'P2010', meta: { code: '55P03' } }));
+    await expect(svc.runClaimed(claimed())).resolves.toBe('released');
+    const rel = sqlCalls(executeRaw).find((q) => sqlText(q).includes('"status" = \'QUEUED\''))!;
+    expect(rel.values).toEqual(expect.arrayContaining([0, UTR_LOCK_BUSY_TEXT]));
+    expect(sqlText(rel)).toContain('"queuedAt" ='); // the expiry clock restarts on hand-back
+    expect(lastFailText(executeRaw)).toBeNull();
+    // After the attempts run out the FAILED text carries it.
+    executeRaw.mockClear();
+    await svc.runClaimed(claimed({ attempts: UTR_APPLY_MAX_ATTEMPTS + 1, lastError: UTR_LOCK_BUSY_TEXT }));
+    expect(lastFailText(executeRaw)).toContain('another apply of this payout file was still running');
   });
 
   it('a stop signal during the run hands the job back at once; the in-flight DONE write then matches nothing (rolled back)', async () => {
@@ -252,12 +377,35 @@ describe('UtrApplyJobsController — gates + 202 + kick', () => {
     expect(Reflect.getMetadata(HTTP_CODE_METADATA, UtrApplyJobsController.prototype.start)).toBe(202);
   });
 
-  it('start kicks the worker for a QUEUED job (never for one already running elsewhere in a RUNNING state)', async () => {
-    const jobs = { start: jest.fn(), latestForDownload: jest.fn(), getJob: jest.fn() };
-    const runner = { kick: jest.fn().mockResolvedValue('job') };
-    const ctrl = new UtrApplyJobsController(jobs as never, runner as never);
+  const makeCtrl = (kick = 'job', configured = true) => {
+    const jobs = { start: jest.fn(), latestForDownload: jest.fn(), getJob: jest.fn(), abandonUnstarted: jest.fn().mockResolvedValue(true), findByRequestId: jest.fn() };
+    const runner = { kick: jest.fn().mockResolvedValue(kick), isConfigured: jest.fn().mockReturnValue(configured) };
+    return { jobs, runner, ctrl: new UtrApplyJobsController(jobs as never, runner as never) };
+  };
+
+  it('B1: no worker configured → 503 with the plain message BEFORE anything is recorded', async () => {
+    const { jobs, ctrl } = makeCtrl('job', false);
+    await expect(ctrl.start(gifsy, 'd1', file())).rejects.toThrow(new ServiceUnavailableException(UTR_WORKER_UNAVAILABLE_MESSAGE));
+    expect(jobs.start).not.toHaveBeenCalled();
+  });
+
+  it('B1: the worker could not be started (kick → none) → this start\'s job is cancelled and 503 is returned', async () => {
+    const { jobs, ctrl } = makeCtrl('none');
+    jobs.start.mockResolvedValueOnce({ job: { id: 'job-1', status: 'QUEUED' }, alreadyRunning: false, sameFile: true });
+    await expect(ctrl.start(gifsy, 'd1', file(), { requestId: 'req-12345678' })).rejects.toBeInstanceOf(ServiceUnavailableException);
+    expect(jobs.start).toHaveBeenCalledWith(gifsy, 'd1', expect.anything(), 'req-12345678');
+    expect(jobs.abandonUnstarted).toHaveBeenCalledWith('bajaj', 'job-1');
+    // Someone else's already-running job is never cancelled by my failed kick.
+    jobs.start.mockResolvedValueOnce({ job: { id: 'job-0', status: 'QUEUED' }, alreadyRunning: true, sameFile: false });
+    jobs.abandonUnstarted.mockClear();
+    await expect(ctrl.start(gifsy, 'd1', file())).resolves.toMatchObject({ kicked: 'none', alreadyRunning: true });
+    expect(jobs.abandonUnstarted).not.toHaveBeenCalled();
+  });
+
+  it('start kicks the worker for a QUEUED job and returns the kick result (never for one already RUNNING)', async () => {
+    const { jobs, runner, ctrl } = makeCtrl('job');
     jobs.start.mockResolvedValueOnce({ job: { status: 'QUEUED' }, alreadyRunning: false, sameFile: true });
-    await ctrl.start(gifsy, 'd1', file());
+    await expect(ctrl.start(gifsy, 'd1', file())).resolves.toMatchObject({ kicked: 'job' });
     expect(runner.kick).toHaveBeenCalledTimes(1);
     jobs.start.mockResolvedValueOnce({ job: { status: 'RUNNING' }, alreadyRunning: true, sameFile: true });
     await ctrl.start(gifsy, 'd1', file());
@@ -268,5 +416,22 @@ describe('UtrApplyJobsController — gates + 202 + kick', () => {
     expect(jobs.latestForDownload).toHaveBeenCalledWith('bajaj', 'd1');
     await ctrl.getJob(gifsy, 'job-9');
     expect(jobs.getJob).toHaveBeenCalledWith('bajaj', 'job-9');
+    // B3: the lost-start lookup by requestId — tenant-scoped; a malformed id finds nothing (no query).
+    jobs.findByRequestId.mockResolvedValueOnce({ id: 'job-1' });
+    await expect(ctrl.byRequest(gifsy, 'req-12345678')).resolves.toEqual({ job: { id: 'job-1' } });
+    expect(jobs.findByRequestId).toHaveBeenCalledWith('bajaj', 'req-12345678');
+    await expect(ctrl.byRequest(gifsy, "x' or 1=1")).resolves.toEqual({ job: null });
+    expect(jobs.findByRequestId).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('SalesImportRunnerService.hasExtraClaimable (money NIT5)', () => {
+  it('a failing job-table check counts as "maybe work" (the drain kicks the worker) — never a silent "no work"', async () => {
+    const runner = new SalesImportRunnerService({} as never);
+    runner.registerClaimable(async () => { throw new Error('relation "payout_utr_apply_jobs" does not exist'); });
+    await expect(runner.hasExtraClaimable()).resolves.toBe(true);
+    const idle = new SalesImportRunnerService({} as never);
+    idle.registerClaimable(async () => false);
+    await expect(idle.hasExtraClaimable()).resolves.toBe(false);
   });
 });

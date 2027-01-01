@@ -3422,6 +3422,10 @@ describe('CreditsService', () => {
             // ONE transaction, same options as before (all-or-nothing, 180 s).
             expect(mockPrisma.$transaction).toHaveBeenCalledTimes(1);
             expect(mockPrisma.$transaction.mock.calls[0][1]).toEqual({ timeout: 180_000, maxWait: 20_000 });
+            // Money NIT2: the job waits at most 10 s for the per-download lock (then the default again); the synchronous apply never sets it.
+            const rawSql = mockTx.$executeRaw.mock.calls.map((c: unknown[]) => String((c[0] as { sql?: string })?.sql ?? ''));
+            expect(rawSql).toEqual(expect.arrayContaining(["SET LOCAL lock_timeout = '10s'", 'SET LOCAL lock_timeout = DEFAULT']));
+            expect(sync.writes.flips.length).toBeGreaterThan(0);
 
             // Nothing SENT from the job; the same messages are OUTBOX rows written in the transaction.
             expect(mockNotifications.notifyUser).not.toHaveBeenCalled();

@@ -6,7 +6,7 @@ import { fullRowsEcho, problemRowsEcho } from '../common/upload-echo';
 import { NotificationsService } from '../notifications/notifications.service';
 import { Msg91Service } from '../notifications/msg91.service';
 import { NotificationOutboxService, type OutboxItem, type OutboxPayload, type OutboxRowInput, type OutboxSummary } from '../notifications/notification-outbox.service';
-import { UTR_APPLY_NOTIFY_SOURCE, type UtrApplyHooks, type UtrApplyResult } from './utr-apply-job.contract';
+import { UTR_APPLY_LOCK_TIMEOUT, UTR_APPLY_NOTIFY_SOURCE, type UtrApplyHooks, type UtrApplyResult } from './utr-apply-job.contract';
 import { UPLOAD_DEDUCTION_UNDO_KIND, WalletService } from '../wallet/wallet.service';
 import { UPLOAD_ACK_CATEGORIES, UPLOAD_ACK_LABELS, UploadAckCategory, uploadAckScope } from './upload-ack-scope';
 export { UPLOAD_ACK_CATEGORIES, UPLOAD_ACK_LABELS, type UploadAckCategory } from './upload-ack-scope';
@@ -5506,6 +5506,15 @@ export class CreditsService {
       (n) => n.notice !== UTR_NOTICE_ALREADY_PAID && n.notice !== UTR_NOTICE_ALREADY_FAILED,
     ).length;
 
+    // Background job only: wait at most UTR_APPLY_LOCK_TIMEOUT for another apply of this payout file (its transaction
+    // holds the per-download lock); a lock timeout rolls this attempt back and the job is handed back for a retry.
+    // The synchronous apply waits as before (byte-identical).
+    const takeUtrLock = async (tx: Prisma.TransactionClient) => {
+      if (hooks) await tx.$executeRaw(Prisma.raw(`SET LOCAL lock_timeout = '${UTR_APPLY_LOCK_TIMEOUT}'`));
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`UTR|${download.id}`}, 0))`;
+      if (hooks) await tx.$executeRaw(Prisma.raw('SET LOCAL lock_timeout = DEFAULT'));
+    };
+
     if (parseResult.noop) {
       const noopResult = {
         applied: true,
@@ -5521,7 +5530,7 @@ export class CreditsService {
             : 'Already applied — nothing to change',
       };
       await this.prisma.$transaction(async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`UTR|${download.id}`}, 0))`;
+        await takeUtrLock(tx);
         await this.recomputeUtrDownloadStatus(tx, download.id, user.clientId);
         // Background job: DONE commits with the status recompute (or neither does).
         if (hooks?.inTx) await hooks.inTx(tx, noopResult);
@@ -5626,7 +5635,7 @@ export class CreditsService {
       // concurrent applies both read the stale entry snapshot and both write a −X TDS reversal,
       // over-reducing priorDeducted (→ over-withhold on re-bank). The advisory lock + the guarded
       // PROCESSING flip below make the apply idempotent under concurrency AND retry.
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`UTR|${download.id}`}, 0))`;
+      await takeUtrLock(tx);
 
       // FIX-C: re-read the entries INSIDE the tx (fresh status + tdsDeductedPaise), so the reversal
       // is derived from live values a concurrent apply may already have changed.

@@ -12,6 +12,7 @@ export interface UtrApplyJob {
   id: string;
   downloadId: string;
   downloadCode: string;
+  requestId: string | null;
   status: UtrApplyJobStatus;
   stage: UtrApplyStage;
   processed: number;
@@ -20,6 +21,10 @@ export interface UtrApplyJob {
   requestedBy: string;
   createdAt: string;
   finishedAt: string | null;
+  /** Server-clock seconds since the last change (queued / heartbeat / finished). */
+  secondsSinceUpdate: number;
+  /** Server-clock seconds since it finished (null while queued / running). */
+  secondsSinceFinished: number | null;
   /** DONE: the apply's answer — the same fields the old synchronous apply returned. */
   result: Record<string, unknown> | null;
   /** FAILED: the server's reason (it already says nothing of that attempt was applied). */
@@ -34,7 +39,77 @@ export const UTR_JOB_STORAGE_KEY = 'gifsy.payout.utrApplyJob';
 
 /** Shown under the progress bar. */
 export const UTR_JOB_CLOSE_PAGE_NOTE =
-  'You can leave this page — the apply keeps running on the server. Come back and select this payout file to see the result.';
+  'You can leave this page — the apply keeps running on the server. To see the result later, open this page and select this payout file (results are shown for 24 hours).';
+
+/** A finished apply of the selected payout file is shown for this long (server clock). */
+export const UTR_JOB_RESULT_SHOWN_SECONDS = 24 * 60 * 60;
+/** A QUEUED job older than this (server clock) → "the worker may not be running". */
+export const UTR_JOB_NOT_STARTED_AFTER_SECONDS = 180;
+/** A RUNNING job with no heartbeat for longer than this → "no progress — it will retry". */
+export const UTR_JOB_STALLED_AFTER_SECONDS = 60;
+
+/** The start's answer was lost and the server could not confirm a job for this click. */
+export const UTR_START_UNCONFIRMED_MESSAGE =
+  "Couldn't confirm whether the apply started — select the payout file again to check.";
+
+/** The payout file's apply state could not be read when it was selected. */
+export const UTR_LOOKUP_UNKNOWN_MESSAGE =
+  "Couldn't check whether an apply of this payout file is running or just finished — select the payout file again to check before applying.";
+
+/** Under the DONE summary (the payout-credited messages go through the outbox). */
+export const UTR_MESSAGES_NEXT_MINUTE_NOTE = 'Payout messages are sent in the next minute or so.';
+
+/** A per-click id for the start (a lost answer is looked up by it). */
+export function newRequestId(): string {
+  try {
+    const c = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+    if (c?.randomUUID) return c.randomUUID();
+  } catch {
+    /* fall through */
+  }
+  let s = '';
+  for (let i = 0; i < 32; i++) s += Math.floor(Math.random() * 16).toString(16);
+  return s;
+}
+
+/** "QUEUED for 3+ min" / "no progress for 1+ min" notes — from the server-clock age, never the browser's clock. */
+export function utrJobStallText(j: UtrApplyJob): string | null {
+  if (j.status === 'QUEUED' && j.secondsSinceUpdate >= UTR_JOB_NOT_STARTED_AFTER_SECONDS) {
+    return `The apply hasn't started yet — the background worker may not be running. Contact Gifsy tech (job id ${j.id}).`;
+  }
+  if (j.status === 'RUNNING' && j.secondsSinceUpdate > UTR_JOB_STALLED_AFTER_SECONDS) {
+    const min = Math.max(1, Math.round(j.secondsSinceUpdate / 60));
+    return `No progress for ${min} min — the worker may have restarted; it will retry automatically.`;
+  }
+  return null;
+}
+
+/** The announced stage (screen readers hear stage changes + completion only, never every count). */
+export function utrJobStageAnnouncement(j: UtrApplyJob): string {
+  if (j.status === 'DONE') return 'UTR apply finished.';
+  if (j.status === 'FAILED') return 'UTR apply failed.';
+  if (j.status === 'QUEUED' || j.stage === 'QUEUED') return 'UTR apply queued.';
+  if (j.stage === 'CHECKING') return 'Checking the file.';
+  if (j.stage === 'FINISHING') return 'Finishing up.';
+  return 'Applying UTR results.';
+}
+
+/** The payout-credited messages of a finished job (outbox counts). */
+export interface UtrJobNotifications {
+  total: number;
+  sent: number;
+  failed: number;
+  skipped: number;
+  pending: number;
+  resendable: number;
+}
+
+export function readUtrJobNotifications(v: unknown): UtrJobNotifications | null {
+  if (!v || typeof v !== 'object') return null;
+  const o = v as Record<string, unknown>;
+  if (typeof o.total !== 'number') return null;
+  return { total: num(o.total), sent: num(o.sent), failed: num(o.failed), skipped: num(o.skipped), pending: num(o.pending), resendable: num(o.resendable) };
+}
 
 /** Shown with a FAILED job (under the server's reason). */
 export const UTR_JOB_REAPPLY_SAFE_NOTE =
@@ -55,6 +130,7 @@ export function readUtrJob(v: unknown): UtrApplyJob | null {
     id: o.id,
     downloadId: str(o.downloadId) ?? '',
     downloadCode: str(o.downloadCode) ?? '',
+    requestId: str(o.requestId),
     status: o.status as UtrApplyJobStatus,
     stage,
     processed: num(o.processed),
@@ -63,6 +139,8 @@ export function readUtrJob(v: unknown): UtrApplyJob | null {
     requestedBy: str(o.requestedBy) ?? '',
     createdAt: str(o.createdAt) ?? '',
     finishedAt: str(o.finishedAt),
+    secondsSinceUpdate: num(o.secondsSinceUpdate),
+    secondsSinceFinished: typeof o.secondsSinceFinished === 'number' && Number.isFinite(o.secondsSinceFinished) ? Math.max(0, o.secondsSinceFinished) : null,
     result: o.result && typeof o.result === 'object' ? (o.result as Record<string, unknown>) : null,
     error: str(o.error),
   };
@@ -111,11 +189,15 @@ export function storeUtrJob(v: { downloadId: string; jobId: string } | null): vo
   }
 }
 
-/** The API predates the background apply (route missing) → the page falls back to the synchronous apply. */
+/**
+ * The API predates the background apply (route missing) → the page falls back to the synchronous apply. ONLY Nest's
+ * unknown-route shape ("Cannot POST /v1/…") counts — any other 404 (e.g. "Payout download not found") is a real answer.
+ */
 export function isMissingRoute(status: number, json: unknown): boolean {
-  if (status !== 404) return false;
-  const text = json && typeof json === 'object'
-    ? String((json as { error?: unknown; message?: unknown }).error ?? '') + ' ' + String((json as { message?: unknown }).message ?? '')
-    : '';
-  return json == null || /Cannot (POST|GET)/i.test(text);
+  if (status !== 404 || !json || typeof json !== 'object') return false;
+  const o = json as { error?: unknown; message?: unknown };
+  return /^Cannot POST \//.test(String(o.error ?? '')) || /^Cannot POST \//.test(String(o.message ?? ''));
 }
+
+/** A lookup that can fail: found / definitely none / could not tell. */
+export type JobLookup = { kind: 'found'; job: UtrApplyJob } | { kind: 'none' } | { kind: 'unknown' };
