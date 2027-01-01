@@ -37,6 +37,8 @@ const mockPrisma = {
   visibilityCaptureSubmission: { updateMany: jest.fn() },
   visibilityImageHash: { findMany: jest.fn() },
   visibilityFormVersion: { findUnique: jest.fn() },
+  // A campaign capture's detail resolves its CAMPAIGN form version (campaign tenants / recorded periods only).
+  visibilityCampaignFormVersion: { findUnique: jest.fn().mockResolvedValue(null) },
   visibilityForm: { findUnique: jest.fn() },
   // Per-photo geotag: the review resolves the outlet reference geo (outlet → partner KYC).
   outlet: { findFirst: jest.fn() },
@@ -845,7 +847,9 @@ describe('VisibilityReviewService', () => {
       mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap('CHANGES_REQUESTED', { photo: rejectedReview }));
       await expect(service.approve(gifsy, 'cap1')).rejects.toThrow(PHOTO_REJECTED_APPROVE_MESSAGE);
       await expect(service.approve(gifsy, 'cap1', view())).rejects.toThrow(PHOTO_REJECTED_APPROVE_MESSAGE);
-      expect(mockSettings.invalidate).not.toHaveBeenCalled();
+      // The cache is busted ONCE per decision — only by the fresh Gifsy view-only check (Q4); the override switch
+      // itself is never read without the flag (its fresh read would be a second invalidate per decision).
+      expect(mockSettings.invalidate).toHaveBeenCalledTimes(2);
       expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
     });
 
@@ -1044,8 +1048,9 @@ describe('VisibilityReviewService', () => {
         await service.reviewPhoto(gifsy, 'cap1', 'front', 'REJECTED', 'BLURRY');
         expect(mockPrisma.visibilityCapture.update).toHaveBeenCalledTimes(2);
         expect(events().map((e: { reasonCode: string | null }) => e.reasonCode)).toEqual([null, 'BLURRY']);
-        // Approving a pending photo never reads the switch.
-        expect(mockSettings.invalidate).not.toHaveBeenCalled();
+        // Approving a pending photo never reads the override switch: the only cache busts are the fresh Gifsy
+        // view-only checks (Q4), one per decision.
+        expect(mockSettings.invalidate).toHaveBeenCalledTimes(2);
       });
     });
 
@@ -1387,6 +1392,52 @@ describe('VisibilityReviewService', () => {
         );
       });
     }
+
+    it('the view-only check reads FRESH: stale cache says no campaigns, fresh says on → Gifsy approve 403, nothing written', async () => {
+      // Simulate the settings cache: until invalidate() runs, the stale (pre-switch) config is served.
+      let fresh = false;
+      mockSettings.invalidate.mockImplementation(() => {
+        fresh = true;
+      });
+      mockSettings.getEffectiveSettings.mockImplementation(async () => ({
+        visibilityConfig: fresh ? CAMPAIGN_ON : BAJAJ_CFG,
+      }));
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(detailRow());
+      try {
+        await expect(service.approve(gifsy, 'cap1')).rejects.toThrow(new ForbiddenException(GIFSY_VIEW_ONLY_MESSAGE));
+        expect(mockSettings.invalidate).toHaveBeenCalledWith('t1');
+        expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+        expect(mockPrisma.visibilityReviewEvent.createMany).not.toHaveBeenCalled();
+      } finally {
+        mockSettings.invalidate.mockReset();
+        mockSettings.getEffectiveSettings.mockReset();
+      }
+    });
+
+    it('switch OFF with recorded periods: the Gifsy detail names the stream (campaignId + campaign + hold) so two rows of one outlet-month differ', async () => {
+      cfgIs(OFF_WITH_PERIODS);
+      mockPrisma.visibilityCampaign.findFirst.mockResolvedValue({ id: 'camp1', name: 'Diwali' });
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(detailRow({ id: 'std', campaignId: null }));
+      const std = (await service.adminGetCapture(gifsy, 'std')) as unknown as { capture: Record<string, unknown> };
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(detailRow({ id: 'cmp', campaignId: 'camp1' }));
+      const cmp = (await service.adminGetCapture(gifsy, 'cmp')) as unknown as { capture: Record<string, unknown> };
+      expect(std.capture).toMatchObject({ campaignId: null, campaign: null, hold: null, holdAt: null });
+      expect(cmp.capture).toMatchObject({ campaignId: 'camp1', campaign: { id: 'camp1', name: 'Diwali' }, hold: null });
+      // The campaign capture is rendered against ITS campaign form version (also after the switch-off).
+      expect(mockPrisma.visibilityCampaignFormVersion.findUnique).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { campaignId_version: { campaignId: 'camp1', version: expect.any(Number) } } }),
+      );
+    });
+
+    it('Bajaj: the Gifsy detail carries NO campaign key (campaignId / campaign / hold / hold columns)', async () => {
+      cfgIs(BAJAJ_CFG);
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(detailRow());
+      const res = (await service.adminGetCapture(gifsy, 'cap1')) as unknown as { capture: Record<string, unknown> };
+      for (const k of ['campaignId', 'campaign', 'hold', 'holdAt', 'holdByUserId', 'holdReason']) {
+        expect(res.capture).not.toHaveProperty(k);
+      }
+      expect(mockPrisma.visibilityCampaign.findFirst).not.toHaveBeenCalled();
+    });
 
     it('Bajaj (no switch, no periods): decisions run as before; detail + list carry NO Q4 key / no stream columns', async () => {
       cfgIs(BAJAJ_CFG);

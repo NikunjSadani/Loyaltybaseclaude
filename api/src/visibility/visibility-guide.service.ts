@@ -912,6 +912,10 @@ export class VisibilityGuideService {
     }
 
     const settings = await this.tenantSettings.getEffectiveSettings(clientId);
+    // Two capture STREAMS (owner 2027-01-01): these are DISTINCT outlets, deliberately the combined (standing ∪ live
+    // campaign) scope — the guide resolves for an outlet's state / programme in EITHER stream (the rep sees it on the
+    // standing and on each campaign capture), so a campaign-only outlet's state needs a mapping too; counting per
+    // stream would double-count an outlet in both. Same number as the report's `outletsInScope` for this month.
     const groups = await this.prisma.outlet.groupBy({
       by: ['state', 'programName', 'programCategory'],
       where: visibilityUniverseWhere(clientId, settings.visibilityConfig),

@@ -34,7 +34,12 @@ const FORM = {
   fields: [{ id: 'photo', type: 'CAMERA', label: 'Shelf photo', required: true, order: 1, sampleImageKey: TENANT_SAMPLE }],
 };
 const cfgOn = { outletScope: ['SSS'], frequencyPerMonth: 1, allowedSalesLevels: [], geoFence: { enabled: false, radiusMeters: 50 }, programs: [], subPrograms: [], campaigns: true };
-const CFG: Record<string, Record<string, unknown>> = { t1: cfgOn, t3: { ...cfgOn, campaigns: undefined } };
+const CFG: Record<string, Record<string, unknown>> = {
+  t1: cfgOn,
+  t3: { ...cfgOn, campaigns: undefined },
+  // Switched OFF after campaign months (recorded periods).
+  t6: { ...cfgOn, campaigns: undefined, campaignPeriods: [{ fromMonth: PREV, toMonth: PREV }] },
+};
 
 const CA1: JwtPayload = { sub: 'ca1', role: 'CLIENT_ADMIN', clientId: 't1', phone: '1', name: 'Head Office One' };
 const GIFSY_T1: JwtPayload = { sub: 'g1', role: 'GIFSY_ADMIN', clientId: 't1', phone: '9', name: 'Gifsy Owner', assumed: true };
@@ -191,6 +196,16 @@ describe('U3 — remove all N matching', () => {
     expect((await svc.listOutlets(CA1, campaign.id, {})).removableTotal).toBe(1);
     const ev = (await svc.history(CA1, campaign.id)).events[0];
     expect(ev.changes).toMatchObject({ selection: { kind: 'ALL_MATCHING', q: 'U3-A' } });
+  });
+});
+
+describe('switched off with recorded campaign periods — read-only campaign list (report filter)', () => {
+  it('the list is allowed; every write still refused with the off message; no history → list refused', async () => {
+    const CA6: JwtPayload = { sub: 'ca6', role: 'CLIENT_ADMIN', clientId: 't6', phone: '6', name: 'HO Six' };
+    const CA3: JwtPayload = { sub: 'ca3', role: 'CLIENT_ADMIN', clientId: 't3', phone: '3', name: 'HO Three' };
+    await expect(svc.list(CA6, {})).resolves.toMatchObject({ campaigns: [] });
+    expect(await msgOf(svc.create(CA6, { name: 'x', startMonth: CUR, endMonth: CUR }))).toMatchObject({ type: ForbiddenException.name });
+    expect(await msgOf(svc.list(CA3, {}))).toMatchObject({ type: ForbiddenException.name });
   });
 });
 

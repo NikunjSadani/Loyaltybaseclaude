@@ -50,6 +50,7 @@ import {
   campaignMonthInPastMessage,
   currentIstMonth,
   deriveCampaignStatus,
+  hasCampaignScopeConfig,
   isCampaignMonth,
   isCampaignsOn,
   monthRangesOverlap,
@@ -187,7 +188,14 @@ export class VisibilityCampaignService {
    * assumed into one (un-assumed → 400 "open a client first"); everyone else 403. Then 403 CAMPAIGNS_OFF_MESSAGE unless
    * visibility is enabled + PHOTO_APPROVAL + `campaigns === true` (read fresh — the settings cache is busted first).
    */
-  async access(user: JwtPayload): Promise<{ clientId: string; cfg: VisibilityConfigSettings }> {
+  async access(
+    user: JwtPayload,
+    /**
+     * READ-ONLY listing only (GET /campaigns — the report's Campaign filter): also allowed after a switch-off while the
+     * tenant has recorded campaign periods, so past campaign months stay filterable. Every write stays switch-gated.
+     */
+    opts: { allowHistory?: boolean } = {},
+  ): Promise<{ clientId: string; cfg: VisibilityConfigSettings }> {
     if (user.role === 'CLIENT_ADMIN') {
       if (!user.clientId || user.clientId === REPORTS_CLIENT_ID) throw new ForbiddenException(CAMPAIGN_ROLE_REFUSED_MESSAGE);
     } else if (user.role === 'GIFSY_ADMIN') {
@@ -204,7 +212,10 @@ export class VisibilityCampaignService {
     }
     this.tenantSettings.invalidate(clientId);
     const settings = await this.tenantSettings.getEffectiveSettings(clientId);
-    if (!isCampaignsOn(settings.visibilityConfig)) throw new ForbiddenException(CAMPAIGNS_OFF_MESSAGE);
+    const allowed =
+      isCampaignsOn(settings.visibilityConfig) ||
+      (opts.allowHistory === true && hasCampaignScopeConfig(settings.visibilityConfig));
+    if (!allowed) throw new ForbiddenException(CAMPAIGNS_OFF_MESSAGE);
     return { clientId, cfg: settings.visibilityConfig };
   }
 
@@ -523,7 +534,8 @@ export class VisibilityCampaignService {
     user: JwtPayload,
     q: { status?: CampaignStatus; q?: string; page?: number; limit?: number },
   ): Promise<Omit<CampaignListResponse, 'campaigns'> & { campaigns: CampaignListItem[] }> {
-    const { clientId } = await this.access(user);
+    // Read-only list: also after a switch-off with recorded campaign periods (the report's Campaign filter).
+    const { clientId } = await this.access(user, { allowHistory: true });
     const cur = currentIstMonth();
     const page = Math.max(1, Math.floor(q.page ?? 1));
     const limit = Math.min(100, Math.max(1, Math.floor(q.limit ?? 20)));

@@ -79,26 +79,50 @@ describe('visibility report — campaigns switch OFF (Bajaj-shaped)', () => {
 // `streams`); CAMPAIGN streams (Nov) = o1/o2/o5/o7 in K1 ↔ K1 captures (c1, c2), o3 in K2 ↔ c3. o7 is campaign-only
 // (WHS), o8 is in neither, o6's K2 membership was removed.
 describe('visibility report — campaign periods (owner 2027-01-01)', () => {
-  it('switched OFF, the month ran under campaigns → both streams stay (11 slots), but no campaign keys in the payload', async () => {
+  // 2027-01-01 follow-up: switched OFF with recorded periods → the campaign DISPLAY keys are present (campaignId /
+  // campaign / onHold + the echoed filter), so the two rows of one outlet-month (standing + campaign) are told apart.
+  it('switched OFF, the month ran under campaigns → both streams stay (11 slots) AND every row names its stream', async () => {
     const { service } = svc(undefined, { campaignPeriods: [{ fromMonth: '2026-10', toMonth: '2026-11' }] });
-    const rep = await service.gifsyReport(gifsy, { month: '2026-11' });
-    expect(rep.summary).toMatchObject({ inScope: 11, approved: 2, waiting: 1, rejected: 1, notCaptured: 7 });
+    const rep: any = await service.gifsyReport(gifsy, { month: '2026-11' });
+    expect(rep.summary).toMatchObject({ inScope: 11, approved: 2, waiting: 1, rejected: 1, notCaptured: 7, onHold: 1 });
     expect(rep.outletsInScope).toBe(7);
     expect(rep.notCounted.outOfScope).toBe(0);
-    for (const k of NEW_KEYS) expect(keysDeep(rep).has(k)).toBe(false);
-    // The outlet list has two rows for an outlet in both streams (no campaign key to tell them apart — see report).
-    const out = await service.gifsyOutlets(gifsy, { month: '2026-11', pageSize: 200 });
-    expect(out.rows.filter((r) => r.outletCode === 'A001').map((r) => r.status)).toEqual(['NOT_CAPTURED', 'APPROVED']);
-    for (const k of NEW_KEYS) expect(keysDeep(out).has(k)).toBe(false);
+    expect(rep.campaignId).toBeNull();
+    for (const g of ['programme', 'rep', 'manager']) for (const row of rep.breakdowns[g]) expect(typeof row.onHold).toBe('number');
+    // Two rows for an outlet in both streams — distinguishable by campaignId / campaign.
+    const out: any = await service.gifsyOutlets(gifsy, { month: '2026-11', pageSize: 200 });
+    expect(out.campaignId).toBeNull();
+    expect(out.rows.filter((r: any) => r.outletCode === 'A001').map((r: any) => [r.campaignId, r.campaign, r.status])).toEqual([
+      [null, 'Standing', 'NOT_CAPTURED'],
+      ['K1', 'Diwali Windows', 'APPROVED'],
+    ]);
+    expect(out.rows.find((r: any) => r.outletCode === 'A002' && r.campaignId === 'K1').onHold).toBe(true);
+  });
+
+  it('switched OFF with recorded periods: a campaignId / STANDING filter is ALLOWED (report, outlets, export pre-check); unknown → 404', async () => {
+    const periods = { campaignPeriods: [{ fromMonth: '2026-10', toMonth: '2026-11' }] };
+    const k1: any = await svc(undefined, periods).service.gifsyReport(gifsy, { month: '2026-11', campaignId: 'K1' });
+    expect(k1.campaignId).toBe('K1');
+    expect(k1.summary).toMatchObject({ inScope: 4, approved: 1, waiting: 1, notCaptured: 2, onHold: 1 });
+    const std: any = await svc(undefined, periods).service.tenantOutlets(clientAdmin, { month: '2026-11', campaignId: 'STANDING' });
+    expect(std.campaignId).toBe('STANDING');
+    expect(std.rows.map((r: any) => r.campaign)).toEqual(Array(6).fill('Standing'));
+    const { service } = svc(undefined, periods);
+    await expect(service.assertExportScope(T, { month: '2026-11', campaignId: 'K1' }, NOW)).resolves.toBeUndefined();
+    await expect(service.assertExportScope(T, { month: '2026-11', campaignId: 'STANDING' }, NOW)).resolves.toBeUndefined();
+    const nf = new NotFoundException(CAMPAIGN_NOT_FOUND_MESSAGE);
+    await expect(service.gifsyReport(gifsy, { month: '2026-11', campaignId: 'nope' })).rejects.toThrow(nf);
+    await expect(service.assertExportScope(T, { month: '2026-11', campaignId: 'nope' }, NOW)).rejects.toThrow(nf);
   });
 
   it('switched OFF, the month is outside every period → the standing stream only; its campaign captures are out of scope (loudly)', async () => {
-    const b = await svc(undefined, { campaignPeriods: [{ fromMonth: '2026-08', toMonth: '2026-10' }] }).service.gifsyReport(gifsy, { month: '2026-11' });
+    const b: any = await svc(undefined, { campaignPeriods: [{ fromMonth: '2026-08', toMonth: '2026-10' }] }).service.gifsyReport(gifsy, { month: '2026-11' });
     // Same 6 standing slots as the switch-off report; only the standing capture (c4) fills one. (A Bajaj tenant never
     // has campaign captures — the fixture's c1..c3 exist only to prove the streams are kept apart.)
-    expect(b.summary).toMatchObject({ inScope: 6, approved: 1, waiting: 0, rejected: 0, notCaptured: 5 });
+    expect(b.summary).toMatchObject({ inScope: 6, approved: 1, waiting: 0, rejected: 0, notCaptured: 5, onHold: 0 });
     expect(b.notCounted).toEqual({ outOfScope: 3, otherWindow: 0 });
-    for (const k of NEW_KEYS) expect(keysDeep(b).has(k)).toBe(false);
+    // The tenant has recorded campaign periods → the display keys are present (every slot is "Standing" this month).
+    expect(b.campaignId).toBeNull();
   });
 
   it('switch ON, the month is before the period began → the standing stream only (campaign captures out of scope)', async () => {

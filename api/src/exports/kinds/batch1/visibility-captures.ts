@@ -71,7 +71,6 @@ import {
   CAMPAIGN_NOT_FOUND_MESSAGE,
   campaignRuleApplies,
   hasCampaignScopeConfig,
-  isCampaignsOn,
   STANDING_CAMPAIGN_FILTER,
 } from '../../../visibility/campaigns/campaigns.contract';
 import { windowClosedSafe } from '../../../visibility/visibility-metrics';
@@ -478,15 +477,18 @@ async function runVisibilityCaptures(
     : false;
   const scopeErr = visibilityReportScopeError(params, freq, ctx.now, windowHasCaptures);
   if (scopeErr) throw new BadRequestException(scopeErr);
-  // Visibility campaigns — ONLY when the tenant's switch is on (isCampaignsOn: strict === true). Off → campaignsOn is
-  // false, campaignFilter null, and every query, header, row and About line below is exactly today's.
-  const campaignsOn = isCampaignsOn(cfg);
   // CAPTURE STREAMS (owner 2027-01-01): a tenant with campaign scope information (switch on OR recorded campaign
   // periods — a switched-off tenant's past campaign months keep their campaign stream) has a STANDING capture stream
   // (campaignId NULL) and a CAMPAIGN stream per live membership of a campaign month. `streamed` drives the Not
   // captured sheet (one expected visit per outlet × window × stream) and the campaign-form lookup of campaign
-  // captures; the Campaign COLUMNS stay campaigns-on only. Bajaj (no campaign key): false → today's workbook.
+  // captures. Bajaj (no campaign key): false → today's workbook.
   const streamed = hasCampaignScopeConfig(cfg);
+  // The campaign DISPLAY (Campaign / Reviewed-by-role / hold columns, the Not captured Campaign cell, the About rows) and
+  // the campaign filter follow the SAME rule: a switched-off tenant with recorded periods still has two captures per
+  // outlet-month in its campaign months, so every row must say its stream. Neither switch nor periods (Bajaj) → false,
+  // campaignFilter null, and every query, header, row and About line below is exactly today's. (Name kept: it means
+  // "campaign columns shown", not the switch — the export never changes capture behaviour.)
+  const campaignsOn = streamed;
   let campaignFilter: string | null = null;
   const campaignNameById = new Map<string, string>();
   if (campaignsOn) {

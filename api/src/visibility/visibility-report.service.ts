@@ -21,7 +21,6 @@ import {
   CAMPAIGNS_OFF_MESSAGE,
   campaignRuleApplies,
   hasCampaignScopeConfig,
-  isCampaignsOn,
   STANDING_CAMPAIGN_FILTER,
   STANDING_CAMPAIGN_LABEL,
 } from './campaigns/campaigns.contract';
@@ -82,7 +81,7 @@ export interface ReportSlot {
   reviewedOn: Date | null;
   imported: boolean;
   /**
-   * Visibility campaigns (campaigns-on tenants ONLY — never set otherwise): the slot's STREAM — null = the standing
+   * Visibility campaigns (campaign-scope tenants ONLY — switch on or recorded periods; never set otherwise): the slot's STREAM — null = the standing
    * stream ("Standing"), else the campaign whose live membership this slot is — and whether its capture is On hold
    * (SUBMITTED + holdAt). A standing outlet also in a campaign that month has two slots (one per stream).
    */
@@ -97,7 +96,8 @@ export interface ReportScopeQuery {
   windowKey?: string;
   /**
    * Campaigns-on tenants only: a campaign id → that campaign's stream only; STANDING_CAMPAIGN_FILTER ('STANDING') → the
-   * standing stream only; absent → both. Refused (400) when the switch is off.
+   * standing stream only; absent → both. Accepted while the switch is on OR campaign periods are recorded
+   * (hasCampaignScopeConfig); refused (400, S9) on a tenant with neither.
    */
   campaignId?: string;
 }
@@ -278,8 +278,9 @@ export class VisibilityReportService {
     const month = query.month?.trim() || undefined;
     const config = await this.getConfig(clientId);
     const freq = config.frequencyPerMonth ?? 1;
-    // Campaigns-on tenants: an unknown campaign filter is a 404 before any file is queued (ignored when the switch is off).
-    if (isCampaignsOn(config)) await this.resolveCampaignFilter(clientId, query.campaignId);
+    // Campaign-scope tenants (switch on, or off with recorded periods — same rule as buildSlots): an unknown campaign
+    // filter is a 404 before any file is queued; no campaign scope information at all → a filter is a 400 (S9).
+    if (hasCampaignScopeConfig(config)) await this.resolveCampaignFilter(clientId, query.campaignId);
     else assertNoCampaignFilterWhenOff(query.campaignId);
     const hasCaptures = windowKey
       ? (await this.prisma.visibilityCapture.count({ where: { clientId, windowKey } })) > 0
@@ -315,10 +316,13 @@ export class VisibilityReportService {
     const now = new Date();
     const freq = config.frequencyPerMonth;
     const sel = this.selection(q, freq, now);
-    // Visibility campaigns — ONLY for a tenant with the switch on. Off (Bajaj and every other tenant): campaignsOn is
-    // false, campaignFilter is null, and every query / payload below is exactly what it was before.
-    const campaignsOn = isCampaignsOn(config);
-    // A campaign filter sent while the switch is off is refused in plain words (never silently ignored — S9).
+    // Visibility campaigns — the stream DISPLAY keys (campaignId / campaign / onHold, the echoed filter) and the campaign
+    // filter follow hasCampaignScopeConfig: switch on, OR switched off with recorded campaign periods (past campaign
+    // months still hold two captures per outlet-month — standing + campaign — which must stay distinguishable). Neither
+    // (Bajaj and every other tenant): `campaignsOn` is false, campaignFilter is null, and every query / payload below is
+    // exactly what it was before. (The name is kept for the callers; it means "campaign keys shown".)
+    const campaignsOn = hasCampaignScopeConfig(config);
+    // A campaign filter sent with no campaign scope information is refused in plain words (never silently ignored — S9).
     if (!campaignsOn) assertNoCampaignFilterWhenOff(q.campaignId);
     const campaignFilter = campaignsOn ? await this.resolveCampaignFilter(clientId, q.campaignId) : null;
     const selectedKeys = sel.selected.map((w) => w.key);

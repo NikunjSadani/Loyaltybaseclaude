@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { TenantSettingsService } from '../tenant/tenant-settings.service';
+import { TenantSettingsService, type VisibilityConfigSettings } from '../tenant/tenant-settings.service';
 import { TenantService } from '../tenant/tenant.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { resolveGroupParentByPhone } from '../common/partner-group.helper';
@@ -11,7 +11,16 @@ import { ListPartnerTargetsQueryDto } from './dto/partner.dto';
 import { GroupVisibilityQueryDto } from './dto/group.dto';
 import { istMonthKey, istDateKey } from '../common/ist-date';
 import { currentWindowKey, windowBoundsForKey } from '../visibility/visibility-window.helper';
-import { visibilityUniverseWhere } from '../visibility/visibility-scope.helper';
+import {
+  visibilityCampaignMembershipWhere,
+  visibilityUniverseWhere,
+  withoutCampaignScope,
+} from '../visibility/visibility-scope.helper';
+import {
+  campaignRuleApplies,
+  hasCampaignScopeConfig,
+  STANDING_CAMPAIGN_LABEL,
+} from '../visibility/campaigns/campaigns.contract';
 import { AppliesToOutletFacets } from '../common/applies-to/applies-to';
 import { kpiAppliesToOutlet, outletPrimaryFallback } from '../sales/outlet-kpi-scope.helper';
 
@@ -550,6 +559,11 @@ export class GroupService {
     const now = new Date();
     const windowKey = currentWindowKey(now, freq);
     const { startDay, endDay } = windowBoundsForKey(windowKey, freq);
+    // Two capture STREAMS (owner 2027-01-01) — campaign-scope tenants only (switch on or recorded periods): one row
+    // per (outlet, stream). Every other tenant (Bajaj) → the single-stream code below, byte-for-byte.
+    if (hasCampaignScopeConfig(config)) {
+      return this.photoVisibilityRollupStreamed(clientId, parentId, parentInfo, config, windowKey, { startDay, endDay });
+    }
 
     const outlets = await this.prisma.outlet.findMany({
       where: { parentId, clientId, deletedAt: null, deactivatedAt: null },
@@ -608,6 +622,126 @@ export class GroupService {
       parent: parentInfo,
       windowKey,
       window: { startDay, endDay },
+      counts,
+      outlets: rows,
+    };
+  }
+
+  /**
+   * The PHOTO_APPROVAL roll-up on a campaign-scope tenant (switch on, or off with recorded campaign periods): the SAME
+   * per-stream rule as the visibility report's open window (VisibilityReportService.buildSlots) —
+   *   - STANDING stream: the group outlet is in the standing universe (withoutCampaignScope) ↔ its capture with
+   *     campaignId NULL;
+   *   - CAMPAIGN streams (the window's month inside a campaign period only): one per live membership of the month whose
+   *     outlet is in the month's full universe ↔ that campaign's capture.
+   * An outlet in both has TWO rows (told apart by `campaignId` — null = standing — and `campaign`, "Standing" or the
+   * campaign's name); `counts.total` and every status count are over those rows (visits due), exactly like the report's
+   * summary. A group outlet in neither stream is ONE row with inScope:false (campaignId / campaign null), never counted.
+   * A capture of a stream the outlet is not in (e.g. removed from that campaign) is not shown — as on the report.
+   */
+  private async photoVisibilityRollupStreamed(
+    clientId: string,
+    parentId: string,
+    parentInfo: { businessName: string | null; ownerName: string | null },
+    config: VisibilityConfigSettings,
+    windowKey: string,
+    window: { startDay: number; endDay: number },
+  ) {
+    const month = windowKey.slice(0, 7);
+    const outlets = await this.prisma.outlet.findMany({
+      where: { parentId, clientId, deletedAt: null, deactivatedAt: null },
+      select: { id: true, outletCode: true, name: true },
+    });
+    const standingRows = config.outletScope.length
+      ? await this.prisma.outlet.findMany({
+          where: { AND: [visibilityUniverseWhere(clientId, withoutCampaignScope(config)), { parentId }] },
+          select: { id: true },
+        })
+      : [];
+    const standingSet = new Set(standingRows.map((o) => o.id));
+    const memberships = campaignRuleApplies(config, month)
+      ? await this.prisma.visibilityCampaignOutlet.findMany({
+          where: {
+            clientId,
+            ...visibilityCampaignMembershipWhere(month),
+            outlet: { AND: [visibilityUniverseWhere(clientId, config, { month }), { parentId }] },
+          },
+          select: { outletId: true, campaignId: true, campaign: { select: { name: true } } },
+          orderBy: [{ addedAt: 'asc' }, { id: 'asc' }],
+        })
+      : [];
+    const campaignsByOutlet = new Map<string, Array<{ id: string; name: string }>>();
+    for (const m of memberships) {
+      const list = campaignsByOutlet.get(m.outletId) ?? [];
+      if (!list.some((c) => c.id === m.campaignId)) list.push({ id: m.campaignId, name: m.campaign?.name ?? 'Unknown campaign' });
+      campaignsByOutlet.set(m.outletId, list);
+    }
+    const inAnyStream = (id: string) => standingSet.has(id) || campaignsByOutlet.has(id);
+    const scopedIds = outlets.map((o) => o.id).filter(inAnyStream);
+
+    const captures = scopedIds.length
+      ? await this.prisma.visibilityCapture.findMany({
+          where: { clientId, windowKey, outletId: { in: scopedIds } },
+          select: { outletId: true, campaignId: true, status: true, receivedAt: true, reviewedAt: true, currentVersion: true },
+        })
+      : [];
+    // One capture per (outlet, window, stream) — the partial unique indexes guarantee it.
+    const capByStream = new Map(captures.map((c) => [`${c.outletId}|${c.campaignId ?? ''}`, c]));
+
+    const counts = { total: 0, approved: 0, waiting: 0, needsRetake: 0, rejected: 0, notCaptured: 0, notInScope: 0 };
+    const rows: Array<{
+      outletCode: string;
+      outletName: string;
+      inScope: boolean;
+      campaignId: string | null;
+      campaign: string | null;
+      status: string | null;
+      capturedAt: string | null;
+      reviewedAt: string | null;
+      version: number | null;
+    }> = [];
+    for (const o of [...outlets].sort((a, b) => a.outletCode.localeCompare(b.outletCode))) {
+      const streams: Array<{ id: string | null; name: string }> = [
+        ...(standingSet.has(o.id) ? [{ id: null, name: STANDING_CAMPAIGN_LABEL }] : []),
+        ...(campaignsByOutlet.get(o.id) ?? []),
+      ];
+      if (streams.length === 0) {
+        counts.notInScope++;
+        rows.push({
+          outletCode: o.outletCode, outletName: o.name, inScope: false, campaignId: null, campaign: null,
+          status: null, capturedAt: null, reviewedAt: null, version: null,
+        });
+        continue;
+      }
+      for (const s of streams) {
+        const cap = capByStream.get(`${o.id}|${s.id ?? ''}`);
+        counts.total++;
+        if (!cap) counts.notCaptured++;
+        else if (cap.status === 'APPROVED') counts.approved++;
+        else if (cap.status === 'SUBMITTED') counts.waiting++;
+        else if (cap.status === 'CHANGES_REQUESTED') counts.needsRetake++;
+        else counts.rejected++;
+        rows.push({
+          outletCode: o.outletCode,
+          outletName: o.name,
+          inScope: true,
+          campaignId: s.id,
+          campaign: s.name,
+          status: cap?.status ?? null,
+          capturedAt: cap?.receivedAt ? istDateKey(cap.receivedAt) : null,
+          reviewedAt: cap?.reviewedAt ? istDateKey(cap.reviewedAt) : null,
+          version: cap?.currentVersion ?? null,
+        });
+      }
+    }
+
+    return {
+      available: true as const,
+      visibilityEnabled: true as const,
+      mode: 'PHOTO_APPROVAL' as const,
+      parent: parentInfo,
+      windowKey,
+      window,
       counts,
       outlets: rows,
     };

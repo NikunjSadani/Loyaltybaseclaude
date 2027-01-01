@@ -250,10 +250,12 @@ export class VisibilityReviewService {
    * Q4 (owner 2027-01-01): on a tenant with campaign scope information (hasCampaignScopeConfig — the campaigns switch on
    * OR recorded campaign periods; tenant-level, not per capture) the CLIENT reviews its own photos (Visibility Auditor +
    * head office) and Gifsy is VIEW-ONLY → every Gifsy review decision (approve / reject / per-photo review) is refused
-   * 403 GIFSY_VIEW_ONLY_MESSAGE, nothing written. A tenant without any campaign config (Bajaj) → no-op (one cached
-   * settings read; the decision then runs exactly as before).
+   * 403 GIFSY_VIEW_ONLY_MESSAGE, nothing written. A tenant without any campaign config (Bajaj) → no-op (one settings
+   * read; the decision then runs exactly as before). Read FRESH (cache busted, same as getConfigFresh in the capture
+   * service): a just-turned-on switch must stop Gifsy decisions at once on every API instance, never after the TTL.
    */
   private async assertGifsyMayDecide(clientId: string): Promise<void> {
+    this.tenantSettings.invalidate(clientId);
     if (hasCampaignScopeConfig((await this.tenantSettings.getEffectiveSettings(clientId))?.visibilityConfig)) {
       throw new ForbiddenException(GIFSY_VIEW_ONLY_MESSAGE);
     }
@@ -1011,14 +1013,25 @@ export class VisibilityReviewService {
     // isUsableReference), forced 200 m, accuracy buffer. Every other tenant: the outlet owner-partner's latest
     // APPROVED KYC board-photo geo + the tenant's configured radius, no buffer (exactly as before).
     const config = (await this.tenantSettings.getEffectiveSettings(capture.clientId)).visibilityConfig;
-    // Visibility campaigns: the new columns (capture campaignId + hold, submission campaignId, event actorRole) appear
-    // ONLY when the tenant's switch is on; every other tenant (Bajaj) gets exactly the pre-campaign detail.
+    // Visibility campaigns: form resolution + review-history columns (event actorRole) follow the switch; the stream
+    // display keys (campaignDisplay, below) follow hasCampaignScopeConfig. A tenant with neither (Bajaj) gets exactly
+    // the pre-campaign detail.
     const campaignsOn = isCampaignsOn(config);
     // The form the capture was taken against: its campaign's form version on a campaigns tenant (switch off → the
     // tenant form version, exactly as before — same rule as the capture service + the Excel export).
-    const schema = await this.resolveFormSnapshot(capture.clientId, capture.formVersion, campaignsOn ? capture.campaignId : null);
-    const captureRow = campaignsOn ? fullRow : stripCampaignColumns(fullRow);
-    const campaignExtra = campaignsOn ? await this.campaignDetailExtra(capture) : {};
+    // A campaign capture is ALWAYS rendered against its campaign form when the tenant has campaign history (also after a
+    // switch-off) — same rule as the Excel export; Bajaj (no history, campaignId null) → the tenant form as before.
+    const schema = await this.resolveFormSnapshot(
+      capture.clientId,
+      capture.formVersion,
+      campaignsOn || hasCampaignScopeConfig(config) ? capture.campaignId : null,
+    );
+    // DISPLAY keys (capture campaignId + hold columns, `campaign` + `hold`) follow hasCampaignScopeConfig: a tenant
+    // switched OFF with recorded campaign periods still has two captures per outlet-month (standing + campaign), so the
+    // detail must say which stream it is. No switch, no periods (Bajaj) → stripped exactly as before.
+    const campaignDisplay = hasCampaignScopeConfig(config);
+    const captureRow = campaignDisplay ? fullRow : stripCampaignColumns(fullRow);
+    const campaignExtra = campaignDisplay ? await this.campaignDetailExtra(capture) : {};
     const fencePolicy = await this.photoFencePolicy(capture.clientId, capture.outletId, config.geoFence.radiusMeters);
     // Per-photo review state (VISIBILITY-PER-PHOTO-APPROVAL) — attach each CAMERA field's
     // review (APPROVED/REJECTED/null=pending) so the FE can render per-photo controls.
@@ -1114,7 +1127,7 @@ export class VisibilityReviewService {
         // offers "Approve anyway"); absent for every other tenant → byte-identical detail. Display only — approve()
         // re-checks the switch fresh.
         ...(config?.allowApproveOverride === true ? { allowApproveOverride: true } : {}),
-        // Additive, campaign tenants only: { campaign: { id, name } | null, hold: HoldInfo | null }.
+        // Additive, campaign-scope tenants only (switch on or recorded periods): { campaign: { id, name } | null, hold }.
         ...campaignExtra,
         // Q4 (owner 2027-01-01), Gifsy detail on a campaign-scope tenant ONLY (switch on or recorded periods): Gifsy can
         // view but not decide (approve / reject / photo-review → 403 with the same words). Absent for every other tenant
