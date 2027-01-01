@@ -49,7 +49,7 @@ import {
   listCampaignOptions,
   type CampaignOption,
 } from '@/lib/visibility-campaigns-access';
-import { isCampaignsOnFor } from '@/lib/visibility-campaigns-gate';
+import { hasCampaignHistoryFor, isCampaignsOnFor } from '@/lib/visibility-campaigns-gate';
 import {
   formatCampaignMonthRange,
   STANDING_CAMPAIGN_FILTER,
@@ -170,11 +170,20 @@ export function VisibilityReportView({ variant }: { variant: Variant }) {
   const exportAction = useDownloadAction();
   const monthAction = useDownloadAction();
   const reqId = useRef(0);
-  // Visibility campaigns (switch on only): the Campaign filter. '' = every campaign. Off → never sent anywhere.
-  const campaignsOn = isCampaignsOnFor(useGifsySettings());
-  const campaignOptions = useCampaignOptions(campaignsOn);
+  // Visibility campaigns: the Campaign filter. '' = every campaign. Shown when the switch is on, OR the tenant has
+  // campaign history after a switch-off (recorded campaignPeriods, or the report response carries the campaign key —
+  // the backend's hasCampaignScopeConfig). Neither (Bajaj) → never shown, never sent anywhere.
+  const settings = useGifsySettings();
+  const campaignsOn = isCampaignsOnFor(settings);
+  const [reportHadCampaignKey, setReportHadCampaignKey] = useState(false);
+  useEffect(() => {
+    // Sticky: once the server has said "this tenant has campaign streams", a later failed read never hides the filter.
+    if (report && Object.prototype.hasOwnProperty.call(report, 'campaignId')) setReportHadCampaignKey(true);
+  }, [report]);
+  const campaignFilterOn = campaignsOn || hasCampaignHistoryFor(settings) || reportHadCampaignKey;
+  const campaignOptions = useCampaignOptions(campaignFilterOn);
   const [pickedCampaignId, setPickedCampaignId] = useState('');
-  const campaignId = campaignsOn ? pickedCampaignId : '';
+  const campaignId = campaignFilterOn ? pickedCampaignId : '';
   // STANDING = the standing outlets only (no campaign) — campaigns are additive (owner 2027-01-01).
   const pickedStanding = campaignId === STANDING_CAMPAIGN_FILTER;
   const pickedCampaign =
@@ -292,9 +301,10 @@ export function VisibilityReportView({ variant }: { variant: Variant }) {
               </select>
             </label>
           )}
-          {campaignsOn && (
+          {campaignFilterOn && (
             <CampaignFilter
               state={campaignOptions.state}
+              switchedOff={!campaignsOn}
               onRetry={campaignOptions.retry}
               value={campaignId}
               onChange={(v) => { setPickedCampaignId(v); setList(null); }}
@@ -516,9 +526,35 @@ export function VisibilityReportView({ variant }: { variant: Variant }) {
  * The Campaign filter (visibility campaigns tenants only). Loading → a disabled picker; a failed list → a plain
  * error with Retry (the report keeps showing every campaign — said so, never silently).
  */
-function CampaignFilter({ state, onRetry, value, onChange }: {
-  state: CampaignOptionsState; onRetry: () => void; value: string; onChange: (v: string) => void;
+function CampaignFilter({ state, switchedOff, onRetry, value, onChange }: {
+  state: CampaignOptionsState;
+  /** Campaigns switched OFF but campaign months recorded (past campaign history) — the filter still applies. */
+  switchedOff?: boolean;
+  onRetry: () => void; value: string; onChange: (v: string) => void;
 }) {
+  // Switched off: the campaign list may be refused (campaign screens are off) — the report can still be narrowed to the
+  // standing outlets, and the note SAYS why the campaigns themselves are not listed (never a silent gap).
+  if (state.status === 'error' && switchedOff) {
+    return (
+      <label className="flex flex-col gap-1">
+        <span className="text-xs text-gray-500">Campaign</span>
+        <select
+          value={value === STANDING_CAMPAIGN_FILTER ? value : ''}
+          onChange={(e) => onChange(e.target.value)}
+          aria-label="Report campaign"
+          className="border border-gray-300 rounded-lg px-3 py-1.5 text-sm bg-white max-w-[280px] focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary)]"
+        >
+          <option value="">All outlets</option>
+          <option value={STANDING_CAMPAIGN_FILTER}>{STANDING_CAMPAIGN_OPTION_LABEL}</option>
+        </select>
+        <span role="status" data-testid="report-campaign-filter-off-note" className="text-[11px] text-amber-700 max-w-[280px]">
+          Campaigns are switched off, so past campaigns can&apos;t be listed here ({state.error}). The report still shows
+          every outlet, with each row&apos;s campaign.
+          <button type="button" onClick={onRetry} className="ml-1 text-[var(--brand-primary)] font-medium hover:underline">Retry</button>
+        </span>
+      </label>
+    );
+  }
   if (state.status === 'error') {
     return (
       <div role="alert" data-testid="report-campaign-filter-error" className="flex items-center gap-2 mb-1 text-xs text-red-600">

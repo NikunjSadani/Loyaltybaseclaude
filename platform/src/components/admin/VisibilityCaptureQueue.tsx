@@ -98,6 +98,10 @@ export function VisibilityCaptureQueue() {
   const [windowKey, setWindowKey] = useState('');
   const [outletCode, setOutletCode] = useState('');
   const [openId, setOpenId] = useState<string | null>(null);
+  // Visibility campaigns tenants (switch on, or off with past campaign months): the server sends each capture's stream
+  // (`campaignName`) → a Campaign column tells a standing capture from a campaign capture of the same outlet. No key
+  // (Bajaj) → no column, the table of before.
+  const showStream = rows.some((r) => Object.prototype.hasOwnProperty.call(r, 'campaignName'));
 
   const query = useMemo<AdminListCapturesQuery>(() => ({
     page,
@@ -226,7 +230,7 @@ export function VisibilityCaptureQueue() {
             <table className="w-full text-sm">
               <thead className="bg-gray-50 border-b border-gray-200">
                 <tr>
-                  {['Outlet', 'Program', 'State / Zone', 'Window', 'Geo-fence', 'Rep', 'Status', ''].map((h) => (
+                  {['Outlet', ...(showStream ? ['Campaign'] : []), 'Program', 'State / Zone', 'Window', 'Geo-fence', 'Rep', 'Status', ''].map((h) => (
                     <th key={h} className="px-4 py-2.5 text-left text-xs font-medium text-gray-500">{h}</th>
                   ))}
                 </tr>
@@ -238,6 +242,12 @@ export function VisibilityCaptureQueue() {
                       <p className="font-medium text-gray-900">{r.outletName || <span className="text-gray-400 italic">Unnamed</span>}</p>
                       <p className="text-xs text-gray-400 font-mono">{r.outletCode}</p>
                     </td>
+                    {/* Campaigns tenants: the capture's stream ("Standing" / the campaign) — one outlet can have both. */}
+                    {showStream && (
+                      <td className="px-4 py-2.5 text-xs text-gray-700" data-testid={`row-stream-${r.id}`}>
+                        {r.campaignName || (r.campaignId ? 'Campaign' : 'Standing')}
+                      </td>
+                    )}
                     {/* Program (Outlet.programName) over Sub-Program (Outlet.programCategory) —
                         the same stacked layout as the Outlets list. */}
                     <td className="px-4 py-2.5" data-testid={`row-program-${r.id}`}>

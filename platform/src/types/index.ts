@@ -560,6 +560,11 @@ export interface GifsySettings {
     subPrograms?:       string[];
     /** Visibility campaigns switch — present (true) only when ON; absent = OFF (VISIBILITY-CAMPAIGNS-DESIGN.md). */
     campaigns?:         boolean;
+    /**
+     * The months campaigns ran (server-owned; present only when ≥ 1 period is recorded — never on Bajaj). Kept after a
+     * switch-off, so past campaign months still carry the campaign keys in the report / Excel / queue.
+     */
+    campaignPeriods?:   Array<{ fromMonth: string; toMonth: string | null }>;
   };
   /**
    * Per-tenant identity/payout uniqueness policy. GIFSY_ADMIN-only write. REPLACE-WHOLE nested

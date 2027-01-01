@@ -22,7 +22,7 @@ import { useClientConfig } from '@/lib/platform/client-config-context';
 import { useGifsySettings } from '@/lib/gifsy-settings';
 import { visibilityApi } from '@/lib/visibility';
 import { isChangesRequested, CAPTURE_UI_STATE_LABELS } from '@/lib/visibility-types';
-import type { CaptureUiState, OutletStatusWindow } from '@/lib/visibility-types';
+import type { CaptureUiState, OutletStatusResponse, OutletStatusWindow } from '@/lib/visibility-types';
 import { SalesPhotoThumbStrip, SalesPhotoLightbox } from '@/components/visibility/SalesPhotoViewer';
 import { VisibilityRejectionNote } from '@/components/visibility/VisibilityRejectionNote';
 import {
@@ -994,56 +994,163 @@ function visNeedsCapture(state: CaptureUiState): boolean {
  * rule (the one submit enforces), so the button never leads to a refused capture. An outlet
  * that is NOT in scope shows no button, only the plain reason (e.g. "not KYC-approved yet").
  * Self-hides when the feature/photo-mode is off, or before data loads.
+ * Visibility campaigns tenants (TWO CAPTURE STREAMS, owner 2027-01-01): when the standing status lists live
+ * `campaigns`, each is read too and the card shows one section per stream ("Standing" + each campaign's name), each with
+ * its own windows / status / Capture button (`&campaignId=` for a campaign stream). A campaign-only outlet (standing
+ * not in scope) shows only its campaign section(s). No `campaigns` key (Bajaj) → exactly the single card of before.
  */
 function VisibilityPeriodCard({ outletId, enabled }: { outletId: string; enabled: boolean }) {
-  const [windows, setWindows] = useState<OutletStatusWindow[] | null>(null);
-  const [inScope, setInScope] = useState(false);
-  const [notInScopeReason, setNotInScopeReason] = useState<string | null>(null);
-  const [canCapture, setCanCapture] = useState(false);
-  // Sales photo view (tenant-scoped): the window whose photo is open full-screen, and which photo.
-  const [viewer, setViewer] = useState<{ windowKey: string; index: number } | null>(null);
+  const [streams, setStreams] = useState<VisStream[] | null>(null);
 
   useEffect(() => {
-    if (!enabled || !outletId) { setWindows(null); return; }
+    if (!enabled || !outletId) { setStreams(null); return; }
     let cancelled = false;
-    visibilityApi.getOutletStatus(outletId)
-      .then((r) => {
+    (async () => {
+      try {
+        // The STANDING stream — on every tenant exactly the request of before (no campaignId).
+        const r = await visibilityApi.getOutletStatus(outletId);
         if (cancelled) return;
-        if (r.success) {
-          setInScope(r.data.inScope);
-          // Not applicable at all (e.g. a wholesaler — type / programme never covered): hide the card entirely
-          // (owner 2026-11-21). Temporary blocks (KYC pending, parked…) still show their reason.
-          setNotInScopeReason(r.data.inScope || r.data.notApplicable ? null : r.data.notInScopeReason ?? null);
-          setCanCapture(r.data.canCapture);
-          setWindows(r.data.windows ?? []);
-        } else {
-          setWindows(null);
-        }
-      })
-      .catch(() => { if (!cancelled) setWindows(null); });
+        if (!r.success) { setStreams(null); return; }
+        const standing = toVisStream(r.data, 'standing', null);
+        // Visibility campaigns tenants only: every live campaign of the outlet this month is a stream of its own.
+        // No `campaigns` key (Bajaj, switch off) or none live → the single card of before.
+        const campaigns = Array.isArray(r.data.campaigns) ? r.data.campaigns : [];
+        if (campaigns.length === 0) { setStreams([standing]); return; }
+        const results = await Promise.all(
+          campaigns.map((c) => visibilityApi.getOutletStatus(outletId, c.id).catch(() => null)),
+        );
+        if (cancelled) return;
+        const list: VisStream[] = [];
+        // A campaign-only outlet's standing call is "not in scope" (its capture lives under the campaign) → no
+        // standing section at all (never a scary refusal next to a capturable campaign).
+        if (standing.inScope) list.push({ ...standing, label: 'Standing' });
+        campaigns.forEach((c, i) => {
+          const res = results[i];
+          if (res && res.success) list.push(toVisStream(res.data, c.id, c.name, c.id));
+          // A failed read is SAID in its section — never silently dropped.
+          else list.push({ key: c.id, campaignId: c.id, label: c.name, inScope: false, notInScopeReason: null, canCapture: false, windows: [], loadFailed: true });
+        });
+        setStreams(list);
+      } catch {
+        if (!cancelled) setStreams(null);
+      }
+    })();
     return () => { cancelled = true; };
   }, [outletId, enabled]);
 
-  if (!enabled || !windows) return null;
-  // Not in scope: no capture button — say why in plain words (never a button that leads to a refusal).
-  if (!inScope) {
-    if (!notInScopeReason) return null;
+  if (!enabled || !streams) return null;
+
+  // Single stream (Bajaj / every tenant without a live campaign for this outlet): exactly the card of before.
+  if (streams.length === 1 && streams[0].label === null) {
+    const s = streams[0];
+    // Not in scope: no capture button — say why in plain words (never a button that leads to a refusal).
+    if (!s.inScope) {
+      if (!s.notInScopeReason) return null;
+      return (
+        <Card data-testid="visibility-period-card">
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm flex items-center gap-2">
+              <Camera className="h-4 w-4 text-gray-400" /> Visibility — this period
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="pt-0 pb-3">
+            <p className="text-xs text-gray-600" data-testid="visibility-not-in-scope">
+              {s.notInScopeReason}
+            </p>
+          </CardContent>
+        </Card>
+      );
+    }
+    if (s.windows.length === 0) return null;
     return (
       <Card data-testid="visibility-period-card">
         <CardHeader className="pb-2">
           <CardTitle className="text-sm flex items-center gap-2">
-            <Camera className="h-4 w-4 text-gray-400" /> Visibility — this period
+            <Camera className="h-4 w-4 text-[var(--brand-primary)]" /> Visibility — this period
           </CardTitle>
         </CardHeader>
-        <CardContent className="pt-0 pb-3">
-          <p className="text-xs text-gray-600" data-testid="visibility-not-in-scope">
-            {notInScopeReason}
-          </p>
+        <CardContent className="pt-0 pb-3 space-y-2">
+          <VisibilityStreamBody outletId={outletId} stream={s} />
         </CardContent>
       </Card>
     );
   }
-  if (windows.length === 0) return null;
+
+  // Campaigns tenant, outlet in ≥ 1 live campaign: one section per stream ("Standing" / the campaign's name), each with
+  // its own windows / status / capture button. A section with nothing to show (no windows, no reason) is left out.
+  const shown = streams.filter((s) => s.loadFailed || (s.inScope ? s.windows.length > 0 : !!s.notInScopeReason));
+  if (shown.length === 0) return null;
+  return (
+    <Card data-testid="visibility-period-card">
+      <CardHeader className="pb-2">
+        <CardTitle className="text-sm flex items-center gap-2">
+          <Camera className="h-4 w-4 text-[var(--brand-primary)]" /> Visibility — this period
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="pt-0 pb-3 space-y-3">
+        {shown.map((s, i) => (
+          <section
+            key={s.key}
+            data-testid={`visibility-stream-${s.key}`}
+            aria-label={s.label ?? undefined}
+            className={`space-y-2 ${i > 0 ? 'border-t border-gray-100 pt-3' : ''}`}
+          >
+            <p className="text-[11px] font-semibold text-gray-700" data-testid={`visibility-stream-label-${s.key}`}>{s.label}</p>
+            {s.loadFailed ? (
+              <p className="text-xs text-red-600" role="alert" data-testid={`visibility-stream-error-${s.key}`}>
+                Couldn&apos;t load this campaign&apos;s visibility status. Reload the page to try again.
+              </p>
+            ) : !s.inScope ? (
+              <p className="text-xs text-gray-600" data-testid={`visibility-not-in-scope-${s.key}`}>{s.notInScopeReason}</p>
+            ) : (
+              <VisibilityStreamBody outletId={outletId} stream={s} />
+            )}
+          </section>
+        ))}
+      </CardContent>
+    </Card>
+  );
+}
+
+/** One capture stream of the outlet's visibility card: the standing stream, or one live campaign's stream. */
+interface VisStream {
+  /** 'standing' | the campaign id. */
+  key: string;
+  /** Campaign streams only — the stream the status / capture link is for. Undefined = standing. */
+  campaignId?: string;
+  /** Section heading ("Standing" / the campaign name); null on a single-stream card (the card of before). */
+  label: string | null;
+  inScope: boolean;
+  notInScopeReason: string | null;
+  canCapture: boolean;
+  windows: OutletStatusWindow[];
+  /** This stream's status read failed (campaign streams only). */
+  loadFailed?: boolean;
+}
+
+function toVisStream(d: OutletStatusResponse, key: string, label: string | null, campaignId?: string): VisStream {
+  return {
+    key,
+    campaignId,
+    label,
+    inScope: d.inScope,
+    // Not applicable at all (e.g. a wholesaler — type / programme never covered): hide entirely (owner 2026-11-21).
+    // Temporary blocks (KYC pending, parked…) still show their reason.
+    notInScopeReason: d.inScope || d.notApplicable ? null : d.notInScopeReason ?? null,
+    canCapture: d.canCapture,
+    windows: d.windows ?? [],
+  };
+}
+
+/**
+ * The windows / status / photos / Capture button of ONE in-scope stream. Standing-stream test ids are those of before;
+ * a campaign stream's carry a `-<campaignId>` suffix (the same window key exists in both streams).
+ */
+function VisibilityStreamBody({ outletId, stream }: { outletId: string; stream: VisStream }) {
+  const { windows, canCapture, campaignId } = stream;
+  const sfx = campaignId ? `-${campaignId}` : '';
+  // Sales photo view (tenant-scoped): the window whose photo is open full-screen, and which photo.
+  const [viewer, setViewer] = useState<{ windowKey: string; index: number } | null>(null);
 
   // Effective display state: a per-photo CHANGES_REQUESTED capture maps to 'changes_requested'
   // (robust to either backend windowState mapping, via the capture status).
@@ -1062,13 +1169,7 @@ function VisibilityPeriodCard({ outletId, enabled }: { outletId: string; enabled
   };
 
   return (
-    <Card data-testid="visibility-period-card">
-      <CardHeader className="pb-2">
-        <CardTitle className="text-sm flex items-center gap-2">
-          <Camera className="h-4 w-4 text-[var(--brand-primary)]" /> Visibility — this period
-        </CardTitle>
-      </CardHeader>
-      <CardContent className="pt-0 pb-3 space-y-2">
+    <>
         {windows.map((w) => {
           const cfg = VIS_STATE_LABEL[effState(w)];
           const chip = (
@@ -1090,7 +1191,7 @@ function VisibilityPeriodCard({ outletId, enabled }: { outletId: string; enabled
           const row = sentBack ? (
             <div key={w.windowKey} className="space-y-0.5">
               {chip}
-              <VisibilityRejectionNote row={w} hidePhotoList={stripShown && !besideReason} testId={`visibility-reason-${w.windowKey}`} />
+              <VisibilityRejectionNote row={w} hidePhotoList={stripShown && !besideReason} testId={`visibility-reason-${w.windowKey}${sfx}`} />
             </div>
           ) : chip;
           // Sales photo view — only when the backend sent this window's photos (tenant + level allow it);
@@ -1104,7 +1205,7 @@ function VisibilityPeriodCard({ outletId, enabled }: { outletId: string; enabled
               {row}
               <SalesPhotoThumbStrip
                 data={photos}
-                testId={`visibility-photos-${w.windowKey}`}
+                testId={`visibility-photos-${w.windowKey}${sfx}`}
                 hideCaptureReason={w.status === 'REJECTED'}
                 hidePhotoReasons={besideReason}
                 onOpen={(index) => setViewer({ windowKey: w.windowKey, index })}
@@ -1128,15 +1229,18 @@ function VisibilityPeriodCard({ outletId, enabled }: { outletId: string; enabled
           );
         })()}
         {needsCapture && (
-          <Link href={`/sales/visibility?outletId=${encodeURIComponent(outletId)}`} className="block pt-1">
-            <Button variant="primary" className="w-full justify-center gap-2 py-2.5 text-sm" data-testid="visibility-capture-cta">
+          // A campaign stream opens ITS row of the capture list (`&campaignId=`); standing / Bajaj → the link of before.
+          <Link
+            href={`/sales/visibility?outletId=${encodeURIComponent(outletId)}${campaignId ? `&campaignId=${encodeURIComponent(campaignId)}` : ''}`}
+            className="block pt-1"
+          >
+            <Button variant="primary" className="w-full justify-center gap-2 py-2.5 text-sm" data-testid={`visibility-capture-cta${sfx}`}>
               <Camera className="h-4 w-4" />
               Capture Visibility
             </Button>
           </Link>
         )}
-      </CardContent>
-    </Card>
+    </>
   );
 }
 

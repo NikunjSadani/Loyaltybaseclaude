@@ -27,6 +27,20 @@ export function isCampaignsOnFor(
   );
 }
 
+/**
+ * True when the tenant has campaign HISTORY the reports must show: the switch is on, OR it was switched off but campaign
+ * months are recorded (`visibilityConfig.campaignPeriods` non-empty) — the backend's `hasCampaignScopeConfig`. Used ONLY
+ * by the read-side views (report Campaign filter); new campaign behaviour (screens, nav, capture) stays on
+ * `isCampaignsOnFor`. Bajaj (never switched on → no periods) → false.
+ */
+export function hasCampaignHistoryFor(
+  s: Pick<GifsySettings, 'visibilityEnabled' | 'visibilityCaptureMode' | 'visibilityConfig'> | null | undefined,
+): boolean {
+  if (isCampaignsOnFor(s)) return true;
+  const periods = s?.visibilityConfig?.campaignPeriods;
+  return !!s && s.visibilityEnabled === true && Array.isArray(periods) && periods.length > 0;
+}
+
 /** `{ ready, on }` — `ready` false while hydrating (render a neutral skeleton, never the "off" note). */
 export function useVisibilityCampaignsOn(): { ready: boolean; on: boolean } {
   const settings = useGifsySettings();

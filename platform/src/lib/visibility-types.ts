@@ -912,6 +912,24 @@ export interface OutletStatusResponse {
   windows: OutletStatusWindow[];
   /** Present (true) only when this tenant lets the caller's level view capture photos. */
   photoView?: true;
+  /**
+   * Visibility campaigns tenants ONLY (switch on — absent on Bajaj / every other tenant): the stream this response is
+   * for (null = the STANDING stream), that stream's campaign card (null = standing), and EVERY live campaign of the
+   * outlet this month — each is a capture stream of its own (`getOutletStatus(outletId, campaign.id)`).
+   */
+  campaignId?: string | null;
+  campaign?: OutletStatusCampaign | null;
+  campaigns?: OutletStatusCampaign[];
+}
+
+/** One live campaign card on the outlet status response (api `SalesCampaignCard`; only the fields the FE reads). */
+export interface OutletStatusCampaign {
+  id: string;
+  name: string;
+  startMonth?: string;
+  endMonth?: string;
+  instructions?: string | null;
+  sampleImages?: Array<{ key: string; url: string }>;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1005,6 +1023,12 @@ export interface VisibilityCaptureRow {
   outletZone?: string | null;
   /** The capture's window has closed (IST) — a re-take / rejection is then final ("Not approved — window closed"). */
   windowClosed?: boolean;
+  /**
+   * Visibility campaigns tenants (switch on, OR switched off with recorded campaign months): the capture's stream —
+   * `campaignId` null = standing; `campaignName` = the campaign's name, or "Standing". Absent (Bajaj) → no stream label.
+   */
+  campaignId?: string | null;
+  campaignName?: string | null;
 }
 
 export interface VisibilityCaptureListResponse {

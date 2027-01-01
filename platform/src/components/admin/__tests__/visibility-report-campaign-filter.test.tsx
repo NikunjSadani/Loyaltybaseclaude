@@ -166,6 +166,42 @@ describe('VRC — report campaign filter', () => {
     expect(screen.queryByRole('columnheader', { name: 'Campaign' })).toBeNull();
   });
 
+  it('VRC7: switched OFF with recorded campaignPeriods → the filter is still shown and applies', async () => {
+    settings.current = {
+      visibilityEnabled: true, visibilityCaptureMode: 'PHOTO_APPROVAL',
+      visibilityConfig: { outletScope: [], campaignPeriods: [{ fromMonth: '2026-11', toMonth: '2026-12' }] },
+    };
+    render(<VisibilityReportView variant="tenant" />);
+    const select = await screen.findByRole('combobox', { name: 'Report campaign' });
+    await waitFor(() => expect(select).not.toBeDisabled());
+    fireEvent.change(select, { target: { value: 'ca' } });
+    await waitFor(() => expect(getReport).toHaveBeenLastCalledWith('tenant', { month: '2027-01', windowKey: undefined, campaignId: 'ca' }));
+  });
+
+  it('VRC8: switched OFF, the campaign list is refused → Standing / All still offered, the reason said', async () => {
+    settings.current = {
+      visibilityEnabled: true, visibilityCaptureMode: 'PHOTO_APPROVAL',
+      visibilityConfig: { outletScope: [], campaignPeriods: [{ fromMonth: '2026-11', toMonth: '2026-12' }] },
+    };
+    listCampaignOptions.mockResolvedValue({ success: false, error: 'Visibility campaigns are off for this client.' });
+    render(<VisibilityReportView variant="tenant" />);
+    const note = await screen.findByTestId('report-campaign-filter-off-note');
+    expect(note.textContent).toContain("Campaigns are switched off, so past campaigns can't be listed here");
+    expect(screen.queryByTestId('report-campaign-filter-error')).toBeNull();
+    const select = screen.getByRole('combobox', { name: 'Report campaign' });
+    expect(Array.from((select as HTMLSelectElement).options).map((o) => o.textContent)).toEqual(['All outlets', 'Standing (no campaign)']);
+    fireEvent.change(select, { target: { value: 'STANDING' } });
+    await waitFor(() => expect(getReport).toHaveBeenLastCalledWith('tenant', { month: '2027-01', windowKey: undefined, campaignId: 'STANDING' }));
+  });
+
+  it('VRC9: no settings flag, but the report response carries the campaign key → the filter is shown', async () => {
+    settings.current = { visibilityEnabled: true, visibilityCaptureMode: 'PHOTO_APPROVAL', visibilityConfig: { outletScope: [] } };
+    getReport.mockResolvedValue({ success: true, data: { ...REPORT, campaignId: null } });
+    render(<VisibilityReportView variant="tenant" />);
+    expect(await screen.findByRole('combobox', { name: 'Report campaign' })).toBeInTheDocument();
+    expect(listCampaignOptions).toHaveBeenCalled();
+  });
+
   it('VRC3: a failed campaign list says so and can be retried', async () => {
     listCampaignOptions.mockResolvedValueOnce({ success: false, error: 'Server error' });
     render(<VisibilityReportView variant="tenant" />);
