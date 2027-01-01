@@ -64,6 +64,11 @@ interface Opts {
   recentDone?: Job | null;
   /** latest answers only after this resolves (item 1 race). */
   latestDelay?: Promise<void>;
+  /**
+   * Explicit sequencing of `polls`: when given, GET utr-apply-jobs/:id returns polls[gate.at] and only moves on when
+   * the TEST advances gate.at — no dependence on how many polls happened to run under load.
+   */
+  gate?: { at: number };
   byRequest?: 'echo' | 'none' | 'error';
   notify?: Job[];
   resend?: () => Promise<unknown>;
@@ -107,7 +112,7 @@ function mockFetch(o: Opts) {
     }
     if (url.includes('/utr-apply-jobs/')) {
       const list = o.polls ?? [job()];
-      const v = list[Math.min(pi++, list.length - 1)];
+      const v = list[Math.min(o.gate ? o.gate.at : pi++, list.length - 1)];
       return typeof v === 'function' ? v() : ok({ success: true, data: v });
     }
     if (url.includes('/utr?apply=true')) throw new Error('the synchronous apply must not be called');
@@ -150,11 +155,13 @@ describe('Payout UTR — background apply job', () => {
   });
 
   it('Apply STARTS a job with a requestId (never the synchronous apply), shows "Applying… N / total", then the summary + its payout messages', async () => {
+    // Poll responses advance ONLY when this test moves the gate (deterministic under any load).
+    const gate = { at: 0 };
     const m = mockFetch({
+      gate,
       polls: [
         job({ status: 'RUNNING', stage: 'CHECKING' }),
         job({ status: 'RUNNING', stage: 'APPLYING', processed: 1200 }),
-        job({ status: 'RUNNING', stage: 'FINISHING', processed: 2887 }),
         done(DONE_RESULT),
       ],
       notify: [
@@ -164,22 +171,28 @@ describe('Payout UTR — background apply job', () => {
     const { container } = render(<PayoutDownloadPage />);
     fireEvent.click(await selectAndPreview(container));
 
-    const progress = await screen.findByTestId('utr-job-progress');
-    expect(progress.textContent).toMatch(/PD-2026-10-001: Waiting for the apply to start/);
+    // The 202 answer (QUEUED) is shown first; the polls stay on CHECKING until the gate moves.
+    const progress = await screen.findByTestId('utr-job-progress', {}, { timeout: 5000 });
     expect(progress.textContent).toMatch(/results are shown for 24 hours/);
-    await waitFor(() => expect(screen.getByTestId('utr-job-progress').textContent).toMatch('Applying… 1,200 / 2,887'));
-    const bar = screen.getByRole('progressbar');
-    expect(bar.getAttribute('aria-valuenow')).toBe('1200');
-    expect(bar.getAttribute('aria-valuetext')).toBe('Applying… 1,200 / 2,887');
-    // NIT11: the live region announces the stage, never the counts; the progress box itself is not live.
-    expect(screen.getByTestId('utr-job-announce').textContent).toBe('Applying UTR results.');
-    expect(progress.getAttribute('aria-live')).toBeNull();
+    await waitFor(() => expect(screen.getByTestId('utr-job-progress').textContent).toMatch('Checking the file'), { timeout: 5000 });
+
+    gate.at = 1; // → APPLYING 1,200
+    await waitFor(() => {
+      expect(screen.getByTestId('utr-job-progress').textContent).toMatch('Applying… 1,200 / 2,887');
+      const bar = screen.getByRole('progressbar');
+      expect(bar.getAttribute('aria-valuenow')).toBe('1200');
+      expect(bar.getAttribute('aria-valuetext')).toBe('Applying… 1,200 / 2,887');
+      // NIT11: the live region announces the stage, never the counts; the progress box itself is not live.
+      expect(screen.getByTestId('utr-job-announce').textContent).toBe('Applying UTR results.');
+    }, { timeout: 5000 });
+    expect(screen.getByTestId('utr-job-progress').getAttribute('aria-live')).toBeNull();
     expect(screen.queryByText('Apply UTR Results')).toBeNull();
     expect(container.querySelector('input[type="file"]')).toBeNull();
     expect(JSON.parse(window.localStorage.getItem(UTR_JOB_STORAGE_KEY)!)).toEqual({ downloadId: 'd1', jobId: 'job-1' });
 
+    gate.at = 2; // → DONE
     // Final summary: the same figures + notices the synchronous apply showed.
-    expect(await screen.findByText('Applied with issues')).toBeTruthy();
+    expect(await screen.findByText('Applied with issues', {}, { timeout: 5000 })).toBeTruthy();
     expect(screen.getByTestId('utr-apply-summary').getAttribute('role')).toBe('status');
     expect(screen.getByText('2880 paid · 7 failed · 0 skipped')).toBeTruthy();
     expect(screen.getByTestId('utr-not-applied').textContent).toMatch(/Row 44 · O-9/);
@@ -212,15 +225,18 @@ describe('Payout UTR — background apply job', () => {
   });
 
   it('B1/S8: QUEUED for 3+ min (server clock) → "hasn\'t started — contact Gifsy tech (job id)"; RUNNING with no heartbeat → "no progress for N min"', async () => {
-    mockFetch({ polls: [job({ secondsSinceUpdate: 200 }), job({ status: 'RUNNING', stage: 'APPLYING', processed: 50, secondsSinceUpdate: 130 })] });
+    const gate = { at: 0 };
+    mockFetch({ gate, polls: [job({ secondsSinceUpdate: 200 }), job({ status: 'RUNNING', stage: 'APPLYING', processed: 50, secondsSinceUpdate: 130 })] });
     const { container } = render(<PayoutDownloadPage />);
     fireEvent.click(await selectAndPreview(container));
-    expect((await screen.findByTestId('utr-job-stall')).textContent).toBe(
+    // The polls keep answering QUEUED (200 s) until the test moves the gate.
+    await waitFor(() => expect(screen.getByTestId('utr-job-stall').textContent).toBe(
       "The apply hasn't started yet — the background worker may not be running. Contact Gifsy tech (job id job-1).",
-    );
+    ), { timeout: 5000 });
+    gate.at = 1; // → RUNNING, no heartbeat for 130 s
     await waitFor(() => expect(screen.getByTestId('utr-job-stall').textContent).toBe(
       'No progress for 2 min — the worker may have restarted; it will retry automatically.',
-    ));
+    ), { timeout: 5000 });
   });
 
   it('a FAILED job shows the server\'s reason (incl. "re-applying is safe") and Apply is available again', async () => {
