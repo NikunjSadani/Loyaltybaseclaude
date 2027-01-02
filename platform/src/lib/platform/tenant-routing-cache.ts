@@ -61,6 +61,8 @@ export interface RoutingTenant {
   branding: PublicBranding;
   /** Present (true) only for a scratch-only tenant — drives the sign-in wording. */
   scratchOnly?: true;
+  /** Present (true) only for a wheel-only tenant — drives the sign-in wording. */
+  spinOnly?: true;
 }
 
 /** The cached snapshot: derived lookup maps + the fetch timestamp. */
@@ -71,6 +73,8 @@ export interface RoutingSnapshot {
   slugToBranding: Map<string, PublicBranding>;
   /** lowercased slugs of scratch-only tenants (entry carried `scratchOnly: true`) */
   scratchOnlySlugs: Set<string>;
+  /** lowercased slugs of wheel-only tenants (entry carried `spinOnly: true`) */
+  spinOnlySlugs: Set<string>;
   /** Date.now() at which this snapshot was built */
   fetchedAt: number;
 }
@@ -158,6 +162,11 @@ export function isScratchOnlySlug(slug: string): boolean {
   return getRoutingSnapshot()?.scratchOnlySlugs.has(slug.toLowerCase()) ?? false;
 }
 
+/** SYNC: whether `slug` is a wheel-only tenant — the same rules and fallback as isScratchOnlySlug. */
+export function isSpinOnlySlug(slug: string): boolean {
+  return getRoutingSnapshot()?.spinOnlySlugs.has(slug.toLowerCase()) ?? false;
+}
+
 /** Drop empty/blank fields so overlay treats "" (the staging reality) as "no value". */
 function cleanBranding(raw: unknown): PublicBranding {
   const out: PublicBranding = {};
@@ -175,6 +184,7 @@ function buildSnapshot(tenants: unknown[]): RoutingSnapshot {
   const domainToSlug = new Map<string, string>();
   const slugToBranding = new Map<string, PublicBranding>();
   const scratchOnlySlugs = new Set<string>();
+  const spinOnlySlugs = new Set<string>();
 
   for (const t of tenants) {
     if (!t || typeof t !== 'object') continue;
@@ -195,9 +205,10 @@ function buildSnapshot(tenants: unknown[]): RoutingSnapshot {
     slugToBranding.set(slug, cleanBranding(tenant.branding));
     // Strict boolean — a string/number/missing value is NOT scratch-only.
     if (tenant.scratchOnly === true) scratchOnlySlugs.add(slug);
+    if (tenant.spinOnly === true) spinOnlySlugs.add(slug);
   }
 
-  return { domainToSlug, slugToBranding, scratchOnlySlugs, fetchedAt: Date.now() };
+  return { domainToSlug, slugToBranding, scratchOnlySlugs, spinOnlySlugs, fetchedAt: Date.now() };
 }
 
 /**

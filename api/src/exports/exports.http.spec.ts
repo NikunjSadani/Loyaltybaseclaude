@@ -112,7 +112,7 @@ describe('Downloads — HTTP contract through the Nest stack', () => {
         { provide: GifsyRoleService, useValue: { getPermissions: async () => new Set() } },
         { provide: TenantService, useValue: { isFeatureEnabled: async () => false } },
         // Downloads-page scratch-only kind filter (ExportsController) — no brand is scratch-only here.
-        { provide: ScratchOnlyClientsService, useValue: { isScratchOnly: async () => false } },
+        { provide: ScratchOnlyClientsService, useValue: { isScratchOnly: async () => false, peek: () => ({ scratchOnly: false, spinOnly: false, spinWheel: false }) } },
         {
           provide: EXPORT_KIND_REGISTRY,
           useValue: new Map([kind, emptyKind, auditFailKind].map((k) => [k.kind, k] as const)),

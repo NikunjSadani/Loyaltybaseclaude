@@ -3,7 +3,7 @@
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { useRouter, usePathname } from 'next/navigation';
-import { LayoutDashboard, ClipboardList, MapPin, User, Users, HeadphonesIcon, Trophy } from 'lucide-react';
+import { LayoutDashboard, ClipboardList, MapPin, User, Users, HeadphonesIcon, Trophy, LoaderPinwheel } from 'lucide-react';
 import { NavBottom } from '@/components/layout/nav-bottom';
 import type { NavItem } from '@/components/layout/nav-bottom';
 import { SiteFooter } from '@/components/layout/site-footer';
@@ -22,6 +22,7 @@ import {
   ScratchRedirecting,
   SCRATCH_PORTAL_HOME,
 } from '@/lib/scratch-landing';
+import { WHEEL_PORTAL_PATH, WheelRedirecting } from '@/lib/wheel-landing';
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { appDisplayName } from '@/lib/platform/app-display-name';
 import { NotificationBell } from '@/components/notifications/notification-bell';
@@ -40,6 +41,8 @@ const BASE_NAV: NavItem[] = [
 ];
 
 const TEAM_NAV: NavItem = { href: '/sales/team', label: 'Team', icon: Users };
+/** Added only when the client's Spin the Wheel switch is on (SPIN-WHEEL-MODULE-PLAN §9 P5). */
+const WHEEL_NAV: NavItem = { href: WHEEL_PORTAL_PATH, label: 'Spin the Wheel', icon: LoaderPinwheel };
 const SESSION_PREFETCH = ['/sales/profile', '/sales/tasks'] as const;
 
 // Notifications hidden until P7 notification worker (#21)
@@ -132,7 +135,13 @@ function SalesShell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (landing.redirectToScratch) router.replace(SCRATCH_PORTAL_HOME);
   }, [landing.redirectToScratch, router]);
-  const navAllowed = landing.status === 'ready' && !landing.redirectToScratch;
+  // Wheel-only client: the same, to /wheel (SPIN-WHEEL-MODULE-PLAN §14.6).
+  const redirectToWheel = landing.redirectToWheel === true;
+  useEffect(() => {
+    if (redirectToWheel) router.replace(WHEEL_PORTAL_PATH);
+  }, [redirectToWheel, router]);
+  const navAllowed = landing.status === 'ready' && !landing.redirectToScratch && !redirectToWheel;
+  const wheelOn = landing.status === 'ready' && landing.spinWheel === true;
 
   return (
     <div className="min-h-screen flex flex-col bg-gray-50">
@@ -190,6 +199,8 @@ function SalesShell({ children }: { children: React.ReactNode }) {
           <ScratchLandingPending />
         ) : landing.redirectToScratch ? (
           <ScratchRedirecting />
+        ) : redirectToWheel ? (
+          <WheelRedirecting />
         ) : (
           <SalesFeaturesContext.Provider value={features}>{children}</SalesFeaturesContext.Provider>
         )}
@@ -197,7 +208,7 @@ function SalesShell({ children }: { children: React.ReactNode }) {
       </main>
 
       {/* Mobile bottom nav — only once the scratch landing check says this user belongs here */}
-      {navAllowed && <NavBottom items={navItems} />}
+      {navAllowed && <NavBottom items={wheelOn ? [...navItems, WHEEL_NAV] : navItems} />}
 
     </div>
   );

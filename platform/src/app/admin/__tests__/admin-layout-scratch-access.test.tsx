@@ -347,6 +347,79 @@ describe('Scratch-only hierarchy page — arrow, bell, banner (audit fixes)', ()
   });
 });
 
+describe('Spin the Wheel in the admin portal', () => {
+  const WHEEL_ONLY = { scratchCards: false, scratchOnly: false, spinWheel: true, spinOnly: true };
+  const wheelLink = () => screen.queryByRole('link', { name: 'Spin the Wheel' });
+
+  it.each(['CLIENT_ADMIN', 'MIS_USER'])('%s, wheel on: the usual menu plus one "Spin the Wheel" item', async (role) => {
+    roleRef.current = role;
+    apiGet.mockImplementation(() => ok({ scratchCards: false, scratchOnly: false }));
+    const off = render(page());
+    await flush();
+    const plain = sidebarLabels(off.container)!;
+    expect(plain).not.toContain('Spin the Wheel');
+    off.unmount();
+    apiGet.mockImplementation(() => ok({ scratchCards: false, scratchOnly: false, spinWheel: true, spinOnly: false }));
+    const on = render(page());
+    await flush();
+    expect(wheelLink()).toHaveAttribute('href', '/wheel');
+    expect(sidebarLabels(on.container)!.filter((l) => l !== 'Spin the Wheel')).toEqual(plain);
+    expect(screen.getByTestId('page')).toBeInTheDocument();
+    expect(replaceSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    // [role, assumed, switch, shown]
+    ['GIFSY_ADMIN', true, true, true],
+    ['GIFSY_ADMIN', true, false, false],
+    ['GIFSY_ADMIN', false, true, false],
+    ['GIFSY_STAFF', true, true, false],
+  ])('%s (assumed: %s, wheel: %s) → item shown: %s; no landing request', async (role, assumed, spinWheel, shown) => {
+    roleRef.current = role;
+    assumedRef.current = assumed;
+    featuresRef.current = { spinWheel };
+    render(page());
+    await flush();
+    expect(wheelLink() !== null).toBe(shown);
+    expect(apiGet).not.toHaveBeenCalled();
+  });
+
+  it.each([['CLIENT_ADMIN', '/admin/dashboard'], ['MIS_USER', '/admin/dashboard'], ['MIS_USER', '/admin/hierarchy']])(
+    'wheel-only client, %s on %s → /wheel; no menus, no page', async (role, path) => {
+      roleRef.current = role;
+      pathRef.current = path;
+      apiGet.mockImplementation(() => ok(WHEEL_ONLY));
+      render(page());
+      await flush();
+      expect(replaceSpy.mock.calls).toEqual([['/wheel']]);
+      expect(screen.queryByTestId('page')).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: 'Overview' })).not.toBeInTheDocument();
+      expect(screen.getByTestId('wheel-redirecting')).toBeInTheDocument();
+    });
+
+  it.each(['/admin/hierarchy', '/admin/downloads'])('wheel-only CLIENT_ADMIN on %s: page without the sidebar, way back to /wheel', async (path) => {
+    pathRef.current = path;
+    featuresRef.current = null; // a failed features read says nothing here: there is no menu
+    apiGet.mockImplementation(() => ok(WHEEL_ONLY));
+    const { container } = render(page());
+    await flush();
+    expect(screen.getByTestId('page')).toHaveAttribute('data-scratch-only', 'false');
+    expect(container.querySelector('aside')).toBeNull();
+    expect(screen.getByTestId('back-to-wheel')).toHaveAttribute('href', '/wheel');
+    expect(screen.getByTestId('bell')).toHaveAttribute('data-fallback', '/wheel');
+    expect(screen.queryByText(/scratch/i)).not.toBeInTheDocument();
+    expect(screen.queryByTestId('admin-features-error')).not.toBeInTheDocument();
+    expect(replaceSpy).not.toHaveBeenCalled();
+  });
+
+  it('scratch-only + wheel → still /scratch/home only', async () => {
+    apiGet.mockImplementation(() => ok({ scratchCards: true, scratchOnly: true, spinWheel: true, spinOnly: false }));
+    render(page());
+    await flush();
+    expect(replaceSpy.mock.calls).toEqual([['/scratch/home']]);
+  });
+});
+
 describe('Mixed tenant (scratch cards on, not scratch-only) — way back from the scratch menu', () => {
   it('CLIENT_ADMIN arriving at /admin/hierarchy?from=scratch: full admin menus AND "← Back to scratch cards"', async () => {
     pathRef.current = '/admin/hierarchy';

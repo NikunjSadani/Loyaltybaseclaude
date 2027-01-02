@@ -9,6 +9,7 @@ import {
   ensureWarm,
   getRoutingSnapshot,
   isScratchOnlySlug,
+  isSpinOnlySlug,
   refreshIfStale,
   refreshOnMiss,
 } from './tenant-routing-cache';
@@ -63,8 +64,8 @@ export async function getTenantConfig(): Promise<ClientConfig> {
 }
 
 /**
- * Whether the request's tenant (x-tenant-slug) is a scratch-only client — the ONLY tenant feature
- * known pre-login (the public routing payload carries just this boolean). Used by the sign-in layout
+ * Whether the request's tenant (x-tenant-slug) is a scratch-only client. This and `spinOnly` are the
+ * ONLY tenant features known pre-login (the public routing payload carries just these booleans). Used by the sign-in layout
  * to swap loyalty marketing copy for scratch-card wording. Reads the snapshot synchronously, so call
  * it AFTER getTenantConfig() (which warms / SWR-refreshes / miss-refreshes the snapshot). No slug,
  * no snapshot or an unflagged slug → false (unchanged loyalty wording).
@@ -72,6 +73,12 @@ export async function getTenantConfig(): Promise<ClientConfig> {
 export async function isScratchOnlyTenant(): Promise<boolean> {
   const slug = (await headers()).get('x-tenant-slug');
   return slug ? isScratchOnlySlug(slug) : false;
+}
+
+/** Whether the request's tenant is a wheel-only client (sign-in wording). Same rules as isScratchOnlyTenant. */
+export async function isSpinOnlyTenant(): Promise<boolean> {
+  const slug = (await headers()).get('x-tenant-slug');
+  return slug ? isSpinOnlySlug(slug) : false;
 }
 
 /**

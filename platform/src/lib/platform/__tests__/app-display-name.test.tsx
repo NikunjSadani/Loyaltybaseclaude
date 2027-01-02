@@ -21,6 +21,7 @@ let tenantConfig: ClientConfig = DEOLEO_CONFIG;
 vi.mock('@/lib/platform/server', () => ({
   getTenantConfig: async () => tenantConfig,
   isScratchOnlyTenant: async () => false,
+  isSpinOnlyTenant: async () => false,
   getBrandStyle: () => '',
 }));
 vi.mock('next/font/google', () => ({ Inter: () => ({ variable: '--font-inter' }) }));

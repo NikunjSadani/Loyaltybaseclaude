@@ -467,6 +467,70 @@ describe('AdminCoreService — zonal admin (ZTMSE)', () => {
     await expect(service.enableZonalLevel(pladisAdmin, { label: 'ZTMSE' })).resolves.toBeDefined();
   });
 
+  // ── scratch cards or Spin the Wheel (owner-approved ⚠️ PLATFORM-WIDE 2026-12-25) ──
+  const OFF_PANEL = { enabled: false, label: 'Zonal admin', rows: [] };
+  it.each([
+    ['neither', { someOtherFlag: true }, null],
+    ['scratch cards only', { scratchCards: true }, OFF_PANEL], // exactly today's block: no usedFor
+    ['wheel only', { spinWheel: true }, { ...OFF_PANEL, usedFor: ['SPIN_WHEEL'] }],
+    ['both', { scratchCards: true, spinWheel: true }, { ...OFF_PANEL, usedFor: ['SCRATCH_CARDS', 'SPIN_WHEEL'] }],
+    ['wheel flag not a real true', { spinWheel: 'true' }, null],
+    ['client cannot be resolved', new NotFoundException('Unknown client'), null],
+  ])('modules: %s → panel offered and role can be turned on only with a module', async (_n, features, panel) => {
+    if (features instanceof Error) mockTenant.resolveClient.mockRejectedValue(features);
+    else mockTenant.resolveClient.mockResolvedValue({ features });
+    mockPrisma.programSetting.findFirst.mockResolvedValue(null);
+    mockPrisma.salesHierarchyLevel.findFirst.mockResolvedValue(null);
+    expect(await service.getHierarchyConfig(pladisAdmin)).toStrictEqual(panel ? { employees: [], zonal: panel } : { employees: [] });
+
+    mockPrisma.salesHierarchyLevel.create.mockResolvedValue(LEVEL);
+    const enable = service.enableZonalLevel(pladisAdmin, { label: 'ZTMSE' });
+    if (panel) await expect(enable).resolves.toBeDefined();
+    else await expect(enable).rejects.toBeInstanceOf(ConflictException);
+    expect(mockPrisma.salesHierarchyLevel.create).toHaveBeenCalledTimes(panel ? 1 : 0);
+  });
+
+  it('wheel without scratch cards: add, list, change zone, remove and turn off all work with no cards', async () => {
+    mockTenant.resolveClient.mockResolvedValue({ features: { spinWheel: true } });
+    mockPrisma.salesHierarchyLevel.findFirst.mockResolvedValue(LEVEL);
+    mockPrisma.salesUser.findFirst.mockResolvedValueOnce(null);
+    mockPrisma.user.findFirst.mockResolvedValueOnce(null);
+    const person = { id: 'zt', employeeCode: 'ZT1', isActive: true, zoneZnmId: null, user: { name: 'Tara', phone: '9876543210', status: 'ACTIVE' }, reportingTo: null };
+    mockPrisma.salesUser.findMany.mockResolvedValueOnce([]).mockResolvedValueOnce([person]).mockResolvedValueOnce([]);
+    const added = await service.createZonalEmployee(pladisAdmin, { employeeCode: 'ZT1', name: 'Tara', phone: '9876543210' });
+    expect(added.zonal).toMatchObject({ enabled: true, usedFor: ['SPIN_WHEEL'], rows: [{ code: 'ZT1', cardsHeld: 0 }] });
+
+    mockPrisma.salesUser.findFirst
+      .mockResolvedValueOnce({ id: 'zt', employeeCode: 'ZT1', zoneZnmId: null, reportingToId: null, hierarchyLevel: { code: 'ZONAL' }, user: { name: 'Tara' } })
+      .mockResolvedValueOnce({ id: 'z2', employeeCode: 'Z2', isActive: true, deletedAt: null, hierarchyLevel: { code: 'ZNM', name: 'ZNM' } });
+    const moved = await service.setZonalZone(pladisAdmin, { zonalEmployeeCode: 'ZT1', znmEmployeeCode: 'Z2' });
+    expect(moved.warning).toBeUndefined();
+
+    mockPrisma.salesUser.findMany.mockResolvedValueOnce([{ id: 'zt', userId: 'u-zt', employeeCode: 'ZT1' }]);
+    await expect(service.bulkEditUsers(pladisAdmin, { action: 'resign', employeeCodes: ['ZT1'] } as never)).resolves.toBeDefined();
+
+    mockPrisma.salesUser.count.mockResolvedValueOnce(0).mockResolvedValueOnce(1);
+    await expect(service.disableZonalLevel(pladisAdmin)).rejects.toThrow('1 removed ZTMSE still keeps their history under it.');
+  });
+
+  it('turn-off refusal for a scratch-card client keeps its exact words', async () => {
+    mockTenant.resolveClient.mockResolvedValue({ features: { scratchCards: true } });
+    mockPrisma.salesHierarchyLevel.findFirst.mockResolvedValue(LEVEL);
+    mockPrisma.salesUser.count.mockResolvedValueOnce(0).mockResolvedValueOnce(2);
+    await expect(service.disableZonalLevel(pladisAdmin)).rejects.toThrow(
+      "The ZTMSE role can't be turned off: 2 removed ZTMSEs still keep their card history under it.",
+    );
+  });
+
+  it('role on, scratch-card client: the panel block has no usedFor key', async () => {
+    mockTenant.resolveClient.mockResolvedValue({ features: { scratchCards: true } });
+    mockPrisma.programSetting.findFirst.mockResolvedValue(null);
+    mockPrisma.salesHierarchyLevel.findFirst.mockResolvedValue(LEVEL);
+    expect(await service.getHierarchyConfig(pladisAdmin)).toStrictEqual({
+      employees: [], zonal: { enabled: true, label: 'ZTMSE', rows: [], removedCodes: [] },
+    });
+  });
+
   it('bulk reassign_outlet to a ZTMSE code → 400 naming the code; to a chain rep unchanged', async () => {
     (mockPrisma as Record<string, unknown>).outlet = { findMany: jest.fn().mockResolvedValue([{ id: 'o1', partnerId: null }]) };
     mockTx.salesUserAssignment = { updateMany: jest.fn(), create: jest.fn() } as never;

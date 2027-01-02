@@ -68,6 +68,8 @@ export const DEFAULT_CLIENT_CONFIG: ClientConfig = {
     scratchOutletMapping: false,
     scratchOneRedemptionPerOutlet: false,
     scratchFreeOutletName: false,
+    spinWheel: false,
+    spinOnly: false,
     partnerApp: {
       showSchemes: true,
       showInvoices: false,

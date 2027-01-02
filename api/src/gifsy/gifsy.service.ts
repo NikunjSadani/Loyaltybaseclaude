@@ -1,5 +1,5 @@
 import { clubVariableErrors, SCRATCH_HIDE_TIER_FEATURE } from '../scratch/tier-visibility';
-import { scratchFlagsOf } from '../scratch/campaign-live';
+import { scratchFlagsOf, spinFlagsOf } from '../scratch/campaign-live';
 import {
   BadRequestException,
   ConflictException,
@@ -162,6 +162,8 @@ function consoleFeatures(features: Record<string, unknown>) {
     scratchOneRedemptionPerOutlet: features.scratchOneRedemptionPerOutlet === true,
     // "Outlet name is free text" (owner 2026-12-16, tenant-scoped — scratch/redeem/redeem.rules.ts checkOutletName). ON iff true.
     scratchFreeOutletName: features.scratchFreeOutletName === true,
+    // Spin the Wheel (SPIN-WHEEL-MODULE-PLAN.md §9 P1): module switch + wheel-only client. ON iff stored === true.
+    ...spinFlagsOf(features),
     // Runtime BEHAVIOUR flags (not console modules) — edited in the console's
     // "Behaviour flags" section through this same PATCH features path.
     outletMasterGeo: !!features.outletMasterGeo,
@@ -193,12 +195,24 @@ const BOOLEAN_FEATURE_KEYS = [
   'allowPayoutWithoutPan', 'gifsyRejectFastTrack', 'requireLocation', 'wholesalerPayoutInclActivation', 'helpVideos',
   'kycGovRegistrationDoc', 'scratchCards', 'scratchOnly', 'scratchHideTier',
   'scratchOutletMapping', 'scratchOneRedemptionPerOutlet', 'scratchFreeOutletName', 'teamBadgeSalesVsTarget',
+  'spinWheel', 'spinOnly',
 ] as const;
 
 /** Refusal when a PATCH/create would leave `scratchOnly` ON without the `scratchCards` module. */
 export const SCRATCH_ONLY_NEEDS_SCRATCH_CARDS_MESSAGE =
   'Scratch-only client needs the Scratch cards module ON. Turn on "Scratch cards module" first ' +
   '(or turn off "Scratch-only client" before turning the module off).';
+
+/** Refusal when a PATCH/create would leave `spinOnly` ON without the `spinWheel` module (SPIN-WHEEL-MODULE-PLAN.md §14.6). */
+export const SPIN_ONLY_NEEDS_SPIN_WHEEL_MESSAGE =
+  'Wheel-only client needs the Spin the Wheel module ON. Turn on "Spin the Wheel module" first ' +
+  '(or turn off "Wheel-only client" before turning the module off).';
+/** Refusal when a PATCH/create would combine `spinOnly` with either scratch switch. */
+export const SPIN_ONLY_EXCLUDES_SCRATCH_MESSAGE =
+  'Wheel-only client cannot be combined with scratch cards. For a client with scratch cards and the wheel only, turn on ' +
+  '"Scratch-only client" and "Spin the Wheel module", and leave "Wheel-only client" off.';
+/** The switches those two rules look at. */
+const ONLY_CLIENT_KEYS = ['spinOnly', 'spinWheel', 'scratchCards', 'scratchOnly'] as const;
 
 /**
  * Per-key diff of a tenant `features` blob for the console audit trail: `{ key: { before, after } }`
@@ -271,6 +285,24 @@ function assertValidFeatures(
       throw new BadRequestException(SCRATCH_ONLY_NEEDS_SCRATCH_CARDS_MESSAGE);
     }
   }
+  // Spin the Wheel (§14.6), also on the MERGED result and only when the request touches one of these switches: a
+  // wheel-only client needs the wheel module and never has a scratch switch. A no-op while `spinOnly` is off.
+  if (ONLY_CLIENT_KEYS.some((k) => k in incoming)) {
+    const on = (k: (typeof ONLY_CLIENT_KEYS)[number]) => (k in incoming ? incoming[k] : existing[k]) === true;
+    if (on('spinOnly') && (on('scratchCards') || on('scratchOnly'))) throw new BadRequestException(SPIN_ONLY_EXCLUDES_SCRATCH_MESSAGE);
+    if (on('spinOnly') && !on('spinWheel')) throw new BadRequestException(SPIN_ONLY_NEEDS_SPIN_WHEEL_MESSAGE);
+  }
+}
+
+/**
+ * Apply a client's saved "only" switches to the in-memory list ScratchOnlyGuard reads, at once on this instance. The wheel
+ * argument is passed only when a wheel switch is on (omitted = both off).
+ */
+function refreshOnlyClient(svc: ScratchOnlyClientsService, clientId: string, features: unknown): void {
+  const { scratchOnly } = scratchFlagsOf(features);
+  const spin = spinFlagsOf(features);
+  if (spin.spinWheel || spin.spinOnly) svc.invalidate(clientId, scratchOnly, spin);
+  else svc.invalidate(clientId, scratchOnly);
 }
 
 /**
@@ -905,7 +937,7 @@ export class GifsyService {
     // Bust the resolveClient cache so the new tenant's features/status resolve
     // immediately rather than after the 5-min TTL.
     this.tenant.invalidateCache(client.id);
-    this.scratchOnly.invalidate(client.id, scratchFlagsOf(client.features).scratchOnly);
+    refreshOnlyClient(this.scratchOnly, client.id, client.features);
 
     // Audit trail (log-only, best-effort): the tenant's INITIAL features blob as created.
     const initialFeatures = (client.features ?? {}) as Record<string, unknown>;
@@ -1104,7 +1136,7 @@ export class GifsyService {
     // Bust the resolveClient cache so an edited feature flag / status / branding
     // takes effect immediately rather than after the 5-min TTL.
     this.tenant.invalidateCache(slug);
-    this.scratchOnly.invalidate(client.id, scratchFlagsOf(client.features).scratchOnly);
+    refreshOnlyClient(this.scratchOnly, client.id, client.features);
 
     // Audit trail for feature-flag changes (LOG-ONLY): one AuditLog row per PATCH that actually
     // changed a features key — actor, tenant slug, before→after per changed key. Generic for every

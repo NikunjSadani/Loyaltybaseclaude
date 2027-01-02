@@ -123,7 +123,7 @@ export function isAuthenticated(): boolean {
  * role-aware route guard so a role can't load another portal (gap #41). Keep in sync with the
  * backend UserRole enum.
  */
-export const PORTAL_ROLES: Record<'admin' | 'partner' | 'sales' | 'gifsy' | 'vendor' | 'scratch', string[]> = {
+export const PORTAL_ROLES: Record<'admin' | 'partner' | 'sales' | 'gifsy' | 'vendor' | 'scratch' | 'wheel', string[]> = {
   // GIFSY_ADMIN is admitted to the admin shell too: a GIFSY operator working IN a
   // brand's context (A2/#51) operates per-brand surfaces that live in the admin
   // shell (e.g. /admin/payouts, GIFSY-only per Q1). At platform level the operator
@@ -145,6 +145,10 @@ export const PORTAL_ROLES: Record<'admin' | 'partner' | 'sales' | 'gifsy' | 'ven
   // ZONAL_ADMIN (ZTMSE phase 1, owner-approved ⚠️ PLATFORM-WIDE 2026-12-10): the zonal admin login is admitted to the
   // scratch portal ONLY (no admin / sales / partner portal) and its home is the scratch Home (getRoleHome).
   scratch: ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN', 'ZONAL_ADMIN'],
+  // Spin the Wheel staff portal /wheel (SPIN-WHEEL-MODULE-PLAN §9 P3 / P9) — mirrors proxy ROLE_ROUTES['/wheel']. No
+  // GIFSY_STAFF (§14.6). Not a role home: a zonal admin still signs in to the scratch Home, and the scratch shell sends
+  // them on to /wheel when the client has the wheel but no scratch cards.
+  wheel: ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN', 'ZONAL_ADMIN'],
 };
 
 /**

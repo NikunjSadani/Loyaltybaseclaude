@@ -1,6 +1,7 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { scratchFlagsOf, spinFlagsOf } from '../campaign-live';
 
 /** First statement of the load's transaction: Postgres cancels the id query after 2 s (scoped to this tx only). */
 export const SCRATCH_ONLY_STATEMENT_TIMEOUT_SQL = Prisma.sql`SET LOCAL statement_timeout = '2s'`;
@@ -22,12 +23,34 @@ export const SCRATCH_ONLY_ERROR_LOG_EVERY_MS = 60_000;
 /** Test seam only (no provider registers it → Nest injects undefined → Date.now). */
 export const SCRATCH_ONLY_CLOCK = 'SCRATCH_ONLY_CLOCK';
 
+/** What an "only" client is limited to. All false = an ordinary client (or not known yet: fail-open). */
+export interface OnlyClientMode {
+  scratchOnly: boolean;
+  /** Wheel-only client (SPIN-WHEEL-MODULE-PLAN.md §14.6). Never true together with `scratchOnly`. */
+  spinOnly: boolean;
+  /** The wheel module is on. Known for "only" clients; always false for an ordinary client (SpinFeatureGuard decides there). */
+  spinWheel: boolean;
+}
+
+const ORDINARY: OnlyClientMode = Object.freeze({ scratchOnly: false, spinOnly: false, spinWheel: false });
+
 /**
- * The set of **scratch-only** client ids (`clients.features.scratchOnly === true`, strict JSON boolean) — read by
- * ScratchOnlyGuard on every authenticated, non-allowed request. ⚠️ PLATFORM-WIDE (owner-approved 2026-12-09).
+ * One switch combination → its mode. The console refuses scratchOnly + spinOnly together; if a direct database edit ever
+ * stores both, the client stays scratch-only, exactly as before the wheel existed.
+ */
+function modeOf(f: { scratchOnly: boolean; spinOnly: boolean; spinWheel: boolean }): OnlyClientMode {
+  if (f.scratchOnly) return { scratchOnly: true, spinOnly: false, spinWheel: f.spinWheel };
+  if (f.spinOnly) return { scratchOnly: false, spinOnly: true, spinWheel: f.spinWheel };
+  return ORDINARY;
+}
+
+/**
+ * The set of **scratch-only** and **wheel-only** clients (`clients.features.scratchOnly` / `.spinOnly` === true, strict
+ * JSON boolean) — read by ScratchOnlyGuard. ⚠️ PLATFORM-WIDE (owner-approved 2026-12-09; wheel-only added per
+ * SPIN-WHEEL-MODULE-PLAN.md §14.6).
  *
  * Availability first (audit 2026-12-09: a hung reload must never stall other tenants' requests):
- * - ONE query per load (`select id where features->'scratchOnly' = true`).
+ * - ONE query per load, for both switches (`select id, features where scratchOnly = true or spinOnly = true`).
  * - STALE-WHILE-REVALIDATE: once any set has loaded, `isScratchOnly` answers from memory and NEVER awaits the DB; a
  *   stale set (older than 60 s) starts ONE background reload (coalesced — concurrent stale requests share it).
  * - FIRST LOAD (no set yet): a request waits for the load at most 3 s; on time-out or failure it FAILS OPEN (false)
@@ -35,13 +58,15 @@ export const SCRATCH_ONLY_CLOCK = 'SCRATCH_ONLY_CLOCK';
  * - A failed load keeps the last good set and retries after 5 s. A load still running after 10 s is ABANDONED (a
  *   fresh attempt may start, respecting the 5 s back-off). Failures / time-outs / abandons log ERROR, at most once
  *   a minute.
- * - `invalidate(clientId, scratchOnly)` (Gifsy client create / features save) sets that client's answer at once on
+ * - `peek` NEVER waits, not even before the first load (then: all false).
+ * - `invalidate(clientId, scratchOnly, spin?)` (Gifsy client create / features save) sets that client's answer at once on
  *   THIS instance and starts a background reload; other instances pick the change up within ~60 s.
  */
 @Injectable()
 export class ScratchOnlyClientsService {
   private readonly logger = new Logger('ScratchOnlyClients');
-  private ids: Set<string> | null = null;
+  /** Every "only" client → its mode (null = never loaded). */
+  private ids: Map<string, OnlyClientMode> | null = null;
   private loadedAt: number | null = null;
   /** Fresh until this time (0 = stale). */
   private nextRefreshAt = 0;
@@ -52,7 +77,7 @@ export class ScratchOnlyClientsService {
   private appliedSeq = 0;
   private inflight: { seq: number; startedAt: number; promise: Promise<void> } | null = null;
   /** Per-client answers set by invalidate(); each holds until a load STARTED after it applies. */
-  private readonly overrides = new Map<string, { value: boolean; seq: number }>();
+  private readonly overrides = new Map<string, { value: OnlyClientMode; seq: number }>();
   private lastErrorLogAt = Number.NEGATIVE_INFINITY;
   /** A first-load wait on this load already timed out → later requests answer at once instead of waiting again. */
   private timedOutSeq = -1;
@@ -68,7 +93,7 @@ export class ScratchOnlyClientsService {
    */
   async isScratchOnly(clientId: string): Promise<boolean> {
     if (this.now() >= this.nextRefreshAt) this.kick();
-    if (this.ids !== null || this.overrides.has(clientId)) return this.answer(clientId);
+    if (this.ids !== null || this.overrides.has(clientId)) return this.answer(clientId).scratchOnly;
     const pending = this.inflight;
     // Only the FIRST wait on a given load can cost up to 3 s; once it has timed out, later requests don't wait on it.
     if (pending && pending.seq !== this.timedOutSeq) {
@@ -80,32 +105,45 @@ export class ScratchOnlyClientsService {
         );
       }
     }
+    return this.answer(clientId).scratchOnly;
+  }
+
+  /**
+   * The client's mode from memory, never waiting on the DB (a stale or missing set starts the usual background load).
+   * Before the first load everything is false, so a caller that must not fail open has a second check behind it (each
+   * module's own feature guard) or awaits `isScratchOnly` first, which waits for the same load.
+   */
+  peek(clientId: string): OnlyClientMode {
+    if (this.now() >= this.nextRefreshAt) this.kick();
     return this.answer(clientId);
   }
 
   /**
-   * A Gifsy save changed `clientId`'s features: answer `scratchOnly` for it at once on this instance, then reload the
-   * whole set in the background (a load already in flight was read before the save, so a NEW one is started).
+   * A Gifsy save changed `clientId`'s features: answer for it at once on this instance, then reload the whole set in the
+   * background (a load already in flight was read before the save, so a NEW one is started). `spin` omitted = both wheel
+   * switches off.
    */
-  invalidate(clientId: string, scratchOnly: boolean): void {
+  invalidate(clientId: string, scratchOnly: boolean, spin?: { spinWheel: boolean; spinOnly: boolean }): void {
     this.nextRefreshAt = 0;
     const seq = this.startLoad(); // its result supersedes the override
-    this.overrides.set(clientId, { value: scratchOnly, seq });
+    const value = modeOf({ scratchOnly, spinOnly: spin?.spinOnly === true, spinWheel: spin?.spinWheel === true });
+    this.overrides.set(clientId, { value, seq });
   }
 
-  /** Diagnostics / tests: the current set (null = never loaded). */
-  snapshot(): { ids: string[] | null; loadedAt: number | null; overrides: Record<string, boolean> } {
+  /** Diagnostics / tests: the current scratch-only ids + wheel-only ids (null = never loaded). */
+  snapshot(): { ids: string[] | null; spinOnlyIds: string[] | null; loadedAt: number | null; overrides: Record<string, OnlyClientMode> } {
+    const idsWith = (k: 'scratchOnly' | 'spinOnly') =>
+      this.ids ? [...this.ids].filter(([, m]) => m[k]).map(([id]) => id).sort() : null;
     return {
-      ids: this.ids ? [...this.ids].sort() : null,
+      ids: idsWith('scratchOnly'),
+      spinOnlyIds: idsWith('spinOnly'),
       loadedAt: this.loadedAt,
       overrides: Object.fromEntries([...this.overrides].map(([k, v]) => [k, v.value])),
     };
   }
 
-  private answer(clientId: string): boolean {
-    const o = this.overrides.get(clientId);
-    if (o) return o.value;
-    return this.ids !== null && this.ids.has(clientId);
+  private answer(clientId: string): OnlyClientMode {
+    return this.overrides.get(clientId)?.value ?? this.ids?.get(clientId) ?? ORDINARY;
   }
 
   /** Start a background load unless one is running (coalesce), it's within the back-off, or abandon a stuck one. */
@@ -141,14 +179,26 @@ export class ScratchOnlyClientsService {
         async (tx) => {
           await tx.$executeRaw(SCRATCH_ONLY_STATEMENT_TIMEOUT_SQL);
           return tx.client.findMany({
-            where: { features: { path: ['scratchOnly'], equals: true } },
-            select: { id: true },
+            where: {
+              OR: [
+                { features: { path: ['scratchOnly'], equals: true } },
+                { features: { path: ['spinOnly'], equals: true } },
+              ],
+            },
+            select: { id: true, features: true },
           });
         },
         { maxWait: SCRATCH_ONLY_TX_MAX_WAIT_MS, timeout: SCRATCH_ONLY_TX_TIMEOUT_MS },
       );
       if (seq > this.appliedSeq) {
-        this.ids = new Set(rows.map((r) => r.id));
+        // Every row matched one of the two switches, so a row that is not wheel-only is scratch-only.
+        this.ids = new Map(
+          rows.map((r) => {
+            const spin = spinFlagsOf(r.features);
+            const scratchOnly = !spin.spinOnly || scratchFlagsOf(r.features).scratchOnly;
+            return [r.id, modeOf({ ...spin, scratchOnly })];
+          }),
+        );
         this.appliedSeq = seq;
         this.loadedAt = this.now();
         for (const [k, o] of this.overrides) if (o.seq <= seq) this.overrides.delete(k);

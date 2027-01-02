@@ -11,6 +11,7 @@ import type { StorageService } from '../storage/storage.service';
 import type { TenantService } from '../tenant/tenant.service';
 import { ScratchOnlyClientsService } from '../scratch/scratch-only/scratch-only-clients.service';
 import { SCRATCH_ONLY_EXPORT_KINDS } from '../scratch/scratch-only/scratch-only-exports';
+import { SPIN_EXPORT_KINDS } from '../spin/access/spin-access.constants';
 import { ExportAccessChecker } from './export-access';
 import type { AnyExportKind } from './export-kinds';
 import type { ExportsProcessorService } from './exports-processor.service';
@@ -165,6 +166,22 @@ describe('Downloads page for a scratch-only brand (M3)', () => {
       await ctl.list(u(i % 2 ? 'pladis' : 'deoleo'));
       await ctl.get(u('pladis'), 'pladis-bulk');
     }
+    expect(setQuery).toHaveBeenCalledTimes(1);
+  });
+
+  // Spin the Wheel (SPIN-WHEEL-MODULE-PLAN.md §14.6). No wheel report kind exists yet, so a wheel-only list is empty.
+  it('wheel-only brand: staff see wheel kinds only — no loyalty or scratch export; scratch-only + wheel keeps the scratch kinds', async () => {
+    const { ctl, findMany, setQuery } = harness([]);
+    setQuery.mockResolvedValue([
+      { id: 'deoleo', features: { spinWheel: true, spinOnly: true } },
+      { id: 'pladis', features: { scratchCards: true, scratchOnly: true, spinWheel: true } },
+    ] as never);
+    expect((await ctl.list(u('deoleo'))).items).toEqual([]);
+    expect(findMany.mock.calls[0][0].where.kind).toEqual({ in: [...SPIN_EXPORT_KINDS] });
+    await expect(ctl.get(u('deoleo'), 'deoleo-loyalty')).rejects.toBeInstanceOf(NotFoundException);
+    await expect(ctl.download(u('deoleo'), 'deoleo-bulk')).rejects.toBeInstanceOf(NotFoundException);
+    await ctl.list(u('pladis'));
+    expect(findMany.mock.calls.at(-1)?.[0].where.kind).toEqual({ in: [...SCRATCH_ONLY_EXPORT_KINDS, ...SPIN_EXPORT_KINDS] });
     expect(setQuery).toHaveBeenCalledTimes(1);
   });
 

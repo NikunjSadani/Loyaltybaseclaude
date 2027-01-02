@@ -5,11 +5,11 @@
  *
  * A zonal admin (each client names it — Pladis: "ZTMSE") is a SIDE position beside the ZNM: never a row of the chain
  * table / chain file. Head office (or Gifsy) turns the role on and names it, adds people (ID, name, phone, zone = a
- * ZNM), and changes a person's zone. The person's login can only use the scratch-card portal; their reporting line is
- * always the NSM above their zone (set by the server). Edit name / phone / mark vacant uses the shared edit dialog.
+ * ZNM), and changes a person's zone. The person's login can only use the scratch-card portal and view wheel results; their
+ * reporting line is always the NSM above their zone (set by the server). Edit name / phone / mark vacant uses the shared edit dialog.
  *
- * Shown only when the API sends a `zonal` block (the role is on, or the tenant has scratch cards, or the viewer is a
- * Gifsy operator) — every other tenant's page is unchanged.
+ * Shown only when the API sends a `zonal` block (the role is on, or the tenant has scratch cards or Spin the Wheel) —
+ * every other tenant's page is unchanged.
  */
 
 import React, { useState } from 'react';
@@ -77,6 +77,17 @@ export function ZonalPanel({
   editingCode: string | null;
 }) {
   const label = zonal.label;
+  // `usedFor` is sent only when Spin the Wheel is on; without it every word below is the scratch-card original.
+  const wheel = zonal.usedFor?.includes('SPIN_WHEEL') ?? false;
+  const cards = !wheel || (zonal.usedFor?.includes('SCRATCH_CARDS') ?? false);
+  const purpose = !wheel ? 'scratch cards' : cards ? 'scratch cards and Spin the Wheel' : 'Spin the Wheel';
+  const duties = !wheel
+    ? "gives cards from their own stock, takes unused cards back, and sees the zone's reports. They never redeem or approve."
+    : cards
+      ? "gives cards from their own stock, takes unused cards back, and sees the zone's card reports and wheel results. They never redeem or approve."
+      : "sees the zone's wheel results. They can only view.";
+  // Cards still held from before scratch cards were switched off stay visible.
+  const showCards = cards || zonal.rows.some((r) => r.cardsHeld > 0);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -141,8 +152,8 @@ export function ZonalPanel({
         </h2>
         <p className="text-xs text-gray-500 basis-full">
           {zonal.enabled
-            ? `A ${label} looks after one ${znmLabel}'s zone (the ${znmLabel} and everyone under them) for scratch cards: gives cards from their own stock, takes unused cards back, and sees the zone's reports. They never redeem or approve. They are not part of the chain file.`
-            : 'A zonal admin looks after one zone for scratch cards. Turn the role on and give it the name your team uses (for example “ZTMSE”).'}
+            ? `A ${label} looks after one ${znmLabel}'s zone (the ${znmLabel} and everyone under them) for ${purpose}: ${duties} They are not part of the chain file.`
+            : `A zonal admin looks after one zone for ${purpose}. Turn the role on and give it the name your team uses (for example “ZTMSE”).`}
         </p>
       </div>
 
@@ -296,7 +307,7 @@ export function ZonalPanel({
                     <th className="py-2 pr-3 font-medium">Phone</th>
                     <th className="py-2 pr-3 font-medium">Zone ({znmLabel})</th>
                     <th className="py-2 pr-3 font-medium">Reports to</th>
-                    <th className="py-2 pr-3 font-medium text-right">Cards held</th>
+                    {showCards && <th className="py-2 pr-3 font-medium text-right">Cards held</th>}
                     <th className="py-2 font-medium"><span className="sr-only">Actions</span></th>
                   </tr>
                 </thead>
@@ -323,7 +334,7 @@ export function ZonalPanel({
                         <td className="py-2 pr-3 text-xs text-gray-600">
                           {r.nsmCode ? (r.nsmName ? `${r.nsmName} (${r.nsmCode})` : r.nsmCode) : '—'}
                         </td>
-                        <td className="py-2 pr-3 text-right tabular-nums">{r.cardsHeld}</td>
+                        {showCards && <td className="py-2 pr-3 text-right tabular-nums">{r.cardsHeld}</td>}
                         <td className="py-2 whitespace-nowrap">
                           <button type="button" data-testid={`zonal-change-zone-${r.code}`}
                             onClick={() => setZoneEdit({ code: r.code, znm: r.znmCode ?? '' })}
@@ -341,7 +352,7 @@ export function ZonalPanel({
                       </tr>
                       {editingZone && (
                         <tr data-testid={`zonal-edit-row-${r.code}`} className="border-b border-gray-50 bg-gray-50/60">
-                          <td colSpan={7} className="px-2 py-2">
+                          <td colSpan={showCards ? 7 : 6} className="px-2 py-2">
                             <p className="mb-1 text-xs font-medium text-gray-700">New zone for {r.code}{r.name ? ` (${r.name})` : ''}</p>
                             <form
                               className="flex flex-wrap gap-1 items-center"

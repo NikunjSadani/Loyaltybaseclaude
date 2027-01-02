@@ -45,6 +45,13 @@ describe('shouldRedirectOnAuth', () => {
     expect(shouldRedirectOnAuth(401, '/api/anything', '/sc/abc123', 'session')).toBe(false);
   });
 
+  it('does NOT redirect on the public wheel link (/spin/*), but does on /partner/spin, /wheel and look-alikes', () => {
+    expect(shouldRedirectOnAuth(401, '/api/public/spin/c', '/spin/DIWALI25', 'session')).toBe(false);
+    for (const p of ['/spin', '/spinner/x', '/partner/spin', '/partner/spin/x', '/wheel', '/wheel/home']) {
+      expect(shouldRedirectOnAuth(401, '/api/x', p, 'session')).toBe(true);
+    }
+  });
+
   it('regression: the staff scratch portal (/scratch) and look-alike paths still redirect like every app page', () => {
     expect(shouldRedirectOnAuth(401, '/api/scratch/me', '/scratch', 'session')).toBe(true);
     expect(shouldRedirectOnAuth(401, '/api/scratch/me', '/scratch/redeem', 'session')).toBe(true);

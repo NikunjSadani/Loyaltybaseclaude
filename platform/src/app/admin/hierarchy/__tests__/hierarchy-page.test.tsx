@@ -130,4 +130,16 @@ describe('H — back arrow (scratch-only vs everyone else)', () => {
     expect(back).toHaveAttribute('href', '/scratch/home');
     expect(back).toHaveAttribute('aria-label', 'Back to scratch cards');
   });
+
+  it('wheel-only page: ← goes to /wheel and says so', async () => {
+    const { WheelOnlyAdminPageContext } = await import('@/lib/wheel-landing');
+    render(
+      <WheelOnlyAdminPageContext.Provider value={true}>
+        <HierarchyPage />
+      </WheelOnlyAdminPageContext.Provider>,
+    );
+    const back = screen.getByTestId('hierarchy-back');
+    expect(back).toHaveAttribute('href', '/wheel');
+    expect(back).toHaveAttribute('aria-label', 'Back to Spin the Wheel');
+  });
 });

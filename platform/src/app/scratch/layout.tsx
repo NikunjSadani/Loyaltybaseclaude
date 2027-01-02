@@ -39,6 +39,7 @@
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { Loader2, Info, AlertTriangle, LogOut } from 'lucide-react';
 import { NavBottom } from '@/components/layout/nav-bottom';
 import type { NavItem } from '@/components/layout/nav-bottom';
@@ -51,6 +52,7 @@ import { BrandWordmark } from '@/components/scratch/BrandWordmark';
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { appDisplayName } from '@/lib/platform/app-display-name';
 import { useScratchLanding, ScratchLandingFailed } from '@/lib/scratch-landing';
+import { NothingSwitchedOn, WHEEL_PORTAL_PATH, WheelRedirecting, WheelTileContext } from '@/lib/wheel-landing';
 import { filterNavByMe, ScratchMeContext, scratchRoleLabel, useLoadScratchMe } from '@/lib/scratch/me';
 import { mobileNavSplit, SCRATCH_NAV as NAV } from './scratch-nav';
 import { ScratchMoreNavContext } from './_components/scratch-more-nav';
@@ -129,6 +131,18 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
   // that did arrive (ready) is trusted over the picker.
   const unassumedGifsy = useUnassumedGifsy(role);
 
+  // Spin the Wheel (SPIN-WHEEL-MODULE-PLAN §14.6) — only for a client WITHOUT scratch cards. A zonal admin signs in to
+  // this portal, so it is the one that sends them on: wheel on → /wheel, nothing on → a screen with sign-out (the usual
+  // card's "home page" link would lead straight back here). A wheel-only client's other staff also go to /wheel.
+  const scratchOff = landing.status === 'ready' && !landing.scratchCards;
+  const wheelOn = landing.status === 'ready' && landing.spinWheel === true;
+  const zonal = role === 'ZONAL_ADMIN';
+  const goToWheel = scratchOff && wheelOn && (zonal || (landing.redirectToWheel === true && !!role && role !== 'GIFSY_ADMIN'));
+  const router = useRouter();
+  useEffect(() => {
+    if (goToWheel) router.replace(WHEEL_PORTAL_PATH);
+  }, [goToWheel, router]);
+
   let body: React.ReactNode;
   if (unassumedGifsy === 'yes' && landing.status !== 'ready') {
     body = <ScratchClientPicker />;
@@ -148,6 +162,10 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
         Loading scratch cards…
       </div>
     );
+  } else if (goToWheel) {
+    body = <WheelRedirecting />;
+  } else if (scratchOff && zonal) {
+    body = <NothingSwitchedOn clientName={clientName} />;
   } else if (!landing.scratchCards) {
     body = (
       <div className="flex items-center justify-center px-4 py-16">
@@ -210,7 +228,9 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
           </div>
         )}
         <ScratchHeaderCampaignContext.Provider value={headerCampaigns !== null}>
-          <ScratchMoreNavContext.Provider value={{ more: mobile.more, all: nav }}>{children}</ScratchMoreNavContext.Provider>
+          <ScratchMoreNavContext.Provider value={{ more: mobile.more, all: nav }}>
+            <WheelTileContext.Provider value={wheelOn}>{children}</WheelTileContext.Provider>
+          </ScratchMoreNavContext.Provider>
         </ScratchHeaderCampaignContext.Provider>
       </ScratchMeContext.Provider>
     );
