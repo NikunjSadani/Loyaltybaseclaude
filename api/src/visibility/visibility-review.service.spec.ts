@@ -1417,8 +1417,10 @@ describe('VisibilityReviewService', () => {
     it('switch OFF with recorded periods: the Gifsy detail names the stream (campaignId + campaign + hold) so two rows of one outlet-month differ', async () => {
       cfgIs(OFF_WITH_PERIODS);
       mockPrisma.visibilityCampaign.findFirst.mockResolvedValue({ id: 'camp1', name: 'Diwali' });
+      // 2027-01-02: the label fallback of a campaign capture reads ITS campaign's current form after a switch-off too.
+      (mockPrisma as unknown as Record<string, unknown>).visibilityCampaignForm = { findUnique: jest.fn().mockResolvedValue(null) };
       mockPrisma.visibilityCapture.findFirst.mockResolvedValue(detailRow({ id: 'std', campaignId: null }));
-      const std = (await service.adminGetCapture(gifsy, 'std')) as unknown as { capture: Record<string, unknown> };
+      const std =(await service.adminGetCapture(gifsy, 'std')) as unknown as { capture: Record<string, unknown> };
       mockPrisma.visibilityCapture.findFirst.mockResolvedValue(detailRow({ id: 'cmp', campaignId: 'camp1' }));
       const cmp = (await service.adminGetCapture(gifsy, 'cmp')) as unknown as { capture: Record<string, unknown> };
       expect(std.capture).toMatchObject({ campaignId: null, campaign: null, hold: null, holdAt: null });
@@ -1427,6 +1429,16 @@ describe('VisibilityReviewService', () => {
       expect(mockPrisma.visibilityCampaignFormVersion.findUnique).toHaveBeenCalledWith(
         expect.objectContaining({ where: { campaignId_version: { campaignId: 'camp1', version: expect.any(Number) } } }),
       );
+      delete (mockPrisma as unknown as Record<string, unknown>).visibilityCampaignForm;
+    });
+
+    it('2027-01-02: the lasting marker alone (switched off, no period) keeps Gifsy view-only and the stream display', async () => {
+      cfgIs({ ...BAJAJ_CFG, campaignHistory: true });
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(detailRow({ id: 'std', campaignId: null }));
+      await expect(service.approve(gifsy, 'std')).rejects.toThrow(new ForbiddenException(GIFSY_VIEW_ONLY_MESSAGE));
+      expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+      const std = (await service.adminGetCapture(gifsy, 'std')) as unknown as { capture: Record<string, unknown> };
+      expect(std.capture).toMatchObject({ campaignId: null, campaign: null, hold: null });
     });
 
     it('duplicate matches say where the photo was used before: outlet code + stream + window (campaign history only)', async () => {

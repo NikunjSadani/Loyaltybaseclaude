@@ -58,8 +58,11 @@ const T = 'bajaj';
 /** Bajaj-shaped stored visibility config (no `campaigns` key). */
 const BAJAJ = { outletScope: ['SSS', 'WS'], programs: [] as string[], subPrograms: [] as string[] };
 const BAJAJ_PROG = { outletScope: ['SSS'], programs: ['Unnati'], subPrograms: ['Elite'] };
-const ON = { ...BAJAJ, campaigns: true as const };
-const ON_PROG = { ...BAJAJ_PROG, campaigns: true as const };
+// S3 (2027-01-02): the campaign rule applies only inside a recorded period (switch on with none → from the current
+// month only), so the switch-on fixtures record a period that covers every month these tests read.
+const ALWAYS = [{ fromMonth: '2020-01', toMonth: null }];
+const ON = { ...BAJAJ, campaigns: true as const, campaignPeriods: ALWAYS };
+const ON_PROG = { ...BAJAJ_PROG, campaigns: true as const, campaignPeriods: ALWAYS };
 const M = '2027-01';
 const campaignClause = (month: string) => ({
   visibilityCampaignOutlets: {
@@ -348,7 +351,7 @@ describe('points-engine visibility loader', () => {
     const inPeriod = await run(ON_IN_PERIOD);
     const outOfPeriod = await run({ ...BAJAJ, frequencyPerMonth: 1, campaigns: true, campaignPeriods: [{ fromMonth: '2026-11', toMonth: null }] });
     const switchedOff = await run({ ...BAJAJ, frequencyPerMonth: 1, campaignPeriods: [{ fromMonth: '2026-09', toMonth: '2026-10' }] });
-    const legacyOn = await run({ ...BAJAJ, frequencyPerMonth: 1, campaigns: true }); // on, no periods (every month)
+    const legacyOn = await run({ ...BAJAJ, frequencyPerMonth: 1, campaigns: true }); // on, no periods (legacy)
     const bajaj = await run({ ...BAJAJ, frequencyPerMonth: 1 }, true);
     expect(outOfPeriod).toEqual(inPeriod);
     expect(switchedOff).toEqual(inPeriod);
@@ -603,6 +606,25 @@ describe('VisibilityCaptureService — campaigns', () => {
       expect(prisma.visibilityCapture.findMany.mock.calls[0][0].select).not.toHaveProperty('campaignId');
       expect(prisma.outlet.count).not.toHaveBeenCalled();
       expect(prisma.visibilityCampaignOutlet.findMany).not.toHaveBeenCalled();
+    });
+
+    it('S2 (2027-01-02): switched off with THIS month kept as a campaign month → the rep list / outlet status never add campaign outlets', async () => {
+      settings.getEffectiveSettings.mockResolvedValue({
+        visibilityConfig: { ...OFF_CFG, campaignHistory: true, campaignPeriods: [{ fromMonth: CUR_MONTH, toMonth: CUR_MONTH }] },
+      });
+      await service.getSalesEligible(user);
+      // The live rep scope is the standing one (no campaign membership clause), exactly the switch-off where.
+      expect(prisma.outlet.findMany.mock.calls[0][0].where).toEqual({ ...oldBase('t1', ['SSS']), id: { in: ['o1'] } });
+      // Standing captures only (the campaign capture taken earlier this month is not this list's row).
+      expect(prisma.visibilityCapture.findMany.mock.calls[0][0].where).toMatchObject({ campaignId: null });
+      await service.getOutletStatus(user, 'o1');
+      expect(prisma.outlet.findFirst.mock.calls[0][0].select).toEqual({
+        id: true, outletCode: true, name: true, ...OUT_OF_SCOPE_REASON_SELECT, outletType: { select: { code: true, name: true } },
+      });
+      // A campaign-stream capture is refused after the switch-off.
+      await expect(
+        service.submitCapture(user, { outletId: 'o1', formValues: values, campaignId: 'camp1' } as never),
+      ).rejects.toThrow(CAMPAIGNS_OFF_MESSAGE);
     });
 
     it('outlet status: the pre-change outlet select; no campaign key', async () => {

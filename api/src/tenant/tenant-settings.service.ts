@@ -250,6 +250,13 @@ export interface VisibilityConfigSettings {
   campaignPeriods?: Array<{ fromMonth: string; toMonth: string | null }>;
   /** LEGACY (an unreleased build of this branch): the first switch-on month — read as a fallback only (campaignPeriodsOf). */
   campaignsFromMonth?: string;
+  /**
+   * Lasting marker (owner 2027-01-02): `true` once the campaigns switch was ever turned on — server-owned (PUT
+   * /visibility/config sets it and keeps it forever; the generic Settings writer refuses any change). After a switch-off
+   * the client keeps reviewing its own photos (auditor + head office; Gifsy view-only) and every report / Excel / points
+   * read stays stream-aware (hasCampaignScopeConfig). Present only when stored strictly `true`; never for Bajaj.
+   */
+  campaignHistory?: boolean;
 }
 
 /**
@@ -911,6 +918,9 @@ export class TenantSettingsService {
               ...(v.allowApproveOverride === true ? { allowApproveOverride: true } : {}),
               // Visibility campaigns: present ONLY when stored strictly `true` (absent = OFF, byte-identical).
               ...(v.campaigns === true ? { campaigns: true } : {}),
+              // The lasting "this tenant has used campaigns" marker (owner 2027-01-02): present ONLY when stored strictly
+              // `true` — kept forever by the server once the switch was first turned on (Bajaj: never).
+              ...(v.campaignHistory === true ? { campaignHistory: true } : {}),
               // The month campaigns were first switched on (owner 2027-01-01): present ONLY when a valid 'YYYY-MM' is
               // stored — it is kept after a switch-off; a tenant that never switched on (Bajaj) never has it.
               ...(typeof v.campaignsFromMonth === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(v.campaignsFromMonth)

@@ -281,5 +281,16 @@ describe('VisibilityNotifyService', () => {
       expect(mockPrisma.visibilityCampaignOutlet.findMany).not.toHaveBeenCalled();
       expect(mockNotifications.enqueue.mock.calls[0][0].body).toContain('1 outlet visit still');
     });
+
+    it('S2 (2027-01-02): switched OFF with THIS month kept as a campaign month → no campaign visit is reminded', async () => {
+      const cur = new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 7); // IST month
+      mockSettings.getEffectiveSettings.mockResolvedValue({
+        visibilityConfig: { ...config, campaignHistory: true, campaignPeriods: [{ fromMonth: cur, toMonth: cur }] },
+      });
+      mockPrisma.outlet.findMany.mockResolvedValue([outletAssignedTo('u1', 'SO')]);
+      const res = await service.runWeeklyReminder();
+      expect(res).toEqual({ tenants: 1, repsNotified: 1, outletsPending: 1 });
+      expect(mockPrisma.visibilityCampaignOutlet.findMany).not.toHaveBeenCalled();
+    });
   });
 });

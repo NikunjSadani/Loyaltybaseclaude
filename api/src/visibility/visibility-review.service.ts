@@ -13,7 +13,6 @@ import {
   hasCampaignScopeConfig,
   HOLD_ALREADY_MESSAGE,
   HOLD_ONLY_PENDING_MESSAGE,
-  isCampaignsOn,
   STANDING_CAMPAIGN_LABEL,
 } from './campaigns/campaigns.contract';
 import { getCampaignFormVersion, isCampaignCaptureRef, resolveCampaignFormVersion } from './campaigns/campaign-form.helper';
@@ -325,7 +324,7 @@ export class VisibilityReviewService {
   private async decisionParity<R extends { capture: object }>(clientId: string, res: R): Promise<R> {
     const keys = ['campaignId', 'holdAt', 'holdByUserId', 'holdReason'];
     if (!res?.capture || !keys.some((k) => Object.prototype.hasOwnProperty.call(res.capture, k))) return res;
-    if (isCampaignsOn((await this.tenantSettings.getEffectiveSettings(clientId))?.visibilityConfig)) return res;
+    if (hasCampaignScopeConfig((await this.tenantSettings.getEffectiveSettings(clientId))?.visibilityConfig)) return res;
     return { ...res, capture: stripCampaignColumns(res.capture) };
   }
 
@@ -357,11 +356,13 @@ export class VisibilityReviewService {
     merged: Record<string, unknown>;
     formValues: Record<string, unknown>;
   }> {
-    // Campaign capture → its campaign form, but only while the tenant's switch is on (the settings are read ONLY for a
-    // capture that carries a campaignId — never for a tenant without campaigns, whose reads stay exactly as before).
+    // Campaign capture → its campaign form whenever the tenant carries the LASTING campaign marker (hasCampaignScopeConfig —
+    // the same rule as the detail view; owner 2027-01-02: a switch-off never changes which form a campaign capture is
+    // judged against). Settings are read ONLY for a capture that carries a campaignId — never for a tenant without
+    // campaigns, whose reads stay exactly as before.
     const campaignId =
       isCampaignCaptureRef(capture) &&
-      isCampaignsOn((await this.tenantSettings.getEffectiveSettings(capture.clientId))?.visibilityConfig)
+      hasCampaignScopeConfig((await this.tenantSettings.getEffectiveSettings(capture.clientId))?.visibilityConfig)
         ? capture.campaignId
         : null;
     const schema = await this.resolveFormSnapshot(capture.clientId, capture.formVersion, campaignId);
@@ -798,14 +799,15 @@ export class VisibilityReviewService {
   // ── Visibility campaigns: notifications (campaign captures only; best-effort, never fail the decision) ──────────
 
   /**
-   * True when the capture's tenant has the campaigns switch on (campaign tenants only get these notifications — for
-   * standing AND campaign captures alike, owner 2027-01-01: the client's auditor reviews every capture). A tenant
-   * without the switch (Bajaj) → false: nothing is sent (one cached settings read).
+   * True when the capture's tenant carries the LASTING campaign marker (hasCampaignScopeConfig — switch on, or
+   * campaignHistory, or recorded periods; owner 2027-01-02: after a switch-off the client keeps reviewing, so hold →
+   * client admins and reject / re-take → rep keep going). For standing AND campaign captures alike (owner 2027-01-01).
+   * A tenant that never switched on (Bajaj) → false: nothing is sent (one cached settings read).
    */
   private async isCampaignCapture(capture: { clientId: string; campaignId?: string | null }): Promise<boolean> {
     if (!this.notifications) return false;
     try {
-      return isCampaignsOn((await this.tenantSettings.getEffectiveSettings(capture.clientId)).visibilityConfig);
+      return hasCampaignScopeConfig((await this.tenantSettings.getEffectiveSettings(capture.clientId)).visibilityConfig);
     } catch {
       return false;
     }
@@ -845,11 +847,26 @@ export class VisibilityReviewService {
         );
         return;
       }
+      // S5 (2027-01-02): name the STREAM (an outlet can have a standing AND a campaign capture the same month) and deep-link
+      // to it — `?outletId=` for a standing capture, `&campaignId=` added for a campaign capture.
+      const campaignId = capture.campaignId ?? null;
+      // Standing → "Standing visibility"; campaign → `campaign "<name>"` (a missing row → just "campaign").
+      let streamWords = `${STANDING_CAMPAIGN_LABEL} visibility`;
+      if (campaignId) {
+        const c = await this.prisma.visibilityCampaign.findFirst({
+          where: { id: campaignId, clientId: capture.clientId },
+          select: { name: true },
+        });
+        streamWords = c?.name ? `campaign "${c.name}"` : 'campaign';
+      }
+      const url =
+        `/sales/visibility?outletId=${encodeURIComponent(capture.outletId)}` +
+        (campaignId ? `&campaignId=${encodeURIComponent(campaignId)}` : '');
       await this.pushInApp(
         rep.userId,
         RETAKE_NEEDED_SUBJECT,
-        `Outlet ${capture.outletCode}${capture.outletName ? ` (${capture.outletName})` : ''}: the visibility photo was not accepted. Please take it again this month.`,
-        '/sales/visibility',
+        `Outlet ${capture.outletCode}${capture.outletName ? ` (${capture.outletName})` : ''} — ${streamWords}: the visibility photo was not accepted. Please take it again this month.`,
+        url,
       );
     } catch (e) {
       this.notifyLogger.warn(`[visibility-audit] re-take notification failed for ${capture.id}: ${(e as Error)?.message ?? e}`);
@@ -1013,10 +1030,11 @@ export class VisibilityReviewService {
     // isUsableReference), forced 200 m, accuracy buffer. Every other tenant: the outlet owner-partner's latest
     // APPROVED KYC board-photo geo + the tenant's configured radius, no buffer (exactly as before).
     const config = (await this.tenantSettings.getEffectiveSettings(capture.clientId)).visibilityConfig;
-    // Visibility campaigns: form resolution + review-history columns (event actorRole) follow the switch; the stream
-    // display keys (campaignDisplay, below) follow hasCampaignScopeConfig. A tenant with neither (Bajaj) gets exactly
-    // the pre-campaign detail.
-    const campaignsOn = isCampaignsOn(config);
+    // Visibility campaigns: form resolution, label fallback, review-history columns (event actorRole), photo history AND
+    // the stream display keys all follow the LASTING campaign marker (hasCampaignScopeConfig — owner 2027-01-02: a
+    // switch-off changes nothing about how a past capture is shown). A tenant without it (Bajaj) gets exactly the
+    // pre-campaign detail.
+    const campaignsOn = hasCampaignScopeConfig(config);
     // The form the capture was taken against: its campaign's form version on a campaigns tenant (switch off → the
     // tenant form version, exactly as before — same rule as the capture service + the Excel export).
     // A campaign capture is ALWAYS rendered against its campaign form when the tenant has campaign history (also after a
@@ -1024,7 +1042,7 @@ export class VisibilityReviewService {
     const schema = await this.resolveFormSnapshot(
       capture.clientId,
       capture.formVersion,
-      campaignsOn || hasCampaignScopeConfig(config) ? capture.campaignId : null,
+      campaignsOn ? capture.campaignId : null,
     );
     // DISPLAY keys (capture campaignId + hold columns, `campaign` + `hold`) follow hasCampaignScopeConfig: a tenant
     // switched OFF with recorded campaign periods still has two captures per outlet-month (standing + campaign), so the

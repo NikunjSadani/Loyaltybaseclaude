@@ -201,6 +201,32 @@ describe('visibility campaigns — Excel, campaign periods (owner 2027-01-01)', 
     );
   });
 
+  it('S2: switched on AND off inside 2026-11 with campaign captures (kept as { 2026-11, 2026-11 }) → both streams stay', async () => {
+    const kept = { campaignHistory: true, campaignPeriods: [{ fromMonth: '2026-11', toMonth: '2026-11' }] };
+    const { sheet, rowOf } = await run(undefined, { month: '2026-11' }, kept);
+    expect(rowOf('A001')('Campaign')).toBe('Diwali Windows');
+    expect(rowOf('A004')('Campaign')).toBe(NO_CAMPAIGN_CELL);
+    const nc = sheet('Not captured');
+    const nci = (nc[0] as string[]).indexOf('Campaign');
+    expect(nc.slice(1).map((r) => `${r[0]}:${r[nci]}`)).toEqual([
+      'A001:Standing', 'A002:Standing', 'A003:Standing', 'A005:Standing', 'A006:Standing', 'A005:Diwali Windows', 'A007:Diwali Windows',
+    ]);
+    // The campaign filter still works on that month.
+    const k1 = await run(undefined, { month: '2026-11', campaignId: 'K1' }, kept);
+    expect(k1.sheet('Visibility').slice(1).map((r) => r[0])).toEqual(['A001', 'A002']);
+  });
+
+  it('A: the lasting marker alone (switched off, no period) → campaign columns stay, standing stream only', async () => {
+    const only = await run(undefined, { month: '2026-11' }, { campaignHistory: true });
+    expect(only.header).toContain('Campaign');
+    expect(only.rowOf('A001')('Campaign')).toBe('Diwali Windows');
+    const nc = only.sheet('Not captured');
+    const nci = (nc[0] as string[]).indexOf('Campaign');
+    expect(nc.slice(1).map((r) => [r[0], r[nci]])).toEqual(
+      ['A001', 'A002', 'A003', 'A005', 'A006'].map((c) => [c, NO_CAMPAIGN_CELL]),
+    );
+  });
+
   it('switch ON, the month is before the period began → the standing stream only', async () => {
     const before = await run(true, { month: '2026-11' }, { campaignPeriods: [{ fromMonth: '2026-12', toMonth: null }] });
     const nc = before.sheet('Not captured');

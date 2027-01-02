@@ -240,6 +240,10 @@ describe('loadVisibilityInputs — visibility campaigns (Q6, owner 2027-01-01): 
     ['switch on, no periods (legacy — every month)', { ...CFG1, campaigns: true }],
     ['switched off, month inside a recorded period', { ...CFG1, campaignPeriods: [{ fromMonth: '2026-09', toMonth: '2026-10' }] }],
     ['switch on, month before the period', { ...CFG1, campaigns: true, campaignPeriods: [{ fromMonth: '2026-11', toMonth: null }] }],
+    // S2 (2027-01-02): switched on AND off inside 2026-10 with campaign captures → the month kept as { M, M }.
+    ['switched off the same month, kept as a one-month period', { ...CFG1, campaignHistory: true, campaignPeriods: [{ fromMonth: '2026-10', toMonth: '2026-10' }] }],
+    // A (2027-01-02): the lasting marker alone (no period left) still keeps points standing-only.
+    ['switched off, lasting marker only', { ...CFG1, campaignHistory: true }],
   ])('campaign tenant (%s): standing captures only (campaignId: null) + the STANDING universe', async (_n, config) => {
     const data = await load(config as never);
     const args = mockPrisma.visibilityCapture.findMany.mock.calls[0][0];

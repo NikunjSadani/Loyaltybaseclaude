@@ -161,6 +161,8 @@ interface VisibilityConfigLike {
   campaignPeriods?: Array<{ fromMonth: string; toMonth: string | null }> | null;
   /** LEGACY first switch-on month (fallback read only). */
   campaignsFromMonth?: string;
+  /** Lasting "campaigns were ever used" marker (owner 2027-01-02) — standing-only stays on after a switch-off. */
+  campaignHistory?: boolean;
 }
 
 type LoaderPrisma = Pick<PrismaService, 'visibilityCapture' | 'outlet' | 'outletVisibilityRecord' | '$queryRaw'>;

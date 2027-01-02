@@ -1,6 +1,8 @@
 /**
  * VisibilityAuditService — the CLIENT-side review of campaign captures (/v1/visibility/audit/*; VISIBILITY-CAMPAIGNS-
- * DESIGN.md "Review", owner decisions 2026-12-31). DORMANT unless the tenant's `visibilityConfig.campaigns` is on.
+ * DESIGN.md "Review", owner decisions 2026-12-31). DORMANT unless the tenant carries the lasting campaign marker
+ * (hasCampaignScopeConfig — switch on, campaignHistory or recorded periods; owner 2027-01-02: review continues after a
+ * switch-off).
  *
  * Who: a Visibility Auditor (MIS_USER + live grant), head office (CLIENT_ADMIN) and an assumed GIFSY_ADMIN (VIEW-ONLY,
  * owner Q4 2027-01-01) — see VisibilityAuditGate. ALL the tenant's captures are listed / decided here (owner 2027-01-01,
@@ -493,7 +495,11 @@ export function withRejectedPhotoBlock<P extends { canApprove: boolean }>(
   return {
     ...perms,
     canApprove: false,
-    approveBlockedReason: `Cannot approve: Gifsy rejected ${rejected.length === 1 ? 'the photo' : 'these photos'} "${rejected.join('", "')}" — the rep must take ${rejected.length === 1 ? 'it' : 'them'} again first. You can still reject or put it on hold.`,
+    // N10 (2027-01-02): neutral words — never implies Gifsy decides now (a Gifsy per-photo reject can predate the switch).
+    approveBlockedReason:
+      rejected.length === 1
+        ? `This photo "${rejected[0]}" was rejected earlier — the rep must take it again first. You can still reject or put it on hold.`
+        : `These photos "${rejected.join('", "')}" were rejected earlier — the rep must take them again first. You can still reject or put it on hold.`,
   };
 }
 

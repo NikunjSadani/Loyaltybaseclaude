@@ -284,7 +284,45 @@ describe('VisibilityAuditService (client Visibility Auditor)', () => {
       expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
     });
 
-    it('campaigns switch OFF → 403 on every audit route, read fresh (cache busted)', async () => {
+    it('B1 (owner 2027-01-02): switched OFF with the lasting marker → the client KEEPS reviewing; Gifsy stays view-only', async () => {
+      settingsByTenant[CAMPAIGN_TENANT] = {
+        visibilityConfig: { campaignHistory: true, frequencyPerMonth: 1, geoFence: { enabled: true, radiusMeters: 50 } },
+      };
+      // Auditor + head office: list / detail / media.
+      await expect(audit.listCaptures(mis, {})).resolves.toEqual(expect.objectContaining({ captures: expect.any(Array) }));
+      const { capture } = await audit.getCapture(ho, 'cap1');
+      expect(capture).toEqual(expect.objectContaining({ canApprove: true, canReject: true, canHold: true, campaignName: 'Diwali 2026' }));
+      // Gifsy: may view, never decide.
+      await expect(audit.listCaptures(gifsyAssumed, {})).resolves.toBeDefined();
+      await expect(audit.approve(gifsyAssumed, 'cap1')).rejects.toThrow(new ForbiddenException(GIFSY_VIEW_ONLY_MESSAGE));
+      expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+      // Hold → head office notified; approve by head office works (the CAMPAIGN form is used — a campaign form version read).
+      await audit.hold(mis, 'cap1', 'check the shelf');
+      expect(mockNotifications.writeInApp).toHaveBeenCalledWith(expect.objectContaining({ userId: 'ho1', subject: HOLD_NOTIFY_SUBJECT }));
+      mockPrisma.visibilityCampaignFormVersion.findUnique.mockClear();
+      mockPrisma.visibilityFormVersion.findUnique.mockClear();
+      await audit.approve(ho, 'cap1');
+      expect(lastUpdateData()).toEqual(expect.objectContaining({ status: 'APPROVED', approvedByUserId: 'ho1' }));
+      expect(mockPrisma.visibilityCampaignFormVersion.findUnique).toHaveBeenCalled();
+      expect(mockPrisma.visibilityFormVersion.findUnique).not.toHaveBeenCalled();
+      // Reject → the rep is told (re-take notice with the stream).
+      setRow(baseCapture());
+      mockNotifications.writeInApp.mockClear();
+      await audit.reject(mis, 'cap1', 'BLURRY');
+      expect(mockNotifications.writeInApp).toHaveBeenCalledWith(
+        expect.objectContaining({ userId: 'repLogin1', subject: RETAKE_NEEDED_SUBJECT, url: '/sales/visibility?outletId=o1&campaignId=camp1' }),
+      );
+    });
+
+    it('B1: switched OFF with recorded campaign periods only (no marker key) → also still reviewable', async () => {
+      settingsByTenant[CAMPAIGN_TENANT] = {
+        visibilityConfig: { campaignPeriods: [{ fromMonth: '2026-10', toMonth: '2026-11' }], frequencyPerMonth: 1, geoFence: { enabled: true, radiusMeters: 50 } },
+      };
+      await expect(audit.listCaptures(ho, {})).resolves.toBeDefined();
+      await expect(audit.selfCheck(mis)).resolves.toEqual(expect.objectContaining({ canAudit: true }));
+    });
+
+    it('a tenant that NEVER had campaigns (no switch, no marker, no periods) → 403 on every audit route, read fresh (cache busted)', async () => {
       settingsByTenant[CAMPAIGN_TENANT] = { visibilityConfig: { frequencyPerMonth: 1, geoFence: { enabled: true, radiusMeters: 50 } } };
       const off = new ForbiddenException(CAMPAIGNS_OFF_MESSAGE);
       await expect(audit.listCaptures(ho, {})).rejects.toThrow(off);
@@ -491,6 +529,27 @@ describe('VisibilityAuditService (client Visibility Auditor)', () => {
       expect(mockNotifications.enqueue).toHaveBeenCalledWith(
         expect.objectContaining({ userId: 'repLogin1', channel: 'PUSH', subject: RETAKE_NEEDED_SUBJECT }),
       );
+      // S5: the body names the stream (the campaign) and the link opens that outlet's campaign capture.
+      expect(mockNotifications.writeInApp).toHaveBeenCalledWith({
+        userId: 'repLogin1',
+        subject: RETAKE_NEEDED_SUBJECT,
+        body: 'Outlet OC1 (Outlet One) — campaign "Diwali 2026": the visibility photo was not accepted. Please take it again this month.',
+        url: '/sales/visibility?outletId=o1&campaignId=camp1',
+      });
+      expect(mockNotifications.enqueue).toHaveBeenCalledWith(
+        expect.objectContaining({ variables: { url: '/sales/visibility?outletId=o1&campaignId=camp1' } }),
+      );
+    });
+
+    it('S5: a STANDING capture rejected → body says "Standing visibility", link has the outlet only', async () => {
+      setRow(baseCapture({ campaignId: null }));
+      await audit.reject(ho, 'cap1', 'BLURRY');
+      expect(mockNotifications.writeInApp).toHaveBeenCalledWith({
+        userId: 'repLogin1',
+        subject: RETAKE_NEEDED_SUBJECT,
+        body: 'Outlet OC1 (Outlet One) — Standing visibility: the visibility photo was not accepted. Please take it again this month.',
+        url: '/sales/visibility?outletId=o1',
+      });
     });
 
     it('reject after the month ended → warning + retakePossible false (no "re-take" push)', async () => {
@@ -842,7 +901,11 @@ describe('VisibilityAuditService (client Visibility Auditor)', () => {
       expect(capture.canApprove).toBe(false);
       expect(capture.canReject).toBe(true);
       expect(capture.canHold).toBe(true);
-      expect(capture.approveBlockedReason).toMatch(/Gifsy rejected the photo "Extra shelf"/);
+      // N10: neutral words naming the photo — never implies Gifsy decides now.
+      expect(capture.approveBlockedReason).toBe(
+        'This photo "Extra shelf" was rejected earlier — the rep must take it again first. You can still reject or put it on hold.',
+      );
+      expect(capture.approveBlockedReason).not.toMatch(/Gifsy/);
       setRow(baseCapture());
       expect((await audit.getCapture(ho, 'cap1')).capture).toMatchObject({ canApprove: true, approveBlockedReason: null });
     });

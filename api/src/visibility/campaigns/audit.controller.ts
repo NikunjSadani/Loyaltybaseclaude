@@ -16,7 +16,8 @@ import {
 
 /**
  * /v1/visibility/audit/* — the client Visibility Auditor (VISIBILITY-CAMPAIGNS-DESIGN.md). DORMANT: every route 403s
- * unless the tenant has visibility on + PHOTO_APPROVAL + `visibilityConfig.campaigns` (VisibilityAuditGate).
+ * unless the tenant has visibility on + PHOTO_APPROVAL + the lasting campaign marker (hasCampaignScopeConfig — switch on,
+ * campaignHistory or recorded periods; owner 2027-01-02: review continues after a switch-off) (VisibilityAuditGate).
  * @Roles is the coarse floor; the service re-checks the role (assumed Gifsy only), the tenant and, for an MIS user, the
  * live auditor grant on EVERY call. No @RequirePermission: GIFSY_STAFF is not admitted (same as scratch approvals).
  *

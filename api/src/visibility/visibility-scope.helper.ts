@@ -34,6 +34,8 @@ export interface VisibilityProgramScopeLike {
   campaignPeriods?: ReadonlyArray<{ fromMonth: string; toMonth: string | null }> | null;
   /** LEGACY first switch-on month (read as a fallback only — campaignPeriodsOf). */
   campaignsFromMonth?: string;
+  /** Lasting "campaigns were ever used" marker (owner 2027-01-02) — hasCampaignScopeConfig. */
+  campaignHistory?: boolean;
 }
 
 /** Which month ('YYYY-MM', IST) the campaign clause is evaluated for. Omitted → the current IST month. */
@@ -83,11 +85,22 @@ export function campaignMonthOpts(
  */
 export function withoutCampaignScope<T extends VisibilityProgramScopeLike>(cfg: T): T {
   if (!hasCampaignScopeConfig(cfg)) return cfg;
-  const { campaigns: _off, campaignPeriods: _p, campaignsFromMonth: _f, ...rest } = cfg;
+  const { campaigns: _off, campaignPeriods: _p, campaignsFromMonth: _f, campaignHistory: _h, ...rest } = cfg;
   void _off;
   void _p;
   void _f;
+  void _h;
   return rest as T;
+}
+
+/**
+ * The config a LIVE (today's) rep-facing scope check uses — capture list, capture acceptance, re-capture right: the
+ * switch ON → the config as-is (campaign outlets are capturable this month); the switch OFF → withoutCampaignScope
+ * (owner 2027-01-02: after a switch-off no campaign outlet is ADDED any more — even when the switch-off month is kept as a
+ * campaign month because campaign captures were already taken in it, S2). No campaign key (Bajaj) → the same object.
+ */
+export function liveCaptureScopeConfig<T extends VisibilityProgramScopeLike>(cfg: T): T {
+  return cfg.campaigns === true ? cfg : withoutCampaignScope(cfg);
 }
 
 /** The program/sub-program narrowing as an AppliesTo (outletTypes always empty — outletScope owns types). */

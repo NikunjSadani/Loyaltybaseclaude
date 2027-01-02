@@ -315,7 +315,9 @@ describe('campaign form resolution (review / audit / fraud flags)', () => {
 
     it('campaigns on: campaign captures read the campaign versions (one batched read); tenant versions only for the rest', async () => {
       mockPrisma.visibilityCapture.findMany.mockResolvedValue([fraudCap({ campaignId: 'camp1' }), fraudCap({ id: 'f2', formVersion: 4, campaignId: null })]);
-      await loadFraudFlags(mockPrisma as never, T, { ...cfg, campaigns: true } as never, '2026-10', new Date(), 1);
+      // S3: 2026-10 must be inside a recorded campaign period (on-without-periods = current month onwards only).
+      const onCfg = { ...cfg, campaigns: true, campaignPeriods: [{ fromMonth: '2026-10', toMonth: null }] };
+      await loadFraudFlags(mockPrisma as never, T, onCfg as never, '2026-10', new Date(), 1);
       const sel = mockPrisma.visibilityCapture.findMany.mock.calls[0][0].select;
       expect(sel.campaignId).toBe(true);
       expect(mockPrisma.visibilityCampaignFormVersion.findMany).toHaveBeenCalledWith({

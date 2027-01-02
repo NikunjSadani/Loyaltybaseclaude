@@ -2503,7 +2503,7 @@ export class SalesService {
   ): Promise<void> {
     const month = windowKey.slice(0, 7);
     const campaignMonth = campaignRuleApplies(cfg, month);
-    const addDue = (outletId: string, stream: string | null) => {
+    const addDue =(outletId: string, stream: string | null) => {
       const list = into.dueByOutlet.get(outletId) ?? [];
       if (!list.includes(stream)) list.push(stream);
       into.dueByOutlet.set(outletId, list);

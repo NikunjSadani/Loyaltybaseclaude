@@ -28,6 +28,7 @@ import {
 import {
   OUT_OF_SCOPE_REASON_SELECT,
   campaignMonthOpts,
+  liveCaptureScopeConfig,
   outOfScopeReasonSelect,
   visibilityOutOfScopeReason,
   visibilityUniverseWhere,
@@ -78,6 +79,19 @@ describe('nextCampaignPeriods — the switch transitions (server-owned)', () => 
       false, true, true, false, false, true, true, false,
     ]);
   });
+  it('S2: switch-off with a campaign capture this month (keepCurrentMonth) closes at THIS month; same-month → { M, M }', () => {
+    expect(nextCampaignPeriods([{ fromMonth: cur, toMonth: null }], true, false, cur, true)).toEqual([{ fromMonth: cur, toMonth: cur }]);
+    expect(nextCampaignPeriods([{ fromMonth: M(-3), toMonth: null }], true, false, cur, true)).toEqual([{ fromMonth: M(-3), toMonth: cur }]);
+    // Without a capture: exactly as before (closed at the previous month / same-month dropped).
+    expect(nextCampaignPeriods([{ fromMonth: cur, toMonth: null }], true, false, cur, false)).toEqual([]);
+    expect(nextCampaignPeriods([{ fromMonth: M(-3), toMonth: null }], true, false, cur, false)).toEqual([{ fromMonth: M(-3), toMonth: M(-1) }]);
+    // Switched back on in the same month → the kept period reopens (no duplicate period).
+    expect(nextCampaignPeriods([{ fromMonth: cur, toMonth: cur }], false, true, cur)).toEqual([{ fromMonth: cur, toMonth: null }]);
+    // The kept month is a campaign month after the switch-off (report / Excel / points keep the campaign stream).
+    const kept = { campaignHistory: true, campaignPeriods: [{ fromMonth: cur, toMonth: cur }] };
+    expect(campaignRuleApplies(kept, cur)).toBe(true);
+    expect(campaignRuleApplies(kept, M(1))).toBe(false);
+  });
   it('no change → the periods as they are', () => {
     const p = [{ fromMonth: M(-2), toMonth: null }];
     expect(nextCampaignPeriods(p, true, true, cur)).toEqual(p);
@@ -105,11 +119,24 @@ describe('campaignRuleApplies — inside / outside / gap, regardless of the swit
     expect(campaignRuleApplies(cfg, M(-1))).toBe(true);
     expect(campaignRuleApplies(cfg, cur)).toBe(false);
   });
-  it('Bajaj (nothing recorded, off) → never; switch on with nothing recorded → every month (pre-decision)', () => {
+  it('Bajaj (nothing recorded, off) → never; switch on with nothing recorded → from the CURRENT month only (S3)', () => {
     expect(campaignRuleApplies({}, cur)).toBe(false);
     expect(campaignRuleApplies(null, cur)).toBe(false);
     expect(hasCampaignScopeConfig({})).toBe(false);
-    expect(campaignRuleApplies({ campaigns: true }, '2020-01')).toBe(true);
+    // S3 (2027-01-02): never a month before the first switch-on — the old "every month" fallback is gone.
+    expect(campaignRuleApplies({ campaigns: true }, '2020-01')).toBe(false);
+    expect(campaignRuleApplies({ campaigns: true }, M(-1))).toBe(false);
+    expect(campaignRuleApplies({ campaigns: true }, cur)).toBe(true);
+    expect(campaignRuleApplies({ campaigns: true }, M(1))).toBe(true);
+  });
+  it('A: the lasting marker (campaignHistory) alone keeps the tenant campaign-aware but applies the rule to no month', () => {
+    const cfg = { campaignHistory: true };
+    expect(hasCampaignScopeConfig(cfg)).toBe(true);
+    expect(campaignRuleApplies(cfg, cur)).toBe(false);
+    expect(campaignRuleApplies(cfg, M(-1))).toBe(false);
+    // Only strictly true counts.
+    expect(hasCampaignScopeConfig({ campaignHistory: 'true' as never })).toBe(false);
+    expect(hasCampaignScopeConfig({ campaignHistory: false })).toBe(false);
   });
   it('legacy campaignsFromMonth is read as ONE open period while on; ignored while off (end unknown)', () => {
     expect(campaignPeriodsOf({ campaigns: true, campaignsFromMonth: M(-1) })).toEqual([{ fromMonth: M(-1), toMonth: null }]);
@@ -157,6 +184,21 @@ describe('scope helper (report / Excel / dashboards / metrics path) — both sid
     expect(withVisibilityProgramWhere(base, stripped, { month: M(-3) })).toBe(base);
     const bajaj = { outletScope: ['SSS'], programs: [] as string[] };
     expect(withoutCampaignScope(bajaj)).toBe(bajaj);
+    expect(withoutCampaignScope({ ...offAfter, campaignHistory: true })).toEqual({ outletScope: ['SSS'] });
+  });
+  it('S2: a switch-off month kept as { M, M } is a campaign month for the report / Excel scope, but NOT for the live rep scope', () => {
+    const kept = { outletScope: ['SSS'], campaignHistory: true, campaignPeriods: [{ fromMonth: cur, toMonth: cur }] };
+    const off = { outletScope: ['SSS'] };
+    // Report / Excel / dashboards (month-aware) keep the campaign branch for M.
+    expect(hasClause(withVisibilityProgramWhere(base, kept, { month: cur }))).toBe(true);
+    // Live rep scope (capture list / acceptance) after a switch-off never adds campaign outlets.
+    expect(liveCaptureScopeConfig(kept)).toEqual(off);
+    expect(withVisibilityProgramWhere(base, liveCaptureScopeConfig(kept))).toBe(base);
+    // Switch on → the config as-is; Bajaj → the same object.
+    const on = { outletScope: ['SSS'], campaigns: true, campaignPeriods: [{ fromMonth: cur, toMonth: null }] };
+    expect(liveCaptureScopeConfig(on)).toBe(on);
+    const bajaj = { outletScope: ['SSS'], programs: [] as string[] };
+    expect(liveCaptureScopeConfig(bajaj)).toBe(bajaj);
   });
   it('out-of-scope reason: a campaign member of a campaign month is in scope whatever its type; else the standing rules', () => {
     const wholesaler = { ...live, outletType: { code: 'WS' } };
@@ -175,10 +217,11 @@ describe('PUT /visibility/config — campaignPeriods are server-owned', () => {
   const owner: JwtPayload = { sub: 'u1', role: 'GIFSY_ADMIN', clientId: 't1', phone: '9', name: 'Owner' };
   const oneAMonth = { outletScope: ['SSS'], frequencyPerMonth: 1, allowedSalesLevels: ['SO'], geoFence: { enabled: true, radiusMeters: 50 } };
   const mockPrisma = {
-    programSetting: { upsert: jest.fn() },
+    programSetting: { upsert: jest.fn(), findUnique: jest.fn() },
     salesHierarchyLevel: { findMany: jest.fn() },
-    auditLog: { create: jest.fn() },
+    auditLog: { create: jest.fn(), findFirst: jest.fn() },
     outlet: { groupBy: jest.fn() },
+    visibilityCapture: { count: jest.fn() },
   };
   const mockTenant = { resolveVisibilityEnabled: jest.fn(), resolveVisibilityCaptureMode: jest.fn() };
   const mockSettings = { getEffectiveSettings: jest.fn(), invalidate: jest.fn() };
@@ -196,6 +239,9 @@ describe('PUT /visibility/config — campaignPeriods are server-owned', () => {
     mockTenant.resolveVisibilityCaptureMode.mockResolvedValue('PHOTO_APPROVAL');
     mockPrisma.programSetting.upsert.mockResolvedValue({ id: 'ps1' });
     mockPrisma.salesHierarchyLevel.findMany.mockResolvedValue([{ code: 'SO', name: 'SO', level: 2 }]);
+    mockPrisma.programSetting.findUnique.mockResolvedValue({ id: 'ps1' });
+    mockPrisma.auditLog.findFirst.mockResolvedValue(null);
+    mockPrisma.visibilityCapture.count.mockResolvedValue(0);
     storedIs(oneAMonth);
     const module = await Test.createTestingModule({
       providers: [
@@ -241,9 +287,98 @@ describe('PUT /visibility/config — campaignPeriods are server-owned', () => {
   it('a tenant that never switches on (Bajaj-shaped) never gets the key', async () => {
     await service.setConfig(owner, oneAMonth as never);
     expect(stored()).not.toHaveProperty('campaignPeriods');
+    expect(stored()).not.toHaveProperty('campaignHistory');
     mockPrisma.programSetting.upsert.mockClear();
     await service.setConfig(owner, { ...oneAMonth, campaigns: false } as never);
     expect(stored()).not.toHaveProperty('campaignPeriods');
+    expect(stored()).not.toHaveProperty('campaignHistory');
+    // No campaign read of any kind for a tenant without campaigns.
+    expect(mockPrisma.visibilityCapture.count).not.toHaveBeenCalled();
+    expect(mockPrisma.auditLog.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('A: the first switch-on sets campaignHistory; it is KEPT after a switch-off (even when no period survives)', async () => {
+    await service.setConfig(owner, { ...oneAMonth, campaigns: true } as never);
+    expect(stored()).toMatchObject({ campaigns: true, campaignHistory: true });
+    // Off in the same month with no campaign capture → the period is dropped, the marker stays.
+    mockPrisma.programSetting.upsert.mockClear();
+    storedIs({ ...oneAMonth, campaigns: true, campaignHistory: true, campaignPeriods: [{ fromMonth: cur, toMonth: null }] });
+    await service.setConfig(owner, { ...oneAMonth, campaigns: false } as never);
+    expect(stored()).not.toHaveProperty('campaigns');
+    expect(stored()).not.toHaveProperty('campaignPeriods');
+    expect(stored().campaignHistory).toBe(true);
+    // Later saves carry it forever.
+    mockPrisma.programSetting.upsert.mockClear();
+    storedIs({ ...oneAMonth, campaignHistory: true });
+    await service.setConfig(owner, oneAMonth as never);
+    expect(stored().campaignHistory).toBe(true);
+    // A stored period (older data without the marker) also sets it.
+    mockPrisma.programSetting.upsert.mockClear();
+    storedIs({ ...oneAMonth, campaignPeriods: [{ fromMonth: M(-5), toMonth: M(-4) }] });
+    await service.setConfig(owner, oneAMonth as never);
+    expect(stored().campaignHistory).toBe(true);
+  });
+
+  it('S2: on → off in the same month WITH a campaign capture keeps { M, M } (audit row says so)', async () => {
+    storedIs({ ...oneAMonth, campaigns: true, campaignHistory: true, campaignPeriods: [{ fromMonth: cur, toMonth: null }] });
+    mockPrisma.visibilityCapture.count.mockResolvedValue(2);
+    await service.setConfig(owner, { ...oneAMonth, campaigns: false } as never);
+    expect(mockPrisma.visibilityCapture.count).toHaveBeenCalledWith({
+      where: { clientId: 't1', campaignId: { not: null }, windowKey: { startsWith: `${cur}-` } },
+    });
+    expect(stored().campaignPeriods).toEqual([{ fromMonth: cur, toMonth: cur }]);
+    expect(switchRow()).toMatchObject({ before: true, after: false, keptSwitchOffMonth: cur });
+  });
+
+  it('S2: on → off WITHOUT a campaign capture this month drops a same-month period (and closes an older one at M-1)', async () => {
+    storedIs({ ...oneAMonth, campaigns: true, campaignHistory: true, campaignPeriods: [{ fromMonth: cur, toMonth: null }] });
+    await service.setConfig(owner, { ...oneAMonth, campaigns: false } as never);
+    expect(stored()).not.toHaveProperty('campaignPeriods');
+    expect(switchRow()).not.toHaveProperty('keptSwitchOffMonth');
+    mockPrisma.programSetting.upsert.mockClear();
+    storedIs({ ...oneAMonth, campaigns: true, campaignPeriods: [{ fromMonth: M(-2), toMonth: null }] });
+    await service.setConfig(owner, { ...oneAMonth, campaigns: false } as never);
+    expect(stored().campaignPeriods).toEqual([{ fromMonth: M(-2), toMonth: M(-1) }]);
+  });
+
+  it('S2: on → off with a campaign capture this month closes an OLDER open period at THIS month', async () => {
+    storedIs({ ...oneAMonth, campaigns: true, campaignPeriods: [{ fromMonth: M(-2), toMonth: null }] });
+    mockPrisma.visibilityCapture.count.mockResolvedValue(1);
+    await service.setConfig(owner, { ...oneAMonth, campaigns: false } as never);
+    expect(stored().campaignPeriods).toEqual([{ fromMonth: M(-2), toMonth: cur }]);
+  });
+
+  it('S3: switched on before periods existed → seeded from the earliest switch-on audit row (IST month)', async () => {
+    storedIs({ ...oneAMonth, campaigns: true });
+    // Mid-month (unambiguous in IST) three months ago.
+    const [y, mo] = M(-3).split('-').map(Number);
+    mockPrisma.auditLog.findFirst.mockResolvedValue({ createdAt: new Date(Date.UTC(y, mo - 1, 15, 6, 0, 0)) });
+    await service.setConfig(owner, oneAMonth as never);
+    expect(stored().campaignPeriods).toEqual([{ fromMonth: M(-3), toMonth: null }]);
+    const q = mockPrisma.auditLog.findFirst.mock.calls[0][0];
+    expect(q.where).toMatchObject({ entityType: 'PROGRAM_SETTINGS', entityId: 'ps1' });
+    expect(JSON.stringify(q.where.AND)).toContain('visibilityConfig.campaigns');
+    expect(q.orderBy).toEqual({ createdAt: 'asc' });
+    const generic = mockPrisma.auditLog.create.mock.calls.map((c: [{ data: { metadata: Record<string, unknown> } }]) => c[0].data.metadata)
+      .find((m: Record<string, unknown>) => m.key === 'visibilityConfig');
+    expect(generic).toMatchObject({ campaignPeriodsSeededFrom: 'AUDIT_LOG' });
+  });
+
+  it('S3: no audit row → the legacy campaignsFromMonth; neither → the current IST month', async () => {
+    storedIs({ ...oneAMonth, campaigns: true, campaignsFromMonth: M(-2) });
+    await service.setConfig(owner, oneAMonth as never);
+    expect(stored().campaignPeriods).toEqual([{ fromMonth: M(-2), toMonth: null }]);
+    mockPrisma.programSetting.upsert.mockClear();
+    storedIs({ ...oneAMonth, campaigns: true });
+    await service.setConfig(owner, oneAMonth as never);
+    expect(stored().campaignPeriods).toEqual([{ fromMonth: cur, toMonth: null }]);
+    // Already has periods → never re-seeded, no audit lookup.
+    mockPrisma.auditLog.findFirst.mockClear();
+    mockPrisma.programSetting.upsert.mockClear();
+    storedIs({ ...oneAMonth, campaigns: true, campaignPeriods: [{ fromMonth: M(-1), toMonth: null }] });
+    await service.setConfig(owner, oneAMonth as never);
+    expect(mockPrisma.auditLog.findFirst).not.toHaveBeenCalled();
+    expect(stored().campaignPeriods).toEqual([{ fromMonth: M(-1), toMonth: null }]);
   });
 });
 
@@ -261,5 +396,19 @@ describe('TenantSettingsService reader — campaignPeriods', () => {
     ]);
     expect(await read({ outletScope: ['SSS'], campaignPeriods: [{ fromMonth: 'bad' }] })).not.toHaveProperty('campaignPeriods');
     expect(await read({ outletScope: ['SSS'] })).not.toHaveProperty('campaignPeriods');
+  });
+  it('A: passes campaignHistory ONLY when stored strictly true (Bajaj / malformed → absent)', async () => {
+    const prisma = { programSetting: { findMany: jest.fn() } };
+    const svc = new TenantSettingsService(prisma as never);
+    const read = async (v: Record<string, unknown>) => {
+      prisma.programSetting.findMany.mockResolvedValue([{ settingKey: 'visibilityConfig', settingValue: v }]);
+      svc.invalidate('t1');
+      return (await svc.getEffectiveSettings('t1')).visibilityConfig as unknown as Record<string, unknown>;
+    };
+    expect((await read({ outletScope: ['SSS'], campaignHistory: true })).campaignHistory).toBe(true);
+    for (const bad of ['true', 1, false, null]) {
+      expect(await read({ outletScope: ['SSS'], campaignHistory: bad })).not.toHaveProperty('campaignHistory');
+    }
+    expect(await read({ outletScope: ['SSS'] })).not.toHaveProperty('campaignHistory');
   });
 });

@@ -2210,6 +2210,20 @@ export class AdminCoreService {
       if ((sentPeriods === undefined || sentPeriods === null) && Array.isArray(storedPeriods) && storedPeriods.length > 0) {
         dto.value = { ...curPeriods, campaignPeriods: storedPeriods } as typeof dto.value;
       }
+      // The lasting campaign marker (`campaignHistory`, owner 2027-01-02) — server-owned the same way: a stored `true`
+      // is carried when the key is absent; any change (sent ≠ stored) → 403; nothing stored and nothing sent (Bajaj) →
+      // no branch runs.
+      const storedHistory = isPlainObj(stored?.settingValue)
+        ? (stored!.settingValue as { campaignHistory?: unknown }).campaignHistory === true
+        : false;
+      const curHistory = dto.value as Record<string, unknown>;
+      const sentHistory = curHistory.campaignHistory;
+      if (sentHistory !== undefined && sentHistory !== null && (sentHistory === true) !== storedHistory) {
+        throw new ForbiddenException(CAMPAIGNS_SWITCH_SETTINGS_PANEL_MESSAGE);
+      }
+      if ((sentHistory === undefined || sentHistory === null) && storedHistory) {
+        dto.value = { ...curHistory, campaignHistory: true } as typeof dto.value;
+      }
     }
 
     // For the TDS policy (a money-path config), capture the PRIOR value BEFORE the write so

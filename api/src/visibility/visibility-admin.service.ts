@@ -24,9 +24,12 @@ import {
   CAMPAIGNS_SWITCH_OWNER_ONLY_MESSAGE,
   campaignPeriodsOf,
   currentIstMonth,
+  isCampaignMonth,
   isCampaignsOn,
   nextCampaignPeriods,
+  parseCampaignPeriods,
 } from './campaigns/campaigns.contract';
+import { istMonthKey } from '../common/ist-date';
 
 /**
  * VisibilityAdminService — GIFSY_ADMIN authoring for the Visibility (POSM) feature:
@@ -158,8 +161,33 @@ export class VisibilityAdminService {
     // change appends / reopens / closes a period at the current IST month (nextCampaignPeriods); otherwise carried
     // unchanged. A legacy `campaignsFromMonth` (unreleased build) is migrated into the periods here and no longer stored.
     // A tenant that never switches on (Bajaj) never gets the key.
-    const periodsBefore = campaignPeriodsOf(current.visibilityConfig);
-    const campaignPeriods = nextCampaignPeriods(periodsBefore, campaignsBefore, campaigns, currentIstMonth());
+    const curMonth = currentIstMonth();
+    let periodsBefore = campaignPeriodsOf(current.visibilityConfig);
+    // S3 (2027-01-02): a tenant switched ON before periods existed (switch on, no period recorded) is seeded with ONE open
+    // period from its FIRST switch-on month — so the campaign rule is never applied to a month before it. Source order:
+    // the earliest switch-on audit row (metadata.key 'visibilityConfig.campaigns', after true; IST month) → the legacy
+    // campaignsFromMonth → the current IST month.
+    let seededFrom: 'AUDIT_LOG' | 'CAMPAIGNS_FROM_MONTH' | 'CURRENT_MONTH' | null = null;
+    if (campaignsBefore && parseCampaignPeriods(current.visibilityConfig.campaignPeriods).length === 0) {
+      const seed = await this.firstSwitchOnMonth(clientId, current.visibilityConfig.campaignsFromMonth, curMonth);
+      periodsBefore = [{ fromMonth: seed.month, toMonth: null }];
+      seededFrom = seed.source;
+    }
+    // S2 (2027-01-02): switching OFF never loses history — when a campaign capture already exists in the switch-off month
+    // it is kept as a campaign month (the open period closes at THIS month, not the previous one; a period opened this
+    // month stays as { fromMonth: M, toMonth: M }). No campaign capture this month → closed at the previous month / a
+    // same-month period dropped, as before. Counted only on an on → off write.
+    const keepCurrentMonth =
+      campaignsBefore && !campaigns
+        ? (await this.prisma.visibilityCapture.count({
+            where: { clientId, campaignId: { not: null }, windowKey: { startsWith: `${curMonth}-` } },
+          })) > 0
+        : false;
+    const campaignPeriods = nextCampaignPeriods(periodsBefore, campaignsBefore, campaigns, curMonth, keepCurrentMonth);
+    // A: the LASTING marker (owner 2027-01-02) — set the first time the switch turns on, kept forever (also whenever
+    // periods exist), never from the request. Bajaj (never on, no periods) → never set.
+    const campaignHistory =
+      campaigns || campaignsBefore || current.visibilityConfig.campaignHistory === true || campaignPeriods.length > 0;
 
     const value: Prisma.InputJsonValue = {
       outletScope: dto.outletScope,
@@ -172,6 +200,7 @@ export class VisibilityAdminService {
       ...(allowApproveOverride ? { allowApproveOverride: true } : {}),
       ...(campaigns ? { campaigns: true } : {}),
       ...(campaignPeriods.length ? { campaignPeriods: campaignPeriods as unknown as Prisma.InputJsonValue } : {}),
+      ...(campaignHistory ? { campaignHistory: true } : {}),
     };
 
     const setting = await this.prisma.programSetting.upsert({
@@ -193,7 +222,8 @@ export class VisibilityAdminService {
         entityType: 'PROGRAM_SETTINGS',
         entityId: setting.id,
         actorId: user.sub,
-        metadata: { key: 'visibilityConfig', value },
+        // S3: when this write seeded the first campaign period, the audit row names where its month came from.
+        metadata: { key: 'visibilityConfig', value, ...(seededFrom ? { campaignPeriodsSeededFrom: seededFrom } : {}) },
       },
     });
     // Audit #4: a DEDICATED row for the owner-only approve-override switch whenever it changes (before → after, who).
@@ -228,6 +258,8 @@ export class VisibilityAdminService {
             after: campaigns,
             campaignPeriodsBefore: periodsBefore as unknown as Prisma.InputJsonValue,
             campaignPeriodsAfter: campaignPeriods as unknown as Prisma.InputJsonValue,
+            ...(seededFrom ? { campaignPeriodsSeededFrom: seededFrom } : {}),
+            ...(keepCurrentMonth ? { keptSwitchOffMonth: curMonth } : {}),
             actorRole: user.role,
             actorName: user.name ?? null,
           },
@@ -240,6 +272,43 @@ export class VisibilityAdminService {
 
     const settings = await this.tenantSettings.getEffectiveSettings(clientId);
     return { visibilityConfig: settings.visibilityConfig };
+  }
+
+  /**
+   * S3: the FIRST month the campaigns switch was turned on for this tenant — the earliest dedicated switch audit row
+   * (entityType PROGRAM_SETTINGS on this tenant's visibilityConfig row, metadata.key 'visibilityConfig.campaigns',
+   * metadata.after true; its IST month); else the legacy `campaignsFromMonth`; else the current IST month.
+   */
+  private async firstSwitchOnMonth(
+    clientId: string,
+    legacyFromMonth: string | undefined,
+    curMonth: string,
+  ): Promise<{ month: string; source: 'AUDIT_LOG' | 'CAMPAIGNS_FROM_MONTH' | 'CURRENT_MONTH' }> {
+    const setting = await this.prisma.programSetting.findUnique({
+      where: { clientId_settingKey: { clientId, settingKey: 'visibilityConfig' } },
+      select: { id: true },
+    });
+    if (setting) {
+      const row = await this.prisma.auditLog.findFirst({
+        where: {
+          entityType: 'PROGRAM_SETTINGS',
+          entityId: setting.id,
+          AND: [
+            { metadata: { path: ['key'], equals: CAMPAIGNS_AUDIT_KEY } },
+            { metadata: { path: ['after'], equals: true } },
+          ],
+        },
+        orderBy: { createdAt: 'asc' },
+        select: { createdAt: true },
+      });
+      if (row?.createdAt) {
+        const m = istMonthKey(row.createdAt);
+        // Never later than now (clock skew guard) — a month after the current one would hide this month's campaigns.
+        return { month: m <= curMonth ? m : curMonth, source: 'AUDIT_LOG' };
+      }
+    }
+    if (isCampaignMonth(legacyFromMonth)) return { month: legacyFromMonth, source: 'CAMPAIGNS_FROM_MONTH' };
+    return { month: curMonth, source: 'CURRENT_MONTH' };
   }
 
   // ── Capture form (versioned) ─────────────────────────────────────────────────

@@ -340,7 +340,9 @@ describe('fraud flags (loadFraudFlags)', () => {
     const p = prismaWith(captures, []);
     p.visibilityCampaignOutlet = { findMany: jest.fn().mockResolvedValue([{ outletId: 'o-k', campaignId: 'K1' }]) };
     p.visibilityCampaignFormVersion = { findMany: jest.fn().mockResolvedValue([{ campaignId: 'K1', version: 1, formSchema: schema }]) };
-    const res = await loadFraudFlags(p, 't1', { ...cfg, campaigns: true } as any, '2026-10', NOW, 1);
+    // S3: a campaign month must be inside a recorded period (the on-without-periods fallback is current-month-onwards only).
+    const onCfg = { ...cfg, campaigns: true, campaignPeriods: [{ fromMonth: '2026-10', toMonth: null }] };
+    const res = await loadFraudFlags(p, 't1', onCfg as any, '2026-10', NOW, 1);
     expect(res.submitted).toBe(2);
     expect(res.rows.map((r) => r.outletCode).sort()).toEqual(['K', 'S']);
     const where = p.visibilityCapture.findMany.mock.calls[0][0].where;
@@ -352,16 +354,22 @@ describe('fraud flags (loadFraudFlags)', () => {
   it('campaign tenant, no live membership this month → the campaign branch is not even queried', async () => {
     const p = prismaWith([cap('s', { campaignId: null })], []);
     p.visibilityCampaignOutlet = { findMany: jest.fn().mockResolvedValue([]) };
-    const res = await loadFraudFlags(p, 't1', { ...cfg, campaigns: true } as any, '2026-10', NOW, 1);
+    const onCfg = { ...cfg, campaigns: true, campaignPeriods: [{ fromMonth: '2026-10', toMonth: null }] };
+    const res = await loadFraudFlags(p, 't1', onCfg as any, '2026-10', NOW, 1);
     expect(res.submitted).toBe(1);
     expect(p.visibilityCapture.findMany.mock.calls[0][0].where.OR).toHaveLength(1);
   });
 });
 
 describe('loadMonthStreamParticipation (campaign tenants — Operations funnel)', () => {
-  it('in scope = standing outlets + live memberships; participating = visits with a capture IN THEIR OWN stream', async () => {
+  it('S4: DISTINCT OUTLETS — in scope = standing ∪ campaign members (one DB count); participating = outlets with a capture in their own stream', async () => {
+    // The full-universe count (standing OR live membership) → 6 distinct outlets; the standing-only count → 5.
     const prisma = {
-      outlet: { count: jest.fn().mockResolvedValue(5) },
+      outlet: {
+        count: jest.fn().mockImplementation(({ where }: any) =>
+          Promise.resolve(JSON.stringify(where).includes('visibilityCampaignOutlets') ? 6 : 5),
+        ),
+      },
       visibilityCapture: {
         findMany: jest.fn().mockImplementation(({ where }: any) =>
           Promise.resolve(
@@ -381,8 +389,10 @@ describe('loadMonthStreamParticipation (campaign tenants — Operations funnel)'
         ]),
       },
     } as any;
-    const cfg = { outletScope: ['SSS'], programs: [], subPrograms: [], campaigns: true };
-    expect(await loadMonthStreamParticipation(prisma, 't1', cfg, '2026-11')).toEqual({ inScope: 7, participating: 3 });
+    const cfg = { outletScope: ['SSS'], programs: [], subPrograms: [], campaigns: true, campaignPeriods: [{ fromMonth: '2026-11', toMonth: null }] };
+    // o1 (standing + K1 capture) counts ONCE, o2 standing → 2 participating outlets; o9 (not a K1 member) never counts.
+    expect(await loadMonthStreamParticipation(prisma, 't1', cfg, '2026-11')).toEqual({ inScope: 6, participating: 2 });
+    expect(prisma.outlet.count).toHaveBeenCalledTimes(1);
     // The membership read is narrowed to the month's full universe (outlet guards).
     expect(prisma.visibilityCampaignOutlet.findMany.mock.calls[0][0].where.outlet).toBeDefined();
 
@@ -391,6 +401,21 @@ describe('loadMonthStreamParticipation (campaign tenants — Operations funnel)'
     const off = await loadMonthStreamParticipation(prisma, 't1', { ...cfg, campaignPeriods: [{ fromMonth: '2026-12', toMonth: null }] }, '2026-11');
     expect(off).toEqual({ inScope: 5, participating: 2 });
     expect(prisma.visibilityCampaignOutlet.findMany).not.toHaveBeenCalled();
+  });
+  it('S4: a campaign-only outlet with its campaign capture adds ONE participating outlet', async () => {
+    const prisma = {
+      outlet: { count: jest.fn().mockResolvedValue(3) },
+      visibilityCapture: {
+        findMany: jest.fn().mockImplementation(({ where }: any) =>
+          Promise.resolve(where.campaignId === null ? [{ outletId: 'o1' }] : [{ outletId: 'o7', campaignId: 'K1' }, { outletId: 'o1', campaignId: 'K1' }]),
+        ),
+      },
+      visibilityCampaignOutlet: {
+        findMany: jest.fn().mockResolvedValue([{ outletId: 'o1', campaignId: 'K1' }, { outletId: 'o7', campaignId: 'K1' }]),
+      },
+    } as any;
+    const cfg = { outletScope: ['SSS'], programs: [], subPrograms: [], campaignHistory: true, campaignPeriods: [{ fromMonth: '2026-11', toMonth: '2026-11' }] };
+    expect(await loadMonthStreamParticipation(prisma, 't1', cfg, '2026-11')).toEqual({ inScope: 3, participating: 2 });
   });
 });
 

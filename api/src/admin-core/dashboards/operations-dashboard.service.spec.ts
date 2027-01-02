@@ -483,13 +483,18 @@ describe('OperationsDashboardService', () => {
       expect(p2.rows[0]).toMatchObject({ outletCode: 'c', reasons: ['OUTSIDE_FENCE'], outsidePhotos: ['Window 1'], status: 'WAITING' });
     });
 
-    it('campaign tenant: counted PER CAPTURE STREAM — in scope = standing outlets + live memberships; participation per stream', async () => {
+    it('campaign tenant: status counts PER CAPTURE STREAM; participation in DISTINCT OUTLETS (S4 — standing ∪ campaign members)', async () => {
       mockTenantSettings.getEffectiveSettings.mockResolvedValue({
         visibilityConfig: {
           outletScope: ['SSS'], frequencyPerMonth: 1, programs: [], subPrograms: [], geoFence: { enabled: true, radiusMeters: 200 },
-          campaigns: true,
+          // S3: October must be inside a recorded campaign period.
+          campaigns: true, campaignPeriods: [{ fromMonth: '2026-10', toMonth: null }],
         },
       });
+      // The month's full universe (standing OR live membership) = 8 standing outlets + o-z (campaign-only) = 9 outlets.
+      mockPrisma.outlet.count.mockImplementation((args: any) =>
+        Promise.resolve(JSON.stringify(args.where).includes('visibilityCampaignOutlets') ? 9 : 8),
+      );
       // Live memberships of October: o-a (standing AND in K1) and o-z (campaign-only).
       mockPrisma.visibilityCampaignOutlet.findMany.mockResolvedValue([
         { outletId: 'o-a', campaignId: 'K1' },
@@ -520,8 +525,10 @@ describe('OperationsDashboardService', () => {
       const v = (await service.operations(user, '2026-10')).visibility as any;
       // 2 standing approved + o-a's K1 approval (o-q has no live K1 membership → not counted).
       expect(v).toMatchObject({ submitted: 3, approved: 3 });
-      // 8 standing outlets + 2 memberships = 10 visits due; o-a + o-b standing + o-a K1 = 3 with a capture.
-      expect(v).toMatchObject({ inScopeOutlets: 10, participatingOutlets: 3, participationPct: 30 });
+      // S4: 9 distinct outlets in scope (o-a counted once although it has two visits); o-a + o-b = 2 outlets with a capture
+      // in their own stream (o-a's K1 capture does not add a second outlet; o-q is no K1 member).
+      expect(v).toMatchObject({ inScopeOutlets: 9, participatingOutlets: 2, participationPct: 22.2 });
+      expect(mockPrisma.outlet.count).toHaveBeenCalledTimes(1);
       const standingCapWhere = mockPrisma.visibilityCapture.findMany.mock.calls.find((c: any[]) => c[0].distinct && c[0].where.campaignId === null)[0].where;
       expect(standingCapWhere.outlet).toMatchObject({ outletType: { code: { in: ['SSS'] } } });
     });

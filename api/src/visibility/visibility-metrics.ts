@@ -385,11 +385,13 @@ async function loadStreamMonthStatusCounts(
 }
 
 /**
- * Participation of a month (Operations funnel) for a tenant with campaign scope information, PER STREAM:
- * `inScope` = visits due = standing-scope outlets + live campaign memberships of the month (outlet in the month's
- * scope); `participating` = of those, the ones with at least one capture of the month IN THEIR OWN STREAM. A standing
- * outlet that is also in a campaign counts twice (once per stream) — the report screen's slot count (one window a
- * month on campaign tenants). Tenants without campaign scope information never call this.
+ * Participation of a month (Operations funnel) for a tenant with campaign scope information — DISTINCT OUTLETS (S4,
+ * 2027-01-02: matches the report's outletsInScope and the team view, never visits):
+ *   - `inScope` = outlets in the month's universe = standing-scope outlets ∪ outlets with a live campaign membership of
+ *     the month (outlet passing the month's scope guards) — a standing outlet also in a campaign counts ONCE;
+ *   - `participating` = of those, the outlets with at least one capture of the month IN ITS OWN STREAM (a standing
+ *     capture of a standing-scope outlet, or a campaign capture of a live membership) — again once per outlet.
+ * Outside a campaign month → the standing scope only. Tenants without campaign scope information never call this.
  */
 export async function loadMonthStreamParticipation(
   prisma: Pick<MetricsPrisma, 'visibilityCapture' | 'visibilityCampaignOutlet' | 'outlet'>,
@@ -398,27 +400,30 @@ export async function loadMonthStreamParticipation(
   month: string,
 ): Promise<{ inScope: number; participating: number }> {
   const standing = visibilityUniverseWhere(clientId, withoutCampaignScope(config));
-  let inScope = await prisma.outlet.count({ where: standing });
+  const campaignMonth = campaignRuleApplies(config, month);
+  // The month's full universe IS { OR: [standing, campaign branch] } — one DB count of distinct outlets.
+  const full = campaignMonth ? visibilityUniverseWhere(clientId, config, { month }) : standing;
+  const inScope = await prisma.outlet.count({ where: full });
   const standingCaptured = await prisma.visibilityCapture.findMany({
     where: { ...monthCaptureWhere(clientId, month), campaignId: null, outlet: standing },
     select: { outletId: true },
     distinct: ['outletId'],
   });
-  let participating = standingCaptured.length;
-  if (campaignRuleApplies(config, month)) {
-    const full = visibilityUniverseWhere(clientId, config, { month });
+  const participatingOutlets = new Set((standingCaptured ?? []).map((c) => c.outletId));
+  if (campaignMonth) {
     const streams = await loadCampaignStreamKeys(prisma, clientId, month, { outlet: full });
-    inScope += streams.size;
     if (streams.size > 0) {
       const caps = await prisma.visibilityCapture.findMany({
         where: { ...monthCaptureWhere(clientId, month), campaignId: { not: null }, outlet: full },
         select: { outletId: true, campaignId: true },
         distinct: ['outletId', 'campaignId'],
       });
-      participating += caps.filter((c) => !!c.campaignId && streams.has(campaignStreamKey(c.outletId, c.campaignId))).length;
+      for (const c of caps ?? []) {
+        if (c.campaignId && streams.has(campaignStreamKey(c.outletId, c.campaignId))) participatingOutlets.add(c.outletId);
+      }
     }
   }
-  return { inScope, participating };
+  return { inScope, participating: participatingOutlets.size };
 }
 
 /**

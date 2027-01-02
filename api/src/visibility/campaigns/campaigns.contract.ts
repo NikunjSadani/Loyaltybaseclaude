@@ -59,7 +59,10 @@ export function parseCampaignPeriods(raw: unknown): CampaignPeriod[] {
 }
 
 /** The config slice the campaign-period helpers read (loose: stored JSON, the settings type or a scope config). */
-type CampaignCfg = { campaigns?: boolean; campaignPeriods?: unknown; campaignsFromMonth?: string };
+type CampaignCfg = { campaigns?: boolean; campaignPeriods?: unknown; campaignsFromMonth?: string; campaignHistory?: boolean };
+
+/** The settings key (inside `visibilityConfig`) of the lasting "campaigns were ever used" marker (server-owned). */
+export const CAMPAIGN_HISTORY_KEY = 'campaignHistory' as const;
 
 /**
  * The months campaigns ran, as periods. Source: `campaignPeriods`; else the LEGACY `campaignsFromMonth` as one open
@@ -73,10 +76,19 @@ export function campaignPeriodsOf(cfg: CampaignCfg | null | undefined): Campaign
   return [];
 }
 
-/** True when the config carries ANY campaign scope information (switch on, or recorded periods) — month-aware callers. */
+/**
+ * THE lasting campaign marker — the ONE rule every stream-aware / review consumer keys on: the switch is on NOW, OR the
+ * server-owned `campaignHistory === true` (set the first time the switch turned on, kept forever), OR recorded campaign
+ * periods exist. Owner decision 2027-01-02: after a switch-off the client KEEPS reviewing its photos (Visibility Auditor +
+ * head office; Gifsy view-only) and reports / Excel / points stay two-stream; only ADDING campaign outlets stops (those
+ * stay on isCampaignsOn). A tenant that never switched on (Bajaj) → false.
+ */
 export function hasCampaignScopeConfig(cfg: CampaignCfg | null | undefined): boolean {
-  return isCampaignsOn(cfg) || campaignPeriodsOf(cfg).length > 0;
+  return isCampaignsOn(cfg) || cfg?.campaignHistory === true || campaignPeriodsOf(cfg).length > 0;
 }
+
+/** Alias of hasCampaignScopeConfig (same single rule) for call sites that read better as "has campaign history". */
+export const hasCampaignHistory = hasCampaignScopeConfig;
 
 /**
  * Owner decision 2027-01-01 (approved wording): "The system records the month campaigns were turned on; the campaign
@@ -87,11 +99,13 @@ export function hasCampaignScopeConfig(cfg: CampaignCfg | null | undefined): boo
  * controls whether NEW campaign behaviour — stamping, screens, queue — is active now). An open period counts up to
  * "forever" while the switch is on; if the data says OFF with an open period (inconsistent), it counts up to the
  * previous IST month only (never today's capture scope). No period recorded but the switch on (a tenant switched on
- * before periods existed) → every month, the pre-decision behaviour. Nothing recorded and off (Bajaj) → false.
+ * before periods existed — the next PUT /visibility/config seeds its period) → from the CURRENT IST month onwards only:
+ * the rule is NEVER applied to a month before the first switch-on (a legacy `campaignsFromMonth` is already read as the
+ * period by campaignPeriodsOf). Nothing recorded and off (Bajaj) → false.
  */
 export function campaignRuleApplies(cfg: CampaignCfg | null | undefined, month: string, now: Date = new Date()): boolean {
   const periods = campaignPeriodsOf(cfg);
-  if (periods.length === 0) return isCampaignsOn(cfg);
+  if (periods.length === 0) return isCampaignsOn(cfg) && month >= currentIstMonth(now);
   const openEnd = isCampaignsOn(cfg) ? null : shiftCampaignMonth(currentIstMonth(now), -1);
   return periods.some((p) => {
     const to = p.toMonth ?? openEnd;
@@ -103,13 +117,22 @@ export function campaignRuleApplies(cfg: CampaignCfg | null | undefined, month: 
  * The periods after a switch write at IST month `cur` (server-owned — never from the request):
  *   - off → on: reopen the last period when it ended in the previous month or later (contiguous — no one-month gap
  *     period is invented); else append `{ fromMonth: cur, toMonth: null }`.
- *   - on → off: close the open period at the PREVIOUS month (the month being switched off runs under the normal scope
- *     from now on — reps see every in-scope outlet again at once; its captures taken under the campaign stay in scope
- *     because campaign outlets are in the normal scope too). A period opened this same month is then dropped (empty).
+ *   - on → off, `keepCurrentMonth` false (NO campaign capture exists in `cur`): close the open period at the PREVIOUS
+ *     month (the month being switched off runs under the normal scope from now on). A period opened this same month is
+ *     then dropped (empty).
+ *   - on → off, `keepCurrentMonth` true (a campaign capture already exists in `cur` — owner 2027-01-02: switching on and
+ *     off never loses history): close the open period at `cur` itself, so those captures stay inside a campaign month
+ *     (their stream in report / Excel / points); a period opened this same month becomes `{ fromMonth: cur, toMonth: cur }`.
  *     No open period recorded (legacy on-without-periods) → nothing to close.
  *   - unchanged → the periods as they are.
  */
-export function nextCampaignPeriods(stored: CampaignPeriod[], before: boolean, after: boolean, cur: string): CampaignPeriod[] {
+export function nextCampaignPeriods(
+  stored: CampaignPeriod[],
+  before: boolean,
+  after: boolean,
+  cur: string,
+  keepCurrentMonth = false,
+): CampaignPeriod[] {
   const periods = stored.map((p) => ({ ...p }));
   if (before === after) return periods;
   const prev = shiftCampaignMonth(cur, -1);
@@ -123,6 +146,10 @@ export function nextCampaignPeriods(stored: CampaignPeriod[], before: boolean, a
     return [...periods, { fromMonth: cur, toMonth: null }];
   }
   if (!last || last.toMonth !== null) return periods;
+  if (keepCurrentMonth && last.fromMonth <= cur) {
+    last.toMonth = cur;
+    return periods;
+  }
   if (last.fromMonth > prev) return periods.slice(0, -1);
   last.toMonth = prev;
   return periods;
@@ -132,7 +159,11 @@ export function nextCampaignPeriods(stored: CampaignPeriod[], before: boolean, a
 // User-facing copy (refusals / warnings). Every refusal is explicit — no silent pass-through.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** 403 on every /v1/visibility/campaigns/* and /v1/visibility/audit/* route when the switch is off. */
+/**
+ * 403 on every /v1/visibility/campaigns/* WRITE route when the switch is off, and on every /v1/visibility/audit/* route
+ * for a tenant WITHOUT the lasting campaign marker (hasCampaignScopeConfig — owner 2027-01-02: after a switch-off the
+ * client keeps reviewing).
+ */
 export const CAMPAIGNS_OFF_MESSAGE = 'Visibility campaigns are not turned on for this client.';
 /** 403 — a non-GIFSY_ADMIN tried to change the switch (sending it unchanged is fine). */
 export const CAMPAIGNS_SWITCH_OWNER_ONLY_MESSAGE =
@@ -244,8 +275,9 @@ export const HOLD_REASON_TOO_LONG_MESSAGE = `The hold reason can be at most ${HO
 export const HOLD_ONLY_PENDING_MESSAGE = 'Only a capture that is waiting for review can be put on hold.';
 export const HOLD_ALREADY_MESSAGE = 'This capture is already on hold.';
 /**
- * Q4 (owner 2027-01-01): on a tenant with campaign scope information (hasCampaignScopeConfig — switch on OR recorded
- * campaign periods) the CLIENT reviews its own visibility photos; Gifsy is view-only. 403 on every Gifsy review
+ * Q4 (owner 2027-01-01): on a tenant with campaign scope information (hasCampaignScopeConfig — switch on OR the lasting
+ * campaignHistory marker OR recorded campaign periods; owner 2027-01-02: also after a switch-off) the CLIENT reviews its
+ * own visibility photos; Gifsy is view-only. 403 on every Gifsy review
  * decision and the `readOnlyReason` / `reviewReadOnlyReason` shown to Gifsy.
  */
 export const GIFSY_VIEW_ONLY_MESSAGE =

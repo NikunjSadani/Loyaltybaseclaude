@@ -4,7 +4,8 @@
  *   1. role: MIS_USER (auditor) · CLIENT_ADMIN (head office) · GIFSY_ADMIN working inside the client (assumed token);
  *      the grants screen: CLIENT_ADMIN + assumed GIFSY_ADMIN only;
  *   2. visibility enabled for the tenant;  3. capture mode PHOTO_APPROVAL;
- *   4. `visibilityConfig.campaigns === true` (cache busted — turning it off takes effect at once);
+ *   4. the LASTING campaign marker (hasCampaignScopeConfig — switch on, OR campaignHistory, OR recorded periods; cache
+ *      busted). Owner 2027-01-02: a switch-off does NOT stop the client's review — only adding campaign outlets stops;
  *   5. MIS_USER only: a live Visibility Auditor grant (auto-revoked here when the user is no longer an active MIS user);
  *   6. decisions only (forAuditDecision): an assumed GIFSY_ADMIN is view-only → 403 GIFSY_VIEW_ONLY_MESSAGE.
  * Tenant = the caller's JWT clientId (the assumed client for Gifsy) — never a request parameter.
@@ -19,7 +20,7 @@ import {
   AUDITOR_NO_GRANT_MESSAGE,
   CAMPAIGNS_OFF_MESSAGE,
   GIFSY_VIEW_ONLY_MESSAGE,
-  isCampaignsOn,
+  hasCampaignScopeConfig,
 } from './campaigns.contract';
 import { hasActiveAuditorGrant } from './auditor-grant';
 
@@ -74,7 +75,9 @@ export class VisibilityAuditGate {
     }
     this.tenantSettings.invalidate(clientId);
     const cfg = (await this.tenantSettings.getEffectiveSettings(clientId)).visibilityConfig;
-    if (!isCampaignsOn(cfg)) throw new ForbiddenException(CAMPAIGNS_OFF_MESSAGE);
+    // Owner decision 2027-01-02: the LASTING campaign marker, not the switch's current position — after a switch-off the
+    // client keeps reviewing (auditor + head office; Gifsy view-only). A tenant that never switched on (Bajaj) → 403.
+    if (!hasCampaignScopeConfig(cfg)) throw new ForbiddenException(CAMPAIGNS_OFF_MESSAGE);
     return cfg?.frequencyPerMonth ?? 1;
   }
 

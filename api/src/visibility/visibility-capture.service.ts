@@ -94,6 +94,7 @@ import {
   visibilityNotApplicable,
   visibilityUniverseBase,
   visibilityUniverseWhere,
+  liveCaptureScopeConfig,
   withoutCampaignScope,
   withVisibilityProgramWhere,
 } from './visibility-scope.helper';
@@ -697,7 +698,8 @@ export class VisibilityCaptureService {
           )
         : withVisibilityProgramWhere(
             { ...visibilityUniverseBase(user.clientId, config.outletScope), id: { in: [...reach] } },
-            config,
+            // Switched off: never the campaign outlets (a kept switch-off month, S2) — Bajaj: the same config object.
+            liveCaptureScopeConfig(config),
           ),
       select: {
         id: true,
@@ -910,7 +912,7 @@ export class VisibilityCaptureService {
         name: true,
         // The fields visibilityOutOfScopeReason reads (incl. the APPLIES-TO program facets) — not returned.
         // (Switch off → exactly OUT_OF_SCOPE_REASON_SELECT; on → + this month's live membership.)
-        ...outOfScopeReasonSelect(config, { month }),
+        ...outOfScopeReasonSelect(liveCaptureScopeConfig(config), { month }),
         outletType: { select: { code: true, name: true } },
       },
     });
@@ -924,7 +926,7 @@ export class VisibilityCaptureService {
     // membership of that campaign). Off → exactly the call of before.
     const inScope = campaignsOn
       ? await this.isOutletInStreamScope(user.clientId, outletId, config, stream)
-      : await this.isOutletInScope(user.clientId, outletId, config);
+      : await this.isOutletInScope(user.clientId, outletId, liveCaptureScopeConfig(config));
     // Campaigns on: the outlet's live campaigns this month (every campaign stream it has). Off → no read, no key.
     const liveCampaigns = campaignsOn
       ? (await this.liveMemberships(this.prisma, user.clientId, [outletId], month)).map((m) => this.campaignCard(m.campaign))
@@ -932,7 +934,8 @@ export class VisibilityCaptureService {
     let notInScopeReason: string | null = null;
     if (!inScope) {
       if (!campaignsOn) {
-        notInScopeReason = visibilityOutOfScopeReason(outlet, config) ?? 'This outlet is not in the visibility scope.';
+        notInScopeReason =
+          visibilityOutOfScopeReason(outlet, liveCaptureScopeConfig(config)) ?? 'This outlet is not in the visibility scope.';
       } else if (stream) {
         const member = liveCampaigns.some((c) => c.id === stream);
         // A member failing the outlet-level guards → that guard's words (the membership makes the type rule moot).
@@ -1194,7 +1197,7 @@ export class VisibilityCaptureService {
   ): Promise<boolean> {
     if ((await this.tenant.resolveVisibilityCaptureMode(clientId)) !== 'PHOTO_APPROVAL') return false;
     if (isCampaignsOn(config)) return this.isOutletInStreamScope(clientId, outletId, config, stream);
-    return this.isOutletInScope(clientId, outletId, config);
+    return this.isOutletInScope(clientId, outletId, liveCaptureScopeConfig(config));
   }
 
   /** recaptureOutletOk cached per (tenant, outlet, stream) for REACH_TTL_MS — used ONLY by the media-stream check. */
@@ -1311,7 +1314,8 @@ export class VisibilityCaptureService {
     const capture = await this.prisma.visibilityCapture.findFirst({
       where: { id: captureId, clientId: user.clientId },
       // Campaigns on: + the capture's campaign (its form labels the photos). Off → exactly the select of before.
-      select: isCampaignsOn(config) ? { ...SALES_PHOTO_CAPTURE_SELECT, campaignId: true } : SALES_PHOTO_CAPTURE_SELECT,
+      // Display: keyed on the LASTING marker (owner 2027-01-02 — a campaign capture keeps its form labels after a switch-off).
+      select: hasCampaignScopeConfig(config) ? { ...SALES_PHOTO_CAPTURE_SELECT, campaignId: true } : SALES_PHOTO_CAPTURE_SELECT,
     });
     const roleDenied = () => new ForbiddenException('Your role cannot view visibility photos.');
     const reach = this.lazy(() => this.reachOutletIds(user.clientId, caller.id));
@@ -1684,7 +1688,8 @@ export class VisibilityCaptureService {
     // (capture card + per-photo "Expected" line) — never a capture photo, so no team / month check applies.
     if (isGuideMediaKey(key, user.clientId)) return;
 
-    const { fieldIds, sampleKeys } = isCampaignsOn(config)
+    // Display (photo viewing): the LASTING marker — a campaign capture's photos stay viewable after a switch-off.
+    const { fieldIds, sampleKeys } = hasCampaignScopeConfig(config)
       ? await this.photoFieldInfo(user.clientId, true)
       : await this.photoFieldInfo(user.clientId);
     if (sampleKeys.has(key)) return;
@@ -1706,7 +1711,7 @@ export class VisibilityCaptureService {
     // Campaigns on: + the capture's stream (a key of EITHER stream's capture is found; the re-capture right is judged
     // on that capture's own stream). Off → exactly the select of before.
     const rowSelect = (
-      isCampaignsOn(config)
+      hasCampaignScopeConfig(config)
         ? { outletId: true, formValues: true, submittedBySalesUserId: true, status: true, windowKey: true, campaignId: true }
         : { outletId: true, formValues: true, submittedBySalesUserId: true, status: true, windowKey: true }
     ) as { outletId: true; formValues: true; submittedBySalesUserId: true; status: true; windowKey: true };
@@ -1862,7 +1867,7 @@ export class VisibilityCaptureService {
     config: VisibilityConfigSettings,
     stream: string | null,
   ) {
-    if (!isCampaignsOn(config)) return this.loadInScopeOutlet(clientId, outletId, config);
+    if (!isCampaignsOn(config)) return this.loadInScopeOutlet(clientId, outletId, liveCaptureScopeConfig(config));
     const month = this.currentStreamMonth(config);
     if (!stream) {
       try {
@@ -1933,7 +1938,7 @@ export class VisibilityCaptureService {
     if (!reach.has(dto.outletId)) {
       throw new ForbiddenException('This outlet is not within your team.');
     }
-    const outlet = await this.loadInScopeOutlet(user.clientId, dto.outletId, config);
+    const outlet = await this.loadInScopeOutlet(user.clientId, dto.outletId, liveCaptureScopeConfig(config));
 
     // The SAME resolution persistCapture uses (resolveFence) — no re-derived policy, so the two cannot drift.
     const geoFeatures = await this.resolveGeoFeatures(user.clientId);

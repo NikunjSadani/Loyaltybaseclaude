@@ -12,7 +12,7 @@ import {
   withoutCampaignScope,
   withVisibilityProgramWhere,
 } from './visibility-scope.helper';
-import { campaignRuleApplies, hasCampaignScopeConfig } from './campaigns/campaigns.contract';
+import { campaignRuleApplies, hasCampaignScopeConfig, isCampaignsOn } from './campaigns/campaigns.contract';
 
 export interface WeeklyReminderResult {
   /** Eligible tenants examined (visibilityEnabled AND capture mode PHOTO_APPROVAL). */
@@ -186,7 +186,9 @@ export class VisibilityNotifyService {
       select: { id: true, salesAssignments: assignmentSelect },
     });
     const pendingReps = standing.map((o) => o.salesAssignments[0]?.salesUser);
-    if (campaignRuleApplies(config, month)) {
+    // Campaign visits are reminded only while the switch is ON (owner 2027-01-02: after a switch-off no campaign visit is
+    // asked for — even in a switch-off month kept as a campaign month because captures were already taken, S2).
+    if (isCampaignsOn(config) && campaignRuleApplies(config, month)) {
       const memberships = await this.prisma.visibilityCampaignOutlet.findMany({
         where: {
           clientId,

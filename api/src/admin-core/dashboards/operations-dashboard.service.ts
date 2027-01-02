@@ -498,10 +498,10 @@ export class OperationsDashboardService {
   private async buildPhotoVisibility(clientId: string, month: string, flagDetails: boolean) {
     const cfg = (await this.tenantSettings.getEffectiveSettings(clientId)).visibilityConfig;
     const scoped = cfg.outletScope.length > 0;
-    // Tenants with campaign scope information (switch on OR recorded campaign periods — owner 2027-01-01): counted PER
-    // STREAM like the report screen (visibility-metrics "Capture STREAMS"): in scope = standing-scope outlets + the
-    // month's live campaign memberships; participating = those with a capture in their OWN stream. Every other tenant
-    // (Bajaj): exactly the queries of before.
+    // Tenants with campaign scope information (the lasting marker — hasCampaignScopeConfig): DISTINCT OUTLETS (S4,
+    // 2027-01-02 — the report's outletsInScope and the team view): in scope = standing-scope outlets ∪ outlets with a
+    // live campaign membership of the month; participating = of those, the outlets with a capture in their OWN stream.
+    // Every other tenant (Bajaj): exactly the queries of before.
     const streamed = hasCampaignScopeConfig(cfg);
     const universe = visibilityUniverseWhere(clientId, cfg);
     const participation: Promise<{ inScope: number; participating: number }> = streamed
@@ -547,7 +547,7 @@ export class OperationsDashboardService {
       flagDetailsAvailable: flagDetails,
       importedMonth,
       ...(importedMonth ? { importedMonthNote: IMPORTED_MONTH_NOTE } : {}),
-      /** Campaign-scope tenants: visits due / with a capture, per stream (an outlet in both streams counts twice). */
+      /** Distinct outlets (campaign-scope tenants too: an outlet in both streams counts ONCE — S4). */
       participatingOutlets: participating,
       inScopeOutlets: inScope,
       participationPct: importedMonth ? null : OperationsDashboardService.pct(participating, inScope),

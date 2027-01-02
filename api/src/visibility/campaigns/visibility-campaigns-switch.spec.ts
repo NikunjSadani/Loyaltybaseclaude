@@ -47,10 +47,12 @@ const oneAMonth = {
 
 describe('visibilityConfig.campaigns — PUT /visibility/config (VisibilityAdminService.setConfig)', () => {
   const mockPrisma = {
-    programSetting: { upsert: jest.fn() },
+    // findUnique / findFirst: the S3 first-switch-on lookup; visibilityCapture.count: the S2 switch-off month check.
+    programSetting: { upsert: jest.fn(), findUnique: jest.fn() },
     salesHierarchyLevel: { findMany: jest.fn() },
-    auditLog: { create: jest.fn() },
+    auditLog: { create: jest.fn(), findFirst: jest.fn() },
     outlet: { groupBy: jest.fn() },
+    visibilityCapture: { count: jest.fn() },
   };
   const mockTenant = { resolveVisibilityEnabled: jest.fn(), resolveVisibilityCaptureMode: jest.fn() };
   const mockSettings = { getEffectiveSettings: jest.fn(), invalidate: jest.fn() };
@@ -66,6 +68,9 @@ describe('visibilityConfig.campaigns — PUT /visibility/config (VisibilityAdmin
     mockTenant.resolveVisibilityEnabled.mockResolvedValue(true);
     mockTenant.resolveVisibilityCaptureMode.mockResolvedValue('PHOTO_APPROVAL');
     mockPrisma.programSetting.upsert.mockResolvedValue({ id: 'ps1' });
+    mockPrisma.programSetting.findUnique.mockResolvedValue({ id: 'ps1' });
+    mockPrisma.auditLog.findFirst.mockResolvedValue(null);
+    mockPrisma.visibilityCapture.count.mockResolvedValue(0);
     mockPrisma.salesHierarchyLevel.findMany.mockResolvedValue([
       { code: 'XSR', name: 'ISR', level: 1 },
       { code: 'SO', name: 'SO', level: 2 },
@@ -301,6 +306,27 @@ describe('visibilityConfig.campaigns — generic Gifsy Settings writer (AdminCor
           key: 'visibilityConfig',
           value: { ...oneAMonth, campaignPeriods: [{ fromMonth: '2026-01', toMonth: null }] },
         }),
+      ).rejects.toThrow(new ForbiddenException(CAMPAIGNS_SWITCH_SETTINGS_PANEL_MESSAGE));
+      expect(mockPrisma.programSetting.upsert).not.toHaveBeenCalled();
+    }
+  });
+
+  it('campaignHistory (owner 2027-01-02): an ABSENT key carries a stored true (also while OFF); any change → 403', async () => {
+    storedRow({ ...oneAMonth, campaignHistory: true });
+    await service.upsertSetting(gifsy, { key: 'visibilityConfig', value: oneAMonth });
+    expect(written()).toEqual({ ...oneAMonth, campaignHistory: true });
+    mockPrisma.programSetting.upsert.mockClear();
+    storedRow({ ...oneAMonth, campaignHistory: true });
+    await service.upsertSetting(gifsy, { key: 'visibilityConfig', value: { ...oneAMonth, campaignHistory: true } });
+    expect(written().campaignHistory).toBe(true);
+    for (const [stored, sent] of [
+      [{ ...oneAMonth, campaignHistory: true }, false],
+      [oneAMonth, true],
+    ] as const) {
+      mockPrisma.programSetting.upsert.mockClear();
+      storedRow(stored);
+      await expect(
+        service.upsertSetting(gifsy, { key: 'visibilityConfig', value: { ...oneAMonth, campaignHistory: sent } }),
       ).rejects.toThrow(new ForbiddenException(CAMPAIGNS_SWITCH_SETTINGS_PANEL_MESSAGE));
       expect(mockPrisma.programSetting.upsert).not.toHaveBeenCalled();
     }
