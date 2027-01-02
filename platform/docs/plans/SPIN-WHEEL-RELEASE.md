@@ -11,23 +11,36 @@ Prepared 2027-01-02. **Not released. Every step marked OWNER needs the owner's o
 - No new secret or setting. `EDGE_SECRET`, `GCS_BUCKET` and `MSG91_AUTH_KEY` are present on production (names checked 2027-01-02).
 
 ## Steps
-1. Full gates green on the release branch.
+1. Full gates green on the release branch. Then push the **branch** (OWNER: needs an OK) and run the GitHub workflow
+   "Pre-release — real-Postgres DB tests" on it. The production release requires those tests, two wheel race suites are new in
+   them, and they have time limits that were only ever met on the laptop.
 2. OWNER: go-ahead, naming production.
 3. If `main` has moved, merge it in and run the gates again.
-4. Database backup on demand (note its id).
+4. Database backup on demand (note its id). Note the names of the API and frontend revisions now serving.
+   Pick a quiet time with no bulk outlet or hierarchy upload running: the migration gives up after waiting 5 s for a busy table.
 5. Push the release branch to `main`. Do not merge `develop`.
 6. OWNER: Actions → "Deploy — Production (main)" → Run workflow. Never re-run an old run.
-7. Check: serving version, migrations, sign-in page of every live client, no `/spin` or `/wheel` for clients without the
-   switch, scratch-only client and zonal admin sign-in as before, no error logs.
+7. Check: serving version, migrations, sign-in page of every live client, no wheel menu for clients without the
+   switch (`/wheel` then says "not switched on"; `/spin/<code>` loads and says not found), scratch-only client and zonal admin sign-in as before, no error logs.
 8. Merge `main` back into `develop`.
 
-**Going back:** redeploy the previous `main`. The new tables can stay; the old version does not read them.
+**Going back:** send Cloud Run traffic to the two revisions noted in step 4, then revert on `main`. The new tables can stay; the
+old version does not read them.
+
+**If the migration step fails** (busy table): the old version keeps serving, but every later release is refused (P3009). Check that no
+`spin_*` table exists, then, with the owner's OK, run `prisma migrate resolve --rolled-back 20261225100100_spin_wheel_core`
+through the production migration job and release again.
+
+**Review 2027-01-02:** independent audit of the whole difference to production: nothing breaks or changes for clients without the wheel.
+Known, can wait: `InstallBeacon.tsx` does not skip `/spin/`, so an installed app there makes a few refused background calls
+(shared file, needs its own OK).
 
 ## Before the first real campaign
 | Item | Who |
 |---|---|
 | Real-phone test on staging (STGTEST1, until 2027-01-12) | Owner |
 | Templates below approved in MSG91 and typed into the campaign | Owner submits, Gifsy admin types |
+| The edge passes the visitor address on production (else link sign-in refuses everyone): seen by the next line | Claude |
 | One OTP and one claim on a real phone on production, in a small TEST campaign | Owner + Claude |
 | Client's `spinWheel` switch on | Owner |
 | CA's answer. Gifts cannot be marked as sent before the campaign's tax decision is recorded | Owner |
