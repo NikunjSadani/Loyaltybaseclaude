@@ -12,8 +12,10 @@ import { haversineMeters, isUsableReference } from '../visibility/geo-fence.help
 export const PLACE_MAX_RADIUS_M = 25_000;
 /** The nearest outlets that vote on the city. */
 export const PLACE_VOTERS = 15;
-/** The bounding-box half-size queried (degrees latitude; ~27.8 km — just over the radius). */
-const BOX_LAT_DEG = 0.25;
+/** The bounding-box half-sizes tried in turn (degrees latitude; the last, ~27.8 km, is just over the radius). */
+const BOX_STEPS_DEG = [0.02, 0.06, 0.25] as const;
+/** Rows read per box at most. */
+const BOX_ROW_CAP = 2000;
 
 export interface PlaceCandidate {
   lat: number;
@@ -70,17 +72,25 @@ export async function resolvePlaceCity(
   lng: number,
 ): Promise<string | null> {
   if (!isUsableFix(lat, lng)) return null;
-  const lngDeg = BOX_LAT_DEG / Math.max(0.2, Math.cos((lat * Math.PI) / 180));
-  const rows = await prisma.outlet.findMany({
-    where: {
-      clientId,
-      deletedAt: null,
-      latitude: { gte: lat - BOX_LAT_DEG, lte: lat + BOX_LAT_DEG },
-      longitude: { gte: lng - lngDeg, lte: lng + lngDeg },
-    },
-    select: { latitude: true, longitude: true, city: true },
-    take: 2000,
-  });
+  // Growing boxes (~2 km → ~7 km → ~28 km): the first box that holds enough outlets is voted on, so in a dense metro
+  // the NEAREST outlets are always in the set (a capped, unordered read of one big box could miss them), and the
+  // stable order keeps GET and approve on the same rows (same city → same text hash).
+  let rows: Array<{ latitude: unknown; longitude: unknown; city: string | null }> = [];
+  for (const half of BOX_STEPS_DEG) {
+    const lngDeg = half / Math.max(0.2, Math.cos((lat * Math.PI) / 180));
+    rows = await prisma.outlet.findMany({
+      where: {
+        clientId,
+        deletedAt: null,
+        latitude: { gte: lat - half, lte: lat + half },
+        longitude: { gte: lng - lngDeg, lte: lng + lngDeg },
+      },
+      select: { latitude: true, longitude: true, city: true },
+      orderBy: [{ id: 'asc' }],
+      take: BOX_ROW_CAP,
+    });
+    if (rows.length >= PLACE_VOTERS) break; // enough voters — the nearest outlets are inside this (smallest) box
+  }
   return pickPlaceCity(
     { lat, lng },
     rows.map((r) => ({ lat: Number(r.latitude), lng: Number(r.longitude), city: r.city })),

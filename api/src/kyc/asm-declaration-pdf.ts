@@ -16,7 +16,8 @@ export interface AsmDeclarationPdfInput {
   textHash: string;
   signature: { bytes: Uint8Array; kind: 'png' | 'jpg' };
   /** Audit footer (outside the declaration text): IST sign time, masked OTP phone, how the place was taken. */
-  audit: { signedAtIst: string; otpPhoneMasked: string | null; placeSource: 'GPS' | 'TYPED' };
+  /** placeSource: GPS city / typed because no location / typed because no city was found from the GPS fix. */
+  audit: { signedAtIst: string; otpPhoneMasked: string | null; placeSource: 'GPS' | 'TYPED' | 'TYPED_NO_CITY' };
 }
 
 /** 'png' | 'jpg' from the magic bytes, else null (only these two can be embedded). */
@@ -179,7 +180,13 @@ export async function buildAsmDeclarationPdf(input: AsmDeclarationPdfInput): Pro
   // Audit footer — outside the declaration text.
   const a = input.audit;
   line(
-    `Signed ${a.signedAtIst} IST · OTP verified on the approver's registered mobile ${a.otpPhoneMasked ?? '—'} · Place ${a.placeSource === 'GPS' ? 'from GPS' : 'typed by the approver (GPS unavailable)'}`,
+    `Signed ${a.signedAtIst} IST · OTP verified on the approver's registered mobile ${a.otpPhoneMasked ?? '—'} · Place ${
+      a.placeSource === 'GPS'
+        ? 'from GPS'
+        : a.placeSource === 'TYPED_NO_CITY'
+          ? 'typed by the approver (no city found from GPS)'
+          : 'typed by the approver (location unavailable)'
+    }`,
     { size: 7.5, color: GREY },
   );
   line(`Declaration text SHA-256: ${input.textHash}`, { size: 7.5, color: GREY });

@@ -57,6 +57,8 @@ export interface ApproverDeclarationRecordView {
   approverEmployeeCode: string | null;
   place: string | null;
   placeSource: 'GPS' | 'TYPED' | null;
+  /** A GPS fix was taken — with a TYPED place it means no city was found from the fix. */
+  placeGpsFix: boolean;
   otpVerifiedAt: string | null;
   textHash: string | null;
   document: AsmDeclarationDocument | null;
@@ -118,6 +120,7 @@ export function parseApproverDeclarationRecord(v: unknown): ApproverDeclarationR
     approverEmployeeCode: str(o.approverEmployeeCode),
     place: str(o.place),
     placeSource: o.placeSource === 'GPS' || o.placeSource === 'TYPED' ? o.placeSource : null,
+    placeGpsFix: o.placeGpsFix === true,
     otpVerifiedAt: str(o.otpVerifiedAt),
     textHash: str(o.textHash),
     document: parseDeclarationDocument(o.document),

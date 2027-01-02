@@ -124,15 +124,24 @@ describe('approver-place (offline city from the outlet master)', () => {
   it('tidyCity title-cases', () => {
     expect(tidyCity('NAVI  MUMBAI')).toBe('Navi Mumbai');
   });
-  it('resolvePlaceCity: ONE bounded, tenant-scoped query; an unusable fix never queries', async () => {
+  it('resolvePlaceCity: growing tenant-scoped boxes, stable order; stops once enough voters; unusable fix never queries', async () => {
     const findMany = jest.fn().mockResolvedValue([{ latitude: '18.521', longitude: '73.857', city: 'Pune' }]);
     const db = { outlet: { findMany } } as never;
     await expect(resolvePlaceCity(db, 'bajaj', PUNE.lat, PUNE.lng)).resolves.toBe('Pune');
-    const where = findMany.mock.calls[0][0].where;
-    expect(where).toMatchObject({ clientId: 'bajaj', deletedAt: null });
-    expect(where.latitude.gte).toBeCloseTo(18.2704);
-    await expect(resolvePlaceCity(db, 'bajaj', 0, 0)).resolves.toBeNull();
+    expect(findMany).toHaveBeenCalledTimes(3); // 1 row < 15 voters → every box tried
+    const [first, , last] = findMany.mock.calls.map((c) => c[0]);
+    expect(first.where).toMatchObject({ clientId: 'bajaj', deletedAt: null });
+    expect(first.orderBy).toEqual([{ id: 'asc' }]);
+    expect(first.where.latitude.gte).toBeCloseTo(18.5004);
+    expect(last.where.latitude.gte).toBeCloseTo(18.2704);
+    // A dense first box (≥ 15 outlets) is enough — one query.
+    findMany.mockClear();
+    findMany.mockResolvedValue(Array.from({ length: 20 }, () => ({ latitude: '18.521', longitude: '73.857', city: 'Pune' })));
+    await expect(resolvePlaceCity(db, 'bajaj', PUNE.lat, PUNE.lng)).resolves.toBe('Pune');
     expect(findMany).toHaveBeenCalledTimes(1);
+    findMany.mockClear();
+    await expect(resolvePlaceCity(db, 'bajaj', 0, 0)).resolves.toBeNull();
+    expect(findMany).not.toHaveBeenCalled();
   });
 });
 

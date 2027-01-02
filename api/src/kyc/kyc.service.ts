@@ -283,6 +283,8 @@ export const ASM_DECL_DOC_REFUSED_MESSAGE = 'The ASM declaration can only be att
 export const ASM_DECL_NOT_NEEDED_MESSAGE = 'No declaration is needed at this approval step.';
 export const ASM_DECL_MISSING_PARTS_MESSAGE = 'Sign the declaration and verify the OTP sent to your mobile to approve.';
 export const ASM_DECL_SIGNATURE_IMAGE_MESSAGE = 'The signature must be a PNG or JPEG image.';
+export const ASM_DECL_SIGNATURE_UNREADABLE_MESSAGE =
+  'Your signature image could not be read — clear the pad, sign again and approve.';
 export const ASM_DECL_PDF_STORE_FAILED_MESSAGE = 'Could not save the signed declaration — please try again.';
 export const ASM_DECL_INVALID_REF_MESSAGE = 'Invalid declaration document reference';
 export const ASM_DECL_CHANGED_MESSAGE = 'The declaration text changed — reload it, then sign and verify again.';
@@ -5627,8 +5629,10 @@ export class KycService {
       return result;
     });
 
-    // FIX 2: never ship the internal payoutCarried bookkeeping.
-    return { submission: { ...updated, proposedPartner: stripPayoutCarried(updated.proposedPartner) } };
+    // FIX 2: never ship the internal payoutCarried bookkeeping. The Sub-D ASM-declaration snapshot (storage keys) never
+    // ships raw either — and its key is dropped for every row, so this response is unchanged for every tenant.
+    const { approverDeclaration: _decl, ...updatedNoDecl } = updated;
+    return { submission: { ...updatedNoDecl, proposedPartner: stripPayoutCarried(updated.proposedPartner) } };
   }
 
   // ─── Sub-Stockist KYC policy (platform/docs/plans/SUBSTOCKIST-KYC.md) ─────────────────────────────────────────
@@ -5751,7 +5755,7 @@ export class KycService {
     const o = sub?.outlet;
     const outletAddress = composeDeclAddress({
       addressLine1: pick('addressLine1', o?.addressLine1),
-      addressLine2: t(o?.addressLine2),
+      addressLine2: pick('addressLine2', o?.addressLine2),
       city: pick('city', o?.city),
       state: pick('state', o?.state),
       pincode: pick('pincode', o?.pincode),
@@ -5954,6 +5958,8 @@ export class KycService {
       approverEmployeeCode: snap?.approverEmployeeCode ?? null,
       place: snap?.place ?? null,
       placeSource: snap?.placeSource ?? null,
+      /** A GPS fix was taken (a TYPED place with a fix = no city was found from it). */
+      placeGpsFix: snap ? snap.placeLat != null && snap.placeLng != null : null,
       otpVerifiedAt: snap?.otpVerifiedAt ?? null,
       textHash: snap?.textHash ?? null,
       document: snap?.document ?? null,
@@ -6056,6 +6062,24 @@ export class KycService {
       const sig = await this.storage.downloadBytes(sigKey, 2 * 1024 * 1024);
       const sigKind = signatureImageKind(sig?.bytes);
       if (!sig || !sigKind) throw new BadRequestException(ASM_DECL_SIGNATURE_IMAGE_MESSAGE);
+      // Server-built PDF from the snapshot — rendered BEFORE the OTP is claimed, so an undecodable signature image is
+      // refused (re-sign) without burning an OTP attempt. Uploaded only after the OTP is verified (below).
+      let pdfBytes: Uint8Array;
+      try {
+        pdfBytes = await buildAsmDeclarationPdf({
+          document: decl.document,
+          textHash: decl.textHash,
+          signature: { bytes: sig.bytes, kind: sigKind },
+          audit: {
+            signedAtIst: ddmmyyyyHhmmIst(now),
+            otpPhoneMasked: maskPhone(phone),
+            placeSource: decl.placeSource === 'TYPED' && decl.gpsCityNotFound ? 'TYPED_NO_CITY' : decl.placeSource,
+          },
+        });
+      } catch (e) {
+        this.logger.error(`[asm-declaration-pdf] render failed for ${submission.id}: ${e instanceof Error ? e.message : String(e)}`);
+        throw new BadRequestException(ASM_DECL_SIGNATURE_UNREADABLE_MESSAGE);
+      }
       // OTP — sent to the approver's OWN phone for THIS submission (sendApproverDeclarationOtp). Claim-before-compare.
       const otpRecord = await this.prisma.otpCode.findFirst({
         where: { phone, purpose: 'KYC_APPROVER_DECLARATION', referenceId: submission.id, verifiedAt: null, expiresAt: { gt: new Date() } },
@@ -6077,20 +6101,8 @@ export class KycService {
       }
       approverOtpId = otpRecord.id;
       const nowIso = now.toISOString();
-      // Server-built PDF from the snapshot (uploaded BEFORE the transaction — storage is not transactional; deleted
-      // again if the guarded transition below loses). A render failure → 400 (re-sign), an upload failure → 503.
-      let pdfBytes: Uint8Array;
-      try {
-        pdfBytes = await buildAsmDeclarationPdf({
-          document: decl.document,
-          textHash: decl.textHash,
-          signature: { bytes: sig.bytes, kind: sigKind },
-          audit: { signedAtIst: ddmmyyyyHhmmIst(now), otpPhoneMasked: maskPhone(phone), placeSource: decl.placeSource },
-        });
-      } catch (e) {
-        this.logger.error(`[asm-declaration-pdf] render failed for ${submission.id}: ${e instanceof Error ? e.message : String(e)}`);
-        throw new BadRequestException(ASM_DECL_SIGNATURE_IMAGE_MESSAGE);
-      }
+      // Uploaded BEFORE the transaction (storage is not transactional); deleted again if the guarded transition below
+      // loses. An upload failure → 503, nothing written.
       const pdfKey = this.storage.generateKey(`kyc/${user.clientId}`, ASM_DECL_FILE_NAME);
       try {
         await this.storage.uploadFile(Buffer.from(pdfBytes), pdfKey, 'application/pdf');

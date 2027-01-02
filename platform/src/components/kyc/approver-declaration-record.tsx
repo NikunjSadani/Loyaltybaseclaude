@@ -55,7 +55,17 @@ export function ApproverDeclarationRecord({ decl, pdfUrl, showDocument = true }:
               <dt className="text-gray-500 w-24 shrink-0">Place</dt>
               <dd className="text-gray-800" data-testid="approver-decl-place-value">
                 {decl.place ?? '—'}
-                {decl.placeSource ? <span className="text-gray-500"> ({decl.placeSource === 'GPS' ? 'from GPS' : 'typed — GPS unavailable'})</span> : null}
+                {decl.placeSource ? (
+                  <span className="text-gray-500">
+                    {' '}(
+                    {decl.placeSource === 'GPS'
+                      ? 'from GPS'
+                      : decl.placeGpsFix
+                        ? 'typed — no city found from GPS'
+                        : 'typed — location unavailable'}
+                    )
+                  </span>
+                ) : null}
               </dd>
             </div>
             <div className="flex gap-2">

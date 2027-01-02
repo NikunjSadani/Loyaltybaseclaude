@@ -62,7 +62,8 @@ export const KYC_REVIEW_DUMP_KIND: ExportKindDef<ReviewDumpParams> = {
     // flag-off-only scope (Deoleo) gets exactly the established 40 columns.
     const routing = await kyc.fastTrackInScope(ctx.user);
     const govReg = await govRegInScope(ctx);
-    // Trailing "ASM Declaration" column ONLY when a Bajaj Sub-D policy is in scope (fails closed → no column).
+    // Trailing "ASM Declaration" column ONLY when a Bajaj Sub-D policy is in scope (a Deoleo-only scope never gets it;
+    // a read error on a Bajaj-including scope shows the column rather than hide declarations).
     const asmDecl = await kyc.asmDeclarationInScope(ctx.user);
     const headers = kycReviewDumpHeaders(routing, govReg, asmDecl);
     const sheet = await out.addSheet('KYC Review Dump', headers, { widths: kycDumpColumnWidths(headers) });

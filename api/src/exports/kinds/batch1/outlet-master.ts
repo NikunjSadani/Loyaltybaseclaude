@@ -569,9 +569,11 @@ async function runOutletMaster(
         row[ASM_DECLARATION_HEADER] = asmDoc
           ? linkFor(asmDoc)
           : sub && o.outletType?.code && ssTypeCodes.has(o.outletType.code)
-            ? isFieldApprovalStatus(sub.status) || sub.status === 'DRAFT'
-              ? 'Not signed yet'
-              : ASM_DECLARATION_NOT_ON_FILE
+            ? sub.status === 'PENDING_GIFSY' || sub.status === 'APPROVED'
+              ? ASM_DECLARATION_NOT_ON_FILE // reached Gifsy without one (passed the manager step before go-live)
+              : isFieldApprovalStatus(sub.status) || sub.status === 'DRAFT'
+                ? 'Not signed yet'
+                : 'Not signed' // rejected / sent back before the ASM step — the resubmission gets its own
             : '';
       }
       if (govReg && approvedByPartner) {
