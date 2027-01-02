@@ -143,9 +143,10 @@ function rejectedRows(n: number): RejectedKycRow[] {
 }
 
 /** Serves `all` in (createdAt, id) keyset pages like the real page methods; records the cursors it was given. */
-function pagingKyc(allEntries: KycReviewDumpEntry[], allRows: RejectedKycRow[], routing = true) {
+function pagingKyc(allEntries: KycReviewDumpEntry[], allRows: RejectedKycRow[], routing = true, asmDecl = false) {
   const cursors: Array<KycExportCursor | null> = [];
   const users: JwtPayload[] = [];
+  const origins: Array<string | null | undefined> = [];
   const page = <T,>(all: T[], after: KycExportCursor | null, take: number) => {
     const start = after ? Number(after.id) + 1 : 0;
     const slice = all.slice(start, start + take);
@@ -160,9 +161,16 @@ function pagingKyc(allEntries: KycReviewDumpEntry[], allRows: RejectedKycRow[], 
       users.push(u);
       return routing;
     },
-    reviewDumpPage: async (u: JwtPayload, after: KycExportCursor | null, take: number) => {
+    // Whether a Bajaj Sub-D policy is in the requester's scope → the trailing ASM Declaration column.
+    asmDeclarationInScope: async (u: JwtPayload) => {
+      users.push(u);
+      return asmDecl;
+    },
+    origins,
+    reviewDumpPage: async (u: JwtPayload, after: KycExportCursor | null, take: number, origin?: string | null) => {
       cursors.push(after);
       users.push(u);
+      origins.push(origin);
       const { slice, next } = page(allEntries, after, take);
       return { entries: slice, next };
     },
@@ -233,6 +241,27 @@ describe('kyc-review-dump export kind', () => {
     const got = expectSameWorkbook(res.buffer, oldReviewDump(all, false));
     expect(got.rows['KYC Review Dump'][0]).toHaveLength(40);
     expect(got.rows['KYC Review Dump'][0]).not.toContain('Routing');
+    expect(got.rows['KYC Review Dump'][0]).not.toContain('ASM Declaration');
+  });
+
+  it('Bajaj Sub-D in scope → ONE trailing "ASM Declaration" column: link / "Not on file" / blank; origin passed through', async () => {
+    const all = entries(3).map((e, i) => ({
+      ...e,
+      asmDeclaration: [{ signed: true, url: 'https://api.gifsy.in/v1/kyc/documents/view?token=t' }, { signed: false }, null][i],
+    }));
+    const kyc = pagingKyc(all, [], true, true);
+    const res = await runKindToBuffer(KYC_REVIEW_DUMP_KIND, { requestOrigin: 'https://api.gifsy.in' }, {
+      prisma, moduleRef: refs(kyc), user: gifsy,
+    });
+    const back = readBack(res.buffer);
+    const rows = back.rows['KYC Review Dump'];
+    const header = rows[0];
+    expect(header[header.length - 1]).toBe('ASM Declaration');
+    expect(header).toHaveLength(42); // 40 + Routing + ASM Declaration
+    expect(rows[2][header.length - 1]).toBe('Not on file');
+    expect(rows[3][header.length - 1] ?? '').toBe('');
+    expect(JSON.stringify(back.links['KYC Review Dump'])).toContain('https://api.gifsy.in/v1/kyc/documents/view?token=t');
+    expect(kyc.origins.every((o) => o === 'https://api.gifsy.in')).toBe(true);
   });
 });
 

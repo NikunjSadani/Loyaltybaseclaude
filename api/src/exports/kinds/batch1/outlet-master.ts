@@ -38,8 +38,10 @@ import {
 } from './gov-reg-approved';
 import { istDateKey } from '../../../common/ist-date';
 import { isKycInFlight, isReKycPending } from '../../../common/kyc-rekyc.helper';
-import { rungIdHeader, rungNameHeader, rungPhoneHeader } from '../../../common/hierarchy-labels';
+import { isBajajTenant, rungIdHeader, rungNameHeader, rungPhoneHeader } from '../../../common/hierarchy-labels';
 import { mintDocViewToken } from '../../../kyc/doc-view-token';
+import { ASM_DECLARATION_HEADER, ASM_DECLARATION_NOT_ON_FILE } from '../../../kyc/kyc-review-dump';
+import { isFieldApprovalStatus } from '../../../kyc/kyc-live-approver';
 import { hasFastTrackMarker } from '../../../kyc/kyc-fast-track.helper';
 import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
 import { BATCH1_PAGE_SIZE, rawObject, utcDateKey } from './common';
@@ -92,9 +94,9 @@ function baseOutletMasterHeaders(clientId: string): string[] {
  * Headers for a tenant: base, plus — when `outletMasterGeo` is on (Bajaj) — the outlet-coordinate columns
  * 'Latitude'/'Longitude' right after 'Metro' (the upload template's names, so the file round-trips).
  */
-export function outletMasterHeaders(geoEnabled: boolean, clientId: string, govReg = false): string[] {
+export function outletMasterHeaders(geoEnabled: boolean, clientId: string, govReg = false, asmDecl = false): string[] {
   const base = baseOutletMasterHeaders(clientId);
-  if (!geoEnabled && !govReg) return base;
+  if (!geoEnabled && !govReg && !asmDecl) return base;
   const h = [...base];
   if (geoEnabled) {
     const at = h.indexOf('Metro');
@@ -107,6 +109,12 @@ export function outletMasterHeaders(geoEnabled: boolean, clientId: string, govRe
     h.splice(at, 1, GOV_REG_EXPORT_HEADERS.doc, GOV_REG_EXPORT_HEADERS.type, GOV_REG_EXPORT_HEADERS.number);
     // Owner decision 2026-11-29 (approved values only): an in-progress re-KYC is described in ONE trailing column.
     h.push(GOV_REG_PENDING_HEADER);
+  }
+  if (asmDecl) {
+    // Bajaj Sub-D ASM declaration (SUBSTOCKIST-KYC.md §5.8) — a tenant with a SUBSTOCKIST outlet type on Bajaj only:
+    // the signed PDF link right after the other KYC document links.
+    const at = h.indexOf('Self-Declaration');
+    h.splice(at >= 0 ? at + 1 : h.length, 0, ASM_DECLARATION_HEADER);
   }
   return h;
 }
@@ -381,7 +389,18 @@ async function runOutletMaster(
   const geoEnabled = ((client?.features ?? {}) as Record<string, unknown>).outletMasterGeo === true;
   // Government Registration Document columns — that tenant's kycGovRegistrationDoc flag (like geoEnabled).
   const govReg = isGovRegistrationEnabled(client?.features);
-  const headers = outletMasterHeaders(geoEnabled, clientId, govReg);
+  // Bajaj Sub-D ASM declaration column — Bajaj only, and only when one of its outlet types is under the SUBSTOCKIST
+  // policy (every other tenant, incl. Deoleo, never runs this query and keeps its exact file).
+  const ssTypeCodes = new Set<string>();
+  if (isBajajTenant(clientId)) {
+    const ssConfigs = await prisma.outletTypeClientConfig.findMany({
+      where: { clientId, kycPolicy: 'SUBSTOCKIST' },
+      select: { outletType: { select: { code: true } } },
+    });
+    for (const c of ssConfigs) if (c.outletType?.code) ssTypeCodes.add(c.outletType.code);
+  }
+  const asmDecl = ssTypeCodes.size > 0;
+  const headers = outletMasterHeaders(geoEnabled, clientId, govReg, asmDecl);
 
   // Per-tenant outlet-type display labels: "Outlet Type" = displayName ?? name.
   const typeConfigs = await prisma.outletTypeClientConfig.findMany({
@@ -455,6 +474,16 @@ async function runOutletMaster(
     // Government Registration Document (flag ON only): each partner's latest APPROVED submission + its registration
     // documents in ONE query for the page — the registration columns show approved values only (owner 2026-11-29).
     const approvedByPartner = govReg ? await loadApprovedGovRegistration(prisma, clientId, partnerIds) : null;
+    // Bajaj Sub-D: the signed ASM declaration PDF of each latest submission (newest wins), ONE query per page.
+    const asmDocBySub = new Map<string, { id: string }>();
+    if (asmDecl && subIds.length) {
+      const asmDocs = await prisma.kycDocument.findMany({
+        where: { kycSubmissionId: { in: subIds }, documentType: { in: ['ASM_DECLARATION'] } },
+        select: { id: true, kycSubmissionId: true },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      });
+      for (const d of asmDocs) if (!asmDocBySub.has(d.kycSubmissionId)) asmDocBySub.set(d.kycSubmissionId, { id: d.id });
+    }
 
     // Enrolling + approving employees (actor User id → its SalesUser in this tenant), cached across pages.
     const wanted = new Set<string>();
@@ -534,6 +563,19 @@ async function runOutletMaster(
       row['GST'] = o.partner?.gstNumber ?? '';
       row['PAN'] = o.partner?.panNumber ?? '';
       for (const d of DOC_COLUMNS) row[d.header] = docLink(sub, d.type);
+      if (asmDecl) {
+        // Link when signed; a Sub-D outlet's KYC without one says so (never a silent blank); other types stay blank.
+        const asmDoc = sub ? asmDocBySub.get(sub.id) : undefined;
+        row[ASM_DECLARATION_HEADER] = asmDoc
+          ? linkFor(asmDoc)
+          : sub && o.outletType?.code && ssTypeCodes.has(o.outletType.code)
+            ? sub.status === 'PENDING_GIFSY' || sub.status === 'APPROVED'
+              ? ASM_DECLARATION_NOT_ON_FILE // reached Gifsy without one (passed the manager step before go-live)
+              : isFieldApprovalStatus(sub.status) || sub.status === 'DRAFT'
+                ? 'Not signed yet'
+                : 'Not signed' // rejected / sent back before the ASM step — the resubmission gets its own
+            : '';
+      }
       if (govReg && approvedByPartner) {
         // APPROVED values only (owner 2026-11-29): the newest Government Registration Document (any of the six types)
         // on the latest APPROVED submission — its link, type label and number (GST → the live GSTIN, the same value as

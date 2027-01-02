@@ -182,13 +182,33 @@ export interface KycReviewDumpEntry {
   /** GIFSY-reject fast-track marker → the "Routing" cell (absent/null = routed normally → blank). */
   fastTrack?: KycFastTrack | null;
   govRegistration?: import('../common/gov-registration').GovRegistrationSummary | null; // KYC-GOV-REGISTRATION §4.6
+  /**
+   * Bajaj Sub-D ASM declaration (SUBSTOCKIST-KYC.md §5.8) → the trailing "ASM Declaration" cell. Absent/null = not a
+   * Sub-D KYC (blank). `url` absent on a signed one = the link could not be signed here (said in the cell, never blank).
+   */
+  asmDeclaration?: { signed: boolean; url?: string } | null;
+}
+
+/** Trailing review-dump / Outlet Master column for the Bajaj Sub-D ASM declaration PDF. */
+export const ASM_DECLARATION_HEADER = 'ASM Declaration';
+/** Cell text when a Sub-D KYC has no declaration on file (it passed the approver step before it was required). */
+export const ASM_DECLARATION_NOT_ON_FILE = 'Not on file';
+/** Cell text when the declaration is signed but no link could be made for this file. */
+export const ASM_DECLARATION_NO_LINK = 'Signed — open it in the portal';
+
+/** The "ASM Declaration" cell: a hyperlink, or a loud text when there is no link; '' for a non-Sub-D row. */
+export function asmDeclarationCell(a: { signed: boolean; url?: string } | null | undefined): XlsxCell {
+  if (!a) return '';
+  if (!a.signed) return ASM_DECLARATION_NOT_ON_FILE;
+  return a.url ? { __hyperlink: true, text: 'Open', target: a.url } : ASM_DECLARATION_NO_LINK;
 }
 
 /**
  * The header strings in order: 20 context + 6 document + 14 per-field Decision/Remark (40), plus a trailing "Routing"
  * ONLY when `routing` (a gifsyRejectFastTrack tenant is in scope). Default false → the established 40 columns.
+ * `asmDecl` (a Bajaj Sub-D policy in scope) appends ONE trailing "ASM Declaration" column after everything.
  */
-export function kycReviewDumpHeaders(routing = false, govReg = false): string[] {
+export function kycReviewDumpHeaders(routing = false, govReg = false, asmDecl = false): string[] {
   const perFieldHeaders: string[] = [];
   for (const { label } of kycFieldOrder(govReg)) {
     perFieldHeaders.push(kycFieldDecisionHeader(label));
@@ -199,6 +219,7 @@ export function kycReviewDumpHeaders(routing = false, govReg = false): string[] 
   // Government Registration Document (§10): `govReg` = a kycGovRegistrationDoc tenant is in scope → the doc header +
   // two field labels are renamed above and TWO trailing columns are appended after everything (Routing included).
   if (govReg) headers.push(...KYC_DUMP_GOVREG_HEADERS);
+  if (asmDecl) headers.push(ASM_DECLARATION_HEADER);
   return headers;
 }
 
@@ -212,7 +233,7 @@ export function kycDumpColumnWidths(headers: readonly string[]): number[] {
  * a field Decision is '' for PENDING, 'APPROVE'/'REJECT' for terminal states (reflecting prior Excel/portal work so
  * re-export is a faithful round-trip). Written by the `kyc-review-dump` export kind (exports/kinds/batch1/kyc-dumps.ts).
  */
-export function kycReviewDumpCells(e: KycReviewDumpEntry, routing = false, govReg = false): XlsxCell[] {
+export function kycReviewDumpCells(e: KycReviewDumpEntry, routing = false, govReg = false, asmDecl = false): XlsxCell[] {
   const link = (url?: string): XlsxCell => (url ? { __hyperlink: true, text: 'Open', target: url } : '');
   const row: XlsxCell[] = [
     e.submissionId,
@@ -252,6 +273,7 @@ export function kycReviewDumpCells(e: KycReviewDumpEntry, routing = false, govRe
   }
   if (routing) row.push(kycRoutingLabel(e.fastTrack));
   if (govReg) row.push(...govRegistrationCells(e.govRegistration));
+  if (asmDecl) row.push(asmDeclarationCell(e.asmDeclaration));
   return row;
 }
 

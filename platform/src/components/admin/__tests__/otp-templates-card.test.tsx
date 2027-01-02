@@ -47,8 +47,23 @@ describe('OtpTemplatesCard', () => {
     expect(await screen.findByTestId('otp-tpl-redemptionSales')).toHaveValue('');
     expect(await screen.findByTestId('otp-tpl-redemptionSales-global')).toBeInTheDocument();
     expect(screen.queryByTestId('otp-tpl-login-global')).toBeNull();
+    // A stored row that predates the Sub-D ASM-declaration purpose shows it empty (global template), not dirty.
+    expect(await screen.findByTestId('otp-tpl-kycApproverDeclaration')).toHaveValue('');
+    expect(await screen.findByTestId('otp-tpl-kycApproverDeclaration-global')).toBeInTheDocument();
     expect(await screen.findByTestId('otp-templates-save')).toBeDisabled();
     expect(putMock).not.toHaveBeenCalled();
+  });
+
+  it('OT1b: the ASM declaration OTP template saves as its own purpose only', async () => {
+    putMock.mockResolvedValue({ success: true, data: { clientId: 'bajaj', templates: { ...DEOLEO, kycApproverDeclaration: NEW } } });
+    await renderCard(DEOLEO, 'bajaj');
+    fireEvent.change(await screen.findByTestId('otp-tpl-kycApproverDeclaration'), { target: { value: NEW } });
+    fireEvent.click(screen.getByTestId('otp-templates-save'));
+    await waitFor(() => expect(putMock).toHaveBeenCalledTimes(1));
+    expect(putMock.mock.calls[0]).toEqual([
+      '/api/admin/settings/otp-templates',
+      { clientId: 'bajaj', changes: { kycApproverDeclaration: NEW } },
+    ]);
   });
 
   it('OT2: editing one purpose sends only that change, bound to the loaded tenant', async () => {

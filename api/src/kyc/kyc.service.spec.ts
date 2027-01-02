@@ -78,6 +78,10 @@ const mockTx = {
   // F2: applyBridgeOutcome row-locks the partner (SELECT … FOR UPDATE) and reads the payout columns +
   // status from the LOCKED row. Primed per test (seedReKycApprove mirrors the live partner).
   $queryRaw: jest.fn(),
+  // Bajaj Sub-D ASM declaration (SUBSTOCKIST-KYC.md §5): the approver-declaration OTP send (count/supersede/create inside
+  // its advisory-locked tx) + the OTP consumption and the ASM_DECLARATION document written inside firstApprove's tx.
+  otpCode: { updateMany: jest.fn(), count: jest.fn(), create: jest.fn() },
+  kycDocument: { create: jest.fn() },
 };
 
 const mockPrisma = {
@@ -92,6 +96,8 @@ const mockPrisma = {
   user: { findMany: jest.fn() },
   kycSubmission: {
     findFirst: jest.fn(),
+    // findUnique: the post-failure re-read that decides whether an uploaded ASM-declaration PDF may be deleted.
+    findUnique: jest.fn(),
     findMany: jest.fn(),
     create: jest.fn(),
     update: jest.fn(),
@@ -100,7 +106,8 @@ const mockPrisma = {
     groupBy: jest.fn(),
   },
   kycStatusHistory: { create: jest.fn(), findMany: jest.fn() },
-  kycDocument: { create: jest.fn(), findUnique: jest.fn() },
+  // findFirst: the ASM-declaration signature key must not already be an attached KYC document.
+  kycDocument: { create: jest.fn(), findUnique: jest.fn(), findFirst: jest.fn() },
   otpCode: { findFirst: jest.fn(), findUnique: jest.fn(), findMany: jest.fn(), update: jest.fn(), updateMany: jest.fn(), create: jest.fn(), deleteMany: jest.fn(), count: jest.fn() },
   outlet: { findFirst: jest.fn(), findUnique: jest.fn(), update: jest.fn(), findMany: jest.fn().mockResolvedValue([]), count: jest.fn() },
   // reviewQueue/reviewDump resolve each row's per-tenant outlet-type displayName (scoped to the
@@ -186,6 +193,8 @@ const mockStorage = {
   openBoundedObject: jest.fn(),
   publicUrl: jest.fn((k: string) => `https://storage.googleapis.com/bucket/${k}`),
   deleteFile: jest.fn(),
+  // Bajaj Sub-D: firstApprove reads the approver's signature image to build the server-side declaration PDF.
+  downloadBytes: jest.fn(),
 };
 
 const mockJwt = {
@@ -3093,6 +3102,24 @@ describe('KycService', () => {
       const PAN_PRIOR = { documentType: 'PAN_CARD', fileUrl: 'u1', fileKey: 'kyc/deoleo/PRIOR/pan.jpg', fileName: 'p.jpg', mimeType: 'image/jpeg', fileSizeBytes: 9 };
       const panCards = () =>
         mockPrisma.kycDocument.create.mock.calls.map((c) => c[0].data).filter((d) => d.documentType === 'PAN_CARD');
+
+      // Bajaj Sub-D: the address is printed on the ASM declaration PDF → refused at filing ONLY where the rep can edit it.
+      const bSo: JwtPayload = { ...so, clientId: 'bajaj' };
+      it('Bajaj: a LOCKED (unflagged) stored address the PDF cannot print never blocks the re-KYC', async () => {
+        ssPolicy();
+        primeReentry({ gstNumber: true }, [GST_PRIOR, PAN_PRIOR], { addressLine1: 'श्री मार्ग' });
+        await expect(service.create(bSo, {
+          ...baseDto, address: 'अ', documents: [{ type: 'GST_CERTIFICATE', fileKey: 'kyc/bajaj/2026-12/gst.pdf' }],
+        } as never)).resolves.toMatchObject({ submissionId: 'sub-1' });
+      });
+
+      it('Bajaj: a FLAGGED address typed in a script the PDF cannot print → a clear 400 naming the field', async () => {
+        ssPolicy();
+        primeReentry({ streetAddress: true }, [GST_PRIOR, PAN_PRIOR]);
+        await expect(service.create(bSo, { ...baseDto, address: 'श्री मार्ग' } as never))
+          .rejects.toThrow("Address has characters that can't be printed on the ASM declaration — type it in English letters.");
+        expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+      });
 
       it('GSTIN flagged + cleared, no PAN card on file → the PAN card upload is ACCEPTED (no deadlock)', async () => {
         ssPolicy();
@@ -11510,24 +11537,30 @@ describe('KycService', () => {
     const bAsm = B('asm1', 'SALES_ASM');
     const bRsm = B('rsm1', 'SALES_STATE_HEAD');
 
-    type Node = { id: string; userId: string; reportingToId: string | null; code: string; name: string; phone: string };
+    type Node = {
+      id: string; userId: string; reportingToId: string | null; code: string; name: string; phone: string;
+      levelName?: string; employeeCode?: string;
+    };
     /** Bajaj ladder: rsm ← asm ← so ← isr. */
     const LADDER: Node[] = [
-      { id: 'rsm-su', userId: 'rsm1', reportingToId: null, code: 'RSM', name: 'Real RSM', phone: '9900000004' },
-      { id: 'asm-su', userId: 'asm1', reportingToId: 'rsm-su', code: 'ASM', name: 'Real ASM', phone: '9900000003' },
-      { id: 'so-su', userId: 'so1', reportingToId: 'asm-su', code: 'SO', name: 'Real SO', phone: '9900000002' },
-      { id: 'isr-su', userId: 'isr1', reportingToId: 'so-su', code: 'XSR', name: 'Ishaan', phone: '9900000001' },
+      { id: 'rsm-su', userId: 'rsm1', reportingToId: null, code: 'RSM', name: 'Real RSM', phone: '9900000004', levelName: 'Regional Sales Manager', employeeCode: 'EMP-RSM' },
+      { id: 'asm-su', userId: 'asm1', reportingToId: 'rsm-su', code: 'ASM', name: 'Real ASM', phone: '9900000003', levelName: 'ASM (Bajaj label)', employeeCode: 'EMP-ASM' },
+      { id: 'so-su', userId: 'so1', reportingToId: 'asm-su', code: 'SO', name: 'Real SO', phone: '9900000002', levelName: 'Sales Officer', employeeCode: 'EMP-SO' },
+      { id: 'isr-su', userId: 'isr1', reportingToId: 'so-su', code: 'XSR', name: 'Ishaan', phone: '9900000001', levelName: 'ISR', employeeCode: 'EMP-ISR' },
     ];
     const vacant = (ids: string[]) => LADDER.map((n) => (ids.includes(n.id) ? { ...n, name: 'Vacant', phone: `__vacant__:${n.id}` } : n));
     /** Prime the hierarchy reads (live approver, climb, submitter level) from one node list. */
     const primeTree = (nodes: Node[]) => {
-      const level = (n: Node) => ({ code: n.code, name: n.code });
+      const level = (n: Node) => ({ code: n.code, name: n.levelName ?? n.code });
       const user = (n: Node) => ({ name: n.name, phone: n.phone, status: 'ACTIVE', role: 'SALES' });
       mockPrisma.salesUser.findFirst.mockImplementation((args: { where?: { id?: string; userId?: string; deletedAt?: null } }) => {
         const w = args?.where ?? {};
         const n = w.id ? nodes.find((x) => x.id === w.id) : nodes.find((x) => x.userId === w.userId);
         if (!n) return Promise.resolve(null);
-        return Promise.resolve({ id: n.id, isActive: true, deletedAt: null, reportingToId: n.reportingToId, hierarchyLevel: level(n), user: user(n) });
+        return Promise.resolve({
+          id: n.id, isActive: true, deletedAt: null, reportingToId: n.reportingToId, employeeCode: n.employeeCode ?? null,
+          hierarchyLevel: level(n), user: user(n),
+        });
       });
       mockPrisma.salesUser.findMany.mockImplementation(() =>
         Promise.resolve(nodes.map((n) => ({ id: n.id, userId: n.userId, reportingToId: n.reportingToId, isActive: true, deletedAt: null, user: user(n), hierarchyLevel: level(n) }))),
@@ -11716,48 +11749,524 @@ describe('KycService', () => {
     describe('approval follows the normal chain (Bajaj multi-level)', () => {
       beforeEach(() => multiLevel(true));
 
-      it('XSR KYC: SO approves → ASM (no extra fields), ASM approves → Gifsy', async () => {
+      // ── Bajaj Sub-D ASM declaration (owner 2027-01-02; SUBSTOCKIST-KYC.md §5) ──
+      // A real 1×1 PNG (the uploaded signature image).
+      const SIG_PNG = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+        'base64',
+      );
+      const SERVER_PDF_KEY = 'kyc/bajaj/2026-06/uuid-asm-declaration.pdf';
+      const SIG = { approverSignatureFileKey: 'kyc/bajaj/2026-12/sig.png' };
+      const GEO = { declarationLat: 18.52, declarationLng: 73.85 };
+      const OUTLET = {
+        name: 'SS One', outletCode: 'SS-001', distributorName: 'Dist Co', distributorCode: 'D-77',
+        addressLine1: '1 Ring Road', addressLine2: 'Near Temple', city: 'Pune', state: 'MH', pincode: '411001',
+      };
+      /** A Sub-D KYC with everything the declaration needs (submitted 21-12-2026 02:00 IST). */
+      const ssSub = (over: Record<string, unknown> = {}) =>
+        submission({
+          submittedAt: new Date('2026-12-20T20:30:00.000Z'), approverDeclaration: null, proposedPartner: null,
+          outlet: OUTLET, ...over,
+        });
+      /** The text hash of the LAST declaration read — the OTP row is bound to it (contextHash), as a real send would. */
+      let lastHash: string | null = null;
+      const otpRow = (phone = '9900000003', contextHash?: string) =>
+        mockPrisma.otpCode.findFirst.mockImplementation(async () => ({
+          id: 'otp1', code: '482913', attempts: 0, maxAttempts: 3, phone, contextHash: contextHash ?? lastHash,
+        }));
+      const nearbyOutlets = (rows = [{ latitude: 18.521, longitude: 73.851, city: 'PUNE' }]) =>
+        mockPrisma.outlet.findMany.mockResolvedValue(rows);
+      const GEO_Q = { lat: GEO.declarationLat, lng: GEO.declarationLng };
+      const decl = async (u: JwtPayload, q: Record<string, unknown> = GEO_Q) => {
+        const v = (await service.getApproverDeclaration(u, 's1', q as never)) as Record<string, any>;
+        if (v.textHash) lastHash = v.textHash;
+        return v;
+      };
+      /** The guarded transition of a SIGNING approval (status + "no snapshot stored yet"). */
+      const guardedSign = (from: string) =>
+        expect(mockTx.kycSubmission.updateMany).toHaveBeenCalledWith({
+          where: { id: 's1', status: from, approverDeclaration: { equals: Prisma.DbNull } },
+          data: { status: 'PENDING_GIFSY', reviewedAt: expect.any(Date) },
+        });
+      let savedFixed: string | undefined;
+      beforeEach(() => {
+        savedFixed = process.env.FIXED_OTP;
+        delete process.env.FIXED_OTP;
         primeTree(LADDER);
+        mockTx.kycSubmission.updateMany.mockResolvedValue({ count: 1 });
+        mockTx.kycSubmission.update.mockResolvedValue({});
+        mockTx.otpCode.updateMany.mockResolvedValue({ count: 1 });
+        mockTx.otpCode.count.mockResolvedValue(0);
+        mockTx.otpCode.create.mockResolvedValue({ id: 'otp-new' });
+        mockTx.kycDocument.create.mockResolvedValue({ id: 'doc-asm' });
+        mockPrisma.$queryRaw.mockResolvedValue([{ attempts: 1 }]); // the OTP attempt claim
+        mockStorage.downloadBytes.mockResolvedValue({ bytes: SIG_PNG, contentType: 'image/png' });
+        mockStorage.uploadFile.mockResolvedValue('https://storage.googleapis.com/bucket/x');
+        nearbyOutlets();
+        // The declaration gate's outlet half: outlet 'o1' is of the Sub-Stockist type (config SUBSTOCKIST); any other
+        // outlet of the same owner (e.g. 'o2', a retailer) is not.
+        mockPrisma.outletTypeClientConfig.findFirst.mockImplementation(async (a: { where?: Record<string, any> }) =>
+          a?.where?.kycPolicy === 'SUBSTOCKIST' && a?.where?.outletType?.outlets?.some?.id === 'o1' ? { id: 'cfg-ss' } : null,
+        );
+      });
+
+      it('GATE: the KYC’s OWN outlet decides — a Sub-Stockist outlet needs it; the same owner’s other outlet does NOT', async () => {
+        soApproved();
+        // Sub-Stockist outlet o1 → required; a plain approve is refused.
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL' }));
+        await expect(decl(bAsm)).resolves.toMatchObject({ requiredAtThisStep: true });
+        await expect(service.firstApprove(bAsm, 's1', GEO)).rejects.toThrow('Sign the declaration');
+        const where = mockPrisma.outletTypeClientConfig.findFirst.mock.calls[0][0].where;
+        expect(where).toEqual({
+          clientId: 'bajaj', kycPolicy: 'SUBSTOCKIST', outletType: { outlets: { some: { id: 'o1', clientId: 'bajaj' } } },
+        });
+        // Same owner (partner p1, stored policy SUBSTOCKIST), filed through its retailer outlet o2 → no declaration.
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL', outletId: 'o2' }));
+        await expect(decl(bAsm)).resolves.toEqual({ kycPolicy: SS, requiredAtThisStep: false });
+        await expect(service.sendApproverDeclarationOtp(bAsm, 's1', GEO_Q)).rejects.toThrow('No declaration is needed');
+        await expect(service.firstApprove(bAsm, 's1', {})).resolves.toMatchObject({ nextStatus: 'PENDING_GIFSY' });
+        expect(mockTx.kycDocument.create).not.toHaveBeenCalled();
+        expect(mockTx.kycSubmission.update).not.toHaveBeenCalled();
+      });
+
+      it('GATE: no outletId (legacy partner-only row) → STILL required; the outlet named = the partner’s primary live outlet', async () => {
+        soApproved();
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL', outletId: null, outlet: null }));
+        mockPrisma.outlet.findFirst.mockResolvedValue({ ...OUTLET, name: 'Primary Shop', outletCode: 'SS-PRI' });
+        const v = await decl(bAsm);
+        expect(v.requiredAtThisStep).toBe(true);
+        expect(v.text).toContain('Sub-D M/s Primary Shop (Sub-D DMS Code SS-PRI)');
+        expect(mockPrisma.outlet.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+          where: { partnerId: 'p1', clientId: 'bajaj', deletedAt: null },
+          orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }],
+        }));
+        await expect(service.firstApprove(bAsm, 's1', GEO)).rejects.toThrow('Sign the declaration');
+      });
+
+      it('GATE: the fast-track exclusion follows the own outlet too (Sub-D outlet / no outlet → excluded; other outlet → normal path)', async () => {
+        const ft = service as unknown as {
+          resolveGifsyRejectFastTrack: (u: JwtPayload, s: Record<string, unknown>, routed: string) => Promise<unknown>;
+          isGifsyRejectFastTrack: (c: string) => Promise<boolean>;
+        };
+        const spy = jest.spyOn(ft, 'isGifsyRejectFastTrack').mockResolvedValue(false);
+        await ft.resolveGifsyRejectFastTrack(bIsr, { id: 's1', partnerId: 'p1', kycPolicy: SS, outletId: 'o1' }, 'PENDING_SO_APPROVAL');
+        await ft.resolveGifsyRejectFastTrack(bIsr, { id: 's1', partnerId: 'p1', kycPolicy: SS, outletId: null }, 'PENDING_SO_APPROVAL');
+        expect(spy).not.toHaveBeenCalled();
+        await ft.resolveGifsyRejectFastTrack(bIsr, { id: 's1', partnerId: 'p1', kycPolicy: SS, outletId: 'o2' }, 'PENDING_SO_APPROVAL');
+        expect(spy).toHaveBeenCalledTimes(1);
+        spy.mockRestore();
+      });
+
+      it('GATE (exports): the review-dump cell is blank for the owner’s non-Sub-D outlet, "not on file" for a Sub-D / no-outlet row', () => {
+        const cell = (service as unknown as {
+          asmDeclarationExportCell: (s: Record<string, unknown>, o: string | null, set: Set<string>) => unknown;
+        }).asmDeclarationExportCell.bind(service);
+        const row = (outletId: string | null) => ({ kycPolicy: SS, outletId, approverDeclaration: null, user: { clientId: 'bajaj' } });
+        const ss = new Set(['o1']);
+        expect(cell(row('o1'), 'https://api', ss)).toEqual({ signed: false });
+        expect(cell(row(null), 'https://api', ss)).toEqual({ signed: false });
+        expect(cell(row('o2'), 'https://api', ss)).toBeNull();
+      });
+      afterEach(() => {
+        if (savedFixed === undefined) delete process.env.FIXED_OTP;
+        else process.env.FIXED_OTP = savedFixed;
+      });
+
+      it('XSR KYC: the SO step needs NO declaration (climbs to the ASM); the ASM step needs it', async () => {
         mockPrisma.kycStatusHistory.findMany.mockResolvedValue([]);
-        mockPrisma.kycSubmission.findFirst.mockResolvedValue(submission());
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub());
+        await expect(decl(bSo)).resolves.toEqual({ kycPolicy: SS, requiredAtThisStep: false });
         await expect(service.firstApprove(bSo, 's1', {})).resolves.toMatchObject({ nextStatus: 'PENDING_ASM_APPROVAL' });
         guardedTo('PENDING_SO_APPROVAL', 'PENDING_ASM_APPROVAL');
+        expect(mockTx.kycDocument.create).not.toHaveBeenCalled();
         soApproved();
-        mockPrisma.kycSubmission.findFirst.mockResolvedValue(submission({ status: 'PENDING_ASM_APPROVAL' }));
-        await expect(service.firstApprove(bAsm, 's1', {})).resolves.toMatchObject({ nextStatus: 'PENDING_GIFSY' });
-        guardedTo('PENDING_ASM_APPROVAL', 'PENDING_GIFSY');
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL' }));
+        await expect(service.firstApprove(bAsm, 's1', GEO)).rejects.toThrow(
+          'Sign the declaration and verify the OTP sent to your mobile to approve.',
+        );
       });
 
-      it('SO-submitted KYC: the ASM approves → Gifsy; the SO (submitter) cannot approve it', async () => {
-        primeTree(LADDER);
+      it('GET: the owner’s exact wording, every blank filled (DMS code = outlet code, HQ = employee code, GPS city)', async () => {
+        soApproved();
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL' }));
+        const v = await decl(bAsm);
+        expect(v).toMatchObject({ requiredAtThisStep: true, ready: true, missing: [], placeRequired: false, placeSource: 'GPS' });
+        const today = v.document.approvedBy.date;
+        expect(today).toMatch(/^\d{2}-\d{2}-\d{4}$/);
+        expect(v.text).toContain('DECLARATION BY AREA SALES MANAGER (ASM)\n(Confirmation of Genuineness of Sub-D and KYC)');
+        expect(v.text).toContain('Subject: Confirmation of Genuineness and KYC of Sub-D M/s SS One (Sub-D DMS Code SS-001)');
+        expect(v.text).toContain('I, Real ASM, Area Sales Manager, Bajaj Consumer Care Limited HQ. EMP-ASM), hereby declare and certify that:');
+        expect(v.text).toContain(
+          '1. I have reviewed the KYC carried out on 21-12-2026 by Mr./Ms. Ishaan, ISR, in respect of the Sub-D M/s SS One bearing Sub-D DMS Code SS-001, serviced by the Distributor M/s Dist Co bearing Distributor Code D-77. Address of the Sub-D is 1 Ring Road, Near Temple, Pune, MH, 411001.',
+        );
+        expect(v.text).toContain(`2. I have confirmed through DMS records/ market visit on ${today} that the above Sub-D is a genuine`);
+        expect(v.text).toContain('(Area Sales Manager)\nName: Real ASM');
+        expect(v.text).toContain('Place: Pune');
+        expect(v.textHash).toMatch(/^[0-9a-f]{64}$/);
+        expect(v.approver).toMatchObject({ name: 'Real ASM', designation: 'Area Sales Manager', employeeCode: 'EMP-ASM', phoneMasked: '******0003', hasPhone: true });
+        // Filled values are flagged for highlighting.
+        expect(v.document.subject).toContainEqual({ t: 'SS-001', v: true });
+      });
+
+      it('no GPS (or no outlet-master city nearby) → Place is a REQUIRED typed value; typed place is used + hashed', async () => {
+        soApproved();
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL' }));
+        await expect(decl(bAsm, {})).resolves.toMatchObject({ ready: false, placeRequired: true, placeSource: null });
+        nearbyOutlets([]);
+        await expect(decl(bAsm)).resolves.toMatchObject({ ready: false, placeRequired: true, gpsCityNotFound: true });
+        const typed = await decl(bAsm, { place: '  Navi   Mumbai ' });
+        expect(typed).toMatchObject({ ready: true, placeSource: 'TYPED' });
+        expect(typed.text).toContain('Place: Navi Mumbai');
+        // Approving without a place is refused loudly; with the typed place it signs.
+        otpRow();
+        await expect(service.firstApprove(bAsm, 's1', { ...SIG, declarationOtp: '482913', declarationTextHash: typed.textHash }))
+          .rejects.toThrow('type the Place');
+        await expect(service.firstApprove(bAsm, 's1', {
+          ...SIG, declarationOtp: '482913', declarationTextHash: typed.textHash, declarationPlace: 'Navi Mumbai',
+        })).resolves.toMatchObject({ nextStatus: 'PENDING_GIFSY' });
+        expect(mockTx.kycSubmission.update.mock.calls[0][0].data.approverDeclaration).toMatchObject({ place: 'Navi Mumbai', placeSource: 'TYPED' });
+      });
+
+      it('MISSING data (no distributor code, no employee code) BLOCKS: named field + who fixes it; no OTP, no approval', async () => {
+        primeTree(LADDER.map((n) => (n.id === 'asm-su' ? { ...n, employeeCode: '' } : n)));
+        soApproved();
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(
+          ssSub({ status: 'PENDING_ASM_APPROVAL', outlet: { ...OUTLET, distributorCode: null } }),
+        );
+        const v = await decl(bAsm);
+        expect(v.ready).toBe(false);
+        expect(v.missing.map((m: { field: string }) => m.field)).toEqual(['distributorCode', 'approverEmployeeCode']);
+        expect(v.missingMessage).toContain('Distributor code (fix: Gifsy or your client admin (Outlet Master upload))');
+        expect(v.missingMessage).toContain('Your employee code (HQ) (fix: your client admin (Employee Hierarchy))');
+        expect(v.text).toContain('Distributor Code __________');
+        await expect(service.sendApproverDeclarationOtp(bAsm, 's1', GEO_Q)).rejects.toThrow('Distributor code');
+        await expect(service.firstApprove(bAsm, 's1', { ...SIG, ...GEO, declarationOtp: '1', declarationTextHash: v.textHash }))
+          .rejects.toThrow('The ASM declaration cannot be signed yet');
+        expect(mockMsg91.sendOtp).not.toHaveBeenCalled();
+        expect(mockTx.kycSubmission.updateMany).not.toHaveBeenCalled();
+      });
+
+      it("OTP goes to the APPROVER'S OWN phone, purpose KYC_APPROVER_DECLARATION, per-tenant template key", async () => {
+        soApproved();
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL' }));
+        mockKycOtpTemplateId = 'a'.repeat(24);
+        const v = await decl(bAsm);
+        await expect(service.sendApproverDeclarationOtp(bAsm, 's1', GEO_Q)).resolves.toMatchObject({
+          success: true, phoneMasked: '******0003', textHash: v.textHash,
+        });
+        // Bound to the approver's login, the submission and the exact text on screen.
+        expect(mockTx.otpCode.create).toHaveBeenCalledWith({
+          data: expect.objectContaining({
+            userId: 'asm1', phone: '9900000003', purpose: 'KYC_APPROVER_DECLARATION', referenceId: 's1', maxAttempts: 3,
+            contextHash: v.textHash,
+          }),
+        });
+        expect(mockTenantSettings.getOtpTemplateId).toHaveBeenCalledWith('bajaj', 'kycApproverDeclaration');
+        expect(mockMsg91.sendOtp).toHaveBeenCalledWith('9900000003', expect.any(String), 'SMS', 'a'.repeat(24));
+      });
+
+      it('OTP send cap → 429; not the live approver (SO / RSM) → 403', async () => {
+        soApproved();
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL' }));
+        for (const u of [bSo, bRsm]) {
+          await expect(service.getApproverDeclaration(u, 's1', {})).rejects.toBeInstanceOf(ForbiddenException);
+          await expect(service.sendApproverDeclarationOtp(u, 's1', GEO_Q)).rejects.toBeInstanceOf(ForbiddenException);
+        }
+        // No place (no fix, none typed) → no OTP for an unfinished text.
+        nearbyOutlets([]);
+        await expect(service.sendApproverDeclarationOtp(bAsm, 's1', GEO_Q)).rejects.toThrow('type the Place');
+        nearbyOutlets();
+        mockTx.otpCode.count.mockResolvedValue(5);
+        await expect(service.sendApproverDeclarationOtp(bAsm, 's1', GEO_Q)).rejects.toBeInstanceOf(HttpException);
+        expect(mockMsg91.sendOtp).not.toHaveBeenCalled();
+      });
+
+      it('OTP lookup filter: only THIS approver’s unverified, unexpired OTP for THIS submission (another approver / KYC / expired → not found)', async () => {
+        soApproved();
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL' }));
+        const v = await decl(bAsm);
+        // The DB returns nothing for a row of another approver / submission, or an expired / used one.
+        mockPrisma.otpCode.findFirst.mockResolvedValue(null);
+        await expect(service.firstApprove(bAsm, 's1', { ...SIG, ...GEO, declarationOtp: '482913', declarationTextHash: v.textHash }))
+          .rejects.toThrow('OTP not found or expired');
+        const where = mockPrisma.otpCode.findFirst.mock.calls[0][0].where;
+        expect(where).toEqual({
+          phone: '9900000003', userId: 'asm1', purpose: 'KYC_APPROVER_DECLARATION', referenceId: 's1',
+          verifiedAt: null, expiresAt: { gt: expect.any(Date) },
+        });
+        expect(mockPrisma.$queryRaw).not.toHaveBeenCalled(); // no attempt claimed
+        expect(mockTx.kycSubmission.updateMany).not.toHaveBeenCalled();
+      });
+
+      it('an OTP requested for a DIFFERENT text (place / data changed since) → 409 before any attempt is claimed', async () => {
+        soApproved();
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL' }));
+        const v = await decl(bAsm);
+        otpRow('9900000003', 'e'.repeat(64));
+        await expect(service.firstApprove(bAsm, 's1', { ...SIG, ...GEO, declarationOtp: '482913', declarationTextHash: v.textHash }))
+          .rejects.toThrow('The declaration changed after your OTP was sent');
+        expect(mockPrisma.$queryRaw).not.toHaveBeenCalled();
+        expect(mockTx.kycSubmission.updateMany).not.toHaveBeenCalled();
+      });
+
+      it('a signature file already attached to a KYC (e.g. an owner signature) is refused', async () => {
+        soApproved();
+        otpRow();
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL' }));
+        const v = await decl(bAsm);
+        mockPrisma.kycDocument.findFirst.mockResolvedValue({ id: 'owner-sig' });
+        await expect(service.firstApprove(bAsm, 's1', { ...SIG, ...GEO, declarationOtp: '482913', declarationTextHash: v.textHash }))
+          .rejects.toThrow('Invalid declaration document reference');
+        expect(mockPrisma.kycDocument.findFirst).toHaveBeenCalledWith({ where: { fileKey: SIG.approverSignatureFileKey }, select: { id: true } });
+        expect(mockStorage.downloadBytes).not.toHaveBeenCalled();
+      });
+
+      it('a value the PDF cannot print (Devanagari outlet name) → refused at signing, naming the field', async () => {
+        soApproved();
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL', outlet: { ...OUTLET, name: 'श्री ट्रेडर्स' } }));
+        const v = await decl(bAsm);
+        expect(v.ready).toBe(false);
+        expect(v.unprintable.map((m: { field: string }) => m.field)).toEqual(['outletName']);
+        await expect(service.sendApproverDeclarationOtp(bAsm, 's1', GEO_Q)).rejects.toThrow('Sub-D outlet name');
+        await expect(service.firstApprove(bAsm, 's1', { ...SIG, ...GEO, declarationOtp: '1', declarationTextHash: v.textHash }))
+          .rejects.toThrow('characters the PDF cannot print');
+      });
+
+      it('Place: a typed correction WINS over the GPS city and keeps the fix + the GPS suggestion in the snapshot', async () => {
+        soApproved();
+        otpRow();
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL' }));
+        const v = await decl(bAsm, { ...GEO_Q, place: 'Pimpri' });
+        expect(v).toMatchObject({ placeSource: 'TYPED', gpsCity: 'Pune' });
+        expect(v.text).toContain('Place: Pimpri');
+        await service.firstApprove(bAsm, 's1', { ...SIG, ...GEO, declarationPlace: 'Pimpri', declarationOtp: '482913', declarationTextHash: v.textHash });
+        expect(mockTx.kycSubmission.update.mock.calls[0][0].data.approverDeclaration).toMatchObject({
+          place: 'Pimpri', placeSource: 'TYPED', placeGpsCity: 'Pune', placeLat: 18.52, placeLng: 73.85,
+        });
+      });
+
+      it('address: a re-KYC staging a new line 1 never prints the OLD line 2', async () => {
+        soApproved();
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(
+          ssSub({ status: 'PENDING_ASM_APPROVAL', proposedPartner: { addressLine1: '9 New Street' } }),
+        );
+        const v = await decl(bAsm);
+        expect(v.text).toContain('Address of the Sub-D is 9 New Street, Pune, MH, 411001.');
+        expect(v.text).not.toContain('Near Temple');
+      });
+
+      it('already signed (snapshot present) → 409 before the OTP; PATCH back to DRAFT is refused once signed', async () => {
+        soApproved();
+        otpRow();
+        const signed = { signedAt: '2027-01-02T05:35:00.000Z', pdfKey: 'kyc/bajaj/x.pdf' };
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL', approverDeclaration: signed }));
+        const v = await decl(bAsm);
+        await expect(service.firstApprove(bAsm, 's1', { ...SIG, ...GEO, declarationOtp: '482913', declarationTextHash: v.textHash }))
+          .rejects.toThrow('already has a signed ASM declaration');
+        expect(mockPrisma.otpCode.findFirst).not.toHaveBeenCalled();
+        const gAdmin: JwtPayload = { sub: 'g1', role: 'GIFSY_ADMIN', clientId: 'bajaj', phone: '', name: '' };
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_GIFSY', approverDeclaration: signed }));
+        await expect(service.update(gAdmin, 's1', { status: 'DRAFT' } as never)).rejects.toThrow('cannot be sent back to draft');
+        expect(mockTx.kycSubmission.update).not.toHaveBeenCalled();
+      });
+
+      it('the stale-draft sweep never hard-deletes a row carrying a signed declaration', async () => {
+        const old = new Date(Date.now() - 72 * 60 * 60 * 1000);
+        mockPrisma.kycSubmission.findMany.mockResolvedValueOnce([{ id: 's1' }]).mockResolvedValue([]);
+        mockTx.kycSubmission.findUnique.mockResolvedValue({
+          id: 's1', status: 'DRAFT', partnerId: null, proposedPartner: null, createdAt: old,
+          approverDeclaration: { signedAt: '2027-01-02T05:35:00.000Z' },
+        });
+        const r = await service.cleanupStaleKycDrafts();
+        expect(r.deletedDrafts).toBe(0);
+        expect(mockTx.kycSubmission.delete).not.toHaveBeenCalled();
+        // …and the sweep's own query never lists such a row.
+        expect(mockPrisma.kycSubmission.findMany.mock.calls[0][0].where).toEqual({
+          status: 'DRAFT', createdAt: { lt: expect.any(Date) }, approverDeclaration: { equals: Prisma.DbNull },
+        });
+      });
+
+      it('PATCH to DRAFT is a guarded write on "no snapshot": a signing that lands after the read → 409, nothing changed', async () => {
+        const gAdmin: JwtPayload = { sub: 'g1', role: 'GIFSY_ADMIN', clientId: 'bajaj', phone: '', name: '' };
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_GIFSY', approverDeclaration: null }));
+        mockTx.kycSubmission.updateMany.mockResolvedValueOnce({ count: 0 }); // the signature committed meanwhile
+        await expect(service.update(gAdmin, 's1', { status: 'DRAFT' } as never)).rejects.toThrow('cannot be sent back to draft');
+        expect(mockTx.kycSubmission.updateMany).toHaveBeenCalledWith({
+          where: { id: 's1', approverDeclaration: { equals: Prisma.DbNull } },
+          data: { status: 'DRAFT' },
+        });
+        expect(mockTx.kycSubmission.update).not.toHaveBeenCalled();
+        // No snapshot → the DRAFT move goes through as before.
+        mockTx.kycSubmission.updateMany.mockResolvedValueOnce({ count: 1 });
+        mockTx.kycSubmission.update.mockResolvedValueOnce({ id: 's1', status: 'DRAFT', proposedPartner: null, approverDeclaration: null });
+        await expect(service.update(gAdmin, 's1', { status: 'DRAFT' } as never)).resolves.toMatchObject({ submission: { status: 'DRAFT' } });
+      });
+
+      it('blanks are cleaned: a wrapped Excel cell / zero-width characters never block signing', async () => {
+        soApproved();
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(
+          ssSub({ status: 'PENDING_ASM_APPROVAL', outlet: { ...OUTLET, name: 'SS\u200B One\r\n', distributorName: 'Dist\n  Co' } }),
+        );
+        const v = await decl(bAsm);
+        expect(v).toMatchObject({ ready: true, unprintable: [] });
+        expect(v.text).toContain('Sub-D M/s SS One (Sub-D DMS Code SS-001)');
+        expect(v.text).toContain('Distributor M/s Dist Co bearing');
+      });
+
+      it('an error after an AMBIGUOUS commit keeps the PDF when the row holds it; a known rollback deletes it', async () => {
+        soApproved();
+        otpRow();
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL' }));
+        const v = await decl(bAsm);
+        const body = { ...SIG, ...GEO, declarationOtp: '482913', declarationTextHash: v.textHash };
+        // The commit landed but the client saw an error (e.g. a dropped connection after COMMIT).
+        mockPrisma.$transaction.mockImplementationOnce(async () => { throw new Error('Connection closed'); });
+        mockPrisma.kycSubmission.findUnique.mockResolvedValueOnce({ approverDeclaration: { pdfKey: SERVER_PDF_KEY } });
+        await expect(service.firstApprove(bAsm, 's1', body)).rejects.toThrow('Connection closed');
+        expect(mockStorage.deleteFile).not.toHaveBeenCalled();
+        // A re-read that fails → the file is kept too.
+        mockPrisma.$transaction.mockImplementationOnce(async () => { throw new Error('Connection closed'); });
+        mockPrisma.kycSubmission.findUnique.mockRejectedValueOnce(new Error('db down'));
+        await expect(service.firstApprove(bAsm, 's1', body)).rejects.toThrow('Connection closed');
+        expect(mockStorage.deleteFile).not.toHaveBeenCalled();
+        // A known rollback (row holds nothing) → deleted.
+        mockTx.kycSubmission.updateMany.mockResolvedValueOnce({ count: 0 });
+        mockPrisma.kycSubmission.findUnique.mockResolvedValueOnce({ approverDeclaration: null });
+        await expect(service.firstApprove(bAsm, 's1', body)).rejects.toBeInstanceOf(ConflictException);
+        expect(mockStorage.deleteFile).toHaveBeenCalledWith(SERVER_PDF_KEY);
+      });
+
+      it('GIFSY-reject fast-track is never applied to a Bajaj Sub-D KYC (the managers — and the declaration — always run)', async () => {
+        const ft = (service as unknown as {
+          resolveGifsyRejectFastTrack: (u: JwtPayload, s: Record<string, unknown>, routed: string) => Promise<unknown>;
+          isGifsyRejectFastTrack: (c: string) => Promise<boolean>;
+        });
+        const spy = jest.spyOn(ft, 'isGifsyRejectFastTrack');
+        await expect(ft.resolveGifsyRejectFastTrack(bIsr, { id: 's1', partnerId: 'p1', kycPolicy: SS }, 'PENDING_SO_APPROVAL')).resolves.toBeNull();
+        expect(spy).not.toHaveBeenCalled(); // refused before the tenant flag / prior-rejection lookup
+        spy.mockResolvedValue(false);
+        await ft.resolveGifsyRejectFastTrack(bIsr, { id: 's1', partnerId: 'p1', kycPolicy: 'STANDARD' }, 'PENDING_SO_APPROVAL');
+        expect(spy).toHaveBeenCalled(); // STANDARD still takes the normal fast-track path
+        spy.mockRestore();
+      });
+
+      it('sign + OTP + hash → PENDING_GIFSY; server PDF stored as ASM_DECLARATION; OTP consumed; IMMUTABLE snapshot with fingerprint', async () => {
+        soApproved();
+        otpRow();
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL' }));
+        const v = await decl(bAsm);
+        await expect(service.firstApprove(bAsm, 's1', { ...SIG, ...GEO, declarationOtp: '482913', declarationTextHash: v.textHash }))
+          .resolves.toMatchObject({ nextStatus: 'PENDING_GIFSY' });
+        guardedSign('PENDING_ASM_APPROVAL');
+        const up = mockStorage.uploadFile.mock.calls.find((c) => c[1] === SERVER_PDF_KEY)!;
+        expect(up[2]).toBe('application/pdf');
+        expect((up[0] as Buffer).subarray(0, 5).toString()).toBe('%PDF-');
+        expect(mockTx.otpCode.updateMany).toHaveBeenCalledWith({ where: { id: 'otp1', verifiedAt: null }, data: { verifiedAt: expect.any(Date) } });
+        expect(mockTx.kycDocument.create).toHaveBeenCalledWith({
+          data: expect.objectContaining({ kycSubmissionId: 's1', documentType: 'ASM_DECLARATION', fileKey: SERVER_PDF_KEY, mimeType: 'application/pdf', fileName: 'asm-declaration.pdf' }),
+        });
+        expect(mockTx.kycSubmission.update.mock.calls[0][0].data.approverDeclaration).toMatchObject({
+          text: v.text, textHash: v.textHash, approverName: 'Real ASM', approverDesignation: 'Area Sales Manager',
+          approverEmployeeCode: 'EMP-ASM', approverLevelCode: 'ASM', place: 'Pune', placeSource: 'GPS', placeLat: 18.52, placeLng: 73.85,
+          otpPhoneMasked: '******0003', signatureKey: SIG.approverSignatureFileKey, pdfKey: SERVER_PDF_KEY, pdfDocumentId: 'doc-asm',
+          signedAt: expect.any(String), otpVerifiedAt: expect.any(String),
+          signatureSha256: expect.stringMatching(/^[0-9a-f]{64}$/), pdfSha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+        });
+      });
+
+      it('stale hash → 409 before the OTP is touched; wrong OTP → refused, nothing written; bad signature → 400', async () => {
+        soApproved();
+        otpRow();
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL' }));
+        const v = await decl(bAsm);
+        await expect(service.firstApprove(bAsm, 's1', { ...SIG, ...GEO, declarationOtp: '482913', declarationTextHash: 'f'.repeat(64) }))
+          .rejects.toBeInstanceOf(ConflictException);
+        expect(mockPrisma.otpCode.findFirst).not.toHaveBeenCalled();
+        await expect(service.firstApprove(bAsm, 's1', { ...SIG, ...GEO, declarationOtp: '000000', declarationTextHash: v.textHash }))
+          .rejects.toThrow('Invalid OTP.');
+        mockStorage.downloadBytes.mockResolvedValueOnce({ bytes: Buffer.from('%PDF-1.7'), contentType: 'application/pdf' });
+        await expect(service.firstApprove(bAsm, 's1', { ...SIG, ...GEO, declarationOtp: '482913', declarationTextHash: v.textHash }))
+          .rejects.toThrow('The signature must be a PNG or JPEG image.');
+        await expect(service.firstApprove(bAsm, 's1', {
+          ...SIG, approverSignatureFileKey: 'kyc/deoleo/x.png', ...GEO, declarationOtp: '482913', declarationTextHash: v.textHash,
+        })).rejects.toThrow('Invalid declaration document reference');
+        expect(mockTx.kycSubmission.updateMany).not.toHaveBeenCalled();
+      });
+
+      it('the guarded transition lost → 409, the uploaded PDF is deleted, no snapshot / document', async () => {
+        soApproved();
+        otpRow();
+        mockTx.kycSubmission.updateMany.mockResolvedValue({ count: 0 });
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL' }));
+        const v = await decl(bAsm);
+        await expect(service.firstApprove(bAsm, 's1', { ...SIG, ...GEO, declarationOtp: '482913', declarationTextHash: v.textHash }))
+          .rejects.toBeInstanceOf(ConflictException);
+        expect(mockStorage.deleteFile).toHaveBeenCalledWith(SERVER_PDF_KEY);
+        expect(mockTx.kycDocument.create).not.toHaveBeenCalled();
+        expect(mockTx.kycSubmission.update).not.toHaveBeenCalled();
+      });
+
+      it('SO-submitted KYC: the ASM (never the submitter) signs at its one step', async () => {
         mockPrisma.kycStatusHistory.findMany.mockResolvedValue([]);
-        mockPrisma.kycSubmission.findFirst.mockResolvedValue(submission({ status: 'PENDING_ASM_APPROVAL', userId: 'so1' }));
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(
+          ssSub({ status: 'PENDING_ASM_APPROVAL', userId: 'so1', user: { id: 'so1', name: 'Real SO', phone: '9900000002' } }),
+        );
         await expect(service.firstApprove(bSo, 's1', {})).rejects.toBeInstanceOf(ForbiddenException);
-        await expect(service.firstApprove(bAsm, 's1', {})).resolves.toMatchObject({ nextStatus: 'PENDING_GIFSY' });
+        const v = await decl(bAsm);
+        expect(v.requiredAtThisStep).toBe(true);
+        expect(v.text).toContain('by Mr./Ms. Real SO, Sales Officer,');
       });
 
-      it('vacant ASM → after the SO it climbs to the RSM, who approves → Gifsy (the vacant ASM login cannot)', async () => {
+      it('VACANT ASM → the RSM is the live approver at that step and signs with THEIR own title', async () => {
         primeTree(vacant(['asm-su']));
         mockPrisma.kycStatusHistory.findMany.mockResolvedValue([]);
-        mockPrisma.kycSubmission.findFirst.mockResolvedValue(submission());
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub());
         await expect(service.firstApprove(bSo, 's1', {})).resolves.toMatchObject({ nextStatus: 'PENDING_RSM_APPROVAL' });
         mockPrisma.kycStatusHistory.findMany.mockResolvedValue([
           { kycSubmissionId: 's1', toStatus: 'PENDING_RSM_APPROVAL', fromStatus: 'PENDING_SO_APPROVAL', changedByUserId: 'so1', metadata: { stage: 'FIRST_APPROVER' } },
         ]);
-        mockPrisma.kycSubmission.findFirst.mockResolvedValue(submission({ status: 'PENDING_RSM_APPROVAL' }));
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_RSM_APPROVAL' }));
         await expect(service.firstApprove(bAsm, 's1', {})).rejects.toBeInstanceOf(ForbiddenException);
-        await expect(service.firstApprove(bRsm, 's1', {})).resolves.toMatchObject({ nextStatus: 'PENDING_GIFSY' });
+        const v = await decl(bRsm);
+        expect(v.text).toContain('I, Real RSM, Regional Sales Manager, Bajaj Consumer Care Limited HQ. EMP-RSM)');
+        expect(v.text).toContain('(Regional Sales Manager)\nName: Real RSM');
+        otpRow('9900000004');
+        await expect(service.firstApprove(bRsm, 's1', { ...SIG, ...GEO, declarationOtp: '482913', declarationTextHash: v.textHash }))
+          .resolves.toMatchObject({ nextStatus: 'PENDING_GIFSY' });
       });
 
-      it('nobody active above the SO: exactly the normal behaviour (no "wait for an ASM") — same as STANDARD', async () => {
-        for (const kycPolicy of [SS, 'STANDARD']) {
+      it('nobody active above the SO → the SO step hands it to Gifsy, so the SO signs with their own title', async () => {
+        primeTree(vacant(['asm-su', 'rsm-su']));
+        mockPrisma.kycStatusHistory.findMany.mockResolvedValue([]);
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub());
+        const v = await decl(bSo);
+        expect(v.requiredAtThisStep).toBe(true);
+        expect(v.text).toContain('I, Real SO, Sales Officer,');
+        await expect(service.firstApprove(bSo, 's1', GEO)).rejects.toThrow('Sign the declaration');
+      });
+
+      it('OTHER TENANTS / STANDARD parity: no declaration, first-approve ignores the fields, nothing rendered or written', async () => {
+        const dSo: JwtPayload = { sub: 'so1', role: 'SALES_SO', clientId: 'deoleo', phone: '', name: '' };
+        for (const [u, kycPolicy] of [[bSo, 'STANDARD'], [dSo, SS], [dSo, 'STANDARD']] as const) {
           jest.clearAllMocks();
           mockTx.kycSubmission.updateMany.mockResolvedValue({ count: 1 });
           primeTree(vacant(['asm-su', 'rsm-su']));
           mockPrisma.kycStatusHistory.findMany.mockResolvedValue([]);
-          mockPrisma.kycSubmission.findFirst.mockResolvedValue(submission({ kycPolicy }));
-          await expect(service.firstApprove(bSo, 's1', {})).resolves.toMatchObject({ nextStatus: 'PENDING_GIFSY' });
+          mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ kycPolicy }));
+          await expect(service.getApproverDeclaration(u, 's1', {})).resolves.toEqual({ kycPolicy, requiredAtThisStep: false });
+          await expect(service.firstApprove(u, 's1', { ...SIG, declarationOtp: 'x' })).resolves.toMatchObject({ nextStatus: 'PENDING_GIFSY' });
+          expect(mockTx.kycSubmission.updateMany).toHaveBeenCalledWith({ where: { id: 's1', status: 'PENDING_SO_APPROVAL' }, data: { status: 'PENDING_GIFSY', reviewedAt: expect.any(Date) } });
+          expect(mockTx.kycDocument.create).not.toHaveBeenCalled();
+          expect(mockTx.kycSubmission.update).not.toHaveBeenCalled();
+          expect(mockStorage.uploadFile).not.toHaveBeenCalled();
         }
+      });
+
+      it('an ASM_DECLARATION document can never ride a create (every tenant)', async () => {
+        await expect(
+          service.create(rep, { outletId: 'o', documents: [{ type: 'ASM_DECLARATION', fileKey: 'kyc/deoleo/x.pdf' }] } as never),
+        ).rejects.toThrow('The ASM declaration can only be attached at approval.');
+        expect(mockPrisma.outletTypeClientConfig.findFirst).not.toHaveBeenCalled();
       });
     });
   });

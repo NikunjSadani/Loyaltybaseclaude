@@ -37,6 +37,8 @@ import type { UpiCaptureMethod } from '@/components/bank-or-upi-section';
 import { REMOVED_RAIL_NOTICE, asPayoutRail, isRemovalConsistent, type PayoutRail } from '@/lib/payout-rail';
 import { FAST_TRACK_HEADLINE, fastTrackPreviousText, parseFastTrack, type KycFastTrack } from '@/lib/kyc-fast-track';
 import { HIERARCHY_FIX_HREF, NO_ACTIVE_APPROVER_TEXT } from '@/lib/kyc-live-approver';
+import { ApproverDeclarationRecord } from '@/components/kyc/approver-declaration-record';
+import { asmDeclarationPdfUrlOf, parseApproverDeclarationRecord, type ApproverDeclarationRecordView } from '@/lib/asm-declaration';
 import { SS_GST_CLEAR_UNREGISTERED_NOTE, isSsGstClearUnregistered } from '@/lib/substockist-kyc';
 
 import { usePermissions } from '@/lib/use-permissions';
@@ -207,6 +209,8 @@ interface ApiKycDetail {
   // Government Registration Document summary — present ONLY when the record's tenant has kycGovRegistrationDoc ON
   // (absent → every label / control below renders exactly as before).
   govRegistration?: unknown;
+  // Bajaj Sub-D ASM declaration (SUBSTOCKIST-KYC.md §5.7) — absent for every other KYC.
+  approverDeclaration?: unknown;
   // Flag-ON tenants: whether the outlet's group has a GSTIN to invoice on (may also ride on classificationLock).
   groupGstinExists?: boolean;
   // Owner decision 2026-11-28: the grouped child's PARENT has no GST Registration Type set → children cannot be
@@ -308,6 +312,10 @@ type KycDetailShape = {
   noActiveApprover: boolean;
   // Government Registration Document summary (flag-ON tenants only; null → today's rendering).
   govRegistration: GovRegistrationView | null;
+  /** Bajaj Sub-D ASM declaration (null for every other KYC → nothing rendered). */
+  approverDeclaration: ApproverDeclarationRecordView | null;
+  /** The ASM_DECLARATION document's view URL (null = none / not viewable). */
+  asmDeclarationPdfUrl: string | null;
   // A re-KYC staged a GST Registration Type change (applied at approval), e.g. UNREGISTERED on a GST→FSSAI switch.
   stagedGstRegistrationType: GSTRegistrationType | null;
   // The submission is under the Sub-Stockist KYC policy (its GSTIN clear stages UNREGISTERED on every tenant).
@@ -699,6 +707,8 @@ function mapApiKycDetail(s: ApiKycDetail): KycDetailShape {
     fastTrack:        parseFastTrack(s.fastTrack),
     noActiveApprover: s.noActiveApprover === true,
     govRegistration:  parseGovRegistration(s.govRegistration),
+    approverDeclaration: parseApproverDeclarationRecord(s.approverDeclaration),
+    asmDeclarationPdfUrl: asmDeclarationPdfUrlOf(s.documents, s.approverDeclaration),
     groupGstinExists: typeof s.govRegClassification?.groupGstinExists === 'boolean'
       ? s.govRegClassification.groupGstinExists
       : typeof s.groupGstinExists === 'boolean'
@@ -1916,6 +1926,11 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
                 </span>
               </div>
             </div>
+          )}
+
+          {/* ── Bajaj Sub-D: the ASM declaration (signed record + PDF, or its loud not-signed / not-on-file state) ── */}
+          {kyc.approverDeclaration && (
+            <ApproverDeclarationRecord decl={kyc.approverDeclaration} pdfUrl={kyc.asmDeclarationPdfUrl} />
           )}
 
           <div className="bg-white rounded-xl border border-gray-200 p-4">

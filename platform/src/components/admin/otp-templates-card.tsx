@@ -29,6 +29,7 @@ const PURPOSES: { key: keyof OtpTemplates; label: string; hint: string }[] = [
   { key: 'redemptionSelf',  label: 'Partner redemption OTP',        hint: 'Partner confirming their own redemption.' },
   { key: 'kycConsent',      label: 'KYC consent OTP',               hint: 'Outlet owner consenting during KYC.' },
   { key: 'redemptionSales', label: 'Sales-assisted redemption OTP', hint: 'Outlet owner confirming a redemption raised by sales.' },
+  { key: 'kycApproverDeclaration', label: 'ASM declaration OTP', hint: 'Approver signing the Sub-D ASM declaration (sent to their own mobile).' },
 ];
 
 const TEMPLATE_ID_RE = /^[0-9a-f]{24}$/i;
@@ -65,13 +66,14 @@ export function OtpTemplatesCard() {
   const changes: Partial<OtpTemplates> = {};
   if (loaded && draft) {
     for (const p of PURPOSES) {
-      const v = draft[p.key].trim();
-      if (v !== loaded.templates[p.key]) changes[p.key] = v;
+      // A purpose the stored row predates (e.g. kycApproverDeclaration) reads as '' (the global template).
+      const v = (draft[p.key] ?? '').trim();
+      if (v !== (loaded.templates[p.key] ?? '')) changes[p.key] = v;
     }
   }
   const dirty = Object.keys(changes).length > 0;
   const invalid = !!draft && PURPOSES.some((p) => {
-    const v = draft[p.key].trim();
+    const v = (draft[p.key] ?? '').trim();
     return v !== '' && !TEMPLATE_ID_RE.test(v);
   });
 
@@ -116,7 +118,7 @@ export function OtpTemplatesCard() {
           </div>
         )}
         {!loading && loaded && draft && PURPOSES.map((p) => {
-          const value = draft[p.key];
+          const value = draft[p.key] ?? '';
           const bad = value.trim() !== '' && !TEMPLATE_ID_RE.test(value.trim());
           return (
             <div key={p.key} className="space-y-1">

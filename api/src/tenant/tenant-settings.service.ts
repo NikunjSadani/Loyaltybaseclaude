@@ -148,10 +148,12 @@ export interface OtpTemplatesSettings {
   kycConsent:      string;
   /** SALES-ASSISTED redemption OTP (sent to the outlet's phone). */
   redemptionSales: string;
+  /** Bajaj Sub-D ASM declaration OTP (sent to the signing approver's own phone). */
+  kycApproverDeclaration: string;
 }
 
 /** The distinguishable OTP purposes, keyed to OtpTemplatesSettings. */
-export type OtpTemplatePurpose = 'login' | 'redemptionSelf' | 'kycConsent' | 'redemptionSales';
+export type OtpTemplatePurpose = 'login' | 'redemptionSelf' | 'kycConsent' | 'redemptionSales' | 'kycApproverDeclaration';
 
 /**
  * Points Compute Engine per-tenant switches (POINTS-COMPUTE-ENGINE-DESIGN.md §7, §12 #4/#8).
@@ -472,6 +474,7 @@ export class TenantSettingsService {
         redemptionSelf:  '',
         kycConsent:      '',
         redemptionSales: '',
+        kycApproverDeclaration: '',
       },
       // Allowed Outlet Master upload lists — default to the prior hardcoded FE constants
       // so existing tenants see no behaviour change until they customise them.
@@ -863,6 +866,7 @@ export class TenantSettingsService {
               redemptionSelf:  this.str(v.redemptionSelf,  d.redemptionSelf),
               kycConsent:      this.str(v.kycConsent,       d.kycConsent),
               redemptionSales: this.str(v.redemptionSales, d.redemptionSales),
+              kycApproverDeclaration: this.str(v.kycApproverDeclaration, d.kycApproverDeclaration),
             };
           }
           break;

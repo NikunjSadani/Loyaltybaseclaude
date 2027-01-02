@@ -600,6 +600,8 @@ export interface OtpTemplates {
   redemptionSelf:  string;
   kycConsent:      string;
   redemptionSales: string;
+  /** Bajaj Sub-D ASM declaration OTP (to the signing approver's own phone). */
+  kycApproverDeclaration: string;
 }
 
 // ─── INR Payout Ledger Entry (Retailer / Sub-Stockist / MT) ──────────────────

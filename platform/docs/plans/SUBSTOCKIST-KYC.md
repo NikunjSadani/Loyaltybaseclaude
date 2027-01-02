@@ -1,11 +1,12 @@
-# Sub-Stockist KYC policy — API contract
+# Sub-Stockist KYC policy + Bajaj Sub-D ASM declaration — API contract
 
-**Status:** API on branch `feat/substockist-kyc`. It is unmerged and not on staging. The rules were reduced after a
-client change on 2026-12-24.
+**Status:** the policy is on `develop`. The **ASM declaration (§5)** is on branch `feat/asm-declaration` (committed,
+not pushed, not on staging) — owner-approved 2027-01-02.
 
-**History:** the earlier ASM declaration was REMOVED entirely on 2026-12-24 because the client does not need it. It
-had a declaration template, a signature, an approver OTP, a server PDF and a "wait for an ASM" rule. No part of it
-remains in the schema or the API.
+**History:** a first ASM declaration (configurable template, "wait for an ASM") was built 2026-12-23 and REMOVED on
+2026-12-24 (commit `904a577c`). On 2027-01-02 the owner asked for it back with a **fixed Bajaj document** (the client's
+"DECLARATION BY AREA SALES MANAGER (ASM)" wording), the approver's GPS city as Place, and the **normal chain** (no
+"wait for an ASM"). §5 is that revived build.
 
 **Classification:** ⚠️ PLATFORM-WIDE additive schema (owner-approved 2026-12-23). The behaviour is
 **TENANT + OUTLET-TYPE SCOPED** and off by default. Until Gifsy turns the switch on for one (client, outlet type)
@@ -24,11 +25,13 @@ When the switch is ON for an outlet's type, its KYC:
 - requires a PAN, while the GSTIN stays optional;
 - requires a GST certificate when a GSTIN is given, and a PAN card upload when it isn't.
 
-**Approval is the tenant's normal process, unchanged:**
+**Approval is the tenant's normal chain:**
 - XSR submits → SO → ASM → Gifsy (Bajaj `multiLevelApproval`).
 - SO submits → ASM → Gifsy.
 - Vacant levels are skipped by the normal live hierarchy (e.g. a vacant ASM → the RSM approves).
-- No declaration, no extra OTP, no extra fields at approval. Gifsy's final review is unchanged.
+- **Bajaj only (2027-01-02):** the manager step that hands the KYC to Gifsy (the ASM step, or whoever is the live
+  approver in its place) signs the **ASM declaration** with an OTP to their own phone — §5. Every other tenant: no
+  declaration.
 
 ## 2. The switch
 
@@ -162,22 +165,136 @@ is empty, and the GST certificate as required when the GSTIN is filled.
 **Verification grid (Gifsy):** unchanged; all 7 fields are required. The reviewer reads `GST_DOCUMENT` as "GST
 certificate, or the PAN card when there is no GSTIN".
 
-## 5. Approval
+## 5. Approval + the Bajaj Sub-D ASM declaration (owner-approved 2027-01-02)
 
-The approval is the tenant's normal approval chain and endpoints (`POST /v1/kyc/:id/first-approve`, Gifsy review).
-They are unchanged: no new request fields, no new endpoints, no new statuses.
+The approval is the tenant's normal chain and endpoints (`POST /v1/kyc/:id/first-approve`, Gifsy review). No new
+statuses. **Gate (owner 2027-01-02): the KYC's OWN outlet must be a Sub-Stockist one** —
+`KycService.asmDeclarationNeeded` = the tenant is `bajaj` AND the stored `kycPolicy` is `SUBSTOCKIST`
+(`asmDeclarationApplies`) AND the submission's `outletId` is an outlet whose type has the `(bajaj, type)` config
+`kycPolicy = SUBSTOCKIST`. The partner-level policy itself (`kycPolicyForOutletId`) and every other Sub-Stockist rule
+are unchanged, so an owner's KYC filed through their OTHER (non-Sub-D) outlet keeps the Sub-Stockist submission rules
+but needs **no** declaration (it would otherwise name the wrong outlet). A legacy row with **no `outletId`** still
+REQUIRES it; the outlet it names is the partner's primary live outlet (primary first, then oldest). The same gate is used
+by the declaration read + OTP, first-approve, the detail / list markers, the fast-track exclusion, the filing-time address
+check and both exports (batched per page for the list and the review dump; the Outlet Master already reads each outlet's
+own type). A read error never hides the declaration: first-approve refuses, the detail / list mark it expected, the
+review dump fails loudly. Any other tenant / policy: nothing below happens, the first-approve ignores the new fields,
+and no response gains a key.
+
+**No Sub-Stockist outlet's KYC can reach Gifsy unsigned:** its stored policy is always SUBSTOCKIST (the partner-level
+policy includes the outlet's own type), a sales submitter is always routed to a manager bucket, the only ways from a
+manager bucket to `PENDING_GIFSY` are first-approve (declaration enforced) and the Gifsy-reject fast-track (excluded),
+and the Gifsy PATCH writer cannot set `PENDING_GIFSY`. One edge remains: if Gifsy turns the outlet type's switch OFF
+while such a KYC is in the manager stage, the gate (which reads the current config) no longer asks for it.
+
+### 5.1 Which step signs (from the chain code — `KycService.approvalStep`)
+The declaration is required on the manager step whose approval moves the KYC to **`PENDING_GIFSY`**:
+| Case | Step that signs |
+|---|---|
+| XSR submits | SO approves as today (no declaration) → climbs to the ASM; **the ASM signs** |
+| SO submits | **the ASM** (next live manager; the submitter never approves) |
+| ASM vacant | the live approver at that step (e.g. **RSM**) signs with **their own title** |
+| SO vacant, XSR submits | the chain skips to the ASM, who signs |
+| Nobody active above the SO (XSR submits) | the SO's approval hands it to Gifsy, so **the SO signs** as "Sales Officer" (no "wait for an ASM") |
+It is signed **once per submission**. A resubmission (after any rejection) is a new submission and needs a new one; the
+GIFSY-reject fast-track is **not applied** to these KYCs, so the managers always see the resubmission. A KYC already past
+the approver step at go-live is not affected (shown as "Not on file").
+
+### 5.2 `POST /v1/kyc/:id/approver-declaration` body `{ lat?, lng?, place? }` (a read; POST keeps the location out of URLs)
+Permission `kyc:approve`, live approver only (else the existing 403). Returns `{ kycPolicy, requiredAtThisStep:false }`
+when no declaration is needed at the caller's step; otherwise
+`{ requiredAtThisStep:true, ready, missing[], missingMessage, unprintable[], unprintableMessage, placeRequired,
+placeSource, gpsCityNotFound, gpsCity, document, text, textHash, approver{ name, designation, employeeCode, phoneMasked,
+hasPhone } }`. `unprintable` = fields with characters the PDF font (Helvetica/WinAnsi) cannot print — e.g. Devanagari;
+no bundled font shapes Indic scripts correctly, so signing is **refused** naming the field (never a "?" in the PDF). `document` holds segments with
+filled values flagged `v` (highlighted on screen, bold-green on the PDF); `text` is the canonical plain text and
+`textHash` its SHA-256.
+
+### 5.3 The document — fixed wording, each blank and its source
+| Blank | Source |
+|---|---|
+| Outlet name / Sub-D DMS Code | `Outlet.name` / `Outlet.outletCode` |
+| Approver name | the live approver's `User.name` |
+| Designation | `'Area Sales Manager'` for a level code `ASM`, else their hierarchy level name (e.g. "Regional Sales Manager") |
+| HQ | the approver's `SalesUser.employeeCode` |
+| KYC date | `KycSubmission.submittedAt`, IST `DD-MM-YYYY` |
+| Rep name / designation | submitter `User.name` / their hierarchy level name |
+| Distributor name / code | `Outlet.distributorName` / `Outlet.distributorCode` |
+| Address | KYC-captured: line 1 (staged re-KYC value first), line 2, city, state, pincode |
+| Market-visit date + Date | the approval date, IST `DD-MM-YYYY` |
+| Place | §5.5 |
+The owner's text is reproduced exactly — including "HQ. [code])" with its closing bracket (flagged to the owner).
+
+### 5.4 Missing data blocks (no silent pass-through)
+Any empty blank (place aside) → `ready:false` + `missing[{ field, label, fixBy }]`; the panel lists each field and who can
+fix it (distributor name/code, outlet code → "Gifsy or your client admin (Outlet Master upload)"; employee code /
+names / designations → "your client admin (Employee Hierarchy)"; address → "the rep — reject this KYC with a note…").
+The OTP send and the approval are refused with the same message (`The ASM declaration cannot be signed yet — missing: …`).
+
+### 5.5 Place = the approver's current city
+The FE takes a GPS fix (`acquirePreciseFix`) and sends `lat/lng`. The server resolves the city **offline from the
+tenant's own outlet master** (`api/src/kyc/approver-place.ts`: consensus city of the 15 nearest geo-tagged outlets within
+25 km; one bounded query). The repo had no reverse geocoder and no paid API was added. No fix, or no outlet city in
+range → `placeRequired:true` and the approver **must type** the place (2–80 chars); it is then part of the text + hash.
+The approver can always **Change place**: a typed value wins over the GPS city, and the fix + the GPS suggestion are
+kept with it. The snapshot stores `place`, `placeSource` (`GPS`/`TYPED`), `placeGpsCity` and the fix.
+
+### 5.6 OTP + approve
+- `POST /v1/kyc/:id/approver-declaration/otp` body `{ lat?, lng?, place? }` → OTP (`OtpPurpose KYC_APPROVER_DECLARATION`,
+  referenceId = submission, `userId` = the approver, `contextHash` = the SHA-256 of the text rendered from that body) to
+  the approver's **own** `User.phone`; 6 digits, 10 min, 3 attempts, the consent-OTP caps (5/submission/h, 15/phone/h;
+  skipped under FIXED_OTP). At approval the OTP is looked up by phone + approver + submission (unverified, unexpired), and
+  one issued for a different text is refused (409) before any attempt is claimed. Template: per-tenant `otpTemplates.kycApproverDeclaration` (console "OTP SMS templates"
+  card, GIFSY_ADMIN); empty → the global `MSG91_OTP_TEMPLATE_ID`.
+- `POST /v1/kyc/:id/first-approve` adds `approverSignatureFileKey`, `declarationTextHash`, `declarationOtp`,
+  `declarationLat/Lng` or `declarationPlace`. Checks, all before any write: missing data (400) → place (400) → parts (400)
+  → tenant key prefix (400) → hash = fresh re-render (409 "The declaration text changed…") → phone → signature PNG/JPEG
+  (400, before the OTP is touched) → OTP claim (400 / 429). The **server builds the PDF** (pdf-lib 1.17.1, Helvetica; the
+  document, the drawn signature, the approved-by block, an audit footer and the SHA-256), uploads it to
+  `kyc/<clientId>/<yyyy-mm>/<uuid>-asm-declaration.pdf` (upload failure → 503), then in the guarded transition: marks
+  the OTP used, creates `KycDocument{ documentType: ASM_DECLARATION }`, writes the immutable
+  `KycSubmission.approverDeclaration` snapshot (text, textHash, document, fields, approver*, place*, otp*, signedAt,
+  signatureKey, signatureSha256, pdfKey, pdfSha256, pdfDocumentId). The guarded write also requires that no snapshot is
+  stored yet (written once); a signed KYC can't be PATCHed back to DRAFT (409) and the stale-draft sweep skips it.
+  After a failed transaction the PDF is deleted only when a re-read shows the row does not hold it (an ambiguous commit
+  keeps it). The signature file must be a fresh upload — a key already attached to a KYC document is refused (uploads
+  record no uploader, so "who drew it" is not provable).
+
+### 5.7 Where it shows
+- Detail `GET /v1/kyc/:id`: `submission.approverDeclaration` = `{ required, signed, requiredAtThisStep,
+  passedWithoutDeclaration, signedAt, approverName, approverDesignation, approverEmployeeCode, place, placeSource,
+  otpVerifiedAt, textHash, document, pdfDocumentId }` for a Bajaj Sub-D KYC; **absent** for every other KYC (the raw
+  column never ships). The PDF is the `ASM_DECLARATION` entry of `documents[]` with its `viewUrl` — shown on the **admin
+  AND sales** detail pages (owner 2027-01-02), Gifsy reviewers included.
+- List `GET /v1/kyc`: a Sub-D row gets `approverDeclaration: { signed, signedAt }`; other rows no key.
+- An `ASM_DECLARATION` document can never ride `POST /v1/kyc` (every tenant) and is never carried to a new KYC.
+
+### 5.8 Exports
+- **KYC review dump** (`kyc-review-dump`): ONE trailing `ASM Declaration` column when a Bajaj SUBSTOCKIST outlet type is
+  in scope (30-day doc-view link "Open" / "Not on file" / blank for non-Sub-D rows). Deoleo-only scopes keep the
+  established file.
+- **Outlet Master** (`outlet-master`, Bajaj with a SUBSTOCKIST type only): `ASM Declaration` right after
+  `Self-Declaration` — the latest submission's PDF link, "Not signed yet" (in the manager stage) or "Not on file" for a
+  Sub-D outlet, blank otherwise.
 
 ## 6. Decisions and known limits
 
-- **In-flight KYCs when the switch flips:** the policy is stored per submission at create. No Sub-Stockist exists on
-  the portal yet, so nothing needs migrating. The rules apply to new creates and resubmits only.
+- **In-flight KYCs when the switch flips:** the policy is stored per submission at create. The rules apply to new creates
+  and resubmits only.
+- **Declaration go-live:** every Bajaj Sub-D KYC at a manager step when this deploys needs the declaration at its ASM
+  step; one already at `PENDING_GIFSY` / approved shows "Not on file". Gifsy approval is **not** blocked for those.
 - **TDS:** PAN is always present for these KYCs, so 194R/194C use the PAN-keyed rate. No TDS change.
 
 ## 7. Schema (all additive)
 
 ```prisma
 enum OutletKycPolicy { STANDARD SUBSTOCKIST }
+// OtpPurpose      += KYC_APPROVER_DECLARATION   (own migration — ADD VALUE)
+// KycDocumentType += ASM_DECLARATION            (own migration — ADD VALUE)
 model OutletTypeClientConfig { kycPolicy OutletKycPolicy @default(STANDARD) }
-model KycSubmission          { kycPolicy OutletKycPolicy @default(STANDARD) }
+model KycSubmission          { kycPolicy OutletKycPolicy @default(STANDARD); approverDeclaration Json? }
 ```
-Migration: `20261223100200_substockist_kyc_policy`. It creates the enum and adds the two columns. Nothing is seeded.
+Migrations: `20261223100200_substockist_kyc_policy`; `20270102100000_otp_purpose_kyc_approver_declaration`,
+`20270102100100_kyc_document_type_asm_declaration`, `20270102100200_kyc_approver_declaration_snapshot`,
+`20270102100300_otp_code_context_hash` (`OtpCode.contextHash String?`). Nothing seeded.
+Runtime dependency: `pdf-lib` 1.17.1 (Dockerfile boot guard `require('pdf-lib')`).

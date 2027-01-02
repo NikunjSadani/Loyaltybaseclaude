@@ -370,7 +370,7 @@ describe('TenantSettingsService', () => {
     it('defaults every otpTemplates field to empty string', async () => {
       const s = await new TenantSettingsService(makePrisma([])).getEffectiveSettings('deoleo');
       expect(s.otpTemplates).toEqual({
-        login: '', redemptionSelf: '', kycConsent: '', redemptionSales: '',
+        login: '', redemptionSelf: '', kycConsent: '', redemptionSales: '', kycApproverDeclaration: '',
       });
     });
 
@@ -380,7 +380,7 @@ describe('TenantSettingsService', () => {
       ]));
       const s = await svc.getEffectiveSettings('deoleo');
       expect(s.otpTemplates).toEqual({
-        login: 'login-tpl', redemptionSelf: '', kycConsent: '', redemptionSales: 'sales-tpl',
+        login: 'login-tpl', redemptionSelf: '', kycConsent: '', redemptionSales: 'sales-tpl', kycApproverDeclaration: '',
       });
     });
 

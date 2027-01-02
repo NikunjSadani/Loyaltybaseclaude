@@ -42,26 +42,35 @@ const KYC_DUMP_ACCESS = { roles: ['GIFSY_ADMIN'], permission: 'kyc:read' } as co
  * fill and re-upload straight away (bulk-verify round-trip); its size is bounded by the queue, and streaming keeps
  * memory flat whatever it is.
  */
-export const KYC_REVIEW_DUMP_KIND: ExportKindDef<NoParams> = {
+/** The review dump's only param: the server-set API origin (for the ASM Declaration view-token links). */
+type ReviewDumpParams = { requestOrigin?: string };
+
+export const KYC_REVIEW_DUMP_KIND: ExportKindDef<ReviewDumpParams> = {
   kind: 'kyc-review-dump',
   label: 'KYC review dump',
   access: KYC_DUMP_ACCESS,
-  parseParams: () => ({}),
+  parseParams(raw) {
+    const origin = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>).requestOrigin : undefined;
+    return typeof origin === 'string' && /^https?:\/\/[^\s/?#]+$/.test(origin) ? { requestOrigin: origin } : {};
+  },
   isHeavy: () => false,
   describeParams: () => 'Submissions awaiting Gifsy review',
   fileName: () => 'kyc-review-dump.xlsx',
-  async run(ctx, _params, out) {
+  async run(ctx, params, out) {
     const kyc = ctx.moduleRef.get(KycService, { strict: false });
     // Trailing "Routing" column ONLY when a gifsyRejectFastTrack tenant is in the requester's scope (Bajaj); a
     // flag-off-only scope (Deoleo) gets exactly the established 40 columns.
     const routing = await kyc.fastTrackInScope(ctx.user);
     const govReg = await govRegInScope(ctx);
-    const headers = kycReviewDumpHeaders(routing, govReg);
+    // Trailing "ASM Declaration" column ONLY when a Bajaj Sub-D policy is in scope (a Deoleo-only scope never gets it;
+    // a read error on a Bajaj-including scope shows the column rather than hide declarations).
+    const asmDecl = await kyc.asmDeclarationInScope(ctx.user);
+    const headers = kycReviewDumpHeaders(routing, govReg, asmDecl);
     const sheet = await out.addSheet('KYC Review Dump', headers, { widths: kycDumpColumnWidths(headers) });
     let after: KycExportCursor | null = null;
     do {
-      const page = await kyc.reviewDumpPage(ctx.user, after, BATCH1_PAGE_SIZE);
-      for (const e of page.entries) await sheet.addRow(kycReviewDumpCells(e, routing, govReg));
+      const page = await kyc.reviewDumpPage(ctx.user, after, BATCH1_PAGE_SIZE, asmDecl ? (params.requestOrigin ?? null) : undefined);
+      for (const e of page.entries) await sheet.addRow(kycReviewDumpCells(e, routing, govReg, asmDecl));
       after = page.next;
     } while (after);
     return { rowCount: sheet.rowCount };

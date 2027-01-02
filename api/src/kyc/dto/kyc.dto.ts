@@ -342,6 +342,71 @@ export class FirstApproveKycDto {
   @IsOptional()
   @IsString()
   declarationPdfFileKey?: string;
+
+  // ── Bajaj Sub-D ASM declaration (platform/docs/plans/SUBSTOCKIST-KYC.md §5.4) ──
+  // Required (service-enforced) ONLY on the manager step that hands a Bajaj Sub-D KYC to Gifsy; ignored on every other
+  // step / tenant. The server builds the PDF — the client sends the signature key, what it showed, the OTP and the place.
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  approverSignatureFileKey?: string;
+
+  // SHA-256 hex of the declaration text from POST /v1/kyc/:id/approver-declaration (proves what was signed).
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  declarationTextHash?: string;
+
+  // The OTP sent to the approver's OWN registered mobile (POST /v1/kyc/:id/approver-declaration/otp).
+  @IsOptional()
+  @IsString()
+  @MaxLength(12)
+  declarationOtp?: string;
+
+  // The approver's GPS fix at approval (→ the suggested Place = city; always recorded when sent). Omitted when location
+  // is unavailable / denied.
+  @IsOptional()
+  @IsNumber()
+  @Min(-90)
+  @Max(90)
+  declarationLat?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(-180)
+  @Max(180)
+  declarationLng?: number;
+
+  // The typed Place — WINS over the GPS city when sent (the approver corrected it; the fix is kept with it), and is
+  // required when no city can be taken from the fix.
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  declarationPlace?: string;
+}
+
+// POST /v1/kyc/:id/approver-declaration and POST …/approver-declaration/otp — body { lat?, lng?, place? }: the same place
+// inputs as first-approve, so the text (and its hash) the approver reads / confirms by OTP is exactly what the approval
+// re-renders. A body, not a query string, so the approver's exact location never lands in URLs / access logs.
+export class ApproverDeclarationPlaceDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(-90)
+  @Max(90)
+  lat?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(-180)
+  @Max(180)
+  lng?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  place?: string;
 }
 
 // POST /v1/kyc/:id/reject

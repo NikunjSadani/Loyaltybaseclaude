@@ -32,6 +32,10 @@ import {
 } from '@/lib/rekyc-fields';
 import { SignaturePad, SignatureClearButton, type SignaturePadHandle } from '@/components/signature-pad';
 import { SoDeclarationView } from '@/components/so-declaration-view';
+import { ApproverDeclarationPanel } from '@/components/kyc/approver-declaration-panel';
+import { ApproverDeclarationRecord } from '@/components/kyc/approver-declaration-record';
+import { asmDeclarationPdfUrlOf, parseApproverDeclarationRecord, type ApproverDeclarationRecordView } from '@/lib/asm-declaration';
+import { dataUrlToBlob, openDocument } from '@/lib/open-document';
 import { renderSoDeclarationPdf, type SoDeclarationData } from '@/lib/so-declaration';
 import { getStoredUser } from '@/lib/auth-client';
 import { pctBg, pctBarColor, getPrimaryParam } from '@/lib/targets';
@@ -143,6 +147,10 @@ interface KYCDetail {
   canAct?: boolean;
   // Government Registration Document summary — present ONLY for a kycGovRegistrationDoc tenant (null → not rendered).
   govRegistration?: GovRegistrationView | null;
+  // Bajaj Sub-D ASM declaration (SUBSTOCKIST-KYC.md §5.7) — null for every other KYC (the key is absent).
+  approverDeclaration?: ApproverDeclarationRecordView | null;
+  /** View URL of the signed ASM_DECLARATION PDF (null = none / not viewable). */
+  asmDeclarationPdfUrl?: string | null;
 }
 
 /** The declaration snapshot persisted at submission (SO_DECLARATION only). */
@@ -184,6 +192,7 @@ const DOC_LABELS: Record<string, string> = {
   SIGNATURE: 'Signature',
   STORE_BOARD_PHOTO: 'Store Board Photo',
   SELF_DECLARATION: 'Self Declaration',
+  ASM_DECLARATION: 'ASM Declaration (signed PDF)',
   OTHER: 'Other Document',
 };
 function docLabel(type: string): string {
@@ -280,58 +289,8 @@ interface ApiSalesKYC {
   canAct?: boolean;
 }
 
-/** Mimes safe to RENDER in a top-level tab. A doc's mime is client-supplied at upload,
- *  so anything else (e.g. image/svg+xml or text/html) is opened as octet-stream — the
- *  browser DOWNLOADS it instead of rendering, preventing stored-XSS via a malicious
- *  "document" opened in our origin. */
-const SAFE_RENDER_MIMES = new Set([
-  'image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp', 'application/pdf',
-]);
-
-/** Open a KYC document in a new tab. The backend inlines docs as `data:` URLs (private
- *  GCS objects, K12), and modern browsers BLOCK opening a `data:` URL as a top-level
- *  tab — "View" just showed a blank page. Convert it to a `blob:` URL (allowed). */
-function openDocument(viewUrl: string): void {
-  if (!viewUrl) return;
-  if (viewUrl.startsWith('data:')) {
-    try {
-      const comma = viewUrl.indexOf(',');
-      const rawMime = viewUrl.slice(5, viewUrl.indexOf(';')).toLowerCase();
-      // Only render known-safe types inline; otherwise download (no script execution).
-      const mime = SAFE_RENDER_MIMES.has(rawMime) ? rawMime : 'application/octet-stream';
-      const bin = atob(viewUrl.slice(comma + 1));
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
-      window.open(url, '_blank', 'noopener,noreferrer');
-      setTimeout(() => URL.revokeObjectURL(url), 60_000); // let the tab load, then free
-      return;
-    } catch {
-      /* fall through */
-    }
-  }
-  // Non-data URLs: only follow http(s) (never javascript:/other schemes).
-  if (/^https?:\/\//i.test(viewUrl)) window.open(viewUrl, '_blank', 'noopener,noreferrer');
-}
-
-/** Convert a KYC document's inlined `data:` URL to a `blob:` URL for in-page preview.
- *  PDFs need an <iframe> and Chrome blocks `data:` URLs there; images work in <img>
- *  either way but blob keeps it uniform. Returns the blob URL + resolved (safe) mime,
- *  or null for a non-data / undecodable URL. The caller must revoke the blob URL. */
-function dataUrlToBlob(viewUrl: string): { url: string; mime: string } | null {
-  if (!viewUrl.startsWith('data:')) return null;
-  try {
-    const comma = viewUrl.indexOf(',');
-    const rawMime = viewUrl.slice(5, viewUrl.indexOf(';')).toLowerCase();
-    const mime = SAFE_RENDER_MIMES.has(rawMime) ? rawMime : 'application/octet-stream';
-    const bin = atob(viewUrl.slice(comma + 1));
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return { url: URL.createObjectURL(new Blob([bytes], { type: mime })), mime };
-  } catch {
-    return null;
-  }
-}
+// openDocument / dataUrlToBlob (data: → blob: with the safe-mime allow-list) now live in the shared
+// '@/lib/open-document' so the ASM-declaration record uses the SAME implementation.
 
 /** Coerce a KYC-captured lat/lng pair (Prisma Decimal → JSON string) into numbers.
  *  Returns null unless BOTH are present and finite (a half-captured geo is not a point). */
@@ -1440,6 +1399,9 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
   const asmSigRef = useRef<SignaturePadHandle>(null);
   const [asmHasSigned, setAsmHasSigned] = useState(false);
   const [asmConfirmed, setAsmConfirmed] = useState(false);
+  // Bajaj Sub-D: the approver-declaration read said no declaration at this step after all → normal Approve card.
+  const [declNotRequired, setDeclNotRequired] = useState(false);
+  const onDeclNotRequired = useCallback(() => setDeclNotRequired(true), []);
   const [role,              setRoleState]         = useState<string>('SO');
   const [detailsOpen,       setDetailsOpen]       = useState(false);
   // SO Declaration collapse (approved outlets only — it becomes reference material, tucked
@@ -1576,6 +1538,9 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
           noActiveApproverMessage: s.noActiveApprover === true ? (s.awaitingMessage || NO_ACTIVE_APPROVER_TEXT) : null,
           // Government Registration Document (flag-ON tenants only; absent key → null → today's rendering).
           govRegistration: parseGovRegistration(s.govRegistration),
+          // Bajaj Sub-D ASM declaration (absent key → null → nothing rendered).
+          approverDeclaration: parseApproverDeclarationRecord(s.approverDeclaration),
+          asmDeclarationPdfUrl: asmDeclarationPdfUrlOf(s.documents, s.approverDeclaration),
         });
       }
     } catch {
@@ -1624,6 +1589,8 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
   // check the approve / reject endpoints apply — so an escalated approver at ANY level (incl. an NSM / SALES_HO) gets
   // the buttons and a non-live manager never does. No role-vs-status guess on the client.
   const canApprove = kyc.canAct === true;
+  // Bajaj Sub-D: THIS caller's step needs the read-confirm-sign-OTP ASM declaration (server verdict, §5.7).
+  const needsApproverDecl = canApprove && kyc.approverDeclaration?.requiredAtThisStep === true && !declNotRequired;
   /* Audit #2 (owner 2027-01-01): the "no payout method" warning — ONLY inside the approve/reject cards, which render
    * only for the live approver (canApprove). The server sends the key only for a KYC awaiting review and never to the
    * submitting rep. */
@@ -2000,8 +1967,20 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
         </Card>
       )}
 
+      {/* Bajaj Sub-D: the ASM-step read + confirm + sign + OTP + approve (replaces the plain card at this step only). */}
+      {needsApproverDecl && (
+        <ApproverDeclarationPanel
+          kycId={id}
+          onApproved={loadKyc}
+          onReject={() => setShowRejectModal(true)}
+          onNotRequired={onDeclNotRequired}
+          parentBusy={approving}
+          warning={payoutMissingWarning}
+        />
+      )}
+
       {/* Approve / Reject actions for SO and ASM */}
-      {canApprove && !isSoDecl && (
+      {canApprove && !isSoDecl && !needsApproverDecl && (
         <Card className="border-amber-200 bg-amber-50">
           <CardContent className="pt-4 pb-4">
             <p className="text-xs text-amber-700 font-medium mb-3">
@@ -2094,6 +2073,12 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
             </div>
           </CardContent>
         </Card>
+      )}
+
+      {/* Bajaj Sub-D: the ASM declaration record (signed → who / when / where + the PDF; else its loud state). Not shown
+          to the approver at the signing step (the panel above is the declaration). */}
+      {kyc.approverDeclaration && !needsApproverDecl && (
+        <ApproverDeclarationRecord decl={kyc.approverDeclaration} pdfUrl={kyc.asmDeclarationPdfUrl ?? null} />
       )}
 
       {/* Live hierarchy (2026-12-22): nobody live is left above the submitting rep — said LOUDLY (nobody in the field
