@@ -1,91 +1,42 @@
 /// <reference types="vitest/globals" />
 /**
- * TDD — Sales last-upload timestamp
- *
- * A: formatLastUpdated() — pure date-formatting util
- * B: getLastSalesUploadDate / setLastSalesUploadDate — localStorage helpers
- * C: GET /api/sales/last-upload — API route (Prisma mocked)
+ * formatLastUpdated() — the "Last updated on …" label of the partner dashboard, as an IST day.
+ * (The clock is faked, so the fixed dates below never go stale.)
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import {
-  formatLastUpdated,
-  getLastSalesUploadDate,
-  setLastSalesUploadDate,
-} from '@/lib/sales-upload-utils';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { formatLastUpdated } from '@/lib/sales-upload-utils';
 
-// ── A — formatLastUpdated() ─────────────────────────────────────────────────
-
-describe('A — formatLastUpdated()', () => {
-  it('A1: returns empty string for null', () => {
-    expect(formatLastUpdated(null)).toBe('');
-  });
-
-  it('A2: formats a Date object as "Last updated on D Mon" (same year)', () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-06-07T10:00:00Z'));
-    const result = formatLastUpdated(new Date('2026-06-03T14:22:00Z'));
-    expect(result).toBe('Last updated on 3 Jun');
-    vi.useRealTimers();
-  });
-
-  it('A3: formats an ISO string as "Last updated on D Mon" (same year)', () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-06-07T10:00:00Z'));
-    const result = formatLastUpdated('2026-06-03T14:22:00Z');
-    expect(result).toBe('Last updated on 3 Jun');
-    vi.useRealTimers();
-  });
-
-  it('A4: includes year when upload was in a different year', () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-06-07T10:00:00Z'));
-    const result = formatLastUpdated(new Date('2025-12-01T00:00:00Z'));
-    expect(result).toBe('Last updated on 1 Dec 2025');
-    vi.useRealTimers();
-  });
-
-  it('A5: returns empty string for undefined', () => {
-    expect(formatLastUpdated(undefined)).toBe('');
-  });
-
-  it('A6: no zero-padding on day (e.g. "7 Jun" not "07 Jun")', () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-06-07T10:00:00Z'));
-    const result = formatLastUpdated(new Date('2026-06-07T08:00:00Z'));
-    expect(result).toBe('Last updated on 7 Jun');
-    vi.useRealTimers();
-  });
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-06-07T10:00:00Z'));
 });
+afterEach(() => vi.useRealTimers());
 
-// ── B — localStorage helpers ────────────────────────────────────────────────
-
-describe('B — getLastSalesUploadDate / setLastSalesUploadDate', () => {
-  beforeEach(() => {
-    localStorage.clear();
+describe('formatLastUpdated()', () => {
+  it('A1: nothing to show for null, undefined or an invalid date', () => {
+    expect(formatLastUpdated(null)).toBe('');
+    expect(formatLastUpdated(undefined)).toBe('');
+    expect(formatLastUpdated('not a date')).toBe('');
   });
 
-  it('B1: returns null when nothing has been stored', () => {
-    expect(getLastSalesUploadDate()).toBeNull();
+  it('A2: day without zero-padding + month, for a Date or an ISO string', () => {
+    expect(formatLastUpdated(new Date('2026-06-03T14:22:00Z'))).toBe('Last updated on 3 Jun');
+    expect(formatLastUpdated('2026-06-03T14:22:00Z')).toBe('Last updated on 3 Jun');
   });
 
-  it('B2: stores and retrieves an ISO date string', () => {
-    setLastSalesUploadDate('2026-06-03T14:22:00.000Z');
-    expect(getLastSalesUploadDate()).toBe('2026-06-03T14:22:00.000Z');
+  it('A3: adds the year when it is not the current one', () => {
+    expect(formatLastUpdated('2025-12-01T10:00:00Z')).toBe('Last updated on 1 Dec 2025');
   });
 
-  it('B3: overwrites a previous value on subsequent calls', () => {
-    setLastSalesUploadDate('2026-05-01T00:00:00.000Z');
-    setLastSalesUploadDate('2026-06-03T14:22:00.000Z');
-    expect(getLastSalesUploadDate()).toBe('2026-06-03T14:22:00.000Z');
+  it('A4: the day changes at midnight IST (18:30 UTC), not at midnight UTC', () => {
+    expect(formatLastUpdated('2026-06-03T18:29:00Z')).toBe('Last updated on 3 Jun'); // 11:59 pm IST
+    expect(formatLastUpdated('2026-06-03T18:31:00Z')).toBe('Last updated on 4 Jun'); // 12:01 am IST
   });
 
-  it('B4: formatLastUpdated(getLastSalesUploadDate()) produces the expected label', () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-06-07T10:00:00Z'));
-    setLastSalesUploadDate('2026-06-03T14:22:00.000Z');
-    const label = formatLastUpdated(getLastSalesUploadDate());
-    expect(label).toBe('Last updated on 3 Jun');
-    vi.useRealTimers();
+  it('A5: the year is the IST year, for the date and for "now"', () => {
+    vi.setSystemTime(new Date('2025-12-31T19:00:00Z')); // 12:30 am IST, 1 Jan 2026
+    expect(formatLastUpdated('2025-12-31T18:45:00Z')).toBe('Last updated on 1 Jan');
+    expect(formatLastUpdated('2025-12-31T18:00:00Z')).toBe('Last updated on 31 Dec 2025');
   });
 });

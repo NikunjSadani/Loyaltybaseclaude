@@ -29,7 +29,8 @@ const mockPrisma = {
   outlet:            { findMany: jest.fn(), findFirst: jest.fn() },
   outletTypeClientConfig: { findUnique: jest.fn() },
   outletTarget:      { findFirst: jest.fn(), findMany: jest.fn() },
-  outletSalesRecord: { findMany: jest.fn() },
+  // aggregate: getTargets' "figures last updated" date (real-database cover: partner-figures-updated.pglite.spec.ts).
+  outletSalesRecord: { findMany: jest.fn(), aggregate: jest.fn().mockResolvedValue({ _max: { updatedAt: null } }) },
   kpiDef:            { findMany: jest.fn() },
   salesUserAssignment: { findMany: jest.fn() },
   // R3: getSalesTeam resolves the NEXT ACTIVE manager past a vacant (deleted / inactive) direct manager.
@@ -768,7 +769,7 @@ describe('PartnerService', () => {
         }),
       );
 
-      expect(res).toEqual({ period: '2026-05', outlets: [] });
+      expect(res).toEqual({ period: '2026-05', outlets: [], figuresUpdatedAt: null });
     });
 
     it('falls back to the most-recent month when no period is supplied', async () => {

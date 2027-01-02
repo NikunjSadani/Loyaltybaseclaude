@@ -45,6 +45,7 @@ vi.mock('@/lib/banner', () => ({
 }));
 
 import PartnerDashboardPage from '../page';
+import { formatLastUpdated } from '@/lib/sales-upload-utils';
 
 /** Builds a fetch stub routing /api/partner/targets, /api/partner/me and /api/auth/me. */
 function stubFetch({
@@ -149,5 +150,24 @@ describe('PDB — Partner Dashboard real-data wiring', () => {
     // REAL wallet points (1,234) — NOT the old demo 4,250.
     expect(await screen.findByText('1,234')).toBeInTheDocument();
     expect(screen.queryByText('4,250')).not.toBeInTheDocument();
+  });
+
+  // F27: the date comes from the server, in every hero variant; no date from the server → no label.
+  it.each(['WHOLESALER', 'SSS', 'SSS_TOT'])('PDB5: %s hero shows the server\'s "Last updated" date', async (outletType) => {
+    const figuresUpdatedAt = new Date(Date.now() - 2 * 86_400_000).toISOString();
+    vi.stubGlobal('fetch', stubFetch({
+      targets: { success: true, data: { ...EMPTY_TARGETS.data, figuresUpdatedAt } }, me: EMPTY_ME, partnerMeOutletType: outletType,
+    }));
+    render(<PartnerDashboardPage />);
+    expect(await screen.findByText(formatLastUpdated(figuresUpdatedAt))).toBeInTheDocument();
+  });
+
+  it.each([null, undefined])('PDB6: no label when the server gives no date (%s)', async (figuresUpdatedAt) => {
+    vi.stubGlobal('fetch', stubFetch({
+      targets: { success: true, data: { ...EMPTY_TARGETS.data, figuresUpdatedAt } }, me: EMPTY_ME, partnerMeOutletType: 'WHOLESALER',
+    }));
+    render(<PartnerDashboardPage />);
+    expect(await screen.findByText('My Targets')).toBeInTheDocument();
+    expect(screen.queryByText(/Last updated/)).not.toBeInTheDocument();
   });
 });

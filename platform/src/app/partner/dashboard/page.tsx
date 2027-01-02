@@ -28,7 +28,7 @@ import { getGifsySettings } from '@/lib/gifsy-settings';
 import type { OutletType } from '@/lib/partner-session';
 import { pctColor, pctBarColor, currentPeriod } from '@/lib/targets';
 import { loadPortalSchemes, statusOf } from '@/app/partner/schemes/portal-api';
-import { formatLastUpdated, getLastSalesUploadDate } from '@/lib/sales-upload-utils';
+import { formatLastUpdated } from '@/lib/sales-upload-utils';
 import { authHeader } from '@/lib/api-client';
 import { istDateKey, istMonthKey } from '@/lib/ist-date';
 import { usePartnerIdentity } from '@/lib/partner-identity';
@@ -60,6 +60,8 @@ interface ApiOutlet {
 interface ApiTargetsResponse {
   period:  string | null;
   outlets: ApiOutlet[];
+  /** When the client's sales figures for this month last changed (ISO); null / absent = no figures yet. */
+  figuresUpdatedAt?: string | null;
 }
 
 /** Aggregated KPI across ALL of the partner's outlets (target/achieved summed). */
@@ -1250,10 +1252,6 @@ export default function PartnerDashboard() {
       const activePopup = getActivePopup();
       if (activePopup && shouldShowPopup(activePopup)) setPopup(activePopup);
     });
-
-    // Read last sales-data upload date from localStorage (set by admin on each upload)
-    const storedDate = getLastSalesUploadDate();
-    if (storedDate) setLastUpdatedLabel(formatLastUpdated(storedDate));
   }, []);
 
   // ── Real data hydration: targets (per-outlet KPIs) + wallet (auth/me) ────
@@ -1268,6 +1266,7 @@ export default function PartnerDashboard() {
         const outlets = json.data.outlets ?? [];
 
         setTargetOutlets(outlets);
+        setLastUpdatedLabel(formatLastUpdated(json.data.figuresUpdatedAt));
         // NOTE: outletType is NOT taken from targets here — the target-upload row's
         // denormalized string is unreliable. It comes from /partner/me (identity).
       })

@@ -296,6 +296,10 @@ export class PartnerService {
    * Joins on (clientId, outletCode, month).  Pace = achieved ÷ target;
    * target absent or 0 → pace null (divide-by-zero guard).
    *
+   * `figuresUpdatedAt` (owner 2027-01-02) = when the tenant's sales figures for THIS month were last written — manual
+   * upload, Sales Import apply, recalculation or batch delete — or null when the month has no records. It is the
+   * tenant's date, not the caller's outlets' (an owner with no sales yet still sees how fresh the figures are).
+   *
    * Caller scoping: the partner's outlets are looked up via ChannelPartner
    * (userId → id → Outlet[]) so only the caller's own outlets are returned.
    * Tenant scope: every query is filtered by clientId from the JWT.
@@ -358,7 +362,11 @@ export class PartnerService {
     };
 
     // ── Fetch both sides in parallel (+ KPI labels for the name fallback) ──────
-    const [targetRows, achievementRows, allKpiRows] = await Promise.all([
+    const [freshness, targetRows, achievementRows, allKpiRows] = await Promise.all([
+      this.prisma.outletSalesRecord.aggregate({
+        where: { clientId: user.clientId, month },
+        _max: { updatedAt: true },
+      }),
       this.prisma.outletTarget.findMany({
         where: whereBase,
         select: { outletCode: true, outletName: true, targetValues: true },
@@ -459,7 +467,7 @@ export class PartnerService {
         };
       });
 
-    return { period: month, outlets: result };
+    return { period: month, outlets: result, figuresUpdatedAt: freshness._max.updatedAt };
   }
 
   /**
