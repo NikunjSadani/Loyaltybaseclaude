@@ -23,7 +23,7 @@ import { ALL_TIME, dashboardMonthLabel, useDashboardMonth, withMonthParam } from
 import { MonthPicker, SnapshotTag } from '@/components/admin/dashboard/MonthPicker';
 import { isNotOutletTypeScoped, useDashboardOutletType, withOutletTypeParam } from '@/lib/dashboard-outlet-type';
 import { KycApprovedCard, type KycApprovalSplit } from '@/components/admin/dashboard/KycApprovedCard';
-import { NotOutletTypeScopedNote,OutletTypeFilter, PartnerTotalsNote } from '@/components/admin/dashboard/OutletTypeFilter';
+import { NotOutletTypeScopedNote, OutletTypeFilter, PartnerTotalsNote } from '@/components/admin/dashboard/OutletTypeFilter';
 
 // Dashboard month (owner 2026-12-02 — ONE Month picker next to the Program filter; default the current IST month):
 //  - follows the month: SLA averages / compliance / sample (KYCs APPROVED in the month), top rejection reasons

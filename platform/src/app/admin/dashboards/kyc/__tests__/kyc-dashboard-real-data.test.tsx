@@ -417,10 +417,24 @@ describe('Admin KYC Dashboard — page month', () => {
       expect(screen.getByText('OC-3').closest('tr')).toHaveTextContent('First-time');
       expect(screen.queryByTestId('kyc-approved-list-changed')).not.toBeInTheDocument();
 
-      fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+      // What happens to an outlet sent for re-KYC after its approval — both ways of asking for it.
+      expect(screen.getByRole('dialog')).toHaveTextContent('If a KYC is sent back for re-KYC, its outlet is not counted until it is approved again.');
+      expect(screen.getByRole('dialog')).toHaveTextContent('only flagged in a bulk re-KYC upload stays counted until its KYC is filed again');
+
+      const next = screen.getByRole('button', { name: 'Next' });
+      next.focus();
+      fireEvent.click(next);
       await waitFor(() => expect(screen.getByTestId('kyc-approved-list-count')).toHaveTextContent('Showing 26–28 of 28 outlets'));
       expect(screen.getByText('OC-28')).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled();
+      // Last page: Next keeps keyboard focus (aria-disabled, not disabled) and a click does nothing.
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Previous' })).toHaveAttribute('aria-disabled', 'false'));
+      expect(next).toHaveAttribute('aria-disabled', 'true');
+      expect(next).not.toBeDisabled();
+      expect(next).toHaveFocus();
+      const calls = listUrls(fn).length;
+      fireEvent.click(next);
+      expect(listUrls(fn)).toHaveLength(calls);
+      expect(screen.getByText('Page 2 of 2')).toBeInTheDocument();
     });
 
     it('a failed list says so and can be retried; a total that moved since the card loaded is called out', async () => {
