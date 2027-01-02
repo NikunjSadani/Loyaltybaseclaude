@@ -143,3 +143,55 @@ describe('Admin nav — Visibility campaigns', () => {
     expect(probe.calls).toBe(0);
   });
 });
+
+// Owner 2027-01-02: after a switch-off the client's auditors + head office KEEP reviewing — the Audit entry stays
+// when the tenant has campaign history (campaignHistory marker OR recorded campaignPeriods); Campaigns (management)
+// stays switch-gated.
+describe('Admin nav — switched OFF with campaign history', () => {
+  const HISTORY_MARKER = { ...OFF, visibilityConfig: { ...OFF.visibilityConfig, campaignHistory: true } };
+  const HISTORY_PERIODS = { ...OFF, visibilityConfig: { ...OFF.visibilityConfig, campaignPeriods: [{ fromMonth: '2026-11', toMonth: '2026-12' }] } };
+
+  it.each([
+    ['campaignHistory marker', HISTORY_MARKER],
+    ['recorded campaignPeriods', HISTORY_PERIODS],
+  ])('CLIENT_ADMIN, %s → Audit only (no Campaigns entry), no probe', async (_l, s) => {
+    settingsRef.current = s;
+    render(<AdminLayout><div /></AdminLayout>);
+    expect(await screen.findByRole('link', { name: /Visibility Audit/ })).toHaveAttribute('href', '/admin/visibility-audit');
+    expect(campaignsLink()).toBeNull();
+    expect(probe.calls).toBe(0);
+  });
+
+  it('MIS_USER with a grant, campaignHistory marker → Audit (self-check runs)', async () => {
+    settingsRef.current = HISTORY_MARKER;
+    roleRef.current = 'MIS_USER';
+    render(<AdminLayout><div /></AdminLayout>);
+    expect(await screen.findByRole('link', { name: /Visibility Audit/ })).toBeInTheDocument();
+    expect(campaignsLink()).toBeNull();
+    expect(probe.calls).toBe(1);
+  });
+
+  it.each([
+    ['visibility off', { ...HISTORY_MARKER, visibilityEnabled: false }],
+    ['amount-upload mode', { ...HISTORY_MARKER, visibilityCaptureMode: 'AMOUNT_UPLOAD' }],
+    ['campaignHistory not strictly true', { ...OFF, visibilityConfig: { ...OFF.visibilityConfig, campaignHistory: 'yes' } }],
+    ['empty campaignPeriods', { ...OFF, visibilityConfig: { ...OFF.visibilityConfig, campaignPeriods: [] } }],
+  ])('%s → neither entry, no probe', (_l, s) => {
+    settingsRef.current = s;
+    render(<AdminLayout><div /></AdminLayout>);
+    expect(auditLink()).toBeNull();
+    expect(campaignsLink()).toBeNull();
+    roleRef.current = 'MIS_USER';
+    render(<AdminLayout><div /></AdminLayout>);
+    expect(auditLink()).toBeNull();
+    expect(probe.calls).toBe(0);
+  });
+
+  it('GIFSY_ADMIN with history → still neither entry', () => {
+    settingsRef.current = HISTORY_MARKER;
+    roleRef.current = 'GIFSY_ADMIN';
+    render(<AdminLayout><div /></AdminLayout>);
+    expect(auditLink()).toBeNull();
+    expect(campaignsLink()).toBeNull();
+  });
+});

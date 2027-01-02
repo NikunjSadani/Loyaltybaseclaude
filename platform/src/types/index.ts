@@ -565,6 +565,11 @@ export interface GifsySettings {
      * switch-off, so past campaign months still carry the campaign keys in the report / Excel / queue.
      */
     campaignPeriods?:   Array<{ fromMonth: string; toMonth: string | null }>;
+    /**
+     * The lasting "this tenant has used campaigns" marker (server-owned, owner 2027-01-02): present (true) only once the
+     * switch was ever turned on — kept after a switch-off, so the Visibility Audit stays open. Never on Bajaj.
+     */
+    campaignHistory?:   boolean;
   };
   /**
    * Per-tenant identity/payout uniqueness policy. GIFSY_ADMIN-only write. REPLACE-WHOLE nested

@@ -97,19 +97,17 @@ export function campaignsSwitchQuestion(turningOn: boolean, summary: CampaignSwi
       'This month is recorded as a campaign month; months before it stay exactly as they were in reports, Excel and points.',
     ].join('\n\n');
   }
+  // Owner decision 2027-01-02: after a switch-off Deoleo KEEPS reviewing (the audit queue stays; Gifsy stays view-only),
+  // so held captures stay visible and waiting for head office — the hold line only states the count.
   const held = !summary
-    ? `${noNumbers} Captures on hold will be hidden too.`
+    ? `${noNumbers}`
     : summary.heldCaptures === 0
       ? 'No captures are on hold.'
-      : `${summary.heldCaptures === 1 ? '1 capture on hold' : `${n(summary.heldCaptures)} captures on hold`} will be hidden too.`;
+      : `${summary.heldCaptures === 1 ? '1 capture is' : `${n(summary.heldCaptures)} captures are`} on hold — still waiting for head office.`;
   return [
     'Turn OFF visibility campaigns for this client?',
-    'The campaign screens and the visibility audit queue will be hidden.',
+    "Campaign outlets stop being added from this month; standing outlets are unchanged. Deoleo's Visibility Auditor and head office keep reviewing all photos (Gifsy stays view-only). Past campaign months keep their campaign outlets in reports, Excel and points.",
     held,
-    // Owner decision 2027-01-01 (server: campaignPeriods + campaignRuleApplies): switching off closes the campaign period
-    // at LAST month — from this month no campaign outlets are added (standing outlets never change); months that ran
-    // under campaigns are never rewritten.
-    'Campaign outlets stop being added from this month; standing outlets are unchanged; past campaign months keep their campaign outlets in reports, Excel and points.',
     'Captures already taken stay recorded.',
   ].join('\n\n');
 }

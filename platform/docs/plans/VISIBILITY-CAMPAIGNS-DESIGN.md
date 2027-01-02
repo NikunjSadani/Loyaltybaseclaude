@@ -40,7 +40,7 @@ nothing goes to staging without the owner's OK.
    approve / reject / notifications per capture (campaign tenants only). For campaign tenants **Gifsy is VIEW-ONLY**:
    trigger = the tenant has campaign scope info (switch on OR recorded campaign periods — `hasCampaignScopeConfig`).
    Gifsy's own review queue shows their captures read-only (`reviewReadOnlyReason`; approve / reject / photo-review →
-   403 `GIFSY_VIEW_ONLY_MESSAGE`); an assumed Gifsy admin on `/visibility/audit` can view but not decide. Bajaj and every
+   403 `GIFSY_VIEW_ONLY_MESSAGE`); an assumed Gifsy admin on the audit page (`/admin/visibility-audit`; API `/v1/visibility/audit/*`) can view but not decide. Bajaj and every
    non-campaign tenant: Gifsy reviews exactly as today.
 5. **Q5 Switch-off mid-month.** Campaign outlets stop being ADDED from that month (the open period closes at the
    previous month); standing never changes; captures already taken stay recorded; earlier campaign months are never
@@ -59,7 +59,8 @@ nothing goes to staging without the owner's OK.
    Campaign-history tenants only; Bajaj keeps today's shapes and "Yes"/"No".
 
 ## Current state (verified)
-- Review is Gifsy-only today: `api/src/visibility/visibility-review.controller.ts:25` `@Roles('GIFSY_ADMIN')`.
+- (Pre-build, 2026-12-29.) Review was Gifsy-only: `visibility-review.controller.ts` `@Roles('GIFSY_ADMIN')`. As built:
+  campaign-history tenants are reviewed by the client (Visibility Auditor + head office) and Gifsy is view-only (Q4).
 - One scope helper decides who can be captured: `visibility-scope.helper.ts:49` `withVisibilityProgramWhere`, `:72` `visibilityUniverseWhere` (used by rep list, reports, Excel, dashboards, reminders, guide, points loader).
 - Capture statuses: SUBMITTED | APPROVED | REJECTED | CHANGES_REQUESTED; one capture per (client, outlet, window `YYYY-MM-Pn`).
 - Name clash to avoid: `VisibilityGuideCampaign` (schema :2239) already exists (Bajaj display-only guide).
@@ -69,7 +70,7 @@ nothing goes to staging without the owner's OK.
 ## Design
 ### Switch + Bajaj-unchanged guarantee
 - `visibilityConfig.campaigns: true` — stored only when true; GIFSY_ADMIN-only to change, with its own audit row; refused unless `frequencyPerMonth === 1` (frequency locked while on).
-- Switch off ⇒ scope helper returns the identical object; no campaignId written; hold columns untouched; new routes 403; payloads/Excel identical. Existing routes, DTOs and specs unchanged.
+- A tenant that NEVER had campaigns (no switch, no `campaignHistory`, no `campaignPeriods` — Bajaj) ⇒ scope helper returns the identical object; no campaignId written; hold columns untouched; new routes 403; payloads/Excel identical. Existing routes, DTOs and specs unchanged. (A tenant switched off AFTER campaigns keeps the lasting marker `campaignHistory: true` — owner 2027-01-02: Deoleo keeps reviewing, Gifsy stays view-only, past campaign months keep their campaign stream; only adding campaign outlets stops.)
 - Proof: existing specs pass with no expectation edits (diff = additions only); new flag-off parity golden spec per consumer; Excel parity (Bajaj-shaped); route-table spec; migration-shape spec; Bajaj staging smoke.
 
 ### Data (4 additive migrations)
@@ -87,14 +88,17 @@ nothing goes to staging without the owner's OK.
 - Overlap check under an advisory lock on confirm, date edit, End now, un-archive. Message names the outlet, the other campaign and both month ranges. A date edit causing clashes is refused whole (first 20 listed + total).
 
 ### Scope + capture
-- Switch on ⇒ scope requires an active campaign membership covering the window's month; out-of-scope reason "This outlet is not in a live visibility campaign for <month>".
+- ⚠️ SUPERSEDED (owner 2027-01-01 — see "Owner decisions 2027-01-01"): scope is ADDITIVE (standing ∪ live campaign
+  members in campaign months); there is no "not in a live campaign" refusal and no "N outlets … not in a campaign" banner.
 - Every caller that rebuilds the config by hand (points loader `scopeCfg`, export, notify, …) is audited and fixed.
-- A capture is stamped with its campaign; re-take keeps it and clears any hold.
-- Sales app: outlets grouped by campaign with the instructions/images card; "N outlets in your team are not in a campaign this month."
+- Two capture streams: a campaign capture is stamped with its campaign; a standing capture has none; a re-take keeps
+  its stream and clears any hold.
+- Sales app: standing outlets + campaign outlets grouped under their campaign card (instructions / images); an outlet
+  in both appears in both places, each with its own capture.
 
 ### Review
 - Approve/reject cores shared with the Gifsy flow (Gifsy behaviour unchanged).
-- New `/v1/visibility/audit` controller (MIS_USER with an active auditor grant, CLIENT_ADMIN, GIFSY_ADMIN), only when campaigns are on: queue (month, campaign, state, zone, status incl. On hold), detail, media, approve, reject (existing reasons), hold (reason required).
+- New `/v1/visibility/audit` controller (MIS_USER with an active auditor grant, CLIENT_ADMIN, assumed GIFSY_ADMIN view-only), for campaign-history tenants (switch on OR the lasting `campaignHistory` marker / recorded periods — it stays after a switch-off): queue of ALL captures (standing + campaign) (month, campaign, state, zone, status incl. On hold), detail, media, approve, reject (existing reasons), hold (reason required).
 - Auditor: approve / reject / hold pending; held = read-only "On hold — waiting for head office". CLIENT_ADMIN: decides held (and pending — open Q3). Gifsy: existing queue; approving/rejecting clears a hold.
 - Reject after the month ended warns the rep can no longer re-take.
 - Notifications (campaign tenants only): CLIENT_ADMINs on hold; rep "Re-take needed" on reject.
@@ -206,7 +210,7 @@ true and keeps the frequency lock.
 ### Audit — `/v1/visibility/audit` (MIS_USER with a live auditor grant, CLIENT_ADMIN, GIFSY_ADMIN)
 | Method + path | Request | Response | Errors |
 |---|---|---|---|
-| GET `/captures` | `AuditQueueQuery` (month, campaignId, state, zone, status incl. ON_HOLD, q, page) | `AuditQueueResponse` (campaign captures only) | 403 no grant |
+| GET `/captures` | `AuditQueueQuery` (month, campaignId or `STANDING`, state, zone, status incl. ON_HOLD, q, page) | `AuditQueueResponse` (ALL captures — standing + campaign; superseded "campaign captures only", owner 2027-01-01) | 403 no grant |
 | GET `/captures/:id` | — | `AuditCaptureDetailResponse` (canApprove/canReject/canHold, readOnlyReason, monthEnded) | 404; 400 not a campaign capture |
 | GET `/captures/media?key=` | — | image (auth-gated, tenant-pinned) | 403/404 |
 | POST `/captures/:id/approve` | — | `AuditDecisionResponse` (clears hold) | 400 already decided; 403 held + auditor |
@@ -241,7 +245,7 @@ carry; each refusal has exactly one wording; nothing in it repeats a contract me
 | POST `/:id/end` | "End now" sets the end month to the **current** IST month (the campaign ends after this month). 400 only a live campaign; **400 when it already ends this month** ("This campaign already ends after …") |
 | POST `/:id/archive` | 400 only before start (status SCHEDULED); 400 already archived |
 | POST `/:id/unarchive` | 400 not archived; **400 once the start month has passed** ("… which has passed. Create a new campaign instead."); 409 clash |
-| POST `/:id/outlets/preview` | upload (.xlsx, "Outlet code") or JSON filter. Rows are stored in **`VisibilityCampaignOutletPreview`** (2 h TTL, single use; stale previews are swept). Filter: 400 no match ("No outlets in visibility scope match this filter …"), 400 more than 10,000 matches. Upload: 400 unreadable / no code column / no codes. **Re-adding an outlet whose earlier captured membership ended before a gap is refused** (row ALREADY_IN with "… can only be put back in the month it was taken out") |
+| POST `/:id/outlets/preview` | upload (.xlsx, "Outlet code") or JSON filter. Rows are stored in **`VisibilityCampaignOutletPreview`** (2 h TTL, single use; stale previews are swept). Filter (any active outlet of the client — Q3): 400 no match ("No active outlets of this client match this filter …"), 400 more than 10,000 matches. Upload: 400 unreadable / no code column / no codes. **Re-adding an outlet whose earlier captured membership ended before a gap is refused** (row ALREADY_IN with "… can only be put back in the month it was taken out") |
 | POST `/:id/outlets/confirm` | as Phase 1 (re-checks clashes under the tenant lock); 400 expired / used preview |
 | GET `/:id/outlets/preview/:previewId/refused.xlsx` | as Phase 1 |
 | GET `/:id/outlets` | as Phase 1 |
@@ -250,7 +254,7 @@ carry; each refusal has exactly one wording; nothing in it repeats a contract me
 | GET `/:id/form` | `CampaignFormResponse` incl. **`copiedFromTenantVersion`** (the form was seeded at create — no copy on first read) |
 | PUT `/:id/form/draft` · POST `/:id/form/publish` | as Phase 1; publish 400 when the draft equals the published form; **both refused (400) on an ended or archived campaign** |
 
-### Audit — `/v1/visibility/audit` (MIS_USER with a live grant, CLIENT_ADMIN, assumed GIFSY_ADMIN)
+### Audit — API `/v1/visibility/audit` · page `/admin/visibility-audit` (`?capture=<id>` opens the drawer) (MIS_USER with a live grant, CLIENT_ADMIN, assumed GIFSY_ADMIN view-only)
 | Method + path | As built |
 |---|---|
 | GET `/me` | `{ canAudit, role, reason? }` — the SAME gate as every audit route, answered instead of a 403 (admin nav uses it for MIS users) |
@@ -258,7 +262,7 @@ carry; each refusal has exactly one wording; nothing in it repeats a contract me
 | GET `/captures` · GET `/captures/:id` · GET `/captures/media?key=` | as Phase 1. The detail renders the capture against its **campaign** form version, and carries **`currentVersion`** (send back as `expectedVersion`) + the Gifsy review's **`geo`** / **`geoFence`** (verdict, distance, accuracy) |
 | POST `/captures/:id/approve` | body `{ expectedVersion? }` (409 if the capture changed). A required photo of the campaign form still missing → stays waiting + warning "A required photo is missing …" |
 | POST `/captures/:id/reject` | `{ reasonCode, reason?, expectedVersion? }`; response adds **`retakePossible: boolean`** (false + `REJECT_AFTER_MONTH_WARNING` once the month has ended) |
-| POST `/captures/:id/hold` | `{ reason, expectedVersion? }`. **Allowed for all three roles** (auditor, head office, Gifsy) on a PENDING capture; a HELD capture is read-only for the auditor only |
+| POST `/captures/:id/hold` | `{ reason, expectedVersion? }`. Auditor and head office on a PENDING capture; a HELD capture is read-only for the auditor. An assumed Gifsy admin is VIEW-ONLY here (Q4): approve / reject / hold → 403 `GIFSY_VIEW_ONLY_MESSAGE` |
 
 ### Auditor grants — `/v1/visibility/audit/grants` (CLIENT_ADMIN, assumed GIFSY_ADMIN)
 | Method + path | As built |
@@ -276,23 +280,28 @@ doesn't rewrite campaign months either."
   SERVER-OWNED: written only by PUT `/visibility/config` when the switch changes (`nextCampaignPeriods`, contract):
   - off → on: reopen the last period if it ended last month or later (no one-month gap period is invented), else append
     `{ fromMonth: <this month>, toMonth: null }`;
-  - on → off: close the open period at the PREVIOUS month — the month being switched off runs under the normal scope
-    from then on (reps see every in-scope outlet again at once; its campaign captures stay in scope because campaign
-    outlets are in the normal scope too). A period opened in the same month is dropped. (Chosen over "the off month
-    still counts": otherwise reps would stay limited to campaign outlets for the rest of the month although the switch
-    is off, with captures no longer stamped.)
+  - on → off in month M (audit S2, 2027-01-02): if the tenant already has campaign captures in M, the open period closes
+    AT M (a period opened in M becomes `{M, M}`) so those captures stay inside a campaign month; otherwise it closes at
+    M−1 (a period opened in M is dropped). Either way reps stop getting campaign outlets at once: the live capture
+    paths (rep list, outlet status, submit, reminders) drop the campaign keys while the switch is off
+    (`liveCaptureScopeConfig`). Report / Excel / dashboards / team view still count M's campaign visits when M was kept.
+  - The lasting marker `campaignHistory: true` (server-owned, set the first time the switch turns on, never removed;
+    generic writer refuses changes; Bajaj never gets it) keeps `hasCampaignScopeConfig` true after any switch-off.
   - The generic Gifsy Settings writer carries the stored periods and refuses any change (403). The settings reader
     returns them only when at least one valid period is stored. Bajaj never gets the key.
   - Legacy `campaignsFromMonth` (written only by an unreleased build of this branch) is read as one open period while
     the switch is on, and migrated into `campaignPeriods` on the next config save.
 - `campaignRuleApplies(cfg, month)` = the month is inside a period — REGARDLESS of the switch (the switch only controls
-  whether NEW campaign behaviour — stamping, screens, queue — is active now). No period but switch on → every month (the
-  pre-decision behaviour); an open period with the switch off (inconsistent data) counts only up to last month.
+  whether NEW campaign behaviour — stamping, campaign screens — is active now). No period but switch on (a tenant
+  switched on before periods existed) → only from the current IST month, never earlier (audit S3); the next config
+  save seeds `[{ fromMonth: <first switch-on month>, toMonth: null }]` from the earliest switch-on AuditLog row, else
+  `campaignsFromMonth`, else the current month (recorded as `campaignPeriodsSeededFrom`). An open period with the
+  switch off (inconsistent data) counts only up to last month.
 - Consumers: the scope helper (`withVisibilityProgramWhere` = standing OR campaign branch, out-of-scope reason +
   select, closed-window universe) — so the report screen, Excel, dashboards, metrics, reminders and the guide preview
   follow it. (The points loader does NOT: Q6 — standing only.) Month-aware callers pass the month whenever the config carries campaign scope info
-  (`hasCampaignScopeConfig`), not only when the switch is on. With the switch off, campaign columns / filters stay hidden
-  (only the SCOPE of a campaign month is kept).
+  (`hasCampaignScopeConfig`), not only when the switch is on. After a switch-off the campaign columns / filters / stream
+  labels stay SHOWN (they follow the marker), so a standing + campaign row of one outlet-month stay distinguishable.
 
 ### Fixes
 - S1 campaign capture: the in-transaction membership re-check runs under `pg_advisory_xact_lock_shared(hashtext('viscamp:'
@@ -320,6 +329,17 @@ doesn't rewrite campaign months either."
   it creates the two partial unique indexes (writes wait while each builds) and then drops the old unique index. Existing
   rows all have campaignId NULL, so the standing index enforces exactly the old uniqueness. ⚠️ Run in the quiet window;
   if the table lock cannot be taken within `lock_timeout` (5 s — busy writers) the file fails cleanly — re-run (idempotent) after `migrate resolve --rolled-back`.
+  - ⚠️ Quiet-window / deadlock risk (N7): the file runs as ONE implicit transaction holding SHARE locks on
+    `visibility_captures` while both indexes build, then an ACCESS EXCLUSIVE lock for the DROP INDEX. Rep submits /
+    reviews in flight wait (or time out); a long-running reader (e.g. an Excel export) can make the DROP wait behind it
+    and, with writers queued, deadlock-abort the migration. Recovery: nothing is half-applied (the transaction rolls
+    back) → `prisma migrate resolve --rolled-back 20270101110000_visibility_capture_streams`, wait for the quiet window
+    (pause the exports worker), re-run `migrate deploy`. Verify afterwards: both partial indexes exist, the old
+    `visibility_captures_clientId_outletId_windowKey_key` is gone.
+  - Raw SQL that upserts captures (N8): an `ON CONFLICT ("clientId","outletId","windowKey")` no longer matches a
+    constraint — it must name the partial index's predicate: `ON CONFLICT ("clientId","outletId","windowKey") WHERE
+    "campaignId" IS NULL DO …` (standing rows). The only known user is the one-off Bajaj historic visibility import
+    (BAJAJ-DATA-MIGRATION.md) — already run; any re-run must use the new form.
 - Every campaigns migration is RETRY-SAFE: `CREATE TABLE/INDEX IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`, FKs in
   `DO $$ … EXCEPTION WHEN duplicate_object` blocks; the enum value stays alone in its own file (`ADD VALUE IF NOT EXISTS`).
   Guarded by `visibility-campaigns.migration.spec.ts` (runs every file twice → same shape).

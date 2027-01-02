@@ -20,9 +20,15 @@
  *
  * Focus: closing the drawer returns focus to the row's Review button, or — when that row left the list (decided) — to
  * the list heading; never lost to <body>.
+ *
+ * Deep link (N6): `?capture=<id>` (the hold notification's link) opens the drawer for that capture on load — loaded by
+ * id through the drawer's own detail read, so it works whether or not the capture is on the first page / current tab.
+ * Closing the drawer removes the param (router.replace), so a refresh doesn't reopen it. Read after mount from
+ * window.location (hydration-safe; no useSearchParams Suspense boundary needed).
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
+import { usePathname, useRouter } from 'next/navigation';
 import { ClipboardList, Loader2, PauseCircle, ShieldCheck } from 'lucide-react';
 import {
   actorLine,
@@ -44,7 +50,10 @@ import { GeoFenceBadge, STATE_STYLE, VisibilityAuditDrawer } from './VisibilityA
 /** Text filters (state / zone / outlet search) apply after this pause in typing. */
 export const AUDIT_TEXT_FILTER_DEBOUNCE_MS = 300;
 
-export type AuditViewerRole = 'MIS_USER' | 'CLIENT_ADMIN' | 'GIFSY_ADMIN';
+/** The deep-link query param the hold notification uses: `/admin/visibility-audit?capture=<id>`. */
+export const AUDIT_CAPTURE_PARAM = 'capture';
+
+export type AuditViewerRole ='MIS_USER' | 'CLIENT_ADMIN' | 'GIFSY_ADMIN';
 
 type StatusTab = AuditReviewState | 'ALL';
 type ListState =
@@ -69,6 +78,28 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
   const [refreshing, setRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
+  const router = useRouter();
+  const pathname = usePathname();
+  /** The drawer was opened from `?capture=<id>` — on close the param is removed from the address. */
+  const openedFromLink = useRef(false);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const id = new URLSearchParams(window.location.search).get(AUDIT_CAPTURE_PARAM)?.trim();
+    if (!id) return;
+    openedFromLink.current = true;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- URL read after mount (hydration-safe)
+    setOpenId(id);
+  }, []);
+  const closeDrawer = useCallback(() => {
+    setOpenId(null);
+    if (!openedFromLink.current || typeof window === 'undefined') return;
+    openedFromLink.current = false;
+    const params = new URLSearchParams(window.location.search);
+    if (!params.has(AUDIT_CAPTURE_PARAM)) return;
+    params.delete(AUDIT_CAPTURE_PARAM);
+    const q = params.toString();
+    router.replace(`${pathname || window.location.pathname}${q ? `?${q}` : ''}`, { scroll: false });
+  }, [router, pathname]);
   const seq = useRef(0);
   const headingRef = useRef<HTMLHeadingElement>(null);
   /** The capture whose drawer just closed — if its row leaves the list on the refresh, focus goes to the heading. */
@@ -523,7 +554,7 @@ export function VisibilityAuditQueue({ role }: { role: AuditViewerRole }) {
         <VisibilityAuditDrawer
           key={openId}
           captureId={openId}
-          onClose={() => setOpenId(null)}
+          onClose={closeDrawer}
           onChanged={() => void load(true)}
           onCloseAutoFocus={(e) => onDrawerCloseAutoFocus(e, openId)}
         />

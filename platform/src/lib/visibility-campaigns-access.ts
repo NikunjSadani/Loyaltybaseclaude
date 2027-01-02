@@ -36,24 +36,28 @@ export async function checkAuditorAccess(): Promise<boolean> {
 }
 
 /**
- * Menu visibility for the two campaign entries. `campaigns` = CLIENT_ADMIN only. `audit` = CLIENT_ADMIN, or an
- * MIS_USER the self-check admits (false while it is in flight — the entry appears when it lands).
- * Every other role (GIFSY_ADMIN uses the existing Gifsy screens, GIFSY_STAFF, sales …): neither.
+ * Menu visibility for the two campaign entries. `campaigns` = CLIENT_ADMIN only, and only while the switch is ON
+ * (`campaignsOn` — isCampaignsOnFor). `audit` = CLIENT_ADMIN, or an MIS_USER the self-check admits (false while it is
+ * in flight — the entry appears when it lands), whenever the audit is available (`auditOn` — hasCampaignAuditFor: the
+ * switch on OR campaign history; owner 2027-01-02 — the audit keeps running after a switch-off). `auditOn` defaults to
+ * `campaignsOn`. Every other role (GIFSY_ADMIN uses the existing Gifsy screens, GIFSY_STAFF, sales …): neither.
  */
 export function useVisibilityCampaignNav(
   role: string | null | undefined,
   campaignsOn: boolean,
+  auditOn: boolean = campaignsOn,
 ): { campaigns: boolean; audit: boolean } {
   const isMis = role === 'MIS_USER';
+  const auditAvailable = campaignsOn || auditOn;
   const [misAuditor, setMisAuditor] = useState(false);
   useEffect(() => {
-    if (!campaignsOn || !isMis) { setMisAuditor(false); return; }
+    if (!auditAvailable || !isMis) { setMisAuditor(false); return; }
     let live = true;
     void checkAuditorAccess().then((ok) => { if (live) setMisAuditor(ok); });
     return () => { live = false; };
-  }, [campaignsOn, isMis]);
-  if (!campaignsOn) return { campaigns: false, audit: false };
-  if (role === 'CLIENT_ADMIN') return { campaigns: true, audit: true };
+  }, [auditAvailable, isMis]);
+  if (!auditAvailable) return { campaigns: false, audit: false };
+  if (role === 'CLIENT_ADMIN') return { campaigns: campaignsOn, audit: true };
   if (isMis) return { campaigns: false, audit: misAuditor };
   return { campaigns: false, audit: false };
 }

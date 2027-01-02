@@ -152,7 +152,7 @@ describe('VCS — confirm before the switch changes (U7)', () => {
     expect(v.setConfig.mock.calls[0][0].campaigns).toBe(true);
   });
 
-  it('VCS7: turning OFF → campaign screens, audit queue and N held captures hidden; standing unchanged; past months kept', async () => {
+  it('VCS7: turning OFF (owner 2027-01-02) → campaign outlets stop being added; Deoleo keeps reviewing; held count; past months kept', async () => {
     v.getConfig.mockResolvedValue({ success: true, data: { ...BASE, campaigns: true } });
     summary({ campaignsOn: true, liveCampaigns: 2, liveOutlets: 40, heldCaptures: 1500 });
     const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
@@ -161,11 +161,11 @@ describe('VCS — confirm before the switch changes (U7)', () => {
     await screen.findByText('Visibility configuration saved.');
     const q = confirmSpy.mock.calls[0][0] as string;
     expect(q).toContain('Turn OFF visibility campaigns');
-    expect(q).toContain('The campaign screens and the visibility audit queue will be hidden.');
-    expect(q).toContain('1,500 captures on hold will be hidden too.');
     expect(q).toContain(
-      'Campaign outlets stop being added from this month; standing outlets are unchanged; past campaign months keep their campaign outlets in reports, Excel and points.',
+      "Campaign outlets stop being added from this month; standing outlets are unchanged. Deoleo's Visibility Auditor and head office keep reviewing all photos (Gifsy stays view-only). Past campaign months keep their campaign outlets in reports, Excel and points.",
     );
+    expect(q).toContain('1,500 captures are on hold — still waiting for head office.');
+    expect(q).not.toMatch(/will be hidden/);
     expect(q).toContain('Captures already taken stay recorded.');
     expect(q).not.toMatch(/captured twice/);
     expect(q).not.toMatch(/see every outlet/);

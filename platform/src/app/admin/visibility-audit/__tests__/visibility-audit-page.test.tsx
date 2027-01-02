@@ -14,6 +14,11 @@ import type { AuditCaptureDetail, AuditQueueRow, AuditQueueResponse } from '@/li
 
 const session = vi.hoisted(() => ({ current: { role: 'MIS_USER', name: 'A', userId: 'me', canManageSchemes: false } as Record<string, unknown> }));
 vi.mock('@/lib/admin-session', () => ({ useAdminSession: () => session.current }));
+const nav = vi.hoisted(() => ({ replace: vi.fn() }));
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({ replace: nav.replace, push: vi.fn(), refresh: vi.fn(), back: vi.fn(), prefetch: vi.fn() }),
+  usePathname: () => '/admin/visibility-audit',
+}));
 
 import Page from '../page';
 
@@ -93,8 +98,12 @@ beforeEach(() => {
   fetchMock = vi.fn();
   vi.stubGlobal('fetch', fetchMock);
   session.current = { role: 'MIS_USER', name: 'A', userId: 'me', canManageSchemes: false };
+  nav.replace.mockReset();
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  window.history.replaceState(null, '', '/');
+});
 
 const asRole = (role: string) => {
   session.current = { role, name: 'A', userId: 'me', canManageSchemes: false };
@@ -758,5 +767,71 @@ describe('/admin/visibility-audit — drawer: typed text and focus', () => {
     const loading = await screen.findByTestId('drawer-loading');
     expect(loading).toHaveAttribute('aria-live', 'polite');
     expect(loading).toHaveTextContent('Loading the capture…');
+  });
+});
+
+describe('/admin/visibility-audit — N6 deep link ?capture=<id> (the hold notification link)', () => {
+  it('opens the drawer for a capture NOT on the first page (loaded by id); closing removes the param (other params kept)', async () => {
+    asRole('CLIENT_ADMIN');
+    window.history.replaceState(null, '', '/admin/visibility-audit?capture=c77&from=bell');
+    route((u) => {
+      if (isList(u)) return ok(queue([row()], { PENDING: 1 })); // c77 is not in the listed page
+      if (u === '/api/visibility/audit/captures/c77')
+        return ok({ capture: detail({ id: 'c77', outletName: 'Gupta Mart', outletCode: 'OUT-77', reviewState: 'ON_HOLD', reviewLabel: 'On hold' }) });
+      return fail('x', 500);
+    });
+    render(<Page />);
+    const drawer = await screen.findByTestId('audit-drawer');
+    expect(await within(drawer).findByText(/Gupta Mart/)).toBeInTheDocument();
+    expect(calls((u) => u === '/api/visibility/audit/captures/c77').length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByTestId('audit-row-c77')).not.toBeInTheDocument();
+    expect(nav.replace).not.toHaveBeenCalled();
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Close' }));
+    await waitFor(() => expect(screen.queryByTestId('audit-drawer')).not.toBeInTheDocument());
+    expect(nav.replace).toHaveBeenCalledTimes(1);
+    expect(nav.replace).toHaveBeenCalledWith('/admin/visibility-audit?from=bell', { scroll: false });
+  });
+
+  it('only ?capture → closing replaces to the bare route; a later row drawer does not touch the URL', async () => {
+    window.history.replaceState(null, '', '/admin/visibility-audit?capture=c1');
+    route((u) => {
+      if (isList(u)) return ok(queue([row()], { PENDING: 1 }));
+      if (u === '/api/visibility/audit/captures/c1') return ok({ capture: detail() });
+      return fail('x', 500);
+    });
+    render(<Page />);
+    const drawer = await screen.findByTestId('audit-drawer');
+    await within(drawer).findByRole('button', { name: 'Approve' });
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Close' }));
+    await waitFor(() => expect(screen.queryByTestId('audit-drawer')).not.toBeInTheDocument());
+    expect(nav.replace).toHaveBeenCalledWith('/admin/visibility-audit', { scroll: false });
+    // (the test router is a mock — the address is cleared by hand, as the real router would)
+    window.history.replaceState(null, '', '/admin/visibility-audit');
+    fireEvent.click(await screen.findByRole('button', { name: 'Review Sharma Stores' }));
+    const again = await screen.findByTestId('audit-drawer');
+    await within(again).findByRole('button', { name: 'Approve' });
+    fireEvent.click(within(again).getByRole('button', { name: 'Close' }));
+    await waitFor(() => expect(screen.queryByTestId('audit-drawer')).not.toBeInTheDocument());
+    expect(nav.replace).toHaveBeenCalledTimes(1);
+  });
+
+  it('an unknown / not-allowed capture id → the drawer shows the server refusal (never a blank drawer)', async () => {
+    window.history.replaceState(null, '', '/admin/visibility-audit?capture=nope');
+    route((u) => {
+      if (isList(u)) return ok(queue([row()], { PENDING: 1 }));
+      if (u === '/api/visibility/audit/captures/nope') return fail('Capture not found.', 404);
+      return fail('x', 500);
+    });
+    render(<Page />);
+    const drawer = await screen.findByTestId('audit-drawer');
+    expect(await within(drawer).findByText(/Capture not found\./)).toBeInTheDocument();
+  });
+
+  it('no ?capture → no drawer opens, no URL change', async () => {
+    route((u) => (isList(u) ? ok(queue([row()], { PENDING: 1 })) : fail('x', 500)));
+    render(<Page />);
+    expect(await screen.findByTestId('audit-row-c1')).toBeInTheDocument();
+    expect(screen.queryByTestId('audit-drawer')).not.toBeInTheDocument();
+    expect(nav.replace).not.toHaveBeenCalled();
   });
 });

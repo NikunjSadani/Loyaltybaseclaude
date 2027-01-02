@@ -11,7 +11,7 @@ import React from 'react';
 import { render, screen } from '@testing-library/react';
 import { vi, describe, it, expect, afterEach, beforeEach } from 'vitest';
 
-const env = vi.hoisted(() => ({ role: 'CLIENT_ADMIN', campaigns: true }));
+const env = vi.hoisted(() => ({ role: 'CLIENT_ADMIN', campaigns: true, config: null as Record<string, unknown> | null }));
 vi.mock('@/lib/admin-session', () => ({ useAdminSession: () => ({ role: env.role, name: 'HO', userId: 'self', canManageSchemes: false }) }));
 vi.mock('@/lib/platform/client-config-context', () => ({
   useClientConfig: () => ({ branding: { displayName: 'Deoleo' } }),
@@ -25,7 +25,7 @@ vi.mock('@/lib/gifsy-settings', () => ({
   useGifsySettings: () => ({
     visibilityEnabled: true,
     visibilityCaptureMode: 'PHOTO_APPROVAL',
-    visibilityConfig: env.campaigns ? { campaigns: true } : {},
+    visibilityConfig: env.config ?? (env.campaigns ? { campaigns: true } : {}),
   }),
   useGifsySettingsReady: () => true,
 }));
@@ -63,7 +63,7 @@ function installFetch(grantsFail = false) {
   return { calls };
 }
 
-beforeEach(() => { env.role = 'CLIENT_ADMIN'; env.campaigns = true; });
+beforeEach(() => { env.role = 'CLIENT_ADMIN'; env.campaigns = true; env.config = null; });
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe('User Accounts — Visibility Auditor badge', () => {
@@ -108,5 +108,25 @@ describe('User Accounts — Visibility Auditor badge', () => {
     render(<AdminUsersPage />);
     await screen.findByText('Mira');
     expect(screen.queryByTestId('auditor-badge-error')).not.toBeInTheDocument();
+  });
+
+  // Owner 2027-01-02: auditors keep reviewing after a switch-off — the badge follows campaign history too.
+  it.each([
+    ['campaignHistory marker', { campaignHistory: true }],
+    ['recorded campaignPeriods', { campaignPeriods: [{ fromMonth: '2026-11', toMonth: '2026-12' }] }],
+  ])('AUD6: switched OFF with %s → badge still shown', async (_l, cfg) => {
+    env.config = cfg;
+    const { calls } = installFetch();
+    render(<AdminUsersPage />);
+    expect(await screen.findByTestId('auditor-badge-m1')).toHaveTextContent('Auditor');
+    expect(calls.filter((u) => u.startsWith('/api/visibility/audit/grants'))).toHaveLength(1);
+  });
+
+  it('AUD7: empty campaignPeriods / non-true marker → no grants request', async () => {
+    env.config = { campaignHistory: 'yes', campaignPeriods: [] };
+    const { calls } = installFetch();
+    render(<AdminUsersPage />);
+    await screen.findByText('Mira');
+    expect(calls.some((u) => u.startsWith('/api/visibility/audit'))).toBe(false);
   });
 });

@@ -9,7 +9,7 @@ import { useClientConfig } from '@/lib/platform/client-config-context';
 import { getAssumedBrand } from '@/lib/auth-client';
 import { usePermissions, STAFF_ROLE } from '@/lib/use-permissions';
 import { useGifsySettings } from '@/lib/gifsy-settings';
-import { isCampaignsOnFor } from '@/lib/visibility-campaigns-gate';
+import { hasCampaignAuditFor } from '@/lib/visibility-campaigns-gate';
 import { visibilityAuditApi } from '@/lib/visibility-audit';
 import {
   EditUserModal,
@@ -347,10 +347,11 @@ export default function AdminUsersPage() {
 
   // Visibility campaigns tenants only (VISIBILITY-CAMPAIGNS-DESIGN.md "Auditor role"): an "Auditor" badge on MIS users
   // holding a live Visibility Auditor grant. Read from the grants screen's own list (head office / assumed Gifsy only —
-  // the same callers who manage grants); switch off (Bajaj, every other tenant) → no request, no badge.
+  // the same callers who manage grants). Shown while the switch is on OR after a switch-off when the tenant has campaign
+  // history (owner 2027-01-02 — auditors keep reviewing); never-campaign tenants (Bajaj) → no request, no badge.
   const gifsySettings = useGifsySettings();
   const canSeeAuditorGrants =
-    isCampaignsOnFor(gifsySettings) &&
+    hasCampaignAuditFor(gifsySettings) &&
     (session.role === 'CLIENT_ADMIN' || (session.role === 'GIFSY_ADMIN' && !!assumedBrand));
   const [auditorIds, setAuditorIds] = useState<ReadonlySet<string>>(() => new Set());
   // A failed grants read is said on screen (never a silent "nobody is an auditor") — campaign tenants only.
