@@ -1107,6 +1107,10 @@ export interface VisibilityDuplicateMatch {
   captureId: string;
   outletCode: string;
   windowKey: string;
+  /** Campaign tenants only: the other capture's campaign (null = Standing). Absent on Bajaj payloads. */
+  campaignId?: string | null;
+  /** Campaign tenants only: "Standing" or the campaign name. Absent on Bajaj payloads → today's wording. */
+  stream?: string;
 }
 
 /** Permanent review-history event kinds (mirrors the Prisma enum VisibilityReviewAction). */

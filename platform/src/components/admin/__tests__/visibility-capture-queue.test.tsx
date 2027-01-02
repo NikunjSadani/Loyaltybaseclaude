@@ -123,6 +123,37 @@ describe('VISQ — VisibilityCaptureQueue', () => {
     expect(await screen.findByText(/Photos \(1\)/i)).toBeInTheDocument();
   });
 
+  it('VISQ2b: without a stream (Bajaj payload) the duplicate line keeps today\'s exact wording', async () => {
+    render(<VisibilityCaptureQueue />);
+    fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+    const line = await screen.findByText(/Same photo also on outlet/i);
+    expect(line.textContent).toBe('Same photo also on outlet OUT-2 · window 2026-07-P1');
+    expect(screen.queryByTestId('duplicate-match-where')).not.toBeInTheDocument();
+  });
+
+  it('VISQ2c: with a stream (campaign tenant) the line says WHERE — outlet · stream · month (window)', async () => {
+    getCapture.mockResolvedValue({
+      success: true,
+      data: {
+        capture: {
+          ...DETAIL,
+          duplicateMatches: [
+            { hash: 'h1', captureId: 'cap-9', outletCode: 'OUT-2', windowKey: '2027-01', campaignId: 'camp-1', stream: 'Diwali Display' },
+            { hash: 'h2', captureId: 'cap-8', outletCode: 'OUT-3', windowKey: '2026-12', campaignId: null, stream: 'Standing' },
+          ],
+        },
+      },
+    });
+    render(<VisibilityCaptureQueue />);
+    fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+    const lines = await screen.findAllByTestId('duplicate-match-where');
+    expect(lines.map((l) => l.textContent)).toEqual([
+      'Same photo as OUT-2 · Diwali Display · January 2027 (2027-01)',
+      'Same photo as OUT-3 · Standing · December 2026 (2026-12)',
+    ]);
+    expect(screen.queryByText(/Same photo also on outlet/i)).not.toBeInTheDocument();
+  });
+
   it('VISQ2b: Captured values show the field LABEL from the API fieldLabels; a key with no label falls back to its id', async () => {
     getCapture.mockResolvedValue({ success: true, data: { capture: {
       ...DETAIL,

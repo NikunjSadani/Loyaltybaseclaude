@@ -24,7 +24,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
-import { CheckCircle2, History, Loader2, MapPin, PauseCircle, X, XCircle } from 'lucide-react';
+import { CheckCircle2, Copy, History, Loader2, MapPin, PauseCircle, X, XCircle } from 'lucide-react';
 import {
   actorLine,
   HOLD_REASON_MAX,
@@ -43,7 +43,7 @@ import {
   type VisibilityRejectReasonCode,
 } from '@/lib/visibility-types';
 import { formatISTDateTime } from '@/lib/ist-date';
-import { formatCampaignCount } from '@/lib/visibility-campaigns-shared';
+import { formatCampaignCount, formatDuplicateWhere } from '@/lib/visibility-campaigns-shared';
 
 export const STATE_STYLE: Record<AuditReviewState, string> = {
   PENDING: 'bg-amber-100 text-amber-800',
@@ -255,7 +255,12 @@ export function VisibilityAuditDrawer({
 
   const mediaIds = new Set((detail?.media ?? []).map((m) => m.fieldId));
   const answers = Object.entries(detail?.formValues ?? {}).filter(([k]) => !mediaIds.has(k));
-  const actionsVisible = !!detail && (detail.canApprove || detail.canReject || detail.canHold);
+  /** One line per other capture (a capture sharing two photo hashes arrives twice) — first occurrence wins. */
+  const dupes = (() => {
+    const seen = new Set<string>();
+    return (detail?.duplicateMatches ?? []).filter((d) => (seen.has(d.captureId) ? false : (seen.add(d.captureId), true)));
+  })();
+  const actionsVisible = !!detail &&(detail.canApprove || detail.canReject || detail.canHold);
 
   return (
     <Dialog.Root
@@ -413,6 +418,26 @@ export function VisibilityAuditDrawer({
                   <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900" data-testid="drawer-approve-blocked">
                     {detail.approveBlockedReason}
                   </p>
+                )}
+
+                {/* Duplicate photo — WHERE it was used before (outlet · stream · month). Above the photos: decision-relevant. */}
+                {dupes.length > 0 && (
+                  <section
+                    aria-labelledby="audit-duplicates"
+                    data-testid="drawer-duplicates"
+                    className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+                  >
+                    <h3 id="audit-duplicates" className="flex items-center gap-1.5 font-semibold">
+                      <Copy className="h-4 w-4" aria-hidden /> Duplicate photo
+                    </h3>
+                    <ul className="mt-1 space-y-0.5 text-xs">
+                      {dupes.map((d) => (
+                        <li key={d.captureId} data-testid="drawer-duplicate-match">
+                          Same photo as <strong>{formatDuplicateWhere(d)}</strong>
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
                 )}
 
                 <section aria-labelledby="audit-photos">

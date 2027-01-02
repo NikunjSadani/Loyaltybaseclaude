@@ -21,6 +21,19 @@ export function formatCampaignMonth(month: string): string {
   return i >= 0 && i < 12 ? `${MONTHS_LONG[i]} ${m[1]}` : month;
 }
 
+/**
+ * WHERE a duplicate photo was used before (owner sign-off 2027-01-01): "<outletCode> · <stream> · <month> (<windowKey>)".
+ * The month comes from the windowKey's 'YYYY-MM' prefix (monthly '2027-01' and period '2026-07-P1' keys alike); a key
+ * with no month prefix shows once (never "X (X)"). Callers keep their legacy wording when `stream` is absent (Bajaj
+ * payloads carry no stream).
+ */
+export function formatDuplicateWhere(d: { outletCode: string; windowKey: string; stream: string }): string {
+  const prefix = d.windowKey.slice(0, 7);
+  const month = formatCampaignMonth(prefix);
+  const when = month === prefix ? d.windowKey : `${month} (${d.windowKey})`;
+  return `${d.outletCode} · ${d.stream} · ${when}`;
+}
+
 /** 'January 2027 – March 2027'; a single month reads as that month only (api formatCampaignMonthRange). */
 export function formatCampaignMonthRange(fromMonth: string, toMonth: string): string {
   return fromMonth === toMonth

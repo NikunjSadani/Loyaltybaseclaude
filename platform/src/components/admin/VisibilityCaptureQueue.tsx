@@ -56,6 +56,7 @@ import {
 } from '@/lib/visibility-types';
 import { attemptAlt, DecisionChip } from '@/components/visibility/PhotoAttempts';
 import { formatISTDateTime } from '@/lib/ist-date';
+import { formatDuplicateWhere } from '@/lib/visibility-campaigns-shared';
 import type { GuideResolution } from '@/lib/visibility-guide-types';
 import { GuideExpectation, GuidePhotoExpectation, guideExtraRem } from '@/components/visibility/GuideExpectation';
 
@@ -1248,7 +1249,12 @@ function CaptureReview({
               {detail.duplicateMatches.map((d) => (
                 <div key={d.captureId + d.hash} className="flex items-start gap-2 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 text-xs text-amber-700">
                   <Copy className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
-                  <span>Same photo also on outlet <strong className="font-mono">{d.outletCode}</strong> · window <strong className="font-mono">{d.windowKey}</strong></span>
+                  {d.stream ? (
+                    // Campaign tenants: WHERE it was used before — outlet · stream · month (window).
+                    <span data-testid="duplicate-match-where">Same photo as <strong>{formatDuplicateWhere({ outletCode: d.outletCode, windowKey: d.windowKey, stream: d.stream })}</strong></span>
+                  ) : (
+                    <span>Same photo also on outlet <strong className="font-mono">{d.outletCode}</strong> · window <strong className="font-mono">{d.windowKey}</strong></span>
+                  )}
                 </div>
               ))}
             </div>

@@ -261,6 +261,38 @@ describe('/admin/visibility-audit — review drawer', () => {
     expect(within(drawer).getByTestId('audit-history')).toHaveTextContent('Ravi · Submitted photos');
   });
 
+  it('duplicate photo: one warning line per other capture (deduped by captureId) with outlet · stream · month (window)', async () => {
+    route((u) => {
+      if (isList(u)) return ok(queue([row()], { PENDING: 1 }));
+      if (u === '/api/visibility/audit/captures/c1') {
+        return ok({
+          capture: detail({
+            duplicateMatches: [
+              { hash: 'h1', captureId: 'c9', outletCode: 'OUT-9', windowKey: '2026-12', campaignId: null, stream: 'Standing' },
+              { hash: 'h2', captureId: 'c9', outletCode: 'OUT-9', windowKey: '2026-12', campaignId: null, stream: 'Standing' },
+              { hash: 'h1', captureId: 'c7', outletCode: 'OUT-7', windowKey: '2027-01-P1', campaignId: 'camp2', stream: 'Olive Feb push' },
+            ],
+          }),
+        });
+      }
+      return fail('x', 500);
+    });
+    render(<Page />);
+    const drawer = await open();
+    const box = within(drawer).getByTestId('drawer-duplicates');
+    expect(within(box).getByRole('heading', { name: 'Duplicate photo' })).toBeInTheDocument();
+    expect(within(box).getAllByTestId('drawer-duplicate-match').map((li) => li.textContent)).toEqual([
+      'Same photo as OUT-9 · Standing · December 2026 (2026-12)',
+      'Same photo as OUT-7 · Olive Feb push · January 2027 (2027-01-P1)',
+    ]);
+  });
+
+  it('no duplicate matches (absent or empty) → no duplicate warning', async () => {
+    setup();
+    const drawer = await open();
+    expect(within(drawer).queryByTestId('drawer-duplicates')).not.toBeInTheDocument();
+  });
+
   it('reject: a reason is required (no request without one); the re-take note is shown; the reason code is sent', async () => {
     setup((u) => (u.endsWith('/reject') ? ok({ capture: row({ status: 'REJECTED' }), warnings: [], retakePossible: true }) : fail('x', 500)));
     const drawer = await open();

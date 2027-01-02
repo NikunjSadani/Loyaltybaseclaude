@@ -147,6 +147,18 @@ export interface AuditCaptureDetail extends AuditQueueRow {
     captureLng: number | null;
     captureAccuracy: number | null;
   };
+  /**
+   * Other captures sharing a photo hash (owner sign-off 2027-01-01: say WHERE it was used before — outlet, stream,
+   * month). One row per (hash, capture); the drawer dedupes by captureId. Absent / empty → no warning.
+   */
+  duplicateMatches?: Array<{
+    hash: string;
+    captureId: string;
+    outletCode: string;
+    windowKey: string;
+    campaignId: string | null;
+    stream: string;
+  }>;
 }
 
 /** GET /v1/visibility/audit/me — the SAME gate every audit route runs, as a yes/no (never a 403 for the 3 roles). */
