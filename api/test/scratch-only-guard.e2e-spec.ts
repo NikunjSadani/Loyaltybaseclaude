@@ -150,7 +150,7 @@ d(`ScratchOnlyGuard through the Nest guard chain × real Postgres [${MODE ?? 'sk
   it('scratch-only CLIENT_ADMIN: allowed scratch route (landing) → 200', async () => {
     const res = await request(app.getHttpServer()).get('/v1/scratch/landing').set('x-test-user', as('CLIENT_ADMIN', SCRATCH_ONLY));
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ success: true, data: { scratchCards: true, scratchOnly: true } });
+    expect(res.body).toEqual({ success: true, data: { scratchCards: true, scratchOnly: true, spinWheel: false, spinOnly: false } });
   });
 
   it('scratch-only CLIENT_ADMIN: allowed shared route (Employee Hierarchy) → 200', async () => {
