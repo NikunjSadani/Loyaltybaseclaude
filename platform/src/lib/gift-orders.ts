@@ -90,7 +90,10 @@ export function isVoucherChannel(channel?: string | null): boolean {
 // ─── Transition edge-map (Gifsy ops console — sees + acts on ALL tenants) ──────
 
 /**
- * Guarded next-status options keyed by current status. The Gifsy ops console is the
+ * Guarded next-status options keyed by current status — EXACTLY the server's manual edge map
+ * (`api/src/rewards/order-status-edges.ts`); a test fails if the two drift apart. A Pending order has no
+ * "Confirmed" step: only the member's redemption OTP confirms an order (and takes the points).
+ * The Gifsy ops console is the
  * platform-wide oversight surface, so it owns EVERY edge including the wallet-touching
  * ones (CANCELLED / FAILED refund) and the Gifsy-only value-reversal DELIVERED→RETURNED
  * (§12: zeroes valuePaise + refunds points so 194R + the disbursal report don't over-count).
@@ -98,8 +101,8 @@ export function isVoucherChannel(channel?: string | null): boolean {
  * wallet-touching edge — see the design doc.
  */
 export const CONSOLE_NEXT_STATUS: Record<string, GiftOrderStatus[]> = {
-  PENDING: ['CONFIRMED', 'CANCELLED'],
-  CONFIRMED: ['PROCESSING', 'CANCELLED'],
+  PENDING: ['CANCELLED'],
+  CONFIRMED: ['PROCESSING', 'CANCELLED', 'RETURNED'],
   PROCESSING: ['DISPATCHED', 'FAILED', 'CANCELLED'],
   DISPATCHED: ['DELIVERED', 'RETURNED'],
   DELIVERED: ['RETURNED'],
@@ -152,7 +155,18 @@ export function confirmCopyFor(from: string, to: string): ConfirmCopy {
     return {
       title: 'Reverse this delivered order?',
       description:
-        'Marking a DELIVERED order as Returned reverses its value — it zeroes the order value used by 194R and the gift-disbursal report, and refunds the member per policy. This cannot be undone from here.',
+        'Marking a DELIVERED order as Returned reverses its value — it zeroes the order value used by 194R and the gift-disbursal report, and refunds all the points taken for it to the member\'s wallet. This cannot be undone from here.',
+      danger: true,
+      confirmLabel: 'Confirm return',
+    };
+  }
+  if (to === 'RETURNED') {
+    // Not yet delivered (CONFIRMED / DISPATCHED): the server refunds and zeroes the value just the same,
+    // and sends the member no message (only Dispatched / Delivered / Cancelled do).
+    return {
+      title: 'Mark this order returned?',
+      description:
+        "Marking the order Returned refunds all the points taken for it to the member's wallet and sets the order value to zero. The member is not sent a message. This cannot be undone.",
       danger: true,
       confirmLabel: 'Confirm return',
     };
@@ -161,7 +175,9 @@ export function confirmCopyFor(from: string, to: string): ConfirmCopy {
     return {
       title: 'Cancel this order?',
       description:
-        "Cancelling refunds the member's points to their wallet. This cannot be undone.",
+        from === 'PENDING'
+          ? 'The member has not confirmed this order, so no points were taken and none are refunded. This cannot be undone.'
+          : "Cancelling refunds the member's points to their wallet. This cannot be undone.",
       danger: true,
       confirmLabel: 'Cancel order',
     };

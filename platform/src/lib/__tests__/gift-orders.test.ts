@@ -27,11 +27,23 @@ import {
   channelLabel,
   buildTimeline,
   type GiftOrderDetail,
+  GIFT_ORDER_STATUS_LABEL,
 } from '../gift-orders';
+// The server's own map — no copy — so the page can never offer a step the server refuses, or hide one it accepts.
+import { MANUAL_ORDER_STATUS_EDGES } from '../../../../api/src/rewards/order-status-edges';
 
 describe('transition edge-map', () => {
-  it('offers forward + cancel edges from live states', () => {
-    expect(nextStatusOptions('PENDING')).toEqual(['CONFIRMED', 'CANCELLED']);
+  it('offers exactly the next steps the server accepts, for every status', () => {
+    const server = MANUAL_ORDER_STATUS_EDGES as Record<string, readonly string[]>;
+    expect(Object.keys(server).length).toBeGreaterThan(0);
+    for (const s of new Set([...Object.keys(GIFT_ORDER_STATUS_LABEL), ...Object.keys(server)])) {
+      expect({ status: s, next: [...nextStatusOptions(s)].sort() }).toEqual({ status: s, next: [...(server[s] ?? [])].sort() });
+    }
+  });
+
+  it('offers forward + cancel / return edges from live states', () => {
+    expect(nextStatusOptions('PENDING')).toEqual(['CANCELLED']);
+    expect(nextStatusOptions('CONFIRMED')).toEqual(['PROCESSING', 'CANCELLED', 'RETURNED']);
     expect(nextStatusOptions('PROCESSING')).toEqual(['DISPATCHED', 'FAILED', 'CANCELLED']);
     expect(nextStatusOptions('DISPATCHED')).toEqual(['DELIVERED', 'RETURNED']);
   });
@@ -61,6 +73,20 @@ describe('confirm copy', () => {
     expect(c.danger).toBe(true);
     expect(c.description.toLowerCase()).toContain('194r');
     expect(isWalletTouching('RETURNED')).toBe(true);
+  });
+
+  it.each(['CONFIRMED', 'DISPATCHED'])('%s→RETURNED warns that points are refunded and the value zeroed, and promises no message', (from) => {
+    const c = confirmCopyFor(from, 'RETURNED');
+    expect(c.danger).toBe(true);
+    expect(c.description).toMatch(/refunds all the points/i);
+    expect(c.description).toMatch(/order value to zero/i);
+    expect(c.description).toMatch(/not sent a message/i);
+    expect(c.description).toMatch(/cannot be undone/i);
+  });
+
+  it('cancelling promises a refund only when points were taken', () => {
+    expect(confirmCopyFor('PENDING', 'CANCELLED').description).toMatch(/no points were taken/i);
+    expect(confirmCopyFor('CONFIRMED', 'CANCELLED').description).toMatch(/refunds the member's points/i);
   });
 
   it('flags CANCELLED / FAILED as dangerous (points refund)', () => {

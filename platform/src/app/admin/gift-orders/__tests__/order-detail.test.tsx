@@ -319,6 +319,27 @@ describe('Gift order detail', () => {
     expect(body).toMatchObject({ toStatus: 'RETURNED' });
   });
 
+  it('OD9: a PENDING order offers only Cancelled — never Confirmed (the server refuses it)', async () => {
+    get.mockResolvedValue({ success: true, data: orderWith({ status: 'PENDING' }) });
+    render(<GiftOrderDetailPage />);
+    await screen.findByText('DEO-26-000123');
+    expect(await screen.findByTestId('transition-CANCELLED')).toBeInTheDocument();
+    expect(screen.queryByTestId('transition-CONFIRMED')).not.toBeInTheDocument();
+  });
+
+  it('OD10: a CONFIRMED order offers Returned, warns about the points refund, then POSTs', async () => {
+    get.mockResolvedValue({ success: true, data: orderWith({ status: 'CONFIRMED' }) });
+    post.mockResolvedValue({ success: true, data: {} });
+    render(<GiftOrderDetailPage />);
+    await screen.findByText('DEO-26-000123');
+    fireEvent.click(await screen.findByTestId('transition-RETURNED'));
+    expect(await screen.findByText(/refunds all the points taken/i)).toBeInTheDocument();
+    expect(post).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('transition-confirm'));
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+    expect(post.mock.calls[0]).toEqual(['/api/admin/gift-orders/o1/transition', { toStatus: 'RETURNED' }]);
+  });
+
   it('OD5: a terminal order offers no transitions', async () => {
     get.mockResolvedValue({ success: true, data: orderWith({ status: 'CANCELLED' }) });
     render(<GiftOrderDetailPage />);
