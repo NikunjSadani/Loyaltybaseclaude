@@ -5,7 +5,8 @@ import { PrismaService } from '../prisma/prisma.service';
 import { fullRowsEcho, problemRowsEcho } from '../common/upload-echo';
 import { NotificationsService } from '../notifications/notifications.service';
 import { Msg91Service } from '../notifications/msg91.service';
-import { NotificationOutboxService, type OutboxItem, type OutboxRowInput, type OutboxSummary } from '../notifications/notification-outbox.service';
+import { NotificationOutboxService, type OutboxItem, type OutboxPayload, type OutboxRowInput, type OutboxSummary } from '../notifications/notification-outbox.service';
+import { UTR_APPLY_LOCK_TIMEOUT, UTR_APPLY_NOTIFY_SOURCE, type UtrApplyHooks, type UtrApplyResult } from './utr-apply-job.contract';
 import { UPLOAD_DEDUCTION_UNDO_KIND, WalletService } from '../wallet/wallet.service';
 import { UPLOAD_ACK_CATEGORIES, UPLOAD_ACK_LABELS, UploadAckCategory, uploadAckScope } from './upload-ack-scope';
 export { UPLOAD_ACK_CATEGORIES, UPLOAD_ACK_LABELS, type UploadAckCategory } from './upload-ack-scope';
@@ -72,6 +73,87 @@ import {
   PAN_NORMALISE_SQL,
   payeeKeyFor,
 } from '../tds/tds-194r.shared';
+
+/** An upload's bytes as a standalone ArrayBuffer (the parser's input). */
+function fileArrayBuffer(buf: Uint8Array): ArrayBuffer {
+  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
+}
+
+/**
+ * The "payout credited" messages of one UTR apply, per outlet THIS apply flipped to PAID (notify=true), in send order —
+ * the ONE builder for both the synchronous post-commit sends and the background job's outbox rows, so both send exactly
+ * the same calls with the same params:
+ *   - the owner's login user: bell + push (notifyUser) when anything reached the bank — never "₹0 credited";
+ *   - the owner's KYC phone: the config-driven paid channels (notifyUserWithChannels, includeFreeChannels:false) —
+ *     a payout historically sent ONLY the owner WhatsApp (no bell/push row). For a WHATSAPP_KYC tenant the default
+ *     reproduces `deoleo_payout_credit`: {{1}} ownerName · {{2}} points · {{3}} UTR · {{4}} date of payment · {{5}} month.
+ *     points = the amount ACTUALLY CREDITED TO THE BANK in whole rupees (owner rule 2026-11-15: gross minus any
+ *     DEDUCT-method TDS withheld on this bank line); skipped when ≤ 0.
+ */
+function payoutCreditedMessages(
+  clientId: string,
+  period: string,
+  toNotify: Array<{ outletId: string; utr: string; paymentDate: Date; bankCreditedPaise: bigint }>,
+  outlets: Array<{ outletCode: string; partner?: { ownerName?: string | null; phone?: string | null; userId?: string | null } | null }>,
+): Array<{ outletId: string; kind: 'PAYOUT_CREDITED_BELL' | 'PAYOUT_CREDITED'; phone: string | null; payload: OutboxPayload }> {
+  const byCode = new Map(outlets.map((o) => [o.outletCode, o]));
+  const out: Array<{ outletId: string; kind: 'PAYOUT_CREDITED_BELL' | 'PAYOUT_CREDITED'; phone: string | null; payload: OutboxPayload }> = [];
+  for (const paid of toNotify) {
+    const outlet = byCode.get(paid.outletId);
+    const phone = outlet?.partner?.phone?.trim();
+    // Owner 2026-11-26 (every client): the owner's login user ALSO gets the bell + push (free channels) —
+    // a separate call so the paid WhatsApp / SMS call stays byte-identical. Never "₹0 credited".
+    const loginUserId = outlet?.partner?.userId ?? null;
+    if (loginUserId && paid.bankCreditedPaise > 0n) {
+      out.push({
+        outletId: paid.outletId,
+        kind: 'PAYOUT_CREDITED_BELL',
+        phone: null,
+        payload: {
+          method: 'notifyUser',
+          params: {
+            userId: loginUserId,
+            subject: 'Payout credited',
+            body: `Your payout of ${formatINR(paid.bankCreditedPaise)} for ${monthYearIST(period)} has been credited to your bank${paid.utr ? ` (UTR ${paid.utr})` : ''}.`,
+            url: '/partner/wallet',
+            event: 'PAYOUT_CREDITED',
+          },
+        },
+      });
+    }
+    if (!phone) continue;
+    const ownerName = outlet?.partner?.ownerName?.trim() || 'Partner';
+    const pointsPaid = Math.round(Number(paid.bankCreditedPaise) / 100);
+    // Never tell a retailer "₹0 credited" (a line fully absorbed by withholding) — mirrors the redemption sender.
+    if (pointsPaid <= 0) continue;
+    out.push({
+      outletId: paid.outletId,
+      kind: 'PAYOUT_CREDITED',
+      phone,
+      payload: {
+        method: 'notifyUserWithChannels',
+        params: {
+          clientId,
+          userId: '',
+          eventKey: 'PAYOUT_CREDITED',
+          recipientPhone: phone,
+          includeFreeChannels: false,
+          vars: {
+            ownerName,
+            points: pointsPaid,
+            utr: paid.utr,
+            // Reflect the actual payment date recorded on the entry (operator date or apply time).
+            paymentDate: formatDateIST(paid.paymentDate),
+            month: monthYearIST(period),
+          },
+          body: `Your payout of ${pointsPaid} points has been credited.`,
+          event: 'PAYOUT_CREDITED',
+        },
+      },
+    });
+  }
+  return out;
+}
 
 /** B-H1: a header-safe list — the first 20 items, then "+K more" (full lists stay in the JSON result). */
 function boundedList(items: string[], max = 20): string {
@@ -157,12 +239,14 @@ import {
   FormerOutletFate,
   PayoutBatch,
   PayoutBatchRow,
+  type UtrParseResult,
 } from './credits.helpers';
 import {
   PAYOUT_FILE_SNAPSHOT_ENTITY,
   fileSnapshotMetadata,
   payoutDownloadCopyFile,
   payoutDownloadCopyPreview,
+  type PayoutCopyAckFlags,
   type PayoutCopyPreview,
 } from './payout-download-copy';
 import {
@@ -5116,7 +5200,7 @@ export class CreditsService {
   async payoutDownloadCopyFile(
     user: JwtPayload,
     id: string,
-    ack: { acknowledgeChanged?: boolean; acknowledgeSent?: boolean } = {},
+    ack: PayoutCopyAckFlags = {},
   ) {
     return payoutDownloadCopyFile(this.prisma, user, id, ack);
   }
@@ -5208,7 +5292,63 @@ export class CreditsService {
   // ─── POST /v1/admin/credits/payout-downloads/:id/utr ───────────────────────
   // [id] is the CreditPayoutDownload id. Parses the UTR upload; previews unless
   // ?apply=true, then applies PAID/FAILED to entries and notifies paid outlets.
+  // The page applies through the BACKGROUND job (utr-apply-jobs, owner 2027-01-01); ?apply=true stays for pages
+  // loaded before that release and behaves exactly as before.
   async uploadUtr(user: JwtPayload, id: string, file: Express.Multer.File, apply: boolean) {
+    const download = await this.findUtrDownload(user, id);
+    if (!file) throw new BadRequestException('No file uploaded');
+    const parseResult = await this.parseUtrForDownload(user, download, fileArrayBuffer(file.buffer));
+
+    // Preview unless apply=true.
+    if (!apply) {
+      // This preview precedes the IRREVERSIBLE "Apply UTR Results" (entries → PAID / FAILED), so the
+      // operator must see EVERY row about to be applied: the full parsed `rows` (as before 2026-11-13),
+      // bounded at PREVIEW_FULL_ROWS_MAX with `rowsTruncated`; plus the ERROR-row summary fields.
+      const { rows, ...rest } = parseResult;
+      return {
+        parseResult: { ...rest, ...fullRowsEcho(rows), ...problemRowsEcho(rows, (r) => r.status === 'ERROR') },
+        downloadCode: download.downloadCode,
+      };
+    }
+    return this.applyParsedUtr(user, download, parseResult);
+  }
+
+  /**
+   * START of a background apply (utr-apply-jobs): the same checks the synchronous apply makes before it writes —
+   * download in this tenant, a file, the file parses with no blocking error (same 400 text) — nothing written. Returns
+   * what the job records.
+   */
+  async precheckUtrApply(user: JwtPayload, id: string, file: Express.Multer.File | undefined): Promise<{
+    downloadId: string;
+    downloadCode: string;
+    /** OK rows — what the apply will act on (the progress total). */
+    total: number;
+  }> {
+    const download = await this.findUtrDownload(user, id);
+    if (!file) throw new BadRequestException('No file uploaded');
+    const parseResult = await this.parseUtrForDownload(user, download, fileArrayBuffer(file.buffer));
+    if (!parseResult.canProceed) {
+      throw new BadRequestException('Cannot apply — parse result has errors or no valid rows');
+    }
+    return { downloadId: download.id, downloadCode: download.downloadCode, total: parseResult.rows.filter((r) => r.status === 'OK').length };
+  }
+
+  /**
+   * The background job's run (sales-import worker): EXACTLY the synchronous apply of `bytes` — re-read and re-parsed
+   * against the LIVE entries at run time (as the synchronous apply parsed at apply time), same 400 / 404 / 409, same
+   * single transaction — plus the job hooks (progress, DONE inside the transaction, messages via the outbox).
+   */
+  async runUtrApplyJob(user: JwtPayload, id: string, bytes: Uint8Array, hooks: UtrApplyHooks): Promise<UtrApplyResult> {
+    if (hooks.outbox && !this.outbox) {
+      throw new Error('Notification outbox unavailable — UTR apply refused before any write');
+    }
+    await hooks.onProgress?.({ stage: 'CHECKING', processed: 0, total: 0 });
+    const download = await this.findUtrDownload(user, id);
+    const parseResult = await this.parseUtrForDownload(user, download, fileArrayBuffer(bytes));
+    return this.applyParsedUtr(user, download, parseResult, hooks);
+  }
+
+  private async findUtrDownload(user: JwtPayload, id: string) {
     const download = await this.prisma.creditPayoutDownload.findFirst({
       where: { id, clientId: user.clientId },
       include: {
@@ -5228,14 +5368,15 @@ export class CreditsService {
       },
     });
     if (!download) throw new NotFoundException('Payout download not found');
+    return download;
+  }
 
-    if (!file) throw new BadRequestException('No file uploaded');
-
-    const ab = file.buffer.buffer.slice(
-      file.buffer.byteOffset,
-      file.buffer.byteOffset + file.buffer.byteLength,
-    );
-
+  /** Parse an uploaded UTR file against the download's LIVE entries (the one parse used by preview, apply and the job). */
+  private async parseUtrForDownload(
+    user: JwtPayload,
+    download: Awaited<ReturnType<CreditsService['findUtrDownload']>>,
+    ab: ArrayBuffer,
+  ) {
     // Known UTRs across all downloads for this client (dup detection). We also need
     // each prior use's bank account so the same-account shared-UTR rule can allow a
     // legitimate combined transfer while still rejecting a cross-account copy-paste.
@@ -5325,25 +5466,25 @@ export class CreditsService {
       }
     }
 
-    const parseResult = parseUtrUpload(ab, {
+    return parseUtrUpload(ab, {
       downloadCode: download.downloadCode,
       batchRows,
       knownUtrs,
       formerOutlets,
     });
+  }
 
-    // Preview unless apply=true.
-    if (!apply) {
-      // This preview precedes the IRREVERSIBLE "Apply UTR Results" (entries → PAID / FAILED), so the
-      // operator must see EVERY row about to be applied: the full parsed `rows` (as before 2026-11-13),
-      // bounded at PREVIEW_FULL_ROWS_MAX with `rowsTruncated`; plus the ERROR-row summary fields.
-      const { rows, ...rest } = parseResult;
-      return {
-        parseResult: { ...rest, ...fullRowsEcho(rows), ...problemRowsEcho(rows, (r) => r.status === 'ERROR') },
-        downloadCode: download.downloadCode,
-      };
-    }
-
+  /**
+   * The APPLY (unchanged from the synchronous apply). `hooks` (background job only): progress callbacks, the job's
+   * DONE row written LAST inside the same transaction, and the payout-credited messages written to the outbox inside
+   * it instead of being sent after the commit. Without hooks the behaviour is byte-identical to before.
+   */
+  private async applyParsedUtr(
+    user: JwtPayload,
+    download: Awaited<ReturnType<CreditsService['findUtrDownload']>>,
+    parseResult: UtrParseResult,
+    hooks?: UtrApplyHooks,
+  ): Promise<UtrApplyResult> {
     if (!parseResult.canProceed) {
       throw new BadRequestException('Cannot apply — parse result has errors or no valid rows');
     }
@@ -5365,12 +5506,17 @@ export class CreditsService {
       (n) => n.notice !== UTR_NOTICE_ALREADY_PAID && n.notice !== UTR_NOTICE_ALREADY_FAILED,
     ).length;
 
+    // Background job only: wait at most UTR_APPLY_LOCK_TIMEOUT for another apply of this payout file (its transaction
+    // holds the per-download lock); a lock timeout rolls this attempt back and the job is handed back for a retry.
+    // The synchronous apply waits as before (byte-identical).
+    const takeUtrLock = async (tx: Prisma.TransactionClient) => {
+      if (hooks) await tx.$executeRaw(Prisma.raw(`SET LOCAL lock_timeout = '${UTR_APPLY_LOCK_TIMEOUT}'`));
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`UTR|${download.id}`}, 0))`;
+      if (hooks) await tx.$executeRaw(Prisma.raw('SET LOCAL lock_timeout = DEFAULT'));
+    };
+
     if (parseResult.noop) {
-      await this.prisma.$transaction(async (tx) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`UTR|${download.id}`}, 0))`;
-        await this.recomputeUtrDownloadStatus(tx, download.id, user.clientId);
-      });
-      return {
+      const noopResult = {
         applied: true,
         noop: true,
         paidCount: 0,
@@ -5383,7 +5529,21 @@ export class CreditsService {
             ? `Nothing changed — ${attentionCount} row${attentionCount === 1 ? ' has a notice' : 's have notices'} to review.`
             : 'Already applied — nothing to change',
       };
+      await this.prisma.$transaction(async (tx) => {
+        await takeUtrLock(tx);
+        await this.recomputeUtrDownloadStatus(tx, download.id, user.clientId);
+        // Background job: DONE commits with the status recompute (or neither does).
+        if (hooks?.inTx) await hooks.inTx(tx, noopResult);
+      });
+      return noopResult;
     }
+
+    // Progress (background job only): OK rows are what the apply acts on.
+    const progressTotal = parseResult.rows.filter((r) => r.status === 'OK').length;
+    let progressDone = 0;
+    const report = async (stage: 'APPLYING' | 'FINISHING') => {
+      if (hooks?.onProgress) await hooks.onProgress({ stage, processed: progressDone, total: progressTotal });
+    };
 
     const now = new Date();
     // What THIS call actually transitioned (guarded flip count === 1), aggregated PER OUTLET (= per
@@ -5428,13 +5588,54 @@ export class CreditsService {
     // `gstFlags` (§14-3) rides along inside `tdsRaisedOnPaid` — present only when a TDS invoice went out without GST.
     let grossUpOnPaid: { invoices: number; recoveryRows: number; gstFlags?: InvoiceGstFlag[] } = { invoices: 0, recoveryRows: 0 };
 
+    // The apply's answer, from what THIS call actually wrote (built at the end of the transaction for the background
+    // job's DONE row, and returned after the commit — the same object either way).
+    // Counts reflect what THIS call actually wrote, PER OUTLET / FILE ROW (one bank line), the same
+    // unit as the parse summary: paidCount = rows that flipped ≥1 entry to PAID, failedCount = rows
+    // that flipped ≥1 entry to FAILED, skippedCount = the parser's genuine already-applied SKIP rows.
+    // OK rows that flipped nothing are listed in `notApplied` (never counted as paid or skipped).
+    const buildResult = (): UtrApplyResult => {
+      const noop = flippedPaid.length + flippedFailedCount === 0;
+      return {
+        applied: true,
+        noop,
+        paidCount: flippedPaid.length,
+        failedCount: flippedFailedCount,
+        skippedCount: parseResult.summary.skipped,
+        notApplied,
+        notices,
+        // Owner 2026-11-25: 194C TDS raised for what this apply paid (only present when any).
+        ...(grossUpOnPaid.invoices + grossUpOnPaid.recoveryRows > 0 ? { tdsRaisedOnPaid: grossUpOnPaid } : {}),
+        // Policy round B: TDS credit given back because the payout it covered FAILED (only present when any).
+        ...(tdsCreditReleased.length > 0
+          ? {
+              tdsCreditReleased: tdsCreditReleased.map((r) => ({
+                entryId: r.payoutEntryId,
+                amountPaise: Number(r.amountPaise),
+                note: `${formatINR(r.amountPaise)} TDS credit returned to the PAN's credit balance — this payout failed; it is adjusted again when the payout is re-banked`,
+              })),
+            }
+          : {}),
+        ...(noop
+          ? {
+              message:
+                notApplied.length > 0
+                  ? `Nothing changed — ${notApplied.length} row${notApplied.length === 1 ? ' was' : 's were'} not applied because the payout was already recorded. Check the payout status.`
+                  : attentionCount > 0
+                    ? `Nothing changed — ${attentionCount} row${attentionCount === 1 ? ' has a notice' : 's have notices'} to review.`
+                    : 'Already applied — nothing to change',
+            }
+          : {}),
+      };
+    };
+
     // Bulk money mutation over uploaded rows — raise the interactive-tx timeout (default 5s) so the ATOMIC transaction survives a full-tenant batch; must stay all-or-nothing (do NOT chunk — would risk partial/double credit).
     await this.prisma.$transaction(async (tx) => {
       // FIX-C: serialize concurrent apply=true uploads on THIS download. Without this, two
       // concurrent applies both read the stale entry snapshot and both write a −X TDS reversal,
       // over-reducing priorDeducted (→ over-withhold on re-bank). The advisory lock + the guarded
       // PROCESSING flip below make the apply idempotent under concurrency AND retry.
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`UTR|${download.id}`}, 0))`;
+      await takeUtrLock(tx);
 
       // FIX-C: re-read the entries INSIDE the tx (fresh status + tdsDeductedPaise), so the reversal
       // is derived from live values a concurrent apply may already have changed.
@@ -5481,8 +5682,11 @@ export class CreditsService {
         else freshByOutlet.set(e.outletId, [e]);
       }
 
+      await report('APPLYING');
       for (const row of parseResult.rows) {
         if (row.status !== 'OK') continue;
+        progressDone++;
+        if (hooks?.onProgress && progressDone % 25 === 0) await report('APPLYING');
 
         const group = freshByOutlet.get(row.outletId) ?? [];
         // Settled already (in-tx read under the lock) → untouched. Only PROCESSING entries flip.
@@ -5579,6 +5783,8 @@ export class CreditsService {
           }
         }
       }
+
+      await report('FINISHING');
 
       // FIX-3: write the compensating negative ledger rows for the failed withholdings. FIX-C:
       // resolve each reversal's PAN from the ORIGINAL TdsDeductionEntry (by creditPayoutEntryId),
@@ -5679,11 +5885,42 @@ export class CreditsService {
           data: { lockedAt: now },
         });
       }
+
+      // Background job only: the payout-credited messages become durable OUTBOX rows in THIS transaction (the
+      // worker has no MSG91 access; the API's push-drain sends them with the same calls the post-commit block below
+      // makes), then the job row becomes DONE with the result — all of it commits with the money writes, or none.
+      if (hooks?.outbox) {
+        const toNotifyInTx = flippedPaid.filter((p) => p.notify);
+        if (toNotifyInTx.length > 0) {
+          const outlets = await tx.outlet.findMany({
+            where: { clientId: user.clientId, outletCode: { in: toNotifyInTx.map((p) => p.outletId) } },
+            select: { outletCode: true, partner: { select: { ownerName: true, phone: true, userId: true } } },
+          });
+          const messages = payoutCreditedMessages(user.clientId, download.period, toNotifyInTx, outlets);
+          if (messages.length > 0) {
+            await this.outbox!.enqueueMany(
+              tx,
+              messages.map((m) => ({
+                clientId: user.clientId,
+                sourceType: UTR_APPLY_NOTIFY_SOURCE,
+                sourceId: hooks.outbox!.sourceId,
+                kind: m.kind,
+                dedupeKey: m.outletId,
+                recipientLabel: m.outletId,
+                recipientPhone: m.phone,
+                payload: m.payload,
+              })),
+            );
+          }
+        }
+      }
+      if (hooks?.inTx) await hooks.inTx(tx, buildResult());
     }, { timeout: 180_000, maxWait: 20_000 });
 
     // Notify ONLY the outlets THIS call flipped to PAID (fire-and-forget; needs phone from outlet).
     // A retried / concurrent re-apply flips nothing → sends nothing (no duplicate payout message).
-    const toNotify = flippedPaid.filter((p) => p.notify);
+    // (Background job: already written to the outbox inside the transaction — nothing is sent from here.)
+    const toNotify = hooks?.outbox ? [] : flippedPaid.filter((p) => p.notify);
     const paidOutletIds = toNotify.map((p) => p.outletId);
 
     if (paidOutletIds.length > 0) {
@@ -5702,63 +5939,20 @@ export class CreditsService {
             partner: { select: { ownerName: true, phone: true, userId: true } },
           },
         });
-        const phoneMap = new Map(outlets.map((o) => [o.outletCode, o]));
-        for (const paid of toNotify) {
-          const outlet = phoneMap.get(paid.outletId);
-          const phone = outlet?.partner?.phone?.trim();
-          // Owner 2026-11-26 (every client): the owner's login user ALSO gets the bell + push (free channels) —
-          // sent separately below so the paid WhatsApp / SMS call stays byte-identical. Never "₹0 credited".
-          const loginUserId = outlet?.partner?.userId ?? null;
-          if (loginUserId && paid.bankCreditedPaise > 0n) {
+        // Same messages, same order (per outlet: bell + push, then the paid WhatsApp / SMS), sent one by one.
+        for (const m of payoutCreditedMessages(user.clientId, download.period, toNotify, outlets)) {
+          if (m.payload.method === 'notifyUser') {
             await this.notifications
-              .notifyUser({
-                userId: loginUserId,
-                subject: 'Payout credited',
-                body: `Your payout of ${formatINR(paid.bankCreditedPaise)} for ${monthYearIST(download.period)} has been credited to your bank${paid.utr ? ` (UTR ${paid.utr})` : ''}.`,
-                url: '/partner/wallet',
-                event: 'PAYOUT_CREDITED',
-              })
+              .notifyUser(m.payload.params)
               .catch((e) => this.logger.warn(`[credit-notify] payout-credit bell/push failed (client ${user.clientId}): ${e}`));
+          } else {
+            await this.notifications
+              .notifyUserWithChannels(m.payload.params)
+              .catch((e) =>
+                // Non-critical: a delivery failure must NEVER fail the payout.
+                this.logger.warn(`[credit-notify] payout-credit fan-out failed (client ${user.clientId}): ${e}`),
+              );
           }
-          if (!phone) continue;
-
-          // Owner payout-credit notification via the config-driven paid channels (SMS/WhatsApp),
-          // POST-COMMIT + fire-and-forget: the money tx above is already committed, so this MUST
-          // NEVER throw into it. includeFreeChannels:false — a payout historically sent ONLY the
-          // owner WhatsApp (no bell/push row), so keep it paid-channel-only (behaviour-neutral).
-          // For a WHATSAPP_KYC tenant the WhatsApp default reproduces today's `deoleo_payout_credit`:
-          //   {{1}} ownerName · {{2}} points · {{3}} UTR · {{4}} date of payment · {{5}} month
-          // pointsPaid = the amount ACTUALLY CREDITED TO THE BANK, in whole rupees (owner rule
-          // 2026-11-15): gross minus any DEDUCT-method TDS withheld on this bank line; equals the
-          // gross when nothing was withheld (GROSS-UP / INCENTIVE). The var is labelled "points"
-          // in the pre-approved template; the value is rupees (Deoleo runs 1 point = ₹1).
-          const ownerName = outlet?.partner?.ownerName?.trim() || 'Partner';
-          const pointsPaid = Math.round(Number(paid.bankCreditedPaise) / 100);
-          // Never tell a retailer "₹0 credited" (a line fully absorbed by withholding) — mirrors the
-          // redemption sender's `points <= 0` skip.
-          if (pointsPaid <= 0) continue;
-          await this.notifications
-            .notifyUserWithChannels({
-              clientId: user.clientId,
-              userId: '',
-              eventKey: 'PAYOUT_CREDITED',
-              recipientPhone: phone,
-              includeFreeChannels: false,
-              vars: {
-                ownerName,
-                points: pointsPaid,
-                utr: paid.utr,
-                // Reflect the actual payment date recorded on the entry (operator date or apply time).
-                paymentDate: formatDateIST(paid.paymentDate),
-                month: monthYearIST(download.period),
-              },
-              body: `Your payout of ${pointsPaid} points has been credited.`,
-              event: 'PAYOUT_CREDITED',
-            })
-            .catch((e) =>
-              // Non-critical: a delivery failure must NEVER fail the payout.
-              this.logger.warn(`[credit-notify] payout-credit fan-out failed (client ${user.clientId}): ${e}`),
-            );
         }
       } catch (e) {
         // Non-critical: the post-commit fetch/notify must never surface as a 500.
@@ -5766,42 +5960,7 @@ export class CreditsService {
       }
     }
 
-    // Counts reflect what THIS call actually wrote, PER OUTLET / FILE ROW (one bank line), the same
-    // unit as the parse summary: paidCount = rows that flipped ≥1 entry to PAID, failedCount = rows
-    // that flipped ≥1 entry to FAILED, skippedCount = the parser's genuine already-applied SKIP rows.
-    // OK rows that flipped nothing are listed in `notApplied` (never counted as paid or skipped).
-    const noop = flippedPaid.length + flippedFailedCount === 0;
-    return {
-      applied: true,
-      noop,
-      paidCount: flippedPaid.length,
-      failedCount: flippedFailedCount,
-      skippedCount: parseResult.summary.skipped,
-      notApplied,
-      notices,
-      // Owner 2026-11-25: 194C TDS raised for what this apply paid (only present when any).
-      ...(grossUpOnPaid.invoices + grossUpOnPaid.recoveryRows > 0 ? { tdsRaisedOnPaid: grossUpOnPaid } : {}),
-      // Policy round B: TDS credit given back because the payout it covered FAILED (only present when any).
-      ...(tdsCreditReleased.length > 0
-        ? {
-            tdsCreditReleased: tdsCreditReleased.map((r) => ({
-              entryId: r.payoutEntryId,
-              amountPaise: Number(r.amountPaise),
-              note: `${formatINR(r.amountPaise)} TDS credit returned to the PAN's credit balance — this payout failed; it is adjusted again when the payout is re-banked`,
-            })),
-          }
-        : {}),
-      ...(noop
-        ? {
-            message:
-              notApplied.length > 0
-                ? `Nothing changed — ${notApplied.length} row${notApplied.length === 1 ? ' was' : 's were'} not applied because the payout was already recorded. Check the payout status.`
-                : attentionCount > 0
-                  ? `Nothing changed — ${attentionCount} row${attentionCount === 1 ? ' has a notice' : 's have notices'} to review.`
-                  : 'Already applied — nothing to change',
-          }
-        : {}),
-    };
+    return buildResult();
   }
 
   // ─── GET /v1/admin/credits/reversals ───────────────────────────────────────

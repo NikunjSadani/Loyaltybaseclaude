@@ -49,6 +49,13 @@ import {
   getUnparkTemplateData,
   buildOutletUploadErrorReport,
   isYes,
+  REKYC_PAYMENT_COLUMN,
+  reKycPaymentCell,
+  getReKYCFlagTemplateData,
+  generateOutletGuideHtml,
+  buildReKYCErrorReport,
+  REKYC_OLD_TEMPLATE_NOTICE,
+  REKYC_CHEQUE_MERGED_WARNING,
 } from '../outlet-upload';
 import type { OutletTypeOption } from '../outlet-upload';
 import type {
@@ -628,6 +635,138 @@ describe('re-KYC flag header validation', () => {
   it('O42 — rejects missing re-KYC flag header', () => {
     const without = REKYC_FLAG_HEADERS.filter(h => h !== 'Outlet ID');
     expect(validateReKYCFlagHeaders(without)).toMatch(/Outlet ID/);
+  });
+});
+
+// ─── Re-KYC template: ONE "Payment details (Bank or UPI)" column (owner 2027-01-01) ──────────────────
+describe('re-KYC template — single Payment details column + old-template compatibility', () => {
+  const OLD_PAYMENT = ['Bank Name', 'Account Holder Name', 'Account Number', 'IFSC Code', 'UPI ID', 'Cancelled Cheque (Document)'];
+  const PAY_TEXT = ['bankName', 'accountHolderName', 'accountNumber', 'ifscCode', 'upiId'] as const;
+  const OLD_HEADERS = [
+    ...REKYC_FLAG_HEADERS.filter(h => h !== REKYC_PAYMENT_COLUMN),
+    ...OLD_PAYMENT,
+  ];
+
+  it('the template has ONE payment column and none of the six old ones', () => {
+    expect(REKYC_FLAG_HEADERS).toContain('Payment details (Bank or UPI)');
+    for (const h of OLD_PAYMENT) expect(REKYC_FLAG_HEADERS as readonly string[]).not.toContain(h);
+    expect(REKYC_FLAG_HEADERS).toHaveLength(17);
+  });
+
+  it('example row is ALIGNED: one cell per header, each value under its own column', () => {
+    const { headers, exampleRows } = getReKYCFlagTemplateData();
+    expect(exampleRows[0]).toHaveLength(headers.length);
+    const at = (h: string) => exampleRows[0][headers.indexOf(h)];
+    expect(at('Outlet ID')).toBe('OUT-2026-001');
+    expect(at('Owner / Contact Name')).toBe('Yes');
+    expect(at('Payment details (Bank or UPI)')).toBe('Yes');
+    expect(at('Owner Photo (Document)')).toBe('Yes');
+    expect(at('Mobile Number')).toBe('');
+    expect(at('Remarks')).toMatch(/payment details/);
+  });
+
+  it('Dos & Don\'ts explain: Yes opens bank OR UPI (rep picks), new bank → new cheque, nothing on file always opens', () => {
+    gifsyMock.upiEnabled = true;
+    const text = getReKYCFlagTemplateData().dosAndDonts.map(r => r.join(' ')).join('\n');
+    expect(text).toMatch(/Bank OR UPI/);
+    expect(text).toMatch(/new cancelled cheque/);
+    expect(text).toMatch(/no bank account or UPI ID on file/);
+    expect(text).toMatch(/Any payout on file counts, including one that is not yet verified/);
+    expect(text).toMatch(/Bank Name \/ Account Holder Name \/ Account Number/);
+    expect(text).toMatch(/older template/i);
+    expect(text).toMatch(/except payment details when none are on file/); // no contradiction with AUTOMATIC
+    expect(text).not.toMatch(/unflagged fields retain their current values/);
+  });
+
+  it('wording follows the allowed rails: UPI OFF → "enter the bank details", never "Bank OR UPI"', () => {
+    gifsyMock.upiEnabled = false;
+    const text = getReKYCFlagTemplateData().dosAndDonts.map(r => r.join(' ')).join('\n');
+    expect(text).toMatch(/enters the bank details \(UPI is not enabled for this programme\)/);
+    expect(text).not.toMatch(/Bank OR UPI/);
+    expect(generateOutletGuideHtml()).toMatch(/enters the <strong>bank details<\/strong>/);
+  });
+
+  it('in-app guide explains the payment column the same way', () => {
+    gifsyMock.upiEnabled = true;
+    const html = generateOutletGuideHtml();
+    expect(html).toContain('Payment details (Bank or UPI)');
+    expect(html).toMatch(/picks <strong>Bank<\/strong> or <strong>UPI<\/strong>/);
+    expect(html).toMatch(/new cancelled cheque/);
+    expect(html).toMatch(/no bank account or UPI ID on file/);
+    expect(html).toMatch(/Any payout on file counts, including one that is <strong>not yet verified<\/strong>/);
+    expect(html).toMatch(/Only the exact word <code>Yes<\/code>/);
+  });
+
+  it('upload result: OLD template → a visible notice; cheque-only old row → explicit "Payment details = Yes" warning (+ error report)', () => {
+    const rows = parseReKYCFlagRows([
+      { 'Outlet ID': 'OUT-1', 'Cancelled Cheque (Document)': 'Yes' },
+      { 'Outlet ID': 'OUT-2', 'UPI ID': 'Yes' },
+    ]);
+    const existing = [{ outletId: 'OUT-1', kycStatus: KYCStatus.APPROVED }, { outletId: 'OUT-2', kycStatus: KYCStatus.APPROVED }];
+    const res = validateReKYCFlagUpload(rows, existing, OLD_HEADERS);
+    expect(res.notices).toEqual([REKYC_OLD_TEMPLATE_NOTICE]);
+    expect(res.notices?.[0]).toMatch(/older template — download the new one/);
+    expect(res.rows[0].warnings).toEqual([REKYC_CHEQUE_MERGED_WARNING]);
+    expect(REKYC_CHEQUE_MERGED_WARNING).toMatch(/a new cancelled cheque will be required/); // matches the wizard's behaviour
+    expect(res.rows[1].warnings).toBeUndefined();
+    const report = buildReKYCErrorReport(res, rows);
+    expect(report.rows[0]['Payment details (Bank or UPI)']).toBe('Yes');
+    expect(report.rows[0].__errors).toEqual([`Warning: ${REKYC_CHEQUE_MERGED_WARNING}`]);
+    // NEW template → no notice
+    expect(validateReKYCFlagUpload(rows, existing, REKYC_FLAG_HEADERS).notices).toBeUndefined();
+  });
+
+  it('non-"Yes" values (Y / TRUE / 1) → a visible per-row warning, never silently ignored', () => {
+    const rows = parseReKYCFlagRows([
+      { 'Outlet ID': 'OUT-1', 'Mobile Number': 'Yes', 'Owner / Contact Name': 'Y', 'Payment details (Bank or UPI)': 'TRUE', 'City': '1' },
+    ]);
+    const res = validateReKYCFlagUpload(rows, [{ outletId: 'OUT-1', kycStatus: KYCStatus.APPROVED }], REKYC_FLAG_HEADERS);
+    expect(res.rows[0].status).toBe('OK');
+    const w = res.rows[0].warnings ?? [];
+    expect(w).toEqual(expect.arrayContaining([
+      '"Owner / Contact Name" has "Y" — only "Yes" flags a field, so it was ignored',
+      '"Payment details (Bank or UPI)" has "TRUE" — only "Yes" flags a field, so it was ignored',
+      '"City" has "1" — only "Yes" flags a field, so it was ignored',
+    ]));
+    expect(w).toHaveLength(3);
+  });
+
+  it('headers: NEW file passes; OLD file (six payment columns, no new one) still passes; neither → missing Payment column', () => {
+    expect(validateReKYCFlagHeaders(REKYC_FLAG_HEADERS)).toBeNull();
+    expect(validateReKYCFlagHeaders(OLD_HEADERS)).toBeNull();
+    const neither = REKYC_FLAG_HEADERS.filter(h => h !== REKYC_PAYMENT_COLUMN);
+    expect(validateReKYCFlagHeaders(neither)).toMatch(/Payment details \(Bank or UPI\)/);
+  });
+
+  it('parser: NEW column "Yes" → the five payout text flags (cheque not flagged itself)', () => {
+    const [r] = parseReKYCFlagRows([{ 'Outlet ID': 'OUT-1', 'Payment details (Bank or UPI)': 'yes' }]);
+    for (const k of PAY_TEXT) expect(r[k]).toBe('Yes');
+    expect(r.cancelledCheque).toBe('');
+    expect(r.mobileNumber).toBe('');
+  });
+
+  it('parser: OLD columns read cell-for-cell (UPI ID only → only upiId)', () => {
+    const [r] = parseReKYCFlagRows([{ 'Outlet ID': 'OUT-1', 'UPI ID': 'Yes', 'Cancelled Cheque (Document)': 'Yes' }]);
+    expect(r.upiId).toBe('Yes');
+    expect(r.cancelledCheque).toBe('Yes');
+    expect(r.bankName).toBe('');
+  });
+
+  it('parser: BOTH present → OR', () => {
+    const [r] = parseReKYCFlagRows([{ 'Outlet ID': 'OUT-1', 'Payment details (Bank or UPI)': 'Yes', 'Bank Name': '', 'Cancelled Cheque (Document)': 'Yes' }]);
+    for (const k of PAY_TEXT) expect(r[k]).toBe('Yes');
+    expect(r.cancelledCheque).toBe('Yes');
+    const [r2] = parseReKYCFlagRows([{ 'Outlet ID': 'OUT-1', 'Payment details (Bank or UPI)': '', 'IFSC Code': 'Yes' }]);
+    expect(r2.ifscCode).toBe('Yes');
+    expect(r2.bankName).toBe('');
+  });
+
+  it('a row whose ONLY flag is the Payment column counts as flagged (not "at least one field" error)', () => {
+    const rows = parseReKYCFlagRows([{ 'Outlet ID': 'OUT-1', 'Payment details (Bank or UPI)': 'Yes' }]);
+    const res = validateReKYCFlagUpload(rows, [{ outletId: 'OUT-1', kycStatus: KYCStatus.APPROVED }]);
+    expect(res.rows[0].status).toBe('OK');
+    expect(reKycPaymentCell(rows[0])).toBe('Yes');
+    expect(reKycPaymentCell(parseReKYCFlagRows([{ 'Outlet ID': 'OUT-1', 'Mobile Number': 'Yes' }])[0])).toBe('');
   });
 });
 

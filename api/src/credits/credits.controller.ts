@@ -465,13 +465,16 @@ export class CreditsController {
     @Param('id') id: string,
     @Res({ passthrough: true }) res: Response,
     // Owner 2026-12-22: the copy needs an explicit acknowledgement (409 without it) — acknowledgeChanged when rows
-    // changed since (marked COPY), else acknowledgeSent ("checked with finance the original was NOT uploaded").
+    // changed since (marked COPY); acknowledgeRecordOnly for an unmarked REBUILT copy (owner 2027-01-01: "only to record
+    // UTRs, NOT to send to the bank"); else acknowledgeSent ("checked with finance the original was NOT uploaded").
     @Query('acknowledgeChanged') acknowledgeChanged?: string,
     @Query('acknowledgeSent') acknowledgeSent?: string,
+    @Query('acknowledgeRecordOnly') acknowledgeRecordOnly?: string,
   ): Promise<StreamableFile> {
     const { buffer, fileName, preview } = await this.credits.payoutDownloadCopyFile(user, id, {
       acknowledgeChanged: acknowledgeChanged === 'true',
       acknowledgeSent: acknowledgeSent === 'true',
+      acknowledgeRecordOnly: acknowledgeRecordOnly === 'true',
     });
     // Cloudflare edge-cached xlsx downloads once (2026-12-03) — a bank file is never cacheable.
     res.setHeader('Cache-Control', 'private, no-store');

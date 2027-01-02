@@ -2,6 +2,9 @@
 /**
  * /admin/credits-payouts/payout — UTR preview/apply with a NON-JSON response.
  *
+ * Since 2027-01-01 the page applies through a BACKGROUND job (payout-utr-apply-job.test.tsx); the APPLY cases here
+ * exercise the kept fallback for an API without it (the job route answers 404 "Cannot POST").
+ *
  * Money path. A proxied upload body over the proxy cap is truncated → ~30 s later the page gets
  * a plain-text "Internal Server Error". Before: `await res.json()` threw with no try/catch, so the
  * "Applying…" spinner never stopped. Now: the spinner stops and the operator gets an honest
@@ -66,6 +69,10 @@ function mockFetch(opts: { preview?: () => Promise<unknown>; apply?: () => Promi
     const url = String(input);
     if (url.includes('/reversals')) return json({ success: true, data: { reversals: [], pagination: null } });
     if (url.includes('/fields')) return json({ success: true, data: [] });
+    // An API without the background apply (2027-01-01) → the page falls back to the synchronous apply tested here.
+    if (url.includes('/utr-apply-jobs')) {
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({ success: false, error: 'Cannot POST /v1/admin/credits/payout-downloads/d1/utr-apply-jobs' }) });
+    }
     if (url.includes('/utr?apply=true')) return (opts.apply ?? (() => json({ success: true, data: {} })))();
     if (url.includes('/utr')) return (opts.preview ?? (() => json({ success: true, data: { parseResult: PREVIEW } })))();
     if (url.includes('/payout-downloads')) return json({ success: true, data: [DOWNLOAD] });

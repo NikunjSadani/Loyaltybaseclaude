@@ -19,7 +19,12 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
-import { KycService, reKycNotOnFileFromHistory } from './kyc.service';
+import {
+  KycService, reKycNotOnFileFromHistory, REKYC_FIRST_CHEQUE_MESSAGE, REKYC_PAYMENT_STALE_MESSAGE,
+  REKYC_PAYMENT_OLD_PAGE_MESSAGE,
+} from './kyc.service';
+import { NO_PAYOUT_ON_FILE_MESSAGE } from '../common/payout-rail.helper';
+import { withPayoutNotOnFile } from '../common/rekyc-fields';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -2241,9 +2246,11 @@ describe('KycService', () => {
       mockTx.kycSubmission.findFirst.mockResolvedValueOnce(null);      // no in-flight dup
       mockTx.kycSubmission.create.mockResolvedValueOnce({ id: 'sub-1' });
       mockPrisma.kycStatusHistory.create.mockResolvedValueOnce({});
-      // paymentMode='bank', no bank fields sent — they're locked+empty. Must NOT throw.
-      const res = await service.create(so, { ...dtoBase, paymentMode: 'bank' } as never);
-      expect(res).toMatchObject({ submissionId: 'sub-1' });
+      // UPDATED 2027-01-01 (owner-approved "nothing on file ⇒ payment opens"): with NO payout method on file the bank
+      // fields are no longer locked — the payment group OPENS, so there is no deadlock (the rep CAN fill them) and a
+      // submission without them is refused with a fixable message instead of silently leaving the outlet unpayable.
+      await expect(service.create(so, { ...dtoBase, paymentMode: 'bank', reKycOpenedFields: ['paymentDetails'] } as never))
+        .rejects.toThrow('Enter both account number and IFSC');
     });
 
     it('re-KYC resubmit: GSTIN LOCKED (not flagged) + stored blank does NOT 400 even when kycGstinRequired (audit HIGH — no deadlock)', async () => {
@@ -2755,11 +2762,15 @@ describe('KycService', () => {
             for (const mandate of ['ANY', 'BANK']) {
               mockUpiEnabled = upiOn;
               mockUpiManualEntry = true;
-              const editable = helper.payoutFieldEditability(false, flags) as (f: string) => boolean;
               const storedDto = {
                 upiId: live.upiId, accountNumber: live.bankAccountNumber, ifscCode: live.ifscCode,
               };
               const allowed = (r: Rail) => r === 'bank' || (upiOn && mandate === 'ANY');
+              // 2027-01-01: "nothing on file ⇒ payment opens" (ANY payout on file counts — owner decision); the (current)
+              // wizard opens the same group and declares it.
+              const effFlags = withPayoutNotOnFile(flags as never, helper.isPayoutMissingOnFile(storedDto));
+              const openedNotOnFile = effFlags !== flags;
+              const editable = helper.payoutFieldEditability(false, effFlags) as (f: string) => boolean;
               const usable = (r: Rail) => allowed(r) && helper.isPayoutRailReachable(r, editable, storedDto);
               // The FE default mode = the server's own resolution with no mode sent (else bank).
               const feDefault: Rail =
@@ -2777,6 +2788,7 @@ describe('KycService', () => {
                   const body: Record<string, unknown> = {
                     ...dtoBase, gstNumber: '29ABCDE1234F1Z5', upiCaptureMethod: 'QR',
                     ...(requested ? { paymentMode: requested } : {}),
+                    ...(openedNotOnFile ? { reKycOpenedFields: ['paymentDetails'] } : {}),
                   };
                   for (const [col, f] of Object.entries(COL)) if (!editable(f as never)) body[f] = live[col] ?? '';
                   const fillFields = fill === 'mode-only' ? RAIL_FIELDS[formMode] : Object.keys(NEW);
@@ -2824,10 +2836,13 @@ describe('KycService', () => {
                     // mode's fields, and the message names an EDITABLE routing field of the fallback rail.
                     const pickedUsable = requested ? usable(requested) : true;
                     const fixable =
-                      fill === 'mode-only' && !pickedUsable &&
-                      ((msg === 'Enter a UPI ID' && editable('upiId')) ||
-                        (/account number/.test(msg) && editable('accountNumber')) ||
-                        (/IFSC/.test(msg) && editable('ifscCode')));
+                      (fill === 'mode-only' && !pickedUsable &&
+                        ((msg === 'Enter a UPI ID' && editable('upiId')) ||
+                          (/account number/.test(msg) && editable('accountNumber')) ||
+                          (/IFSC/.test(msg) && editable('ifscCode')))) ||
+                      // nothing usable on file + the rep picked a FORBIDDEN rail → told exactly which one to enter
+                      (!!requested && !allowed(requested) && /no payment details on file — enter the bank details/.test(msg) &&
+                        editable('accountNumber'));
                     if (fixable) results.fixable400++;
                     else failures.push(`${label}: ${msg}`);
                   }
@@ -3485,6 +3500,160 @@ describe('KycService', () => {
       expect(keysOf('CANCELLED_CHEQUE')).toEqual(['kyc/deoleo/2026-12/cheque.pdf']);
       expect(keysOf('GST_CERTIFICATE')).toEqual(['kyc/deoleo/PRIOR/gst.pdf']); // on file → carried, tamper ignored
       expect(keysOf('STORE_BOARD_PHOTO')).toEqual(['kyc/deoleo/PRIOR/board.jpg']);
+    });
+
+    // ── NOTHING ON FILE ⇒ PAYMENT OPENS (owner-approved platform-wide 2027-01-01; Bajaj outlet 50580935 shape) ──
+    describe('nothing on file ⇒ payment opens (mobile-only flags, imported partner with NO bank / UPI)', () => {
+      const NO_PAYOUT = { bankName: null, bankAccountHolder: null, bankAccountNumber: null, ifscCode: null, upiId: null };
+      // A current wizard declares the payment group it opened by "nothing on file" (reKycOpenedFields).
+      const noPayoutDto = {
+        ...baseDto, bankName: '', accountHolderName: '', accountNumber: '', ifscCode: '', reKycOpenedFields: ['paymentDetails'],
+      };
+      const CHEQUE = { type: 'CANCELLED_CHEQUE', fileKey: 'kyc/deoleo/2026-12/cheque.pdf' };
+
+      it('OLD cached wizard (no declaration) + no payout → the reload message, never an unfixable field message', async () => {
+        primeReentry({ mobileNumber: true }, [], {}, NO_PAYOUT);
+        const { reKycOpenedFields: _drop, ...oldPage } = noPayoutDto;
+        void _drop;
+        await expect(service.create(so, oldPage as never)).rejects.toThrow(REKYC_PAYMENT_OLD_PAGE_MESSAGE);
+        expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+      });
+
+      it('ANY PAYOUT ON FILE COUNTS (owner 2027-01-01): a stored UPI on a UPI-OFF tenant → payment stays LOCKED', async () => {
+        primeReentry({ mobileNumber: true }, [], { requiredPaymentType: 'ANY' }, { ...NO_PAYOUT, upiId: 'old@upi' });
+        await expect(service.create(so, { ...noPayoutDto, reKycOpenedFields: undefined } as never))
+          .resolves.toMatchObject({ submissionId: 'sub-1' });
+        expect(partnerUpdateData().payoutRail).toBeUndefined();
+        expect(partnerUpdateData().payoutOnFileAtSubmit).toBeUndefined(); // a payout was on file → no snapshot
+      });
+
+      it('ANY PAYOUT ON FILE COUNTS: a stored bank under a UPI mandate (UPI on) → payment stays LOCKED', async () => {
+        mockUpiEnabled = true;
+        primeReentry({ mobileNumber: true }, [], { requiredPaymentType: 'UPI' }, { ...NO_PAYOUT, bankAccountNumber: '1', ifscCode: 'I' });
+        await expect(service.create(so, { ...noPayoutDto, reKycOpenedFields: undefined } as never))
+          .resolves.toMatchObject({ submissionId: 'sub-1' });
+        expect(partnerUpdateData().payoutRail).toBeUndefined();
+      });
+
+      // Approval-race snapshot in EVERY re-KYC branch submitted with nothing on file (owner 2027-01-01, audit #1).
+      it('SNAPSHOT — nothing-on-file opening (mobile-only flags)', async () => {
+        primeReentry({ mobileNumber: true }, [], {}, NO_PAYOUT);
+        await service.create(so, { ...baseDto, paymentMode: 'bank', documents: [CHEQUE], reKycOpenedFields: ['paymentDetails'] } as never);
+        expect(partnerUpdateData().payoutOnFileAtSubmit).toEqual({ upiId: '', bankAccountNumber: '', ifscCode: '' });
+      });
+
+      it('SNAPSHOT — admin flagged Payment = Yes (group open by the admin) + nothing on file', async () => {
+        primeReentry({ accountNumber: true }, [], {}, NO_PAYOUT);
+        await service.create(so, { ...baseDto, paymentMode: 'bank', documents: [CHEQUE] } as never);
+        expect(partnerUpdateData().payoutOnFileAtSubmit).toEqual({ upiId: '', bankAccountNumber: '', ifscCode: '' });
+        expect(partnerUpdateData().payoutRail).toBe('bank');
+      });
+
+      it('SNAPSHOT — blanket re-KYC (no field flags) + nothing on file', async () => {
+        primeReentry(null, null, {}, NO_PAYOUT);
+        await service.create(so, { ...baseDto, paymentMode: 'bank', documents: [CHEQUE] } as never);
+        expect(partnerUpdateData().payoutOnFileAtSubmit).toEqual({ upiId: '', bankAccountNumber: '', ifscCode: '' });
+      });
+
+      it('SNAPSHOT control — a payout on file (admin-flagged payment) → no snapshot', async () => {
+        primeReentry({ accountNumber: true }, []);
+        await service.create(so, { ...baseDto, paymentMode: 'bank', accountNumber: '777', documents: [CHEQUE] } as never);
+        expect(partnerUpdateData().payoutOnFileAtSubmit).toBeUndefined();
+      });
+
+      it('ANY mandate (UPI on): submitting with NO payout is refused with the clear message (never a silent accept)', async () => {
+        mockUpiEnabled = true;
+        primeReentry({ mobileNumber: true }, [], { requiredPaymentType: 'ANY' }, NO_PAYOUT);
+        await expect(service.create(so, noPayoutDto as never)).rejects.toThrow(NO_PAYOUT_ON_FILE_MESSAGE);
+        expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+      });
+
+      it('BANK mandate: no payout → refused naming the bank routing fields (the mandate pins bank)', async () => {
+        primeReentry({ mobileNumber: true }, [], {}, NO_PAYOUT);
+        await expect(service.create(so, noPayoutDto as never)).rejects.toThrow('Enter both account number and IFSC');
+      });
+
+      it('UPI entered (ANY, UPI on) → accepted; the UPI rail is staged (payout fields editable)', async () => {
+        mockUpiEnabled = true;
+        primeReentry({ mobileNumber: true }, [], { requiredPaymentType: 'ANY' }, NO_PAYOUT);
+        await expect(
+          service.create(so, { ...noPayoutDto, paymentMode: 'upi', upiId: 'kumar@upi', upiCaptureMethod: 'QR' } as never),
+        ).resolves.toMatchObject({ submissionId: 'sub-1' });
+        expect(partnerUpdateData()).toMatchObject({ upiId: 'kumar@upi', paymentMode: 'upi', payoutRail: 'upi' });
+        const hist = mockPrisma.kycStatusHistory.create.mock.calls[0][0].data;
+        expect(hist.metadata.reKycNotOnFile.fields).toContain('paymentDetails');
+      });
+
+      it('UPI-off tenant (UPI mandate falls back to bank): a UPI request is refused — bank is demanded', async () => {
+        primeReentry({ mobileNumber: true }, [], { requiredPaymentType: 'UPI' }, NO_PAYOUT);
+        await expect(
+          service.create(so, { ...noPayoutDto, paymentMode: 'upi', upiId: 'kumar@upi' } as never),
+        ).rejects.toThrow('This outlet has no payment details on file — enter the bank details before submitting.');
+        // no mode sent → the (bank) mandate pins the rail → the routing fields are named
+        primeReentry({ mobileNumber: true }, [], { requiredPaymentType: 'UPI' }, NO_PAYOUT);
+        await expect(service.create(so, noPayoutDto as never)).rejects.toThrow('Enter both account number and IFSC');
+      });
+
+      it('bank entered + a cancelled cheque (cheque slot open) → accepted; every bank field staged + cheque kept', async () => {
+        primeReentry({ mobileNumber: true }, [], {}, NO_PAYOUT);
+        await expect(
+          service.create(so, { ...baseDto, paymentMode: 'bank', documents: [CHEQUE] } as never),
+        ).resolves.toMatchObject({ submissionId: 'sub-1' });
+        expect(partnerUpdateData()).toMatchObject({
+          bankName: 'HDFC', bankAccountHolder: 'Suresh', bankAccountNumber: '50100', ifscCode: 'HDFC0001', payoutRail: 'bank',
+        });
+        expect(persistedDocTypes()).toContain('CANCELLED_CHEQUE');
+      });
+
+      it('bank entered WITHOUT a cheque → refused (a new bank account needs a cancelled cheque)', async () => {
+        primeReentry({ mobileNumber: true }, [], {}, NO_PAYOUT);
+        await expect(service.create(so, { ...baseDto, paymentMode: 'bank', documents: [] } as never))
+          .rejects.toThrow(REKYC_FIRST_CHEQUE_MESSAGE);
+      });
+
+      it('CONTROL — payout ON FILE + mobile-only flags: payment stays LOCKED (changed bank ignored, nothing staged)', async () => {
+        primeReentry({ mobileNumber: true }, []);
+        await service.create(so, { ...baseDto, accountNumber: '99999', ifscCode: 'ICIC0001', bankName: 'ICICI' } as never);
+        const staged = partnerUpdateData();
+        expect(staged.bankAccountNumber).toBeUndefined();
+        expect(staged.ifscCode).toBeUndefined();
+        expect(staged.bankName).toBeUndefined();
+        expect(staged.payoutRail).toBeUndefined();
+      });
+
+      it('STALE PAGE: payment opened by "nothing on file" but a payout was saved meanwhile → refused, nothing written', async () => {
+        primeReentry({ mobileNumber: true }, []); // a payout IS on file now (STORED_PARTNER bank + UPI) → payment locked
+        await expect(
+          service.create(so, {
+            ...baseDto, paymentMode: 'bank', accountNumber: '777', ifscCode: 'SBIN0001', bankName: 'SBI',
+            documents: [CHEQUE], reKycOpenedFields: ['paymentDetails'],
+          } as never),
+        ).rejects.toThrow(REKYC_PAYMENT_STALE_MESSAGE);
+        expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+        expect(mockPrisma.kycStatusHistory.create).not.toHaveBeenCalled();
+      });
+
+      it('STALE PAGE control: still nothing on file + declared → accepted (payment still open)', async () => {
+        primeReentry({ mobileNumber: true }, [], {}, NO_PAYOUT);
+        await expect(
+          service.create(so, { ...baseDto, paymentMode: 'bank', documents: [CHEQUE], reKycOpenedFields: ['paymentDetails'] } as never),
+        ).resolves.toMatchObject({ submissionId: 'sub-1' });
+      });
+
+      it('STALE PAGE control: the ADMIN flagged payment itself → declared-or-not, payment stays open (never refused for it)', async () => {
+        primeReentry({ mobileNumber: true, accountNumber: true }, []);
+        await expect(
+          service.create(so, {
+            ...baseDto, paymentMode: 'bank', accountNumber: '777', documents: [CHEQUE], reKycOpenedFields: ['paymentDetails'],
+          } as never),
+        ).resolves.toMatchObject({ submissionId: 'sub-1' });
+      });
+
+      it('CONTROL — a cheque dropped on a locked payout is ignored when a payout is on file', async () => {
+        primeReentry({ mobileNumber: true }, []);
+        await service.create(so, { ...baseDto, documents: [CHEQUE] } as never);
+        expect(persistedDocTypes()).not.toContain('CANCELLED_CHEQUE');
+      });
     });
 
     it('S2: docs captured in OPENED slots are tagged (metadata.openedBecause) and recorded on the DRAFT history row', async () => {
@@ -7260,6 +7429,34 @@ describe('KycService', () => {
       );
     });
 
+    // ── Approval race (owner 2027-01-01): payment opened because NOTHING was on file → a payout saved since → 409. ──
+    it('NOTHING-ON-FILE race: a payout saved on the partner after submission → 409, nothing written', async () => {
+      await expectPayoutChanged409(
+        {
+          payoutRail: 'upi', paymentMode: 'upi', upiId: 'new@upi',
+          payoutOnFileAtSubmit: { upiId: '', bankAccountNumber: '', ifscCode: '' },
+        },
+        {
+          live: { upiId: null, bankAccountNumber: null, ifscCode: null },
+          // a redemption self-capture saved a bank account meanwhile
+          locked: { upiId: null, bankAccountNumber: '777888', ifscCode: 'ICIC0009', paymentDetailsStatus: 'UNVERIFIED' },
+          reKycFlags: { mobileNumber: true },
+        },
+      );
+    });
+
+    it('NOTHING-ON-FILE race control: still nothing on file at approval → approves; the snapshot is never written', async () => {
+      const data = await approveWith(
+        {
+          payoutRail: 'upi', paymentMode: 'upi', upiId: 'new@upi',
+          payoutOnFileAtSubmit: { upiId: '', bankAccountNumber: '', ifscCode: '' },
+        },
+        { live: { upiId: null, bankAccountNumber: null, ifscCode: null }, reKycFlags: { mobileNumber: true } },
+      );
+      expect(data).toMatchObject({ upiId: 'new@upi', paymentMode: 'upi' });
+      expect('payoutOnFileAtSubmit' in data).toBe(false);
+    });
+
     it('FIX 2: carried IFSC UNCHANGED (case/space-normalized compare) → approves; payoutCarried never written to the partner', async () => {
       const data = await approveWith(
         { payoutRail: 'bank', paymentMode: 'bank', bankAccountNumber: '50100123', payoutCarried: { ifscCode: ' hdfc0001 ' } },
@@ -9035,6 +9232,51 @@ describe('KycService', () => {
           proposedPartner: { payoutRail: 'upi', paymentMode: 'upi', upiId: 'n@upi' },
         })).removedRail,
       ).toBeNull();
+    });
+
+    it('NO SILENT PASS-THROUGH (2027-01-01): getOne.payoutMissingAfterApproval only when approval leaves NO payout method', async () => {
+      const none = { bankAccountNumber: null, ifscCode: null, bankName: null, bankAccountHolder: null, upiId: null };
+      const flagOf = async (row: Record<string, unknown>) =>
+        ((await removedRailOf({ status: 'PENDING_GIFSY', userId: 'rep-9', ...row })) as unknown as Record<string, unknown>)
+          .payoutMissingAfterApproval;
+      // nothing on file + a mobile-only proposal, awaiting review → warned
+      expect(await flagOf({ partner: livePartner(none), proposedPartner: { phone: '9000000001' } })).toBe(true);
+      // nothing on file + the proposal adds a UPI → no warning (key absent)
+      expect(await flagOf({ partner: livePartner(none), proposedPartner: { payoutRail: 'upi', paymentMode: 'upi', upiId: 'n@upi' } }))
+        .toBeUndefined();
+      // a payout on file (even HIDDEN/unverified) → no warning
+      expect(await flagOf({ partner: livePartner({ paymentDetailsStatus: 'UNVERIFIED' }), proposedPartner: null })).toBeUndefined();
+      // NOT awaiting review (approved / draft) → never computed
+      expect(await flagOf({ status: 'APPROVED', partner: livePartner(none), proposedPartner: null })).toBeUndefined();
+      expect(await flagOf({ status: 'DRAFT', partner: livePartner(none), proposedPartner: null })).toBeUndefined();
+      // the submitting rep's own view → never
+      expect(await flagOf({ userId: gifsy.sub, partner: livePartner(none), proposedPartner: null })).toBeUndefined();
+    });
+
+    it('ANY PAYOUT ON FILE COUNTS (owner 2027-01-01): a stored UPI on a UPI-OFF tenant → no warning, no banner', async () => {
+      mockUpiEnabled = false;
+      const upiOnly = { bankAccountNumber: null, ifscCode: null, bankName: null, bankAccountHolder: null, upiId: 'old@upi' };
+      const sub = (await removedRailOf({
+        status: 'PENDING_GIFSY', userId: 'rep-9', proposedPartner: null,
+        partner: { ...livePartner(upiOnly), outlets: [{ id: 'o1', isPrimary: true, parentId: null, requiredPaymentType: 'ANY', reKycFlags: { mobileNumber: true } }] },
+      })) as unknown as Record<string, unknown>;
+      expect(sub.payoutMissingAfterApproval).toBeUndefined();
+      expect(sub.payoutNotOnFile).toBeUndefined();
+    });
+
+    it('banner: nothing on file + the flagged outlet (reKycOutlet, not outlets[0]) → payoutNotOnFile', async () => {
+      const none = { bankAccountNumber: null, ifscCode: null, bankName: null, bankAccountHolder: null, upiId: null };
+      const sub = (await removedRailOf({
+        status: 'APPROVED', proposedPartner: null,
+        partner: {
+          ...livePartner(none),
+          outlets: [
+            { id: 'o1', isPrimary: true, parentId: null, reKycFlags: null },
+            { id: 'o2', isPrimary: false, parentId: null, reKycFlags: { mobileNumber: true } },
+          ],
+        },
+      })) as unknown as Record<string, unknown>;
+      expect(sub.payoutNotOnFile).toBe(true);
     });
 
     it('F3: a LEGACY draft is filtered by the outlet re-KYC flags (locked payout echoes dropped, nothing nulled)', async () => {

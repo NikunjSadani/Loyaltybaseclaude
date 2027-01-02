@@ -176,7 +176,7 @@ type UploadState = 'idle' | 'parsed' | 'confirmed';
 
 // ─── Validation panel component ────────────────────────────────────────────────
 
-function ValidationPanel<R extends { rowNum: number; outletId: string; status: string; errors: string[] }>({
+function ValidationPanel<R extends { rowNum: number; outletId: string; status: string; errors: string[]; warnings?: string[] }>({
   testId,
   result,
   onConfirm,
@@ -189,7 +189,7 @@ function ValidationPanel<R extends { rowNum: number; outletId: string; status: s
   parentIdByRow,
 }: {
   testId:        string;
-  result:        { headerError: string | null; rows: R[]; hasErrors: boolean; canProceed: boolean; summary: Record<string, number> };
+  result:        { headerError: string | null; rows: R[]; hasErrors: boolean; canProceed: boolean; summary: Record<string, number>; notices?: string[] };
   onConfirm:     () => void;
   onClear:       () => void;
   confirmLabel?: string;
@@ -221,6 +221,17 @@ function ValidationPanel<R extends { rowNum: number; outletId: string; status: s
 
   return (
     <div data-testid={testId} className="space-y-3">
+      {/* File-level notices (e.g. re-KYC: older template / merged payment columns) — never silent. */}
+      {(result.notices ?? []).length > 0 && (
+        <div data-testid="upload-notices" role="status" className="bg-amber-50 border border-amber-200 rounded-xl p-3 space-y-1">
+          {(result.notices ?? []).map((n) => (
+            <p key={n} className="text-xs text-amber-800 flex items-start gap-1.5">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>{n}</span>
+            </p>
+          ))}
+        </div>
+      )}
       {/* Summary chips */}
       <div className="grid grid-cols-3 gap-3">
         {Object.entries(result.summary).map(([k, v]) => (
@@ -257,7 +268,14 @@ function ValidationPanel<R extends { rowNum: number; outletId: string; status: s
                         : <span className="text-red-600 flex items-center gap-1"><AlertCircle className="w-3 h-3" />Error</span>
                       }
                     </td>
-                    <td className="px-3 py-2 text-red-600">{r.errors.join(' · ') || '—'}</td>
+                    <td className="px-3 py-2 text-red-600">
+                      {r.errors.join(' · ') || ((r.warnings ?? []).length ? '' : '—')}
+                      {(r.warnings ?? []).length > 0 && (
+                        <span data-testid={`row-warning-${r.rowNum}`} className="block text-amber-700">
+                          ⚠ {(r.warnings ?? []).join(' · ')}
+                        </span>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -989,7 +1007,9 @@ export default function OutletsPage() {
       }
       const parsed          = parseReKYCFlagRows(rows as Record<string, string>[]);
       const existingOutlets = allOutlets.map(o => ({ outletId: o.outletId, kycStatus: o.kycStatus as unknown as KYCStatus }));
-      const result          = validateReKYCFlagUpload(parsed, existingOutlets);
+      // Every header seen in any row (a blank cell can drop a key from rows[0]) → the older-template notice.
+      const allHeaders      = [...new Set((rows as Record<string, unknown>[]).flatMap((r) => Object.keys(r)))];
+      const result          = validateReKYCFlagUpload(parsed, existingOutlets, allHeaders);
       setRekycParsedRows(parsed);
       setRekycValidation(result);
       setRekycUploadState('parsed');

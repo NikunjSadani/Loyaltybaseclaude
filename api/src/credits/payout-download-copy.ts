@@ -4,7 +4,9 @@ import type { PrismaService } from '../prisma/prisma.service';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import {
   PAYOUT_COPY_TITLE_PREFIX,
+  PAYOUT_RECORD_COPY_LABEL,
   generatePayoutFileBuffer,
+  payoutFileTitle,
   type PayoutBatch,
   type PayoutBatchRow,
 } from './credits.helpers';
@@ -28,8 +30,21 @@ import {
  * Marking (owner decision 2026-12-22, "mark it only if rows changed"): when any row changed since (PAID / FAILED /
  * cancelled / reversed / re-sent / mixed) or the copy is INCOMPLETE, the file's title row says it is a COPY not to be
  * uploaded to the bank and a "Status now" column is added; the UTR upload refuses such a file. When nothing changed
- * the file is the original's content. Either way the download needs an explicit acknowledgement (server-enforced):
- * `acknowledgeChanged` when marked, else `acknowledgeSent` ("checked with finance the original was NOT uploaded").
+ * the file is the original's content.
+ *
+ * REBUILT copies (owner decision 2027-01-01, Option B — "if no row has changed and the total matches, the rebuilt copy
+ * is not marked and the UTR upload accepts it"): a rebuilt copy is UNMARKED only when every row is still awaiting the
+ * bank result, it is neither incomplete nor blocked, its total equals the original's to the paise, its row count
+ * equals the original's when one is recorded (pre-snapshot downloads record none — see `originalRowCount`), and every
+ * row is an outlet the download froze bank details for. Otherwise it stays marked. This is safe for the UTR upload
+ * because the upload matches rows by the "Outlet ID" column to the entries still linked to THIS download
+ * (credits.helpers parseUtrUpload + credits.service uploadUtr) — never by row position, amount, phone or Deactivated.
+ * Its title row carries a human "RECORD COPY: for entering UTR results only — do NOT send to the bank" label (not the
+ * machine COPY prefix, no "Status now" column), bank details are kept, and its audit row stores the rows handed out.
+ *
+ * Every download needs an explicit acknowledgement (server-enforced, `requiredAck`): `acknowledgeChanged` when marked;
+ * `acknowledgeRecordOnly` for an unmarked REBUILT copy ("only to record UTRs, NOT to send to the bank"); else
+ * `acknowledgeSent` ("checked with finance the original was NOT uploaded").
  */
 
 export const PAYOUT_FILE_SNAPSHOT_ENTITY = 'PAYOUT_DOWNLOAD_FILE_SNAPSHOT';
@@ -77,6 +92,13 @@ const STATUS_NOW: Record<CopyRowState, string> = {
   MIXED: 'Mixed — partly settled',
 };
 
+/**
+ * The acknowledgement a copy needs: `acknowledgeChanged` (marked copy) · `acknowledgeRecordOnly` (unmarked REBUILT copy
+ * — used only to record UTRs for a file the bank already has) · `acknowledgeSent` (unmarked EXACT copy).
+ */
+export type PayoutCopyAck = 'acknowledgeChanged' | 'acknowledgeSent' | 'acknowledgeRecordOnly';
+export type PayoutCopyAckFlags = Partial<Record<PayoutCopyAck, boolean>>;
+
 export interface PayoutCopyPreview {
   downloadId: string;
   downloadCode: string;
@@ -95,10 +117,22 @@ export interface PayoutCopyPreview {
   incomplete: boolean;
   /** REBUILT only: the rebuilt total is HIGHER than the original — the copy cannot be downloaded. */
   blocked: boolean;
-  /** The file will carry the COPY title + "Status now" column (rows changed, or incomplete). */
+  /**
+   * The row count the ORIGINAL file had, when recorded (the stored snapshot of an EXACT copy). `null` for a REBUILT
+   * copy: downloads made before exact-copy saving recorded only their total, not their row count.
+   */
+  originalRowCount: number | null;
+  /** The file will carry the COPY title + "Status now" column (rows changed, incomplete, or an unsafe rebuild). */
   marked: boolean;
-  /** Which acknowledgement /file needs: `acknowledgeChanged=true` when marked, else `acknowledgeSent=true`. */
-  requiredAck: 'acknowledgeChanged' | 'acknowledgeSent';
+  /**
+   * REBUILT only: every row still awaiting the bank result and the total matches the original exactly → the copy is
+   * NOT marked and the UTR upload accepts it (owner 2027-01-01, Option B).
+   */
+  rebuiltUnmarked: boolean;
+  /** Which acknowledgement /file needs (server-enforced). */
+  requiredAck: PayoutCopyAck;
+  /** Plain words: which case applies and what the copy can be used for (shown in the preview). */
+  caseNote: string;
   /** Rows whose payouts are no longer "awaiting the bank result" in this file, by state. */
   changed: { total: number; byState: Partial<Record<ChangedState, number>> };
   /** REBUILT only: plain-words notes on what could not be reproduced exactly. Empty for an EXACT copy. */
@@ -123,6 +157,10 @@ interface Built {
   source: 'EXACT' | 'REBUILT';
   rows: PayoutBatchRow[];
   rebuildNotes: string[];
+  /** The original file's row count, when recorded (EXACT: the stored snapshot). null = not recorded. */
+  originalRowCount: number | null;
+  /** REBUILT: rows whose outlet has no bank details frozen with the download (0 for EXACT). */
+  missingSnapshot: number;
 }
 
 interface BankSnap {
@@ -136,6 +174,14 @@ interface BankSnap {
 
 const paiseOf = (rupees: number): number => Math.round(rupees * 100);
 const plural = (n: number, one: string, many: string) => (n === 1 ? one : many);
+/** Indian digit grouping ("2,887", "18,82,081"). */
+const count = (n: number): string => new Intl.NumberFormat('en-IN').format(n);
+/** Same semantics as the platform's formatInrPaise: integer paise → "₹18,82,081.00" (Indian grouping). */
+function inr(paise: number): string {
+  const p = Math.round(paise);
+  const abs = Math.abs(p);
+  return `${p < 0 ? '-' : ''}₹${count(Math.floor(abs / 100))}.${String(abs % 100).padStart(2, '0')}`;
+}
 
 /** "payout-PD-2026-11-003 (copy).xlsx" — the original server filename + " (copy)". */
 export function copyFileName(downloadCode: string): string {
@@ -148,6 +194,16 @@ export function markedCopyTitle(downloadCode: string, rebuiltOnly = false): stri
     ? `${PAYOUT_COPY_TITLE_PREFIX}${downloadCode} — rebuilt copy, not the original file, do NOT upload to the bank as-is`
     : `${PAYOUT_COPY_TITLE_PREFIX}${downloadCode} — some rows already paid/changed, do NOT upload to the bank as-is`;
 }
+
+/**
+ * Title row of an UNMARKED rebuilt copy: the normal title + the RECORD COPY label. Never starts with
+ * PAYOUT_COPY_TITLE_PREFIX, so parseUtrUpload accepts it.
+ */
+export function recordCopyTitle(batch: Pick<PayoutBatch, 'period' | 'groupType' | 'fieldName' | 'fieldId' | 'id'>): string {
+  return `${payoutFileTitle(batch)} — ${PAYOUT_RECORD_COPY_LABEL}`;
+}
+
+const ACK_FLAGS: PayoutCopyAck[] = ['acknowledgeChanged', 'acknowledgeSent', 'acknowledgeRecordOnly'];
 
 async function loadDownload(prisma: PrismaService, user: JwtPayload, id: string): Promise<DownloadRec> {
   // Tenant-scoped exactly like …/payout-downloads/:id/summary: another tenant's id is "not found".
@@ -221,7 +277,10 @@ async function exactRows(prisma: PrismaService, rec: DownloadRec, stored: Snapsh
 }
 
 /** Older download (no stored rows): rebuild from linked entries + re-sent outlets + the frozen bank details. */
-async function rebuildRows(prisma: PrismaService, rec: DownloadRec): Promise<{ rows: PayoutBatchRow[]; notes: string[] }> {
+async function rebuildRows(
+  prisma: PrismaService,
+  rec: DownloadRec,
+): Promise<{ rows: PayoutBatchRow[]; notes: string[]; missingSnapshot: number }> {
   const entrySelect = {
     id: true, outletId: true, outletName: true, amountPaise: true, tdsDeductedPaise: true, status: true, utr: true,
   } as const;
@@ -319,7 +378,7 @@ async function rebuildRows(prisma: PrismaService, rec: DownloadRec): Promise<{ r
   if (missingSnapshot > 0) {
     notes.push(`${missingSnapshot} ${plural(missingSnapshot, 'row has', 'rows have')} no bank details frozen with the original file — those cells are blank.`);
   }
-  return { rows, notes };
+  return { rows, notes, missingSnapshot };
 }
 
 async function build(prisma: PrismaService, user: JwtPayload, id: string): Promise<Built> {
@@ -333,10 +392,15 @@ async function build(prisma: PrismaService, user: JwtPayload, id: string): Promi
   // Defence in depth: the snapshot must belong to this tenant's download (ids are cuids, but never trust a join).
   const snapClient = (snap?.metadata as { clientId?: unknown } | null)?.clientId;
   if (stored && snapClient === rec.clientId) {
-    return { rec, source: 'EXACT', rows: await exactRows(prisma, rec, stored), rebuildNotes: [] };
+    return {
+      rec, source: 'EXACT', rows: await exactRows(prisma, rec, stored), rebuildNotes: [],
+      originalRowCount: stored.length, missingSnapshot: 0,
+    };
   }
-  const { rows, notes } = await rebuildRows(prisma, rec);
-  return { rec, source: 'REBUILT', rows, rebuildNotes: notes };
+  const { rows, notes, missingSnapshot } = await rebuildRows(prisma, rec);
+  // Downloads made before exact-copy saving stored only their total (CreditPayoutDownload.totalAmountPaise) — no row
+  // count. bankSnapshots is NOT a row count: it is written before the held/payable split, so it also lists HELD outlets.
+  return { rec, source: 'REBUILT', rows, rebuildNotes: notes, originalRowCount: null, missingSnapshot };
 }
 
 /** Per-row state from the LIVE entries (reads only). */
@@ -370,6 +434,34 @@ async function rowStates(prisma: PrismaService, rec: DownloadRec, rows: PayoutBa
   });
 }
 
+/**
+ * Owner 2027-01-01 (Option B): a REBUILT copy is UNMARKED — the UTR upload accepts it — only when EVERY condition
+ * holds; any one failing keeps it marked. `originalRowCount` null = not recorded (pre-snapshot downloads), in which
+ * case the exact-paise total is the completeness check (a missing / extra / changed line moves the total).
+ */
+export function isUnmarkedRebuiltCopy(c: {
+  source: 'EXACT' | 'REBUILT';
+  rowCount: number;
+  changedTotal: number;
+  incomplete: boolean;
+  blocked: boolean;
+  totalPaise: number;
+  originalTotalPaise: number;
+  originalRowCount: number | null;
+  missingSnapshot: number;
+}): boolean {
+  return (
+    c.source === 'REBUILT' &&
+    c.rowCount > 0 &&
+    c.changedTotal === 0 &&
+    !c.incomplete &&
+    !c.blocked &&
+    c.totalPaise === c.originalTotalPaise &&
+    (c.originalRowCount === null || c.rowCount === c.originalRowCount) &&
+    c.missingSnapshot === 0
+  );
+}
+
 function toPreview(b: Built, states: CopyRowState[]): PayoutCopyPreview {
   const totalPaise = b.rows.reduce((n, r) => n + paiseOf(r.amount), 0);
   const originalTotalPaise = Number(b.rec.totalAmountPaise);
@@ -380,10 +472,46 @@ function toPreview(b: Built, states: CopyRowState[]): PayoutCopyPreview {
     byState[s] = (byState[s] ?? 0) + 1;
     changedTotal++;
   }
+  const rowCount = b.rows.length;
   const incomplete = b.source === 'REBUILT' && totalPaise !== originalTotalPaise;
-  // A REBUILT copy (download made before exact rows were stored) is never the identical original file — phone /
-  // Deactivated / row order may differ — so it is always marked (re-audit I2; owner rule "mark if not identical").
-  const marked = changedTotal > 0 || incomplete || b.source === 'REBUILT';
+  const blocked = b.source === 'REBUILT' && totalPaise > originalTotalPaise;
+  // Owner 2027-01-01 (Option B): a REBUILT copy is UNMARKED — usable to upload UTRs — only when ALL hold. Row order /
+  // today's Phone + Deactivated cannot mis-apply a UTR: the upload matches by "Outlet ID" to entries still linked to
+  // this download, ignoring position and those cells. Anything else keeps the rebuilt copy marked (re-audit I2).
+  const rebuiltUnmarked = isUnmarkedRebuiltCopy({
+    source: b.source, rowCount, changedTotal, incomplete, blocked, totalPaise, originalTotalPaise,
+    originalRowCount: b.originalRowCount, missingSnapshot: b.missingSnapshot,
+  });
+  const marked = changedTotal > 0 || incomplete || (b.source === 'REBUILT' && !rebuiltUnmarked);
+  const requiredAck: PayoutCopyAck = marked ? 'acknowledgeChanged' : rebuiltUnmarked ? 'acknowledgeRecordOnly' : 'acknowledgeSent';
+  const rowsWord = `${count(rowCount)} ${plural(rowCount, 'row', 'rows')}`;
+  let caseNote: string;
+  if (blocked) {
+    caseNote = 'Rebuilt copy — it totals MORE than the original file, so it cannot be downloaded.';
+  } else if (rebuiltUnmarked) {
+    caseNote =
+      `Rebuilt copy — every row is still awaiting the bank result and the total matches the original exactly ` +
+      `(${rowsWord}, ${inr(totalPaise)}), so it is not marked and can be used to upload UTRs.` +
+      (b.originalRowCount === null
+        ? ' The original row count was not recorded for this older download, so the match is on the exact total.'
+        : '');
+  } else if (b.source === 'REBUILT') {
+    const diff = Math.abs(totalPaise - originalTotalPaise);
+    const why =
+      changedTotal > 0 ? `${count(changedTotal)} ${plural(changedTotal, 'row has', 'rows have')} changed since`
+      : incomplete
+        ? `its total (${inr(totalPaise)}) differs from the original (${inr(originalTotalPaise)})` +
+          // Audit 1 #3: a per-payout TDS rounding difference can move a rebuilt line by a paisa.
+          (diff <= rowCount ? ` — a difference this small (${inr(diff)}) can come from TDS rounding; contact Gifsy tech before relying on it` : '')
+      : b.originalRowCount !== null && rowCount !== b.originalRowCount ? `it has ${rowsWord} but the original had ${count(b.originalRowCount)}`
+      : b.missingSnapshot > 0 ? `${count(b.missingSnapshot)} ${plural(b.missingSnapshot, 'row has', 'rows have')} no bank details frozen with the original`
+      : 'it has no rows';
+    caseNote = `Rebuilt copy — marked as a COPY because ${why}. It cannot be used to upload UTRs.`;
+  } else if (marked) {
+    caseNote = `Exact copy — marked as a COPY because ${count(changedTotal)} ${plural(changedTotal, 'row has', 'rows have')} changed since. It cannot be used to upload UTRs.`;
+  } else {
+    caseNote = 'Exact copy — no row has changed since, so the file is the original content.';
+  }
   return {
     downloadId: b.rec.id,
     downloadCode: b.rec.downloadCode,
@@ -393,13 +521,16 @@ function toPreview(b: Built, states: CopyRowState[]): PayoutCopyPreview {
     downloadedAt: b.rec.downloadedAt.toISOString(),
     source: b.source,
     fileName: copyFileName(b.rec.downloadCode),
-    rowCount: b.rows.length,
+    rowCount,
     totalPaise,
     originalTotalPaise,
+    originalRowCount: b.originalRowCount,
     incomplete,
-    blocked: b.source === 'REBUILT' && totalPaise > originalTotalPaise,
+    blocked,
     marked,
-    requiredAck: marked ? 'acknowledgeChanged' : 'acknowledgeSent',
+    rebuiltUnmarked,
+    requiredAck,
+    caseNote,
     changed: { total: changedTotal, byState },
     rebuildNotes: b.rebuildNotes,
   };
@@ -420,7 +551,7 @@ export async function payoutDownloadCopyFile(
   prisma: PrismaService,
   user: JwtPayload,
   id: string,
-  ack: { acknowledgeChanged?: boolean; acknowledgeSent?: boolean } = {},
+  ack: PayoutCopyAckFlags = {},
 ): Promise<{ buffer: Buffer; fileName: string; preview: PayoutCopyPreview }> {
   const b = await build(prisma, user, id);
   if (b.rows.length === 0) {
@@ -434,17 +565,31 @@ export async function payoutDownloadCopyFile(
     throw new ConflictException({
       message:
         `No copy was made — the rebuilt ${b.rec.downloadCode} totals MORE than the original file ` +
-        `(₹${(preview.totalPaise / 100).toFixed(2)} vs ₹${(preview.originalTotalPaise / 100).toFixed(2)}), so it cannot be a true copy. ` +
+        `(${inr(preview.totalPaise)} vs ${inr(preview.originalTotalPaise)}), so it cannot be a true copy. ` +
         'Contact Gifsy tech for the original file.',
-      details: { preview },
+      details: { preview, code: 'COPY_BLOCKED' },
     });
   }
-  if (preview.marked ? !ack.acknowledgeChanged : !ack.acknowledgeSent) {
+  // Only the acknowledgement the CURRENT state needs counts. Any OTHER flag set → ACK_MISMATCH (the operator must have
+  // confirmed exactly the wording that applies — never "tick everything"). Missing → ACK_REQUIRED (with the fresh
+  // preview: usually the statuses changed since the preview the operator confirmed).
+  const extra = ACK_FLAGS.filter((f) => f !== preview.requiredAck && ack[f] === true);
+  const hasRequired = ack[preview.requiredAck] === true;
+  if (extra.length > 0 || !hasRequired) {
+    // The copy-specific wording of what IS needed (when the needed one is missing — usually the statuses changed
+    // since the preview the operator confirmed, and the fresh preview rides along).
+    const needed =
+      preview.requiredAck === 'acknowledgeChanged'
+        ? `No copy was made. ${preview.caseNote} Check the counts and confirm again.`
+        : preview.requiredAck === 'acknowledgeRecordOnly'
+          ? 'No copy was made — confirm you will use this rebuilt copy only to record bank results (UTRs) and will NOT send it to the bank. If this option is not shown, reload the page.'
+          : 'No copy was made — confirm you checked with finance that the original file was NOT uploaded to the bank.';
     throw new ConflictException({
-      message: preview.marked
-        ? `No copy was made — ${preview.changed.total} ${plural(preview.changed.total, 'row has', 'rows have')} changed since${preview.incomplete ? ' and the copy is incomplete' : ''}. Check the counts and confirm again.`
-        : 'No copy was made — confirm you checked with finance that the original file was NOT uploaded to the bank.',
-      details: { preview },
+      message: hasRequired
+        ? 'No copy was made — a confirmation that does not apply to this copy was also sent (only the one shown for this ' +
+          'copy may be ticked). Reload the page and confirm again.'
+        : needed,
+      details: { preview, code: extra.length > 0 ? 'ACK_MISMATCH' : 'ACK_REQUIRED' },
     });
   }
   const batch: PayoutBatch = {
@@ -464,6 +609,8 @@ export async function payoutDownloadCopyFile(
   const buffer = generatePayoutFileBuffer(
     batch,
     preview.marked ? { title: markedCopyTitle(b.rec.downloadCode, preview.changed.total === 0 && !preview.incomplete), statusNow: states.map((s) => STATUS_NOW[s]) } : undefined,
+    // Owner 2027-01-01: the unmarked rebuilt copy carries a human "RECORD COPY" label (not the machine COPY prefix).
+    preview.rebuiltUnmarked ? { title: recordCopyTitle(batch) } : {},
   );
   await prisma.auditLog.create({
     data: {
@@ -478,9 +625,21 @@ export async function payoutDownloadCopyFile(
         period: b.rec.period,
         source: preview.source,
         marked: preview.marked,
+        // Owner 2027-01-01: say plainly when this was an UNMARKED rebuilt copy (usable to upload UTRs).
+        copyKind: preview.rebuiltUnmarked
+          ? 'REBUILT_UNMARKED'
+          : `${preview.source}_${preview.marked ? 'MARKED' : 'UNMARKED'}`,
+        rebuiltUnmarked: preview.rebuiltUnmarked,
         acknowledged: preview.requiredAck,
         rowCount: preview.rowCount,
         totalPaise: preview.totalPaise,
+        originalTotalPaise: preview.originalTotalPaise,
+        originalRowCount: preview.originalRowCount,
+        // The rows this usable rebuilt copy handed out (same shape as the file snapshot — no personal data), so what the
+        // UTR upload later applied can be traced to exactly this file.
+        ...(preview.rebuiltUnmarked
+          ? { rows: b.rows.map((r) => ({ outletId: r.outletId, entryIds: r.entryIds ?? [], amountPaise: paiseOf(r.amount) })) }
+          : {}),
         incomplete: preview.incomplete,
         changed: preview.changed,
       })) as Prisma.InputJsonValue,

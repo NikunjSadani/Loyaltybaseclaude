@@ -14,6 +14,7 @@
  * dims the old numbers (aria-busy) and the summary keeps the programme of the numbers SHOWN (data.program) until the new
  * ones arrive.
  * Data: GET /api/admin/credits/reversal-engine/wallets-in-debt[?programName=…&limit=…].
+ * Sources: reversal allocations, upload deductions, and (Bajaj, one-off 2026-12-31) the October points correction.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Download, Wallet } from 'lucide-react';
@@ -45,9 +46,24 @@ export interface UploadDeductionDebtSource {
   at: string | null;
   outletCode?: string | null;
 }
-export type DebtSource = ReversalDebtSource | UploadDeductionDebtSource;
+/**
+ * A below-zero stretch the Bajaj October points correction (one-off, 2026-12-31) contributed to. It changed the October
+ * credit in place, so the server reads it from the correction's audit rows (no passbook row of its own).
+ */
+export interface OctCorrectionDebtSource {
+  kind: 'OCT_POINTS_CORRECTION';
+  batchId: string | null;
+  runId: string | null;
+  /** Points the correction put on the wallet's debt (net over runs); null when the audit rows don't say. */
+  debtAddedPoints: number | null;
+  at: string | null;
+  outletCode?: string | null;
+}
+export type DebtSource = ReversalDebtSource | UploadDeductionDebtSource | OctCorrectionDebtSource;
 
 export const isUploadDeduction = (s: DebtSource): s is UploadDeductionDebtSource => s.kind === 'UPLOAD_DEDUCTION';
+export const isOctCorrection = (s: DebtSource): s is OctCorrectionDebtSource => s.kind === 'OCT_POINTS_CORRECTION';
+export const OCT_CORRECTION_TEXT = 'October points correction';
 export interface DebtWallet {
   walletId: string;
   partnerName: string | null;
@@ -85,13 +101,21 @@ const day = (iso: string | null) =>
 
 /** Points a source put on the wallet's debt (owed + debt restored + points that were covering earlier debt). */
 export const sourcePoints = (s: DebtSource) =>
-  isUploadDeduction(s)
-    ? Math.abs(s.deductedPoints)
-    : s.owedPoints + s.debtRestoredPoints + (s.debtExposedPoints ?? 0);
+  isOctCorrection(s)
+    ? Math.abs(s.debtAddedPoints ?? 0)
+    : isUploadDeduction(s)
+      ? Math.abs(s.deductedPoints)
+      : s.owedPoints + s.debtRestoredPoints + (s.debtExposedPoints ?? 0);
 
 const UPLOAD_DEDUCTION_TEXT = 'Upload deduction';
 
 export function sourceText(s: DebtSource): string {
+  if (isOctCorrection(s)) {
+    // Same shape as the reversal lines ("<what> — N pts"): points put on the debt, not a balance.
+    return s.debtAddedPoints == null
+      ? OCT_CORRECTION_TEXT
+      : `${OCT_CORRECTION_TEXT} — ${sourcePoints(s).toLocaleString('en-IN')} pts`;
+  }
   if (isUploadDeduction(s)) {
     const parts = [UPLOAD_DEDUCTION_TEXT, s.fieldName, s.period].filter(Boolean).join(' · ');
     return `${parts} · −${sourcePoints(s).toLocaleString('en-IN')} pts`;
@@ -119,6 +143,15 @@ export function buildWalletsInDebtXlsx(list: DebtWallet[], opts: { total?: numbe
     const base = [w.outletCodes.join(', '), w.partnerName ?? '', w.balance, w.owedPoints];
     if (w.sources.length === 0) rows.push([...base, w.note ?? '', '', '', '', '', '', '']);
     for (const s of w.sources) {
+      if (isOctCorrection(s)) {
+        // "Reversal" (the reference column, shared with the other sources) carries the corrected batch id so the row is
+        // traceable; "Approved on" carries the correction date (header left as-is — it is shared with the other sources).
+        rows.push([
+          ...base, OCT_CORRECTION_TEXT, s.debtAddedPoints == null ? '' : sourcePoints(s), s.outletCode ?? '', s.batchId ?? '',
+          s.at ? new Date(s.at) : '', '', '',
+        ]);
+        continue;
+      }
       if (isUploadDeduction(s)) {
         rows.push([
           ...base, UPLOAD_DEDUCTION_TEXT, sourcePoints(s), s.outletCode ?? '', '',
@@ -354,7 +387,15 @@ export default function WalletsInDebtSection() {
                         <ul className="space-y-0.5">
                           {/* one row per allocation (a reversal can touch two positions of the same wallet) */}
                           {w.sources.map((s, i) => (
-                            <li key={isUploadDeduction(s) ? `ud-${s.batchId}-${i}` : (s.allocationId ?? `${s.creditReversalId}-${i}`)}>
+                            <li
+                              key={
+                                isOctCorrection(s)
+                                  ? `oct-${s.runId}-${i}`
+                                  : isUploadDeduction(s)
+                                    ? `ud-${s.batchId}-${i}`
+                                    : (s.allocationId ?? `${s.creditReversalId}-${i}`)
+                              }
+                            >
                               {sourceText(s)}
                             </li>
                           ))}
