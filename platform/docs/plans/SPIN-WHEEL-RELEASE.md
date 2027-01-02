@@ -33,7 +33,9 @@ through the production migration job and release again.
 
 **GitHub database tests 2027-01-02:** the first run on the branch failed. Cause: `api/test/scratch-only-guard.e2e-spec.ts` still expected the
 landing answer without the two wheel values. Test corrected, no product code changed; all suites then passed on the laptop (the
-parallel cases of the non-wheel suites run only on GitHub). Needs a new run on the branch.
+parallel cases of the non-wheel suites run only on GitHub). Second run passed on `dbe604cf` (run 53276633418), full gates green on
+the same commit. **Release exactly `dbe604cf`.** Serving before the release: `gifsy-api-00129-fr4`, `gifsy-frontend-00118-grj`
+(both `91a94217`; check again on the day).
 
 **Review 2027-01-02:** independent audit of the whole difference to production: nothing breaks or changes for clients without the wheel.
 Known, can wait: `InstallBeacon.tsx` does not skip `/spin/`, so an installed app there makes a few refused background calls
