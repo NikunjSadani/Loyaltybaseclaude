@@ -5,11 +5,11 @@
  * (revived from the 2026-12-23 build, updated to the owner's 2027-01-02 document; platform/docs/plans/SUBSTOCKIST-KYC.md
  * §5). Shown only to the LIVE approver on the step whose detail says `approverDeclaration.requiredAtThisStep`.
  *
- * The SERVER renders the document (with the approver's city from their GPS fix — or the Place they type when no
- * location is available), sends the OTP to the approver's OWN phone, re-checks the text hash, verifies the OTP and
- * builds the signed PDF. This panel builds NO PDF: it uploads only the signature image, then calls first-approve with
- * { approverSignatureFileKey, declarationTextHash, declarationOtp, declarationLat/Lng | declarationPlace }.
- * Missing data (e.g. no distributor code / employee code) is shown loudly and blocks signing.
+ * The SERVER renders the document (Place = the approver's city from their GPS fix, or what they type — they can always
+ * correct it), sends the OTP to the approver's OWN phone bound to the exact text shown, re-checks the text hash,
+ * verifies the OTP and builds the signed PDF. This panel builds NO PDF: it uploads only the signature image, then calls
+ * first-approve with { approverSignatureFileKey, declarationTextHash, declarationOtp, declarationLat/Lng, declarationPlace }.
+ * The location travels in POST bodies only (never a URL). Missing / unprintable data is shown loudly and blocks signing.
  */
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
@@ -22,10 +22,11 @@ import {
   displayMaskedPhone,
   parseDeclarationDocument,
   type ApproverDeclarationResponse,
+  type MissingDeclField,
 } from '@/lib/asm-declaration';
 
 const RESEND_COOLDOWN_S = 30;
-const DECL_CHANGED_FRAGMENT = 'declaration text changed';
+const DECL_CHANGED_FRAGMENTS = ['declaration text changed', 'declaration changed after your otp'];
 
 function errorText(body: unknown, fallback: string): string {
   const b = body as { error?: unknown; message?: unknown } | null;
@@ -58,17 +59,37 @@ interface Props {
 
 type Fix = { lat: number; lng: number } | null;
 
+function FieldList({ testId, title, items }: { testId: string; title: string; items: MissingDeclField[] }) {
+  return (
+    <div role="alert" data-testid={testId} className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 space-y-1.5">
+      <p className="text-sm font-semibold text-red-800 flex items-start gap-2">
+        <AlertTriangle className="h-4 w-4 text-red-600 shrink-0 mt-0.5" aria-hidden />
+        {title}
+      </p>
+      <ul className="list-disc pl-9 text-xs text-red-800 space-y-0.5">
+        {items.map((m) => (
+          <li key={m.field} data-testid={`${testId}-${m.field}`}>
+            <span className="font-semibold">{m.label}</span> — who can fix it: {m.fixBy}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 export function ApproverDeclarationPanel({ kycId, onApproved, onReject, onNotRequired, parentBusy = false, warning = null }: Props) {
   const [decl, setDecl] = useState<ApproverDeclarationResponse | null>(null);
   const [loadState, setLoadState] = useState<'locating' | 'loading' | 'ok' | 'failed'>('locating');
   const [loadError, setLoadError] = useState<string | null>(null);
   const [textChangedNotice, setTextChangedNotice] = useState(false);
 
-  /** The GPS fix used for Place (null = unavailable / denied → typed place). */
+  /** The GPS fix used for Place (null = unavailable / denied). Kept even when the approver types a correction. */
   const fixRef = useRef<Fix>(null);
   const [placeDraft, setPlaceDraft] = useState('');
-  /** The typed place the CURRENT document was rendered with (sent on approve). */
+  /** The typed place the CURRENT document was rendered with (sent on OTP + approve). */
   const [placeApplied, setPlaceApplied] = useState<string | null>(null);
+  /** The approver opened "Change place" on a GPS city. */
+  const [editingPlace, setEditingPlace] = useState(false);
 
   const [confirmed, setConfirmed] = useState(false);
   const sigRef = useRef<SignaturePadHandle>(null);
@@ -86,21 +107,25 @@ export function ApproverDeclarationPanel({ kycId, onApproved, onReject, onNotReq
   /** The uploaded signature for the CURRENT drawing (a retry after a wrong OTP reuses it — no second upload). */
   const uploadedSigRef = useRef<{ dataUrl: string; key: string } | null>(null);
 
+  /** The place inputs for a POST body (lat/lng whenever a fix exists; `place` when one was typed). */
+  const placeBody = (place: string | null) => {
+    const fix = fixRef.current;
+    return { ...(fix ? { lat: fix.lat, lng: fix.lng } : {}), ...(place ? { place } : {}) };
+  };
+
   const load = useCallback(
     async (opts?: { afterChange?: boolean; place?: string | null }) => {
       setLoadState('loading');
       setLoadError(null);
-      const qs = new URLSearchParams();
-      const fix = fixRef.current;
-      if (fix) {
-        qs.set('lat', String(fix.lat));
-        qs.set('lng', String(fix.lng));
-      }
       const place = opts?.place ?? null;
-      if (place) qs.set('place', place);
       try {
-        const q = qs.toString();
-        const r = await fetch(`/api/kyc/${kycId}/approver-declaration${q ? `?${q}` : ''}`, { cache: 'no-store' });
+        const fix = fixRef.current;
+        const r = await fetch(`/api/kyc/${kycId}/approver-declaration`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
+          body: JSON.stringify({ ...(fix ? { lat: fix.lat, lng: fix.lng } : {}), ...(place ? { place } : {}) }),
+        });
         const body = await r.json().catch(() => null);
         if (!r.ok) {
           setLoadError(errorText(body, 'Couldn’t load the declaration. Please try again.'));
@@ -115,6 +140,10 @@ export function ApproverDeclarationPanel({ kycId, onApproved, onReject, onNotReq
         }
         setDecl(d);
         setPlaceApplied(d.placeSource === 'TYPED' ? place : null);
+        // A new text → the earlier OTP (bound to the old text) no longer fits: ask for a fresh one.
+        setOtpSentTo(null);
+        setOtp('');
+        setCooldown(0);
         setLoadState('ok');
         if (opts?.afterChange) setTextChangedNotice(true);
         if (d.requiredAtThisStep === false) onNotRequired?.();
@@ -154,10 +183,14 @@ export function ApproverDeclarationPanel({ kycId, onApproved, onReject, onNotReq
 
   const doc = parseDeclarationDocument(decl?.document);
   const missing = decl?.missing ?? [];
+  const unprintable = decl?.unprintable ?? [];
   const hasPhone = decl?.approver?.hasPhone !== false;
   const placeRequired = decl?.placeRequired === true;
   const busy = approving || parentBusy;
-  const canSign = !!doc && !!decl?.textHash && missing.length === 0 && !placeRequired;
+  // A failed RE-read (after a document was shown) leaves the shown text stale: signing is blocked until a reload works.
+  const stale = loadState === 'failed' || loadState === 'loading';
+  const canSign = !!doc && !!decl?.textHash && missing.length === 0 && unprintable.length === 0 && !placeRequired && !stale;
+  const showPlaceInput = placeRequired || editingPlace;
 
   const applyPlace = async () => {
     const p = placeDraft.replace(/\s+/g, ' ').trim();
@@ -166,23 +199,42 @@ export function ApproverDeclarationPanel({ kycId, onApproved, onReject, onNotReq
       return;
     }
     setActionError(null);
-    // The text (and its hash) changes with the place → a fresh read + a fresh confirmation.
+    // The text (and its hash) changes with the place → a fresh read, a fresh confirmation and a fresh OTP.
     setConfirmed(false);
     await load({ place: p });
+    setEditingPlace(false);
+  };
+
+  const revertToGpsPlace = async () => {
+    setActionError(null);
+    setConfirmed(false);
+    setEditingPlace(false);
+    setPlaceDraft('');
+    await load({ place: null });
   };
 
   const sendOtp = async () => {
-    if (otpSending || cooldown > 0 || busy || missing.length) return;
+    if (otpSending || cooldown > 0 || busy || !canSign) return;
     setOtpSending(true);
     setOtpError(null);
     try {
-      const r = await fetch(`/api/kyc/${kycId}/approver-declaration/otp`, { method: 'POST' });
+      const r = await fetch(`/api/kyc/${kycId}/approver-declaration/otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(placeBody(placeApplied)),
+      });
       const body = await r.json().catch(() => null);
       if (!r.ok) {
         setOtpError(errorText(body, 'Couldn’t send the OTP. Please try again.'));
         return;
       }
-      const d = unwrap<{ phoneMasked?: string | null }>(body);
+      const d = unwrap<{ phoneMasked?: string | null; textHash?: string }>(body);
+      if (d?.textHash && decl?.textHash && d.textHash !== decl.textHash) {
+        // The server rendered a different text than the one on screen (data / date changed) → re-read first.
+        setOtpError('The declaration changed — read the updated text below, then request the OTP again.');
+        await load({ afterChange: true, place: placeApplied });
+        return;
+      }
       setOtpSentTo(displayMaskedPhone(d?.phoneMasked ?? decl?.approver?.phoneMasked) ?? 'your registered mobile');
       setOtp('');
       setCooldown(RESEND_COOLDOWN_S);
@@ -236,13 +288,12 @@ export function ApproverDeclarationPanel({ kycId, onApproved, onReject, onNotReq
       const json = await res.json().catch(() => ({}));
       if (!res.ok || json?.success === false) {
         const msg = errorText(json, 'Approval failed. Please try again.');
-        if (res.status === 409 && msg.toLowerCase().includes(DECL_CHANGED_FRAGMENT)) {
-          // Data / date changed since it was read: re-read it and ask for a fresh confirmation + signature.
+        if (res.status === 409 && DECL_CHANGED_FRAGMENTS.some((f) => msg.toLowerCase().includes(f))) {
+          // Data / date / text changed since it was read: re-read it and ask for a fresh confirmation, signature + OTP.
           sigRef.current?.clear();
           setHasSigned(false);
           setConfirmed(false);
           uploadedSigRef.current = null;
-          setOtp('');
           setActionError('The declaration changed. Read the updated text below, then confirm, sign and verify again.');
           await load({ afterChange: true, place: placeApplied });
           return;
@@ -260,19 +311,30 @@ export function ApproverDeclarationPanel({ kycId, onApproved, onReject, onNotReq
     }
   };
 
-  if ((loadState === 'locating' || loadState === 'loading') && !decl) {
+  const rejectButton = (
+    <Button variant="outline" className="flex-1 border-red-300 text-red-600 hover:bg-red-50" onClick={onReject} disabled={busy}>
+      <XCircle className="h-4 w-4" aria-hidden /> Reject
+    </Button>
+  );
+
+  // First load (no document yet): the status line / error + Retry — Reject stays available throughout.
+  if (!decl && (loadState === 'locating' || loadState === 'loading' || loadState === 'failed')) {
     return (
-      <div data-testid="approver-decl-loading" className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 flex items-center gap-2 text-sm text-amber-800">
-        <Loader2 className="h-4 w-4 animate-spin" />
-        {loadState === 'locating' ? 'Finding your current city for the declaration…' : 'Loading the declaration…'}
-      </div>
-    );
-  }
-  if (loadState === 'failed' && !decl) {
-    return (
-      <div role="alert" data-testid="approver-decl-load-failed" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 space-y-2">
-        <p className="text-sm text-red-700">{loadError}</p>
-        <Button variant="outline" size="sm" onClick={() => void load({ place: placeApplied })}><RefreshCw className="h-3.5 w-3.5" /> Retry</Button>
+      <div data-testid="approver-declaration-panel-pending" className="rounded-xl border border-amber-200 bg-amber-50 p-4 space-y-3">
+        {loadState === 'failed' ? (
+          <div role="alert" data-testid="approver-decl-load-failed" className="space-y-2">
+            <p className="text-sm text-red-700">{loadError}</p>
+            <Button variant="outline" size="sm" onClick={() => void load({ place: placeApplied })}>
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden /> Retry
+            </Button>
+          </div>
+        ) : (
+          <p role="status" aria-live="polite" data-testid="approver-decl-loading" className="flex items-center gap-2 text-sm text-amber-800">
+            <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+            {loadState === 'locating' ? 'Finding your current city for the declaration…' : 'Loading the declaration…'}
+          </p>
+        )}
+        <div className="flex gap-3">{rejectButton}</div>
       </div>
     );
   }
@@ -286,29 +348,69 @@ export function ApproverDeclarationPanel({ kycId, onApproved, onReject, onNotReq
         Sub-D KYC — read the ASM declaration, confirm it, sign it and verify the OTP sent to your mobile to approve. It then goes to Gifsy.
       </p>
 
-      {missing.length > 0 && (
-        <div role="alert" data-testid="approver-decl-missing" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 space-y-1.5">
-          <p className="text-sm font-semibold text-red-800 flex items-start gap-2">
-            <AlertTriangle className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
-            The declaration cannot be signed yet — these details are missing:
-          </p>
-          <ul className="list-disc pl-9 text-xs text-red-800 space-y-0.5">
-            {missing.map((m) => (
-              <li key={m.field} data-testid={`approver-decl-missing-${m.field}`}>
-                <span className="font-semibold">{m.label}</span> — who can fix it: {m.fixBy}
-              </li>
-            ))}
-          </ul>
+      {/* A re-read that failed / is running after a document was shown: the text may be out of date → signing blocked. */}
+      {loadState === 'failed' && (
+        <div role="alert" data-testid="approver-decl-reload-failed" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 space-y-2">
+          <p className="text-sm text-red-700">{loadError} Signing is paused until the declaration reloads.</p>
+          <Button variant="outline" size="sm" onClick={() => void load({ place: placeApplied })}>
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden /> Retry
+          </Button>
         </div>
       )}
+      {loadState === 'loading' && (
+        <p role="status" aria-live="polite" data-testid="approver-decl-reloading" className="text-xs text-amber-800 flex items-center gap-1.5">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> Updating the declaration…
+        </p>
+      )}
 
-      {placeRequired && (
+      {missing.length > 0 && (
+        <FieldList testId="approver-decl-missing" title="The declaration cannot be signed yet — these details are missing:" items={missing} />
+      )}
+      {unprintable.length > 0 && (
+        <FieldList
+          testId="approver-decl-unprintable"
+          title="The declaration cannot be signed yet — these details have characters the PDF cannot print (use English letters):"
+          items={unprintable}
+        />
+      )}
+
+      {/* Place: the GPS city (with "Change place"), or a required typed value when there is no city. */}
+      {!placeRequired && !editingPlace && decl?.document?.approvedBy?.place && (
+        <p data-testid="approver-decl-place-current" className="text-xs text-gray-700 flex items-center gap-1.5 flex-wrap">
+          <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden />
+          Place: <span className="font-semibold">{decl.document.approvedBy.place}</span>
+          <span className="text-gray-500">({decl.placeSource === 'GPS' ? 'from your location' : 'typed by you'})</span>
+          <button
+            type="button"
+            data-testid="approver-decl-place-change"
+            className="underline text-[var(--brand-primary)] disabled:opacity-50"
+            disabled={busy}
+            onClick={() => { setPlaceDraft(placeApplied ?? decl.document?.approvedBy?.place ?? ''); setEditingPlace(true); }}
+          >
+            Change place
+          </button>
+          {decl.placeSource === 'TYPED' && decl.gpsCity && (
+            <button
+              type="button"
+              data-testid="approver-decl-place-use-gps"
+              className="underline text-gray-600 disabled:opacity-50"
+              disabled={busy}
+              onClick={() => void revertToGpsPlace()}
+            >
+              Use {decl.gpsCity} (from your location)
+            </button>
+          )}
+        </p>
+      )}
+      {showPlaceInput && (
         <div data-testid="approver-decl-place" className="rounded-xl border border-amber-300 bg-white px-3 py-2.5 space-y-2">
           <p className="text-xs text-amber-800 flex items-start gap-1.5">
-            <MapPin className="h-3.5 w-3.5 shrink-0 mt-0.5" />
-            {decl?.gpsCityNotFound
-              ? 'We could not find your city from your location. Type the Place (your current city) — it is printed on the declaration.'
-              : 'Your location is not available. Type the Place (your current city) — it is printed on the declaration.'}
+            <MapPin className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden />
+            {editingPlace && !placeRequired
+              ? 'Type the Place (your current city) to print on the declaration instead.'
+              : decl?.gpsCityNotFound
+                ? 'We could not find your city from your location. Type the Place (your current city) — it is printed on the declaration.'
+                : 'Your location is not available. Type the Place (your current city) — it is printed on the declaration.'}
           </p>
           <div className="flex gap-2">
             <input
@@ -325,12 +427,17 @@ export function ApproverDeclarationPanel({ kycId, onApproved, onReject, onNotReq
             <Button variant="outline" size="sm" data-testid="approver-decl-place-apply" onClick={() => void applyPlace()} disabled={busy || loadState === 'loading'}>
               Use this place
             </Button>
+            {editingPlace && !placeRequired && (
+              <Button variant="outline" size="sm" data-testid="approver-decl-place-cancel" onClick={() => setEditingPlace(false)} disabled={busy}>
+                Cancel
+              </Button>
+            )}
           </div>
         </div>
       )}
 
       {textChangedNotice && (
-        <p data-testid="approver-decl-text-changed" className="text-xs font-semibold text-amber-800">
+        <p role="status" data-testid="approver-decl-text-changed" className="text-xs font-semibold text-amber-800">
           The declaration was updated — please read it again.
         </p>
       )}
@@ -385,7 +492,9 @@ export function ApproverDeclarationPanel({ kycId, onApproved, onReject, onNotReq
                 <Button variant="outline" size="sm" data-testid="approver-decl-send-otp" onClick={sendOtp} disabled={otpSending || cooldown > 0 || busy}>
                   {otpSending ? 'Sending…' : otpSentTo ? (cooldown > 0 ? `Resend OTP in ${cooldown}s` : 'Resend OTP') : 'Send OTP'}
                 </Button>
-                {otpSentTo && <span data-testid="approver-decl-otp-sent" className="text-xs text-gray-600">OTP sent to {otpSentTo}</span>}
+                <span role="status" aria-live="polite" data-testid="approver-decl-otp-sent" className="text-xs text-gray-600">
+                  {otpSentTo ? `OTP sent to ${otpSentTo}` : ''}
+                </span>
               </div>
             )}
             {otpError && <p role="alert" data-testid="approver-decl-otp-error" className="text-xs text-red-700">{otpError}</p>}
@@ -415,11 +524,9 @@ export function ApproverDeclarationPanel({ kycId, onApproved, onReject, onNotReq
       )}
 
       <div className="flex gap-3">
-        <Button variant="outline" className="flex-1 border-red-300 text-red-600 hover:bg-red-50" onClick={onReject} disabled={busy}>
-          <XCircle className="h-4 w-4" /> Reject
-        </Button>
+        {rejectButton}
         <Button variant="primary" className="flex-1" data-testid="approver-decl-approve" onClick={approveAndSign} loading={approving} disabled={approveDisabled}>
-          <CheckCircle className="h-4 w-4" /> Approve &amp; Sign
+          <CheckCircle className="h-4 w-4" aria-hidden /> Approve &amp; Sign
         </Button>
       </div>
     </div>

@@ -59,19 +59,32 @@ const DECL: Json = {
   approver: { name: 'Ravi Kumar', designation: 'Area Sales Manager', employeeCode: 'EMP0042', phoneMasked: '******3210', hasPhone: true },
 };
 
-interface H { calls: { url: string; init?: RequestInit }[]; approves: Json[]; uploads: string[]; gets: string[] }
-function install(opts: { decl?: Json | Json[]; approve?: (n: number) => Promise<unknown> } = {}): H {
-  const h: H = { calls: [], approves: [], uploads: [], gets: [] };
+interface H {
+  calls: { url: string; init?: RequestInit }[]; approves: Json[]; uploads: string[];
+  /** Bodies of the declaration reads (POST — the location never goes in the URL). */
+  gets: Json[];
+  otps: Json[];
+}
+function install(opts: {
+  decl?: Json | Json[]; approve?: (n: number) => Promise<unknown>; read?: (n: number) => Promise<unknown> | null;
+} = {}): H {
+  const h: H = { calls: [], approves: [], uploads: [], gets: [], otps: [] };
   const decls = Array.isArray(opts.decl) ? [...opts.decl] : [opts.decl ?? DECL];
   vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
     const u = String(url);
     h.calls.push({ url: u, init });
     if (u.startsWith('data:')) return res(200, {});
-    if (u.startsWith('/api/kyc/K1/approver-declaration?') || u === '/api/kyc/K1/approver-declaration') {
-      h.gets.push(u);
+    if (u === '/api/kyc/K1/approver-declaration') {
+      expect(init?.method).toBe('POST');
+      h.gets.push(JSON.parse(String(init?.body ?? '{}')));
+      const custom = opts.read?.(h.gets.length);
+      if (custom) return custom;
       return res(200, { success: true, data: decls.length > 1 ? decls.shift() : decls[0] });
     }
-    if (u === '/api/kyc/K1/approver-declaration/otp') return res(200, { success: true, data: { success: true, expiresIn: 600, phoneMasked: '******3210' } });
+    if (u === '/api/kyc/K1/approver-declaration/otp') {
+      h.otps.push(JSON.parse(String(init?.body ?? '{}')));
+      return res(200, { success: true, data: { success: true, expiresIn: 600, phoneMasked: '******3210' } });
+    }
     if (u === '/api/kyc/documents') {
       h.uploads.push(String((init?.body as FormData).get('documentType')));
       return res(200, { success: true, data: { fileKey: `kyc/bajaj/sig-${h.uploads.length}.png` } });
@@ -108,7 +121,8 @@ describe('ADP — ASM declaration panel', () => {
   it('ADP1: GET carries the GPS fix; the document is shown, filled values highlighted; Approve held until all parts', async () => {
     const h = install();
     await ready();
-    expect(h.gets[0]).toBe('/api/kyc/K1/approver-declaration?lat=18.52&lng=73.85');
+    expect(h.gets[0]).toEqual({ lat: 18.52, lng: 73.85 });
+    expect(h.calls.every((c) => !/lat=|lng=/.test(c.url))).toBe(true); // never in a URL
     const view = screen.getByTestId('asm-declaration-view');
     expect(view).toHaveTextContent('DECLARATION BY AREA SALES MANAGER (ASM)');
     expect([...view.querySelectorAll('[data-decl-value]')].map((e) => e.textContent)).toContain('Shree Traders');
@@ -145,13 +159,14 @@ describe('ADP — ASM declaration panel', () => {
       ],
     });
     const onApproved = await ready();
-    expect(h.gets[0]).toBe('/api/kyc/K1/approver-declaration');
+    expect(h.gets[0]).toEqual({});
     expect(screen.getByTestId('approver-decl-place')).toHaveTextContent('Your location is not available');
     expect(screen.queryByTestId('approver-decl-confirm')).not.toBeInTheDocument();
     fireEvent.change(screen.getByTestId('approver-decl-place-input'), { target: { value: ' Navi  Mumbai ' } });
     await act(async () => { fireEvent.click(screen.getByTestId('approver-decl-place-apply')); });
-    await waitFor(() => expect(h.gets[1]).toBe('/api/kyc/K1/approver-declaration?place=Navi+Mumbai'), { timeout: 4000 });
+    await waitFor(() => expect(h.gets[1]).toEqual({ place: 'Navi Mumbai' }), { timeout: 4000 });
     await confirmSignSendType();
+    expect(h.otps[0]).toEqual({ place: 'Navi Mumbai' }); // the OTP is bound to the text with THIS place
     await act(async () => { fireEvent.click(screen.getByTestId('approver-decl-approve')); });
     await waitFor(() => expect(onApproved).toHaveBeenCalled(), { timeout: 4000 });
     expect(h.approves[0]).toMatchObject({ declarationTextHash: 'hash-typed', declarationPlace: 'Navi Mumbai' });
@@ -218,6 +233,77 @@ describe('ADP — ASM declaration panel', () => {
     await waitFor(() => expect(h.approves).toHaveLength(1), { timeout: 4000 });
     await act(async () => { release({ ok: true, status: 200, json: () => Promise.resolve({ success: true }) }); });
     expect(h.approves).toHaveLength(1);
+  });
+
+  it('ADP9: "Change place" on a GPS city → typed correction sent WITH the fix; OTP + approve carry it', async () => {
+    const h = install({ decl: [DECL, { ...DECL, placeSource: 'TYPED', gpsCity: 'Pune', textHash: 'hash-fixed' }] });
+    const onApproved = await ready();
+    expect(screen.getByTestId('approver-decl-place-current')).toHaveTextContent('Place: Pune');
+    fireEvent.click(screen.getByTestId('approver-decl-place-change'));
+    fireEvent.change(screen.getByTestId('approver-decl-place-input'), { target: { value: 'Pimpri' } });
+    await act(async () => { fireEvent.click(screen.getByTestId('approver-decl-place-apply')); });
+    await waitFor(() => expect(h.gets[1]).toEqual({ lat: 18.52, lng: 73.85, place: 'Pimpri' }), { timeout: 4000 });
+    expect(await screen.findByTestId('approver-decl-place-use-gps', {}, { timeout: 4000 })).toHaveTextContent('Use Pune');
+    await confirmSignSendType();
+    expect(h.otps[0]).toEqual({ lat: 18.52, lng: 73.85, place: 'Pimpri' });
+    await act(async () => { fireEvent.click(screen.getByTestId('approver-decl-approve')); });
+    await waitFor(() => expect(onApproved).toHaveBeenCalled(), { timeout: 4000 });
+    expect(h.approves[0]).toMatchObject({ declarationTextHash: 'hash-fixed', declarationPlace: 'Pimpri', declarationLat: 18.52 });
+  });
+
+  it('ADP10: a failed RE-read keeps the old text visible but says so, offers Retry and blocks signing', async () => {
+    install({
+      decl: [DECL, { ...DECL, textHash: 'hash-2' }],
+      read: (n) => (n === 2 ? res(500, { success: false, error: 'Server busy.' }) : null),
+    });
+    await ready();
+    fireEvent.click(screen.getByTestId('approver-decl-place-change'));
+    fireEvent.change(screen.getByTestId('approver-decl-place-input'), { target: { value: 'Pimpri' } });
+    await act(async () => { fireEvent.click(screen.getByTestId('approver-decl-place-apply')); });
+    const box = await screen.findByTestId('approver-decl-reload-failed', {}, { timeout: 4000 });
+    expect(box).toHaveTextContent('Server busy. Signing is paused until the declaration reloads.');
+    expect(screen.queryByTestId('approver-decl-confirm')).not.toBeInTheDocument();
+    expect(screen.getByTestId('approver-decl-approve')).toBeDisabled();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /retry/i })); });
+    await waitFor(() => expect(screen.queryByTestId('approver-decl-reload-failed')).toBeNull(), { timeout: 4000 });
+    expect(screen.getByTestId('approver-decl-confirm')).toBeInTheDocument();
+  });
+
+  it('ADP11: Reject is available while locating and after a failed first load', async () => {
+    let releaseFix: (v: unknown) => void = () => {};
+    const { acquirePreciseFix } = await import('@/lib/geo-acquire');
+    (acquirePreciseFix as unknown as { mockImplementationOnce: (f: () => Promise<unknown>) => void })
+      .mockImplementationOnce(() => new Promise((r) => { releaseFix = r; }));
+    install({ read: () => res(500, { success: false, error: 'Server busy.' }) });
+    const onReject = vi.fn();
+    render(<ApproverDeclarationPanel kycId="K1" onApproved={vi.fn()} onReject={onReject} />);
+    expect(await screen.findByTestId('approver-decl-loading')).toHaveAttribute('role', 'status');
+    fireEvent.click(screen.getByRole('button', { name: /reject/i }));
+    expect(onReject).toHaveBeenCalledTimes(1);
+    await act(async () => { releaseFix(null); });
+    expect(await screen.findByTestId('approver-decl-load-failed', {}, { timeout: 4000 })).toHaveTextContent('Server busy.');
+    fireEvent.click(screen.getByRole('button', { name: /reject/i }));
+    expect(onReject).toHaveBeenCalledTimes(2);
+  });
+
+  it('ADP12: characters the PDF cannot print → the loud list naming the field; nothing to sign', async () => {
+    install({
+      decl: { ...DECL, ready: false, unprintable: [{ field: 'outletName', label: 'Sub-D outlet name', fixBy: 'Gifsy or your client admin (Outlet Master upload)' }] },
+    });
+    await ready();
+    expect(screen.getByTestId('approver-decl-unprintable')).toHaveTextContent('Sub-D outlet name — who can fix it');
+    expect(screen.queryByTestId('approver-decl-confirm')).not.toBeInTheDocument();
+    expect(screen.getByTestId('approver-decl-approve')).toBeDisabled();
+  });
+
+  it('ADP13: "OTP sent" is announced (status region)', async () => {
+    install();
+    await ready();
+    fireEvent.click(screen.getByTestId('approver-decl-confirm'));
+    fireEvent.click(screen.getByTestId('approver-decl-send-otp'));
+    const s = await screen.findByText('OTP sent to ••••3210', {}, { timeout: 4000 });
+    expect(s).toHaveAttribute('role', 'status');
+    expect(s).toHaveAttribute('aria-live', 'polite');
   });
 
   it('ADP8: no phone on the profile → the message, no Send OTP', async () => {

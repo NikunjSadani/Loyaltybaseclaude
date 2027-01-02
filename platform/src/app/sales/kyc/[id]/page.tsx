@@ -34,7 +34,8 @@ import { SignaturePad, SignatureClearButton, type SignaturePadHandle } from '@/c
 import { SoDeclarationView } from '@/components/so-declaration-view';
 import { ApproverDeclarationPanel } from '@/components/kyc/approver-declaration-panel';
 import { ApproverDeclarationRecord } from '@/components/kyc/approver-declaration-record';
-import { parseApproverDeclarationRecord, type ApproverDeclarationRecordView } from '@/lib/asm-declaration';
+import { asmDeclarationPdfUrlOf, parseApproverDeclarationRecord, type ApproverDeclarationRecordView } from '@/lib/asm-declaration';
+import { dataUrlToBlob, openDocument } from '@/lib/open-document';
 import { renderSoDeclarationPdf, type SoDeclarationData } from '@/lib/so-declaration';
 import { getStoredUser } from '@/lib/auth-client';
 import { pctBg, pctBarColor, getPrimaryParam } from '@/lib/targets';
@@ -288,58 +289,8 @@ interface ApiSalesKYC {
   canAct?: boolean;
 }
 
-/** Mimes safe to RENDER in a top-level tab. A doc's mime is client-supplied at upload,
- *  so anything else (e.g. image/svg+xml or text/html) is opened as octet-stream — the
- *  browser DOWNLOADS it instead of rendering, preventing stored-XSS via a malicious
- *  "document" opened in our origin. */
-const SAFE_RENDER_MIMES = new Set([
-  'image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp', 'application/pdf',
-]);
-
-/** Open a KYC document in a new tab. The backend inlines docs as `data:` URLs (private
- *  GCS objects, K12), and modern browsers BLOCK opening a `data:` URL as a top-level
- *  tab — "View" just showed a blank page. Convert it to a `blob:` URL (allowed). */
-function openDocument(viewUrl: string): void {
-  if (!viewUrl) return;
-  if (viewUrl.startsWith('data:')) {
-    try {
-      const comma = viewUrl.indexOf(',');
-      const rawMime = viewUrl.slice(5, viewUrl.indexOf(';')).toLowerCase();
-      // Only render known-safe types inline; otherwise download (no script execution).
-      const mime = SAFE_RENDER_MIMES.has(rawMime) ? rawMime : 'application/octet-stream';
-      const bin = atob(viewUrl.slice(comma + 1));
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
-      window.open(url, '_blank', 'noopener,noreferrer');
-      setTimeout(() => URL.revokeObjectURL(url), 60_000); // let the tab load, then free
-      return;
-    } catch {
-      /* fall through */
-    }
-  }
-  // Non-data URLs: only follow http(s) (never javascript:/other schemes).
-  if (/^https?:\/\//i.test(viewUrl)) window.open(viewUrl, '_blank', 'noopener,noreferrer');
-}
-
-/** Convert a KYC document's inlined `data:` URL to a `blob:` URL for in-page preview.
- *  PDFs need an <iframe> and Chrome blocks `data:` URLs there; images work in <img>
- *  either way but blob keeps it uniform. Returns the blob URL + resolved (safe) mime,
- *  or null for a non-data / undecodable URL. The caller must revoke the blob URL. */
-function dataUrlToBlob(viewUrl: string): { url: string; mime: string } | null {
-  if (!viewUrl.startsWith('data:')) return null;
-  try {
-    const comma = viewUrl.indexOf(',');
-    const rawMime = viewUrl.slice(5, viewUrl.indexOf(';')).toLowerCase();
-    const mime = SAFE_RENDER_MIMES.has(rawMime) ? rawMime : 'application/octet-stream';
-    const bin = atob(viewUrl.slice(comma + 1));
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return { url: URL.createObjectURL(new Blob([bytes], { type: mime })), mime };
-  } catch {
-    return null;
-  }
-}
+// openDocument / dataUrlToBlob (data: → blob: with the safe-mime allow-list) now live in the shared
+// '@/lib/open-document' so the ASM-declaration record uses the SAME implementation.
 
 /** Coerce a KYC-captured lat/lng pair (Prisma Decimal → JSON string) into numbers.
  *  Returns null unless BOTH are present and finite (a half-captured geo is not a point). */
@@ -1589,9 +1540,7 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
           govRegistration: parseGovRegistration(s.govRegistration),
           // Bajaj Sub-D ASM declaration (absent key → null → nothing rendered).
           approverDeclaration: parseApproverDeclarationRecord(s.approverDeclaration),
-          asmDeclarationPdfUrl:
-            ((s.documents ?? []) as Array<{ documentType: string; viewUrl?: string | null }>)
-              .find((d) => d.documentType === 'ASM_DECLARATION')?.viewUrl ?? null,
+          asmDeclarationPdfUrl: asmDeclarationPdfUrlOf(s.documents, s.approverDeclaration),
         });
       }
     } catch {

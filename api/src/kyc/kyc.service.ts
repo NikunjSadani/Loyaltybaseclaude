@@ -1,4 +1,5 @@
 import type { Readable } from 'node:stream';
+import { createHash } from 'node:crypto';
 import { runHeldForPartner } from '../wallet/held-opening-balances/held-balance-apply';
 import { negativeBalanceSignals } from '../wallet/negative-balance.helper';
 import {
@@ -266,6 +267,8 @@ import {
   asmDeclarationMissing,
   asmDeclarationMissingMessage,
   asmDeclarationPlainText,
+  asmDeclarationUnprintable,
+  asmDeclarationUnprintableMessage,
   buildAsmDeclarationDocument,
   composeDeclAddress,
   ddmmyyyyHhmmIst,
@@ -283,9 +286,18 @@ export const ASM_DECL_DOC_REFUSED_MESSAGE = 'The ASM declaration can only be att
 export const ASM_DECL_NOT_NEEDED_MESSAGE = 'No declaration is needed at this approval step.';
 export const ASM_DECL_MISSING_PARTS_MESSAGE = 'Sign the declaration and verify the OTP sent to your mobile to approve.';
 export const ASM_DECL_SIGNATURE_IMAGE_MESSAGE = 'The signature must be a PNG or JPEG image.';
+export const ASM_DECL_OTP_TEXT_CHANGED_MESSAGE =
+  'The declaration changed after your OTP was sent — request a new OTP for the declaration shown now.';
+export const ASM_DECL_SIGNED_NO_DRAFT_MESSAGE =
+  'This Sub-D KYC has a signed ASM declaration, so it cannot be sent back to draft. Reject it instead — the rep then submits a new KYC, which gets its own declaration.';
+export const ASM_DECL_ALREADY_SIGNED_MESSAGE =
+  'This KYC already has a signed ASM declaration — reload the page.';
 export const ASM_DECL_SIGNATURE_UNREADABLE_MESSAGE =
   'Your signature image could not be read — clear the pad, sign again and approve.';
-export const ASM_DECL_PDF_STORE_FAILED_MESSAGE = 'Could not save the signed declaration — please try again.';
+export const ASM_DECL_PDF_STORE_FAILED_MESSAGE =
+  'The signed declaration could not be saved, so the KYC was NOT approved. Tap Approve & Sign again (the same OTP works until it expires).';
+export const ASM_DECL_SIGNATURE_READ_FAILED_MESSAGE =
+  'Your signature could not be read back from storage — clear the pad, sign again and approve.';
 export const ASM_DECL_INVALID_REF_MESSAGE = 'Invalid declaration document reference';
 export const ASM_DECL_CHANGED_MESSAGE = 'The declaration text changed — reload it, then sign and verify again.';
 export const ASM_DECL_NOT_FIELD_STAGE_MESSAGE = 'This KYC is not waiting for a manager approval.';
@@ -4539,11 +4551,17 @@ export class KycService {
       // deleted, or resubmitted since it was listed by the paging query above.
       const draft = await tx.kycSubmission.findUnique({
         where: { id: draftId },
-        select: { id: true, status: true, partnerId: true, proposedPartner: true, createdAt: true },
+        select: { id: true, status: true, partnerId: true, proposedPartner: true, createdAt: true, approverDeclaration: true },
       });
       if (!draft) return noop; // already gone
       // Only act on a row that is STILL a stale DRAFT (a status flip means it routed → keep it).
       if (draft.status !== 'DRAFT' || draft.createdAt >= cutoff) return noop;
+      // Bajaj Sub-D: a row carrying a SIGNED ASM declaration is audit evidence — never hard-deleted (defence in depth;
+      // update() already refuses to send a signed KYC back to DRAFT).
+      if (asDeclSnapshot(draft.approverDeclaration)?.signedAt) {
+        this.logger.warn(`[kyc-cleanup] draft ${draftId} kept: it carries a signed ASM declaration`);
+        return noop;
+      }
 
       let deletedPartner = false;
 
@@ -5224,8 +5242,12 @@ export class KycService {
     ) {
       try {
         declRequiredAtThisStep = (await this.approvalStep(user, submission)).nextStatus === 'PENDING_GIFSY';
-      } catch {
-        declRequiredAtThisStep = false;
+      } catch (e) {
+        // Never turn a failed check into "not required" (the plain Approve card would then hit the server's refusal):
+        // the caller IS the live approver, so show the declaration panel — its own read answers authoritatively
+        // (required / not required, or the error with Retry).
+        this.logger.warn(`[asm-declaration] step check failed for ${submission.id}: ${e instanceof Error ? e.message : String(e)}`);
+        declRequiredAtThisStep = true;
       }
     }
     const approverDeclaration = this.approverDeclarationView(declTenant, submission, declRequiredAtThisStep);
@@ -5599,6 +5621,12 @@ export class KycService {
       where: { id, ...this.kycTenantFilter(user) },
     });
     if (!submission) throw new NotFoundException('KYC submission not found');
+    // Bajaj Sub-D: a signed ASM declaration is bound to THIS submission — sending it back to DRAFT would let it be
+    // re-signed (overwriting the evidence) or hard-deleted by the stale-draft sweep. Refused; reject it instead so
+    // the rep files a new KYC (which gets its own declaration).
+    if (status === 'DRAFT' && asDeclSnapshot(submission.approverDeclaration)?.signedAt) {
+      throw new ConflictException(ASM_DECL_SIGNED_NO_DRAFT_MESSAGE);
+    }
 
     const updated = await this.prisma.$transaction(async (tx) => {
       // (status=APPROVED never reaches here — refused at the top of update(); the old in-tx
@@ -5755,26 +5783,26 @@ export class KycService {
     const o = sub?.outlet;
     const outletAddress = composeDeclAddress({
       addressLine1: pick('addressLine1', o?.addressLine1),
-      addressLine2: pick('addressLine2', o?.addressLine2),
+      // A re-KYC that stages a new line 1 (the form captures no separate line 2) never prints the OLD line 2 with it.
+      addressLine2: 'addressLine1' in proposed && !('addressLine2' in proposed) ? '' : pick('addressLine2', o?.addressLine2),
       city: pick('city', o?.city),
       state: pick('state', o?.state),
       pincode: pick('pincode', o?.pincode),
     });
 
-    // Place: the GPS city (outlet-master consensus), else the typed value, else missing (required text box).
+    // Place: a value the approver TYPED wins (they may correct the GPS city — the fix is still recorded with it); else
+    // the GPS city (outlet-master consensus); else missing (required text box).
     let place = '';
     let placeSource: 'GPS' | 'TYPED' | null = null;
     const gpsGiven = isUsableFix(placeInput.lat, placeInput.lng);
     const gpsCity = gpsGiven ? await resolvePlaceCity(this.prisma, clientId, placeInput.lat as number, placeInput.lng as number) : null;
-    if (gpsCity) {
+    const typed = normalizeTypedPlace(placeInput.place);
+    if (typed) {
+      place = typed;
+      placeSource = 'TYPED';
+    } else if (gpsCity) {
       place = gpsCity;
       placeSource = 'GPS';
-    } else {
-      const typed = normalizeTypedPlace(placeInput.place);
-      if (typed) {
-        place = typed;
-        placeSource = 'TYPED';
-      }
     }
 
     const approverName = t(approverRow?.user?.name ?? live.approverName);
@@ -5797,16 +5825,21 @@ export class KycService {
       place,
     };
     const missing: MissingDeclField[] = asmDeclarationMissing(fields);
+    // A value the PDF font cannot print exactly (e.g. Devanagari) → refused at signing, naming the field.
+    const unprintable: MissingDeclField[] = asmDeclarationUnprintable(fields);
     const document = buildAsmDeclarationDocument(fields);
     const text = asmDeclarationPlainText(document);
     const phone10 = this.phoneLast10(approverRow?.user?.phone ?? '');
     return {
       fields,
       missing,
+      unprintable,
       placeSource,
       placeRequired: !place,
       /** A GPS fix was sent but no outlet-master city is within reach → the typed box is needed. */
       gpsCityNotFound: gpsGiven && !gpsCity,
+      /** The city the GPS fix resolved to (shown as the suggestion; kept with a typed correction). */
+      gpsCity,
       document,
       text,
       textHash: asmDeclarationHash(text),
@@ -5820,6 +5853,35 @@ export class KycService {
         phone: /^\d{10}$/.test(phone10) ? phone10 : null,
       },
     };
+  }
+
+  /**
+   * After a failed first-approve: remove the uploaded declaration PDF only when the submission provably does NOT hold
+   * it (the snapshot's pdfKey ≠ ours). Ours stored (ambiguous commit that did land) → keep it; re-read failed → keep it
+   * (an orphan object is only a storage cost — never delete evidence that may be referenced).
+   */
+  private async discardDeclarationPdfIfUncommitted(submissionId: string, pdfKey: string): Promise<void> {
+    let stored: string | null;
+    try {
+      const row = await this.prisma.kycSubmission.findUnique({
+        where: { id: submissionId },
+        select: { approverDeclaration: true },
+      });
+      const snap = asDeclSnapshot(row?.approverDeclaration);
+      stored = typeof snap?.pdfKey === 'string' ? snap.pdfKey : null;
+    } catch (e) {
+      this.logger.warn(`[asm-declaration-pdf] kept ${pdfKey}: could not re-read ${submissionId} (${e instanceof Error ? e.message : String(e)})`);
+      return;
+    }
+    if (stored === pdfKey) {
+      this.logger.warn(`[asm-declaration-pdf] kept ${pdfKey}: the approval for ${submissionId} committed despite the error`);
+      return;
+    }
+    try {
+      await this.storage.deleteFile(pdfKey);
+    } catch {
+      /* best-effort — an orphan object is only a storage cost */
+    }
   }
 
   /** Load a submission for the declaration endpoints (tenant-scoped), refusing a non-field-stage KYC. */
@@ -5850,12 +5912,15 @@ export class KycService {
       kycPolicy: submission.kycPolicy,
       requiredAtThisStep: true,
       // Everything needed to sign is present (the OTP is sent separately).
-      ready: d.missing.length === 0 && !d.placeRequired && hasPhone,
+      ready: d.missing.length === 0 && d.unprintable.length === 0 && !d.placeRequired && hasPhone,
       missing: d.missing,
       missingMessage: d.missing.length ? asmDeclarationMissingMessage(d.missing) : null,
+      unprintable: d.unprintable,
+      unprintableMessage: d.unprintable.length ? asmDeclarationUnprintableMessage(d.unprintable) : null,
       placeRequired: d.placeRequired,
       placeSource: d.placeSource,
       gpsCityNotFound: d.gpsCityNotFound,
+      gpsCity: d.gpsCity,
       document: d.document,
       text: d.text,
       textHash: d.textHash,
@@ -5878,14 +5943,18 @@ export class KycService {
   async sendApproverDeclarationOtp(
     user: JwtPayload,
     id: string,
-  ): Promise<{ success: boolean; expiresIn: number; phoneMasked: string | null }> {
+    placeInput: { lat?: number; lng?: number; place?: string } = {},
+  ): Promise<{ success: boolean; expiresIn: number; phoneMasked: string | null; textHash: string }> {
     const submission = await this.loadForDeclaration(user, id);
     const step = await this.approvalStep(user, submission);
     if (!asmDeclarationApplies(user.clientId, submission.kycPolicy) || step.nextStatus !== 'PENDING_GIFSY') {
       throw new BadRequestException(ASM_DECL_NOT_NEEDED_MESSAGE);
     }
-    const d = await this.buildApproverDeclaration(user.clientId, submission.id, step.live, {}, new Date());
+    // Rendered from the SAME place inputs the approver is looking at — the OTP is bound to that exact text (hash).
+    const d = await this.buildApproverDeclaration(user.clientId, submission.id, step.live, placeInput, new Date());
     if (d.missing.length) throw new BadRequestException(asmDeclarationMissingMessage(d.missing));
+    if (d.placeRequired) throw new BadRequestException(ASM_DECL_PLACE_REQUIRED_MESSAGE);
+    if (d.unprintable.length) throw new BadRequestException(asmDeclarationUnprintableMessage(d.unprintable));
     const phone = d.approver.phone;
     if (!phone) throw new BadRequestException(ASM_DECL_NO_PHONE_MESSAGE);
 
@@ -5915,10 +5984,13 @@ export class KycService {
       });
       return tx.otpCode.create({
         data: {
+          // Bound to the approver (their login), the submission and the exact text they are confirming.
+          userId: user.sub,
           phone,
           code: otp,
           purpose: 'KYC_APPROVER_DECLARATION',
           referenceId: submission.id,
+          contextHash: d.textHash,
           expiresAt: new Date(Date.now() + 10 * 60 * 1000),
           maxAttempts: 3,
         },
@@ -5927,7 +5999,7 @@ export class KycService {
     const tpl = await this.tenantSettings.getOtpTemplateId(user.clientId, 'kycApproverDeclaration');
     const sendRes = await this.msg91.sendOtp(phone, otp, 'SMS', tpl);
     await captureOtpDeliveryHandle(this.prisma, otpRow.id, sendRes);
-    return { success: true, expiresIn: 600, phoneMasked: maskPhone(phone) };
+    return { success: true, expiresIn: 600, phoneMasked: maskPhone(phone), textHash: d.textHash };
   }
 
   /**
@@ -5958,8 +6030,10 @@ export class KycService {
       approverEmployeeCode: snap?.approverEmployeeCode ?? null,
       place: snap?.place ?? null,
       placeSource: snap?.placeSource ?? null,
-      /** A GPS fix was taken (a TYPED place with a fix = no city was found from it). */
+      /** A GPS fix was taken (with a TYPED place: no city was found from it, or the approver corrected it). */
       placeGpsFix: snap ? snap.placeLat != null && snap.placeLng != null : null,
+      /** The city the GPS fix suggested (set when a typed place corrected it). */
+      placeGpsCity: snap?.placeGpsCity ?? null,
       otpVerifiedAt: snap?.otpVerifiedAt ?? null,
       textHash: snap?.textHash ?? null,
       document: snap?.document ?? null,
@@ -6046,6 +6120,9 @@ export class KycService {
       // No silent pass-through: a blank that cannot be filled blocks, naming the field and who can fix it.
       if (decl.missing.length) throw new BadRequestException(asmDeclarationMissingMessage(decl.missing));
       if (decl.placeRequired || !decl.placeSource) throw new BadRequestException(ASM_DECL_PLACE_REQUIRED_MESSAGE);
+      if (decl.unprintable.length) throw new BadRequestException(asmDeclarationUnprintableMessage(decl.unprintable));
+      // Written once: a KYC that already holds a signed declaration is never re-signed (the guarded write re-checks).
+      if (asDeclSnapshot(submission.approverDeclaration)?.signedAt) throw new ConflictException(ASM_DECL_ALREADY_SIGNED_MESSAGE);
       const sigKey = dto.approverSignatureFileKey?.trim();
       const otp = dto.declarationOtp?.trim();
       if (!sigKey || !otp || !dto.declarationTextHash?.trim()) {
@@ -6058,10 +6135,17 @@ export class KycService {
       if (dto.declarationTextHash.trim() !== decl.textHash) throw new ConflictException(ASM_DECL_CHANGED_MESSAGE);
       const phone = decl.approver.phone;
       if (!phone) throw new BadRequestException(ASM_DECL_NO_PHONE_MESSAGE);
+      // Uploads record no uploader, so "who drew it" can't be proven; what CAN be refused is a file already attached to
+      // a KYC as a document (e.g. an outlet owner's enrollment signature) — the approver's signature is a fresh upload.
+      if (await this.prisma.kycDocument.findFirst({ where: { fileKey: sigKey }, select: { id: true } })) {
+        throw new BadRequestException(ASM_DECL_INVALID_REF_MESSAGE);
+      }
       // The signature image is read + checked BEFORE the OTP is claimed (a bad upload never burns an attempt).
       const sig = await this.storage.downloadBytes(sigKey, 2 * 1024 * 1024);
       const sigKind = signatureImageKind(sig?.bytes);
-      if (!sig || !sigKind) throw new BadRequestException(ASM_DECL_SIGNATURE_IMAGE_MESSAGE);
+      if (!sig) throw new BadRequestException(ASM_DECL_SIGNATURE_READ_FAILED_MESSAGE);
+      if (!sigKind) throw new BadRequestException(ASM_DECL_SIGNATURE_IMAGE_MESSAGE);
+      const signatureSha256 = createHash('sha256').update(sig.bytes).digest('hex');
       // Server-built PDF from the snapshot — rendered BEFORE the OTP is claimed, so an undecodable signature image is
       // refused (re-sign) without burning an OTP attempt. Uploaded only after the OTP is verified (below).
       let pdfBytes: Uint8Array;
@@ -6073,7 +6157,16 @@ export class KycService {
           audit: {
             signedAtIst: ddmmyyyyHhmmIst(now),
             otpPhoneMasked: maskPhone(phone),
-            placeSource: decl.placeSource === 'TYPED' && decl.gpsCityNotFound ? 'TYPED_NO_CITY' : decl.placeSource,
+            placeSource:
+              decl.placeSource !== 'TYPED'
+                ? decl.placeSource
+                : decl.gpsCity
+                  ? 'TYPED_OVERRIDE'
+                  : decl.gpsCityNotFound
+                    ? 'TYPED_NO_CITY'
+                    : 'TYPED',
+            gpsCity: decl.gpsCity,
+            signatureSha256,
           },
         });
       } catch (e) {
@@ -6082,10 +6175,20 @@ export class KycService {
       }
       // OTP — sent to the approver's OWN phone for THIS submission (sendApproverDeclarationOtp). Claim-before-compare.
       const otpRecord = await this.prisma.otpCode.findFirst({
-        where: { phone, purpose: 'KYC_APPROVER_DECLARATION', referenceId: submission.id, verifiedAt: null, expiresAt: { gt: new Date() } },
+        where: {
+          phone,
+          userId: user.sub, // another approver's OTP for the same phone can never be consumed here
+          purpose: 'KYC_APPROVER_DECLARATION',
+          referenceId: submission.id,
+          verifiedAt: null,
+          expiresAt: { gt: new Date() },
+        },
         orderBy: { createdAt: 'desc' },
       });
       if (!otpRecord) throw new UnauthorizedOtp('OTP not found or expired');
+      // The OTP confirms ONE text: one requested for a different text (place / data changed since) is refused before
+      // any attempt is claimed — the approver requests a new OTP for what they now see.
+      if (otpRecord.contextHash !== decl.textHash) throw new ConflictException(ASM_DECL_OTP_TEXT_CHANGED_MESSAGE);
       if (otpRecord.attempts >= otpRecord.maxAttempts) {
         throw new HttpException('OTP locked due to too many attempts. Request a new OTP.', HttpStatus.TOO_MANY_REQUESTS);
       }
@@ -6126,6 +6229,8 @@ export class KycService {
         actedAtStatus: effectiveStatus,
         place: decl.fields.place,
         placeSource: decl.placeSource,
+        // What the GPS fix resolved to (null = none) — kept when the approver typed a correction.
+        placeGpsCity: decl.gpsCity,
         // The fix itself is kept whenever one was sent (also when no city could be taken from it → typed place).
         placeLat: isUsableFix(dto.declarationLat, dto.declarationLng) ? dto.declarationLat : null,
         placeLng: isUsableFix(dto.declarationLat, dto.declarationLng) ? dto.declarationLng : null,
@@ -6133,7 +6238,9 @@ export class KycService {
         otpVerifiedAt: nowIso,
         signedAt: nowIso,
         signatureKey: sigKey,
+        signatureSha256,
         pdfKey,
+        pdfSha256: createHash('sha256').update(pdfBytes).digest('hex'),
       };
     }
 
@@ -6155,7 +6262,8 @@ export class KycService {
       // Guarded write (2026-12-22): only while the submission is STILL in the status this request read — two approvers
       // racing (or a double tap) can't both write: the loser gets a 409 and no second history row / declaration doc.
       const guarded = await tx.kycSubmission.updateMany({
-        where: { id, status: submission.status },
+        // Bajaj Sub-D: the snapshot is written ONCE — the transition also requires that none is stored yet.
+        where: { id, status: submission.status, ...(approverSnapshot ? { approverDeclaration: { equals: Prisma.DbNull } } : {}) },
         data: {
           status: nextStatus as never,
           reviewedAt: new Date(),
@@ -6256,15 +6364,10 @@ export class KycService {
       });
     });
     } catch (e) {
-      // Bajaj Sub-D: the server-built PDF was uploaded before the transaction — remove it when nothing committed
-      // (best-effort; an orphan object is only a storage cost, never a visible document).
-      if (serverPdfKey) {
-        try {
-          await this.storage.deleteFile(serverPdfKey);
-        } catch {
-          /* best-effort */
-        }
-      }
+      // Bajaj Sub-D: the server-built PDF was uploaded before the transaction. Delete it ONLY when the row proves
+      // nothing committed (an error can also come from an ambiguous commit — a dropped connection after COMMIT): re-read
+      // the snapshot; ours stored → keep the file; a failed re-read → leave the orphan (storage cost only, logged).
+      if (serverPdfKey) await this.discardDeclarationPdfIfUncommitted(id, serverPdfKey);
       throw e;
     }
 

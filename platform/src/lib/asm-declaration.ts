@@ -30,9 +30,14 @@ export interface ApproverDeclarationResponse {
   ready?: boolean;
   missing?: MissingDeclField[];
   missingMessage?: string | null;
+  /** Fields with characters the PDF cannot print — signing is refused until they are fixed. */
+  unprintable?: MissingDeclField[];
+  unprintableMessage?: string | null;
   placeRequired?: boolean;
   placeSource?: 'GPS' | 'TYPED' | null;
   gpsCityNotFound?: boolean;
+  /** The city the GPS fix resolved to (null = none). */
+  gpsCity?: string | null;
   document?: AsmDeclarationDocument;
   text?: string;
   textHash?: string;
@@ -59,6 +64,8 @@ export interface ApproverDeclarationRecordView {
   placeSource: 'GPS' | 'TYPED' | null;
   /** A GPS fix was taken — with a TYPED place it means no city was found from the fix. */
   placeGpsFix: boolean;
+  /** The city the GPS fix suggested (set when a typed place corrected it). */
+  placeGpsCity: string | null;
   otpVerifiedAt: string | null;
   textHash: string | null;
   document: AsmDeclarationDocument | null;
@@ -121,11 +128,28 @@ export function parseApproverDeclarationRecord(v: unknown): ApproverDeclarationR
     place: str(o.place),
     placeSource: o.placeSource === 'GPS' || o.placeSource === 'TYPED' ? o.placeSource : null,
     placeGpsFix: o.placeGpsFix === true,
+    placeGpsCity: str(o.placeGpsCity),
     otpVerifiedAt: str(o.otpVerifiedAt),
     textHash: str(o.textHash),
     document: parseDeclarationDocument(o.document),
     pdfDocumentId: str(o.pdfDocumentId),
   };
+}
+
+/**
+ * The signed PDF's view URL: the document whose id is the snapshot's `pdfDocumentId` — never "the first
+ * ASM_DECLARATION" (a KYC could hold more than one). Null when there is no signed snapshot or no such document.
+ */
+export function asmDeclarationPdfUrlOf(documents: unknown, approverDeclaration: unknown): string | null {
+  const pdfId =
+    approverDeclaration && typeof approverDeclaration === 'object'
+      ? (approverDeclaration as { pdfDocumentId?: unknown }).pdfDocumentId
+      : null;
+  if (typeof pdfId !== 'string' || !pdfId || !Array.isArray(documents)) return null;
+  const d = (documents as Array<{ id?: string; documentType?: string; viewUrl?: string | null }>).find(
+    (x) => x?.id === pdfId && x?.documentType === 'ASM_DECLARATION',
+  );
+  return d?.viewUrl ?? null;
 }
 
 /** "******3210" → "••••3210" (display only). */

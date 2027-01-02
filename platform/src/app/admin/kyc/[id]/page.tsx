@@ -38,7 +38,7 @@ import { REMOVED_RAIL_NOTICE, asPayoutRail, isRemovalConsistent, type PayoutRail
 import { FAST_TRACK_HEADLINE, fastTrackPreviousText, parseFastTrack, type KycFastTrack } from '@/lib/kyc-fast-track';
 import { HIERARCHY_FIX_HREF, NO_ACTIVE_APPROVER_TEXT } from '@/lib/kyc-live-approver';
 import { ApproverDeclarationRecord } from '@/components/kyc/approver-declaration-record';
-import { parseApproverDeclarationRecord, type ApproverDeclarationRecordView } from '@/lib/asm-declaration';
+import { asmDeclarationPdfUrlOf, parseApproverDeclarationRecord, type ApproverDeclarationRecordView } from '@/lib/asm-declaration';
 import { SS_GST_CLEAR_UNREGISTERED_NOTE, isSsGstClearUnregistered } from '@/lib/substockist-kyc';
 
 import { usePermissions } from '@/lib/use-permissions';
@@ -708,8 +708,7 @@ function mapApiKycDetail(s: ApiKycDetail): KycDetailShape {
     noActiveApprover: s.noActiveApprover === true,
     govRegistration:  parseGovRegistration(s.govRegistration),
     approverDeclaration: parseApproverDeclarationRecord(s.approverDeclaration),
-    asmDeclarationPdfUrl:
-      (s.documents ?? []).find((d) => d.documentType === 'ASM_DECLARATION')?.viewUrl ?? null,
+    asmDeclarationPdfUrl: asmDeclarationPdfUrlOf(s.documents, s.approverDeclaration),
     groupGstinExists: typeof s.govRegClassification?.groupGstinExists === 'boolean'
       ? s.govRegClassification.groupGstinExists
       : typeof s.groupGstinExists === 'boolean'

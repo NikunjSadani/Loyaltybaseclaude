@@ -10,7 +10,9 @@ import {
   asmDeclarationHash,
   asmDeclarationMissing,
   asmDeclarationPlainText,
+  asmDeclarationUnprintable,
   buildAsmDeclarationDocument,
+  isWinAnsiPrintable,
   composeDeclAddress,
   ddmmyyyyIst,
   normalizeTypedPlace,
@@ -95,6 +97,17 @@ describe('asm-declaration (pure)', () => {
     expect(asmDeclarationMissing(f).map((m) => m.field)).toEqual(['distributorCode', 'outletAddress', 'approverEmployeeCode']);
     expect(asmDeclarationMissing(FIELDS)).toEqual([]);
     expect(asmDeclarationPlainText(buildAsmDeclarationDocument(f))).toContain('Distributor Code __________');
+  });
+
+  it('printability (WinAnsi): Latin + its punctuation pass; Devanagari / emoji are named as unprintable', () => {
+    expect(isWinAnsiPrintable('Shree Traders – Pune, “Main” Rd. café')).toBe(true);
+    expect(isWinAnsiPrintable('श्री')).toBe(false);
+    expect(isWinAnsiPrintable('Shop 😀')).toBe(false);
+    expect(asmDeclarationUnprintable({ ...FIELDS, outletName: 'श्री ट्रेडर्स', place: 'पुणे' }).map((m) => m.field)).toEqual([
+      'outletName',
+      'place',
+    ]);
+    expect(asmDeclarationUnprintable(FIELDS)).toEqual([]);
   });
 
   it('typed place: trimmed, collapsed, 2–80 chars', () => {
@@ -199,5 +212,33 @@ describe('asm-declaration-pdf (server-built)', () => {
     expect(flat).toContain("OTP verified on the approver's registered mobile ******3210");
     expect(p.images.some((i) => i.w === 1 && i.h === 1)).toBe(true);
     expect(p.greenFill).toBe(true);
+  });
+
+  it('a long unbroken word is split across lines (nothing runs off the page); every character survives', async () => {
+    const token = 'X'.repeat(300);
+    const document = buildAsmDeclarationDocument({ ...FIELDS, outletAddress: `Plot ${token}, Pune` });
+    const bytes = await buildAsmDeclarationPdf({
+      document, textHash: 'h', signature: { bytes: SIG_PNG, kind: 'png' },
+      audit: { signedAtIst: '02-01-2027 11:05', otpPhoneMasked: null, placeSource: 'TYPED_OVERRIDE', gpsCity: 'Pune', signatureSha256: 'b'.repeat(64) },
+    });
+    const doc = await PDFDocument.load(bytes);
+    const runs: string[] = [];
+    for (const [, obj] of doc.context.enumerateIndirectObjects()) {
+      if (!(obj instanceof PDFRawStream)) continue;
+      let content: Buffer;
+      try {
+        content = obj.dict.get(PDFName.of('Filter')) === PDFName.of('FlateDecode') ? inflateSync(Buffer.from(obj.contents)) : Buffer.from(obj.contents);
+      } catch {
+        continue;
+      }
+      for (const m of content.toString('latin1').matchAll(/<([0-9A-Fa-f]+)>\s*Tj/g)) runs.push(Buffer.from(m[1], 'hex').toString('latin1'));
+    }
+    const xRuns = runs.filter((r) => /^X+,?$/.test(r));
+    expect(xRuns.length).toBeGreaterThan(1); // split
+    expect(xRuns.join('').replace(',', '')).toBe(token); // nothing lost
+    // Bold 10.5pt "X" ≈ 7pt wide; the text block is 483pt → no piece may exceed ~70 characters.
+    expect(Math.max(...xRuns.map((r) => r.length))).toBeLessThanOrEqual(72);
+    expect(runs.join(' ')).toContain('GPS suggested');
+    expect(runs.join(' ')).toContain('b'.repeat(64));
   });
 });

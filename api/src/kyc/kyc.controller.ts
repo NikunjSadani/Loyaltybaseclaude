@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   Get,
   Headers,
+  HttpCode,
   Param,
   Patch,
   Post,
@@ -25,7 +26,7 @@ import { Public, Roles } from '../common/decorators/roles.decorator';
 import { RequirePermission } from '../common/decorators/require-permission.decorator';
 import { StatementQueryDto } from '../wallet/dto/wallet.dto';
 import {
-  ApproverDeclarationQueryDto,
+  ApproverDeclarationPlaceDto,
   BulkVerifyQueryDto,
   ConsentKycDto,
   CreateKycDto,
@@ -285,31 +286,37 @@ export class KycController {
   }
 
   /**
-   * GET /v1/kyc/:id/approver-declaration?lat=&lng=&place= — the LIVE approver's rendered Bajaj Sub-D ASM declaration
-   * for the step they are at (SUBSTOCKIST-KYC.md §5.2). Same roles/permission as first-approve; the service enforces
-   * live-approver-only.
+   * POST /v1/kyc/:id/approver-declaration { lat?, lng?, place? } — the LIVE approver's rendered Bajaj Sub-D ASM
+   * declaration for the step they are at (SUBSTOCKIST-KYC.md §5.2). A read (writes nothing); POST so the location
+   * travels in the body, never the URL. Same roles/permission as first-approve; the service enforces live-approver-only.
    */
-  @Get(':id/approver-declaration')
+  @Post(':id/approver-declaration')
+  @HttpCode(200)
   @Roles('SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN')
   @RequirePermission('kyc:approve')
   approverDeclaration(
     @CurrentUser() user: JwtPayload,
     @Param('id') id: string,
-    @Query() query: ApproverDeclarationQueryDto,
+    @Body() body: ApproverDeclarationPlaceDto,
   ) {
-    return this.kyc.getApproverDeclaration(user, id, query);
+    return this.kyc.getApproverDeclaration(user, id, body);
   }
 
   /**
-   * POST /v1/kyc/:id/approver-declaration/otp — OTP to the approver's OWN registered phone (SUBSTOCKIST-KYC.md §5.3).
-   * Tighter than the global bucket on top of the service's DB send caps.
+   * POST /v1/kyc/:id/approver-declaration/otp { lat?, lng?, place? } — OTP to the approver's OWN registered phone,
+   * bound to the exact text rendered from these inputs (SUBSTOCKIST-KYC.md §5.6). Tighter than the global bucket on top
+   * of the service's DB send caps.
    */
   @Post(':id/approver-declaration/otp')
   @Roles('SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN')
   @RequirePermission('kyc:approve')
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
-  approverDeclarationOtp(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
-    return this.kyc.sendApproverDeclarationOtp(user, id);
+  approverDeclarationOtp(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Body() body: ApproverDeclarationPlaceDto,
+  ) {
+    return this.kyc.sendApproverDeclarationOtp(user, id, body);
   }
 
   /**

@@ -126,6 +126,41 @@ export function asmDeclarationMissingMessage(missing: MissingDeclField[]): strin
   );
 }
 
+// ── Printability (the PDF font is the standard Helvetica = WinAnsi) ─────────────────────────────────────────────
+// No bundled font here shapes Indic scripts correctly (pdf-lib does no complex-script shaping), so a value the PDF
+// cannot print exactly is REFUSED at signing, naming the field — the signed PDF never shows "?" for a real value.
+const WINANSI_EXTRA = new Set('€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ');
+/** True when every character is printable in WinAnsi (Helvetica). */
+export function isWinAnsiPrintable(s: string): boolean {
+  for (const ch of s) {
+    const c = ch.codePointAt(0) ?? 0;
+    if ((c >= 0x20 && c <= 0x7e) || (c >= 0xa0 && c <= 0xff) || WINANSI_EXTRA.has(ch)) continue;
+    return false;
+  }
+  return true;
+}
+
+/** Fields whose value has a character the PDF cannot print (same labels / fixers as the missing list). */
+export function asmDeclarationUnprintable(f: AsmDeclarationFields): MissingDeclField[] {
+  const rows: Array<{ key: keyof AsmDeclarationFields; label: string; fixBy: string }> = [
+    ...ASM_DECL_REQUIRED,
+    { key: 'place', label: 'Place', fixBy: 'you — type the place in English letters' },
+  ];
+  return rows
+    .filter((r) => !isWinAnsiPrintable(String(f[r.key] ?? '')))
+    .map((r) => ({ field: r.key, label: r.label, fixBy: r.fixBy }));
+}
+
+/** One sentence for a 400 naming every field the PDF cannot print. */
+export function asmDeclarationUnprintableMessage(bad: MissingDeclField[]): string {
+  return (
+    'The ASM declaration cannot be signed yet — these details contain characters the PDF cannot print (use English ' +
+    'letters): ' +
+    bad.map((m) => `${m.label} (fix: ${m.fixBy})`).join('; ') +
+    '.'
+  );
+}
+
 /** The KYC-captured address as one line (blank parts dropped); '' when street, city, state or pincode is missing. */
 export function composeDeclAddress(p: {
   addressLine1?: string | null;

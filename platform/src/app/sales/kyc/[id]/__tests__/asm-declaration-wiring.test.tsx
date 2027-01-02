@@ -6,7 +6,7 @@
  * AW3 a KYC without the key (every other tenant / policy) → neither
  */
 import React, { Suspense, act } from 'react';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { vi, describe, it, expect, afterEach, beforeEach } from 'vitest';
 
 vi.mock('next/navigation', () => ({
@@ -59,15 +59,32 @@ describe('sales KYC detail — Sub-D ASM declaration wiring', () => {
     expect(screen.queryByText(/requires your review/i)).not.toBeInTheDocument();
   });
 
-  it('AW2: signed → the record with the PDF link', async () => {
+  it('AW2: signed → the record; "View signed PDF" opens the snapshot’s PDF (by pdfDocumentId) as a blob: URL', async () => {
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    const createUrl = vi.fn((_b: Blob) => 'blob:asm-pdf');
+    const origCreate = URL.createObjectURL;
+    URL.createObjectURL = createUrl as unknown as typeof URL.createObjectURL;
     await renderDetail({
       ...base, status: 'PENDING_GIFSY', canAct: false,
-      documents: [{ id: 'd1', documentType: 'ASM_DECLARATION', status: 'PENDING', viewUrl: 'data:application/pdf;base64,JVBERi0=' }],
-      approverDeclaration: declBlock({ signed: true, signedAt: '2027-01-02T05:35:00.000Z', approverName: 'Ravi Kumar', approverDesignation: 'Area Sales Manager', place: 'Pune', placeSource: 'GPS' }),
+      documents: [
+        // An older ASM_DECLARATION row must NOT be picked — the snapshot names d2.
+        { id: 'd1', documentType: 'ASM_DECLARATION', status: 'PENDING', viewUrl: 'data:application/pdf;base64,T0xE' },
+        { id: 'd2', documentType: 'ASM_DECLARATION', status: 'PENDING', viewUrl: 'data:application/pdf;base64,JVBERi0=' },
+      ],
+      approverDeclaration: declBlock({
+        signed: true, signedAt: '2027-01-02T05:35:00.000Z', approverName: 'Ravi Kumar', approverDesignation: 'Area Sales Manager',
+        place: 'Pune', placeSource: 'GPS', pdfDocumentId: 'd2',
+      }),
     });
     expect(await screen.findByTestId('approver-declaration-record')).toBeInTheDocument();
-    expect(screen.getByTestId('approver-decl-pdf-view')).toHaveAttribute('href', 'data:application/pdf;base64,JVBERi0=');
+    fireEvent.click(screen.getByTestId('approver-decl-pdf-view'));
+    expect(open).toHaveBeenCalledWith('blob:asm-pdf', '_blank', 'noopener,noreferrer');
+    const blob = (createUrl.mock.calls[0] as unknown as [Blob])[0];
+    expect(blob.type).toBe('application/pdf');
+    expect(blob.size).toBe(5); // "%PDF-" — d2's bytes, not d1's ("OLD")
     expect(screen.queryByTestId('approver-declaration-panel-stub')).toBeNull();
+    open.mockRestore();
+    URL.createObjectURL = origCreate;
   });
 
   it('AW3: no approverDeclaration key (other tenants / STANDARD) → neither panel nor record; plain card for the approver', async () => {

@@ -1,8 +1,8 @@
 /**
  * ADR — Bajaj Sub-D ASM declaration record (SUBSTOCKIST-KYC.md §5.7) on the admin + sales KYC detail pages.
  */
-import { render, screen } from '@testing-library/react';
-import { describe, it, expect } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/react';
+import { describe, it, expect, vi } from 'vitest';
 import { ApproverDeclarationRecord } from '../approver-declaration-record';
 import { parseApproverDeclarationRecord } from '@/lib/asm-declaration';
 
@@ -19,14 +19,48 @@ const SIGNED = parseApproverDeclarationRecord({
 })!;
 
 describe('ADR — ASM declaration record', () => {
-  it('ADR1: signed → signer, designation + code, place (GPS), OTP, fingerprint, View/Download PDF', () => {
-    render(<ApproverDeclarationRecord decl={SIGNED} pdfUrl="data:application/pdf;base64,JVBERi0=" />);
-    expect(screen.getByTestId('approver-decl-signer')).toHaveTextContent('Ravi Kumar');
-    expect(screen.getByTestId('approver-decl-place-value')).toHaveTextContent('Pune (from GPS)');
-    expect(screen.getByTestId('approver-decl-otp-verified')).toHaveTextContent('Verified');
-    expect(screen.getByTestId('approver-decl-hash')).toHaveTextContent('a'.repeat(64));
-    expect(screen.getByTestId('approver-decl-pdf-view')).toHaveAttribute('href', 'data:application/pdf;base64,JVBERi0=');
-    expect(screen.getByTestId('approver-decl-pdf-download')).toHaveAttribute('download', 'asm-declaration.pdf');
+  it('ADR1: signed → signer, designation + code, place (GPS), OTP, fingerprint; View opens a blob: URL (never data:)', () => {
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    const origCreate = URL.createObjectURL;
+    const createUrl = vi.fn((_b: Blob) => 'blob:asm-pdf');
+    URL.createObjectURL = createUrl as unknown as typeof URL.createObjectURL;
+    try {
+      render(<ApproverDeclarationRecord decl={SIGNED} pdfUrl="data:application/pdf;base64,JVBERi0=" />);
+      expect(screen.getByTestId('approver-decl-signer')).toHaveTextContent('Ravi Kumar');
+      expect(screen.getByTestId('approver-decl-place-value')).toHaveTextContent('Pune (from GPS)');
+      expect(screen.getByTestId('approver-decl-otp-verified')).toHaveTextContent('Verified');
+      expect(screen.getByTestId('approver-decl-hash')).toHaveTextContent('a'.repeat(64));
+      expect(screen.getByTestId('approver-decl-pdf-view')).not.toHaveAttribute('href');
+      fireEvent.click(screen.getByTestId('approver-decl-pdf-view'));
+      expect(open).toHaveBeenCalledWith('blob:asm-pdf', '_blank', 'noopener,noreferrer');
+      expect(open.mock.calls.some((c) => String(c[0]).startsWith('data:'))).toBe(false);
+      expect((createUrl.mock.calls[0] as unknown as [Blob])[0].type).toBe('application/pdf');
+    } finally {
+      open.mockRestore();
+      URL.createObjectURL = origCreate;
+    }
+  });
+
+  it('ADR1b: Download saves the blob under asm-declaration.pdf', () => {
+    const origCreate = URL.createObjectURL;
+    URL.createObjectURL = vi.fn(() => 'blob:asm-pdf') as unknown as typeof URL.createObjectURL;
+    const clicks: Array<{ href: string; download: string }> = [];
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      clicks.push({ href: this.href, download: this.download });
+    });
+    try {
+      render(<ApproverDeclarationRecord decl={SIGNED} pdfUrl="data:application/pdf;base64,JVBERi0=" />);
+      fireEvent.click(screen.getByTestId('approver-decl-pdf-download'));
+      expect(clicks).toEqual([{ href: 'blob:asm-pdf', download: 'asm-declaration.pdf' }]);
+    } finally {
+      clickSpy.mockRestore();
+      URL.createObjectURL = origCreate;
+    }
+  });
+
+  it('ADR1c: a typed correction of the GPS city says so', () => {
+    render(<ApproverDeclarationRecord decl={{ ...SIGNED, placeSource: 'TYPED', placeGpsFix: true, placeGpsCity: 'Pune', place: 'Pimpri' }} pdfUrl={null} />);
+    expect(screen.getByTestId('approver-decl-place-value')).toHaveTextContent('Pimpri (typed — GPS suggested Pune)');
   });
 
   it('ADR2: signed but no usable PDF URL → no broken link, a loud line instead', () => {

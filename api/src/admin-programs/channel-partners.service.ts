@@ -75,7 +75,8 @@ export class ChannelPartnersService {
         // Audit B5: the Wallet Reversal Engine's bookkeeping columns stay out of this response (shaped as in 7ba69566).
         wallets: { omit: { debtPoints: true, movementSeq: true, backfillStatus: true, backfillBlockedReason: true, backfillCheckedAt: true } },
         outlets: true,
-        kycSubmissions: { orderBy: { createdAt: 'desc' }, take: 1 },
+        // The Bajaj Sub-D ASM-declaration snapshot (exact GPS, storage keys) never leaves through this endpoint.
+        kycSubmissions: { orderBy: { createdAt: 'desc' }, take: 1, omit: { approverDeclaration: true } },
       },
     });
     if (!partner) throw new NotFoundException('Channel partner not found');

@@ -47,6 +47,13 @@ describe('ChannelPartnersService', () => {
       expect(where).toMatchObject({ id: 'cp1', clientId: TENANT_A, isParent: false });
     });
 
+    it('never returns the latest KYC’s ASM-declaration snapshot (exact GPS, storage keys)', async () => {
+      mockPrisma.channelPartner.findFirst.mockResolvedValue({ id: 'cp1' });
+      await service.getOne(admin, 'cp1');
+      const inc = mockPrisma.channelPartner.findFirst.mock.calls[0][0].include;
+      expect(inc.kycSubmissions).toEqual({ orderBy: { createdAt: 'desc' }, take: 1, omit: { approverDeclaration: true } });
+    });
+
     it('returns NotFound for a PARENT id (excluded by isParent:false → findFirst yields null)', async () => {
       mockPrisma.channelPartner.findFirst.mockResolvedValue(null); // a parent id won't match the filter
       await expect(service.getOne(admin, 'parent1')).rejects.toBeInstanceOf(NotFoundException);

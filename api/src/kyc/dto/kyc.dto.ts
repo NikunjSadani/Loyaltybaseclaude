@@ -383,9 +383,10 @@ export class FirstApproveKycDto {
   declarationPlace?: string;
 }
 
-// GET /v1/kyc/:id/approver-declaration?lat=&lng=&place= — the same place inputs as first-approve, so the text (and its
-// hash) the approver reads is exactly what the approval re-renders.
-export class ApproverDeclarationQueryDto {
+// POST /v1/kyc/:id/approver-declaration and POST …/approver-declaration/otp — body { lat?, lng?, place? }: the same place
+// inputs as first-approve, so the text (and its hash) the approver reads / confirms by OTP is exactly what the approval
+// re-renders. A body, not a query string, so the approver's exact location never lands in URLs / access logs.
+export class ApproverDeclarationPlaceDto {
   @IsOptional()
   @Type(() => Number)
   @IsNumber()

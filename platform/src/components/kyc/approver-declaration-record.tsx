@@ -10,6 +10,7 @@
 import { AlertTriangle, CheckCircle, Clock, Download, ExternalLink, ShieldCheck } from 'lucide-react';
 import { AsmDeclarationView } from '@/components/kyc/asm-declaration-view';
 import { usablePdfUrl, type ApproverDeclarationRecordView } from '@/lib/asm-declaration';
+import { downloadDocument, openDocument } from '@/lib/open-document';
 
 const fmtIst = (iso: string | null) =>
   iso ? new Date(iso).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' }) : null;
@@ -60,9 +61,11 @@ export function ApproverDeclarationRecord({ decl, pdfUrl, showDocument = true }:
                     {' '}(
                     {decl.placeSource === 'GPS'
                       ? 'from GPS'
-                      : decl.placeGpsFix
-                        ? 'typed — no city found from GPS'
-                        : 'typed — location unavailable'}
+                      : decl.placeGpsCity
+                        ? `typed — GPS suggested ${decl.placeGpsCity}`
+                        : decl.placeGpsFix
+                          ? 'typed — no city found from GPS'
+                          : 'typed — location unavailable'}
                     )
                   </span>
                 ) : null}
@@ -85,14 +88,16 @@ export function ApproverDeclarationRecord({ decl, pdfUrl, showDocument = true }:
           <div className="flex items-center gap-2 flex-wrap">
             {url ? (
               <>
-                <a href={url} target="_blank" rel="noopener noreferrer" data-testid="approver-decl-pdf-view"
+                {/* Buttons, not <a href>: the PDF arrives as a data: URL, which browsers refuse to open as a tab
+                    (a blank page). The shared helper converts it to a blob: URL first. */}
+                <button type="button" onClick={() => openDocument(url)} data-testid="approver-decl-pdf-view"
                   className="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-lg border border-gray-200 text-gray-700 hover:bg-gray-50">
-                  <ExternalLink className="w-3.5 h-3.5" /> View signed PDF
-                </a>
-                <a href={url} download="asm-declaration.pdf" data-testid="approver-decl-pdf-download"
+                  <ExternalLink className="w-3.5 h-3.5" aria-hidden /> View signed PDF
+                </button>
+                <button type="button" onClick={() => downloadDocument(url, 'asm-declaration.pdf')} data-testid="approver-decl-pdf-download"
                   className="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-lg border border-gray-200 text-gray-700 hover:bg-gray-50">
-                  <Download className="w-3.5 h-3.5" /> Download
-                </a>
+                  <Download className="w-3.5 h-3.5" aria-hidden /> Download
+                </button>
               </>
             ) : (
               <p data-testid="approver-decl-pdf-missing" className="text-xs text-amber-700">
