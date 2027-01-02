@@ -143,6 +143,19 @@ export class VisibilityAdminService {
       );
     }
 
+    // Approve-override GRACE (tenant-scoped, owner 2027-01-01): same shape as the switch — ABSENT → carry the stored
+    // value; present → as sent (DTO: integer 0–10). OWNER-ONLY to change (it widens the same money-path control) with a
+    // dedicated audit row. Stored ONLY when > 0, so a tenant that never sets it keeps exactly today's JSON.
+    const graceBefore = current.visibilityConfig.overrideGraceDays ?? 0;
+    const overrideGraceDays =
+      dto.overrideGraceDays === undefined || dto.overrideGraceDays === null ? graceBefore : dto.overrideGraceDays;
+    const graceChanged = overrideGraceDays !== graceBefore;
+    if (graceChanged && user.role !== 'GIFSY_ADMIN') {
+      throw new ForbiddenException(
+        'Only a Gifsy Admin can change "Override grace period (days after the window closes)". Nothing was changed.',
+      );
+    }
+
     // Visibility campaigns (VISIBILITY-CAMPAIGNS-DESIGN.md — per-tenant switch, dormant by default): EXACTLY the
     // approve-override pattern — ABSENT → carry the stored value; stored ONLY when true; a change is GIFSY_ADMIN-only
     // with its own audit row. Plus the frequency lock: turning ON needs frequencyPerMonth 1, and while ON the frequency
@@ -205,6 +218,7 @@ export class VisibilityAdminService {
       ...(lists.subPrograms.length ? { subPrograms: lists.subPrograms } : {}),
       ...(photoLevels.length ? { salesPhotoViewLevels: photoLevels } : {}),
       ...(allowApproveOverride ? { allowApproveOverride: true } : {}),
+      ...(overrideGraceDays > 0 ? { overrideGraceDays } : {}),
       ...(campaigns ? { campaigns: true } : {}),
       ...(campaignPeriods.length ? { campaignPeriods: campaignPeriods as unknown as Prisma.InputJsonValue } : {}),
       ...(campaignHistory ? { campaignHistory: true } : {}),
@@ -267,6 +281,25 @@ export class VisibilityAdminService {
             campaignPeriodsAfter: campaignPeriods as unknown as Prisma.InputJsonValue,
             ...(seededFrom ? { campaignPeriodsSeededFrom: seededFrom } : {}),
             ...(keepCurrentMonth ? { keptSwitchOffMonth: curMonth } : {}),
+            actorRole: user.role,
+            actorName: user.name ?? null,
+          },
+        },
+      });
+    }
+
+    // A DEDICATED audit row for the owner-only override grace whenever it changes (before → after, who).
+    if (graceChanged) {
+      await this.prisma.auditLog.create({
+        data: {
+          action: 'UPDATE',
+          entityType: 'PROGRAM_SETTINGS',
+          entityId: setting.id,
+          actorId: user.sub,
+          metadata: {
+            key: 'visibilityConfig.overrideGraceDays',
+            before: graceBefore,
+            after: overrideGraceDays,
             actorRole: user.role,
             actorName: user.name ?? null,
           },

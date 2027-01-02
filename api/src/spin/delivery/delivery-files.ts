@@ -118,6 +118,7 @@ const HELP: Record<DeliveryFileType, string[]> = {
   ],
   OUTCOME: [
     'Fill in Outcome (Delivered or Failed) and Outcome date for each parcel. A failed parcel also needs a Note.',
+    'The client can read the Note of a failed parcel.',
     'Leave the three cells empty for parcels still on their way. Those rows are left alone.',
     'Parcel number 1 is the first parcel of a gift, 2 is the second one after the first failed. Do not change it.',
   ],

@@ -11,7 +11,7 @@ import { effectiveCampaignState, effectiveClaimStatus, storedClaimStatusesFor, t
 import type { SpinOutletFiltersDto, SpinOutletListQueryDto, SpinWinnerListQueryDto } from './dto/spin-results.dto';
 import { spinRead } from '../setup/spin-write';
 import { currentMobileFilter, mobileDigits } from '../list/mobile-search';
-import { buildResultsXlsx } from './results-export';
+import { buildCaXlsx, buildResultsXlsx } from './results-export';
 import {
   claimOf,
   deliveryRow,
@@ -26,6 +26,7 @@ import {
   type WinIn,
 } from './results-rows';
 import { loadResultsScope, notMappedToAnyone, visibleEntries, type SpinResultsScope } from './results-scope';
+import { addUp, COUNT_KEY, giftLine, groupUp, noCounts, type GiftLine, type SpinCounts } from './results-summary';
 
 /** Beyond this the download is refused with the count, never cut short silently. */
 export const SPIN_EXPORT_MAX_OUTLETS = 20_000;
@@ -44,46 +45,6 @@ const campaignHead = (c: CampaignIn, now: Date) => ({
   closedAt: c.closedAt,
   state: effectiveCampaignState(c, true, now),
 });
-
-/** Name of each effective claim status in the summary. They always add up to `wins`. */
-const COUNT_KEY = {
-  WON: 'notChosen',
-  CHOSEN: 'chosen',
-  SUBMITTED: 'submitted',
-  CHECKED: 'checked',
-  SENT_BACK: 'sentBack',
-  FORFEITED: 'forfeited',
-  CANCELLED: 'cancelled',
-} as const satisfies Record<SpinClaimStatus, string>;
-
-const noCounts = () => ({
-  outletsListed: 0,
-  outletsSpun: 0,
-  spinsTotal: 0,
-  spinsUsed: 0,
-  spinsUnused: 0,
-  wins: 0,
-  notChosen: 0,
-  chosen: 0,
-  submitted: 0,
-  checked: 0,
-  sentBack: 0,
-  forfeited: 0,
-  cancelled: 0,
-});
-export type SpinCounts = ReturnType<typeof noCounts>;
-
-function addUp(rows: SpinCounts[]): SpinCounts {
-  const total = noCounts();
-  for (const r of rows) for (const k of Object.keys(total) as (keyof SpinCounts)[]) total[k] += r[k];
-  return total;
-}
-
-function groupUp<R extends SpinCounts, L>(rows: R[], keyOf: (r: R) => string, labelOf: (r: R) => L): (L & SpinCounts)[] {
-  const groups = new Map<string, R[]>();
-  for (const r of rows) groups.set(keyOf(r), [...(groups.get(keyOf(r)) ?? []), r]);
-  return [...groups.values()].map((g) => ({ ...labelOf(g[0]), ...addUp(g) }));
-}
 
 /** % and _ are wildcards to the database; a search must match them as typed. */
 const literal = (text: string) => text.replace(/[\\%_]/g, '\\$&');
@@ -254,36 +215,91 @@ export class SpinResultsService {
     };
   }
 
-  /** Gifsy, client admin and MIS (the controller's @Roles). Both sheets come from ONE read, so they always agree. */
+  /** The outlets of one file with every parcel of their winners. Too many = refused with the count, never cut short. */
+  private async fileRows(tx: Prisma.TransactionClient, c: RowContext, campaignId: string, where: Prisma.SpinEntryWhereInput, advice: string) {
+    const { scope } = c;
+    const total = await tx.spinEntry.count({ where });
+    if (total > SPIN_EXPORT_MAX_OUTLETS) {
+      throw new UnprocessableEntityException(
+        `${total.toLocaleString('en-IN')} outlets match. One file can hold ${SPIN_EXPORT_MAX_OUTLETS.toLocaleString('en-IN')}. ${advice} Nothing was downloaded.`,
+      );
+    }
+    const entries = await tx.spinEntry.findMany({ where, orderBy: [{ name: 'asc' }, { id: 'asc' }], select: entrySelect(scope.clientId) });
+    const parcels = await tx.spinDispatch.findMany({
+      where: { clientId: scope.clientId, campaignId, win: { entry: where } },
+      orderBy: [{ winId: 'asc' }, { attemptNo: 'asc' }],
+      select: DISPATCH_SELECT,
+    });
+    const byWin = new Map<string, ReturnType<typeof deliveryRow>[]>();
+    for (const p of parcels) {
+      const list = byWin.get(p.winId);
+      if (list) list.push(deliveryRow(p, scope));
+      else byWin.set(p.winId, [deliveryRow(p, scope)]);
+    }
+    return {
+      outlets: entries.map((e) => outletRow(e, c)),
+      winners: entries.filter(hasWin).map((e) => ({ ...winnerRow(e, c), deliveries: byWin.get(e.win.id) ?? [] })),
+    };
+  }
+
+  /** Every gift of the campaign, whatever the filters: stock belongs to a tier, not to the outlets of a filter. */
+  private async giftLines(tx: Prisma.TransactionClient, clientId: string, campaignId: string): Promise<GiftLine[]> {
+    const own = { clientId, campaignId };
+    const gifts = await tx.spinPrize.findMany({
+      where: own,
+      orderBy: [{ tier: { sortOrder: 'asc' } }, { tier: { name: 'asc' } }, { sortOrder: 'asc' }, { name: 'asc' }, { id: 'asc' }],
+      select: { id: true, name: true, valuePaise: true, stock: true, reserved: true, lostUnits: true, retiredAt: true, tier: { select: { name: true } } },
+    });
+    const wins = await tx.spinWin.groupBy({ by: ['prizeId', 'fulfilmentStatus'], where: { ...own, prizeId: { not: null }, claimStatus: { not: 'CANCELLED' } }, _count: { _all: true } });
+    const failed = await tx.spinWin.findMany({
+      where: { ...own, fulfilmentStatus: 'FAILED', claimStatus: { not: 'CANCELLED' }, dispatches: { some: { failedParcel: 'LOST' } } },
+      select: { prizeId: true, dispatches: { orderBy: { attemptNo: 'desc' }, take: 1, select: { failedParcel: true } } },
+    });
+    const counts = wins.map((w) => ({ prizeId: w.prizeId, fulfilmentStatus: w.fulfilmentStatus, count: w._count._all }));
+    return gifts.map((g) => giftLine(g, counts, failed.filter((w) => w.prizeId === g.id && w.dispatches[0]?.failedParcel === 'LOST').length));
+  }
+
+  private async recordDownload(user: JwtPayload, c: RowContext & { campaign: CampaignIn }, entityType: string, newValues: Prisma.InputJsonObject, metadata: Prisma.InputJsonObject) {
+    await this.prisma.auditLog.create({
+      data: { actorId: user.sub, action: 'EXPORT', entityType, entityId: c.campaign.id, newValues, metadata: { clientId: c.scope.clientId, campaignId: c.campaign.id, role: user.role, ...metadata } },
+    });
+  }
+
+  /** Gifsy, client admin and MIS (the controller's @Roles). All sheets come from ONE read, so they always agree. */
   async exportXlsx(user: JwtPayload, campaignId: string, q: SpinOutletFiltersDto): Promise<{ buffer: Buffer; filename: string }> {
     const c = await this.open(user, campaignId);
     if (c.scope.kind === 'FIELD') throw new NotFoundException('Campaign not found.');
+    const { clientId } = c.scope;
     const where = await this.where(c, q);
-    const entries = await this.snapshot(c.scope.clientId, async (tx) => {
-      const total = await tx.spinEntry.count({ where });
-      if (total > SPIN_EXPORT_MAX_OUTLETS) {
-        throw new UnprocessableEntityException(
-          `${total.toLocaleString('en-IN')} outlets match. One file can hold ${SPIN_EXPORT_MAX_OUTLETS.toLocaleString('en-IN')}. Filter by tier or zone and download in parts. Nothing was downloaded.`,
-        );
-      }
-      return tx.spinEntry.findMany({ where, orderBy: [{ name: 'asc' }, { id: 'asc' }], select: entrySelect(c.scope.clientId) });
-    });
+    const { rows, gifts, tiers } = await this.snapshot(clientId, async (tx) => ({
+      rows: await this.fileRows(tx, c, campaignId, where, 'Filter by tier or zone and download in parts.'),
+      gifts: await this.giftLines(tx, clientId, campaignId),
+      tiers: await tx.spinTier.findMany({ where: { clientId, campaignId }, select: { id: true, sortOrder: true } }),
+    }));
     const filters = Object.entries(q).filter(([, v]) => v !== undefined && v !== '');
-    const outlets = entries.map((e) => outletRow(e, c));
-    const winners = entries.filter(hasWin).map((e) => winnerRow(e, c));
     const gifsy = c.scope.kind === 'GIFSY';
-    const buffer = await buildResultsXlsx({ gifsy, campaign: c.campaign, filters: filters.map(([k, v]) => `${k}: ${v}`).join('; '), now: c.now, outlets, winners });
-    await this.prisma.auditLog.create({
-      data: {
-        actorId: user.sub,
-        action: 'EXPORT',
-        entityType: 'SpinResultsExport',
-        entityId: campaignId,
-        newValues: { outlets: outlets.length, winners: winners.length },
-        metadata: { clientId: c.scope.clientId, campaignId, role: user.role, filters: Object.fromEntries(filters), panNumbers: gifsy } as Prisma.InputJsonValue,
-      },
+    const buffer = await buildResultsXlsx({
+      gifsy,
+      campaign: c.campaign,
+      filters: filters.map(([k, v]) => `${k}: ${v}`).join('; '),
+      now: c.now,
+      ...rows,
+      gifts,
+      tierOrder: new Map(tiers.map((t) => [t.id, t.sortOrder])),
     });
+    await this.recordDownload(user, c, 'SpinResultsExport', { outlets: rows.outlets.length, winners: rows.winners.length }, { filters: Object.fromEntries(filters), panNumbers: gifsy });
     return { buffer, filename: `wheel-results-${c.campaign.code}-${istDateKey(c.now)}.xlsx` };
+  }
+
+  /** The winners for the CA: PAN, gift, value and delivery of the whole campaign. Gifsy only. No tax is worked out here. */
+  async caWinnersXlsx(user: JwtPayload, campaignId: string): Promise<{ buffer: Buffer; filename: string }> {
+    const c = await this.open(user, campaignId);
+    if (c.scope.kind !== 'GIFSY') throw new NotFoundException('Campaign not found.');
+    const where: Prisma.SpinEntryWhereInput = { AND: [visibleEntries(c.scope, campaignId), { win: { isNot: null } }] };
+    const { winners } = await this.snapshot(c.scope.clientId, (tx) => this.fileRows(tx, c, campaignId, where, 'This list cannot be split on this screen: ask the technical team for it.'));
+    const { buffer, listed, panMissing } = await buildCaXlsx({ campaign: c.campaign, now: c.now, winners });
+    await this.recordDownload(user, c, 'SpinCaWinnersExport', { winners: listed, panMissing }, { panNumbers: true });
+    return { buffer, filename: `wheel-winners-for-ca-${c.campaign.code}-${istDateKey(c.now)}.xlsx` };
   }
 
   /** For the PAN photo: the caller's scope and one win of their client. */

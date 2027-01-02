@@ -26,6 +26,7 @@ vi.mock('next/link', () => ({
 
 import SalesKYCDetailPage from '../page';
 import { KYCReviewer } from '@/components/admin/kyc-reviewer';
+import { PAYOUT_MISSING_REVIEW_WARNING } from '@/lib/rekyc-fields';
 
 /** APPROVED submission with an admin re-KYC flag set on the store-board photo + a remark. */
 const REKYC_SUBMISSION = {
@@ -172,6 +173,80 @@ describe('REKYC-SALES — sales KYC detail re-KYC banner + re-entry', () => {
     expect(banner).toHaveTextContent('Pincode, Address proof');
     fireEvent.click(screen.getByText(/store information/i));
     expect(await screen.findByTestId('newly-captured-tag')).toHaveTextContent('Newly captured — nothing was on file');
+  });
+
+  it('no silent pass-through (2027-01-01): server payoutMissingAfterApproval → a loud "No payment details" warning; absent → none', async () => {
+    const render1 = async (extra: Record<string, unknown>) => {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+        ok: true,
+        json: () => Promise.resolve({ success: true, data: { submission: { ...REKYC_SUBMISSION, status: 'PENDING_ASM_APPROVAL', ...extra } } }),
+      }));
+      const params = Promise.resolve({ id: 'kyc-1' });
+      let utils: ReturnType<typeof render> | undefined;
+      await act(async () => {
+        utils = render(
+          <Suspense fallback={<div>Loading…</div>}>
+            <SalesKYCDetailPage params={params} />
+          </Suspense>,
+        );
+        await params;
+      });
+      return utils!;
+    };
+    // live approver (canAct) → shown INSIDE the approve/reject card, with the owner's wording
+    const a = await render1({ payoutMissingAfterApproval: true, canAct: true });
+    const w = await screen.findByTestId('payout-missing-warning');
+    expect(w).toHaveTextContent(
+      'Approving leaves this outlet unable to receive payouts. Reject it and ask the rep to add bank or UPI in the remark.',
+    );
+    expect(w).toHaveTextContent(PAYOUT_MISSING_REVIEW_WARNING);
+    expect(screen.getByRole('button', { name: /^approve$/i })).toBeInTheDocument(); // same card as Approve
+    a.unmount();
+    // not the live approver (e.g. the submitting rep / a viewer) → never shown, even if the key were present
+    const b = await render1({ payoutMissingAfterApproval: true, canAct: false });
+    expect((await screen.findAllByText('Verma Traders')).length).toBeGreaterThan(0);
+    expect(screen.queryByTestId('payout-missing-warning')).toBeNull();
+    b.unmount();
+    await render1({ canAct: true });
+    expect((await screen.findAllByText('Verma Traders')).length).toBeGreaterThan(0); // the detail rendered
+    expect(screen.queryByTestId('payout-missing-warning')).toBeNull();
+  });
+
+  it('audit #6: server payoutNotOnFile → the "Re-KYC requested" banner adds "+ Payment details (Bank or UPI) — none on file, required"', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ success: true, data: { submission: { ...REKYC_SUBMISSION, reKycFlags: { mobileNumber: true }, payoutNotOnFile: true } } }),
+    }));
+    const params = Promise.resolve({ id: 'kyc-1' });
+    await act(async () => {
+      render(
+        <Suspense fallback={<div>Loading…</div>}>
+          <SalesKYCDetailPage params={params} />
+        </Suspense>,
+      );
+      await params;
+    });
+    expect(await screen.findByTestId('rekyc-payment-not-on-file-banner')).toHaveTextContent(
+      '+ Payment details (Bank or UPI) — none on file, required',
+    );
+  });
+});
+
+describe('REKYC-REVIEWER — approveWarning beside the Approve action (audit #2)', () => {
+  it('renders the warning right above Approve (Approve stays enabled, described by it); absent → nothing', () => {
+    const docs = [{ id: 'd1', type: 'selfie', label: 'Owner Photo', url: 'data:image/jpeg;base64,AAAA', status: 'pending' as const }];
+    const { unmount } = render(
+      <KYCReviewer partnerId="p1" partnerName="V" documents={docs}
+        onApprove={() => {}} onReject={() => {}} onRequestReupload={() => {}}
+        approveWarning={PAYOUT_MISSING_REVIEW_WARNING} />,
+    );
+    expect(screen.getByTestId('approve-warning')).toHaveTextContent(PAYOUT_MISSING_REVIEW_WARNING);
+    const btn = screen.getByTestId('approve-kyc-btn');
+    expect(btn).not.toBeDisabled();
+    expect(btn).toHaveAttribute('aria-describedby', 'approve-warning');
+    unmount();
+    render(<KYCReviewer partnerId="p1" partnerName="V" documents={docs} onApprove={() => {}} onReject={() => {}} onRequestReupload={() => {}} />);
+    expect(screen.queryByTestId('approve-warning')).toBeNull();
   });
 });
 

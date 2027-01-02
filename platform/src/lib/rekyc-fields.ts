@@ -182,12 +182,71 @@ export const PAYOUT_GROUP_FLAG_KEYS: readonly ReKycFlagKey[] = [
 ];
 
 /** The single label the payment group is shown as (rep banner + approver highlight). */
-export const PAYOUT_GROUP_LABEL = 'Payment details (bank or UPI)';
+export const PAYOUT_GROUP_LABEL = 'Payment details (Bank or UPI)';
 
 /** True when any payment-group flag is set (→ the whole payment section is editable). */
 export function isPayoutGroupOpen(flags: ReKycFlags): boolean {
   return !!flags && PAYOUT_GROUP_FLAG_KEYS.some((k) => flags[k] === true);
 }
+
+/** The keys withPayoutNotOnFile sets — the payout TEXT fields (the cheque then counts as flagged via the group). */
+const PAYOUT_NOT_ON_FILE_OPEN_KEYS: readonly ReKycFlagKey[] = [
+  'bankName',
+  'accountHolderName',
+  'accountNumber',
+  'ifscCode',
+  'upiId',
+];
+
+/**
+ * "NOTHING ON FILE ⇒ PAYMENT OPENS" (owner-approved platform-wide 2027-01-01) — mirror of
+ * api/src/common/rekyc-fields.ts withPayoutNotOnFile. On a FIELD-FLAGGED re-KYC whose partner has NO payout method on
+ * file (server-judged: existingKyc.payoutNotOnFile — never re-judged here), the payment group is OPEN as if flagged:
+ * the rep chooses bank or UPI within the permitted rails and must fill it. Returns the EFFECTIVE flags (the wizard's
+ * lock decisions); the admin's own flags stay untouched for wording ("Re-KYC requested for …").
+ */
+export function withPayoutNotOnFile(flags: ReKycFlags, payoutNotOnFile: boolean): ReKycFlags {
+  if (!payoutNotOnFile || !flags || !hasReKycFlags(flags) || isPayoutGroupOpen(flags)) return flags;
+  const out: Partial<Record<ReKycFlagKey, boolean>> & { remarks?: string } = { ...flags };
+  for (const k of PAYOUT_NOT_ON_FILE_OPEN_KEYS) out[k] = true;
+  return out;
+}
+
+/**
+ * Audit #11 (owner 2027-01-01): may THIS viewer act on the KYC at its CURRENT stage? The server's live-approval view
+ * (`canAct`) decides field stages (SO / ASM / RSM); the Gifsy stage (PENDING_GIFSY) is actioned by Gifsy operators.
+ * The reviewer warning is shown only when this is true.
+ */
+export function viewerCanActNow(status: string | null | undefined, canAct: boolean | undefined, role: string | null | undefined): boolean {
+  if (canAct === true) return true;
+  return status === 'PENDING_GIFSY' && typeof role === 'string' && role.startsWith('GIFSY');
+}
+
+/** Reviewer warning (server getOne payoutMissingAfterApproval): approval leaves the outlet unpayable. */
+export const PAYOUT_MISSING_REVIEW_WARNING =
+  'Approving leaves this outlet unable to receive payouts. Reject it and ask the rep to add bank or UPI in the remark.';
+
+/** reKycOpenedFields entry the wizard sends when the payment group opened ONLY because nothing was on file — the server
+ *  refuses (stale page) if a payout method was saved meanwhile. MUST equal api kyc.service REKYC_PAYMENT_NOT_ON_FILE_FIELD. */
+export const REKYC_PAYMENT_OPENED_FIELD = 'paymentDetails';
+
+/** Rep notice when the payment group opened ONLY because no payout method is on file (both rails allowed). */
+export const PAYOUT_NOT_ON_FILE_NOTICE =
+  'No payment details are on file for this outlet — choose Bank or UPI and enter the payment details.';
+
+/** The rep notice for the rails this outlet may actually use (audit #5 — never offer a rail the rep can't pick). */
+export function payoutNotOnFileNotice(rails: readonly ('bank' | 'upi')[]): string {
+  if (rails.length === 1 && rails[0] === 'bank') return 'No payment details are on file for this outlet — enter the bank details.';
+  if (rails.length === 1 && rails[0] === 'upi') return 'No payment details are on file for this outlet — enter a UPI ID.';
+  return PAYOUT_NOT_ON_FILE_NOTICE;
+}
+
+/** Banner suffix (audit #6): tells the rep up front that payment opened because nothing is on file. */
+export const PAYOUT_NOT_ON_FILE_BANNER = `${PAYOUT_GROUP_LABEL} — none on file, required`;
+
+/** Lock note (audit #8): a payout captured at redemption and not yet verified IS on file (hidden from the rep). */
+export const PAYOUT_HIDDEN_ON_FILE_NOTE =
+  'This outlet has a payout on file that is not yet verified, so payment can’t be changed in this re-KYC.';
 
 /**
  * The flagged keys (booleans that are true), in canonical order — THE single place the payment group is expanded:
@@ -307,6 +366,8 @@ export const NOT_ON_FILE_FIELD_LABELS: Readonly<Record<string, string>> = {
   pincode: 'Pincode',
   // Sub-Stockist KYC only (audit F4): a PAN empty / invalid on file, opened and re-entered on a re-KYC.
   panNumber: 'PAN',
+  // The payment group opened because NO payout method was on file (withPayoutNotOnFile) and the rep set one.
+  paymentDetails: 'Payment details (Bank or UPI)',
 };
 export const NOT_ON_FILE_DOC_LABELS: Readonly<Record<string, string>> = {
   SELFIE: 'Owner photo',

@@ -143,6 +143,34 @@ export function isPayoutGroupOpen(flags: ReKycFlags): boolean {
 }
 
 /**
+ * The flag keys set by withPayoutNotOnFile — the payout TEXT fields (the cheque is then group-flagged through
+ * flaggedKeys; it is deliberately NOT set itself, so a cheque on file is still carried forward when the rep sends none).
+ */
+const PAYOUT_NOT_ON_FILE_OPEN_KEYS: readonly ReKycFlagKey[] = [
+  'bankName',
+  'accountHolderName',
+  'accountNumber',
+  'ifscCode',
+  'upiId',
+];
+
+/**
+ * "NOTHING ON FILE ⇒ PAYMENT OPENS" (owner-approved platform-wide 2027-01-01). On a FIELD-FLAGGED re-KYC of a partner
+ * with NO payout method on file (payout-rail.helper isPayoutMissingOnFile: no UPI ID AND no complete bank account —
+ * account number + IFSC), the payment group is treated as OPEN exactly as if the admin had flagged it: the rep picks
+ * bank or UPI (within the mandate / tenant UPI gate), fills it, and the cheque slot opens with it. Returns the EFFECTIVE
+ * flags for every lock decision of THIS submission (never persisted). Unchanged when the partner has a payout method
+ * on file, when there are no field flags (blanket re-KYC — already fully editable) or the group is already open.
+ * MUST match platform/src/lib/rekyc-fields.ts withPayoutNotOnFile.
+ */
+export function withPayoutNotOnFile(flags: ReKycFlags, payoutNotOnFile: boolean): ReKycFlags {
+  if (!payoutNotOnFile || !flags || !hasReKycFlags(flags) || isPayoutGroupOpen(flags)) return flags;
+  const out: Partial<Record<ReKycFlagKey, boolean>> & { remarks?: string } = { ...flags };
+  for (const k of PAYOUT_NOT_ON_FILE_OPEN_KEYS) out[k] = true;
+  return out;
+}
+
+/**
  * Flagged keys (true booleans), in canonical order — THE single place the payment group is expanded: when any
  * payment-group flag is set, every payment-group key counts as flagged. Every lock decision (text lock, document
  * lock, payout editability, canProvide) reads flags through this (or isReKycFlagSet), so they all see the group.

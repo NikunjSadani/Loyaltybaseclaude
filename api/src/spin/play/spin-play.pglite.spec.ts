@@ -1660,7 +1660,7 @@ describe('claim', () => {
     expect((await claim(w, e.id, h, version + 2, { panNumber: 'ABCDE1234G' }, null)).status).toBe(200);
     const change = await pg.prisma.spinChange.findFirstOrThrow({ where: { campaignId: w.c.id } });
     expect(change).toMatchObject({ replacedFileKeys: [], before: { panNumber: PAN } });
-    expect(change.filesDeleteAfter!.getTime()).toBeGreaterThan(Date.now() + 360 * 24 * HOUR);
+    expect(change.filesDeleteAfter!.getTime()).toBeGreaterThan(Date.now() + 7 * 365 * 24 * HOUR);
   });
 
   it('after "sent back" the outlet can correct one thing and keep the rest; the old photo stays in the history', async () => {
@@ -1681,7 +1681,7 @@ describe('claim', () => {
     expect(change).toMatchObject({ action: 'CLAIM_EDIT', replacedFileKeys: [old.panImageKey], before: { consentAt: old.consentAt!.toISOString(), consentText: old.consentText } });
     // The agreement did not change, and the history must not look as if it was removed.
     expect(change.after).toMatchObject({ consentAt: now.consentAt!.toISOString(), consentText: now.consentText, panSource: 'OUTLET' });
-    expect(change.filesDeleteAfter!.getTime()).toBeGreaterThan(Date.now() + 360 * 24 * HOUR);
+    expect(change.filesDeleteAfter!.getTime()).toBeGreaterThan(Date.now() + 7 * 365 * 24 * HOUR);
     expect(files.has(old.panImageKey!)).toBe(true);
     expect(await pg.prisma.spinMessage.count({ where: { winId: old.id, status: 'SENT' } })).toBe(2);
   });

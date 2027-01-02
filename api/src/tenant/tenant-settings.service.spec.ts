@@ -489,6 +489,21 @@ describe('TenantSettingsService', () => {
       expect(dflt.visibilityConfig).not.toHaveProperty('allowApproveOverride');
     });
 
+    it('overrideGraceDays: present ONLY when stored as an integer 1–10; 0 / out of range / "3" / absent → no key', async () => {
+      const on = await new TenantSettingsService(makePrisma([
+        { settingKey: 'visibilityConfig', settingValue: { outletScope: ['SSS'], overrideGraceDays: 3 } },
+      ])).getEffectiveSettings('bajaj');
+      expect(on.visibilityConfig.overrideGraceDays).toBe(3);
+      for (const v of [0, -1, 11, 2.5, '3', true, null]) {
+        const off = await new TenantSettingsService(makePrisma([
+          { settingKey: 'visibilityConfig', settingValue: { outletScope: ['SSS'], overrideGraceDays: v } },
+        ])).getEffectiveSettings('x');
+        expect(off.visibilityConfig).not.toHaveProperty('overrideGraceDays');
+      }
+      const dflt = await new TenantSettingsService(makePrisma([])).getEffectiveSettings('deoleo');
+      expect(dflt.visibilityConfig).not.toHaveProperty('overrideGraceDays');
+    });
+
     it('dedupes/trims the code allow-lists but ALLOWS empty (no default backfill)', async () => {
       const svc = new TenantSettingsService(makePrisma([
         {

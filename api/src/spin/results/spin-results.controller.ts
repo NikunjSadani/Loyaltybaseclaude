@@ -1,4 +1,4 @@
-import { Controller, Get, HttpCode, Param, Post, Query, Res, StreamableFile, UseGuards } from '@nestjs/common';
+import { Controller, Get, Header, HttpCode, Param, Post, Query, Res, StreamableFile, UseGuards } from '@nestjs/common';
 import type { Response } from 'express';
 import { CurrentUser, type JwtPayload } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
@@ -64,6 +64,16 @@ export class SpinResultsController {
   @HeavyOp()
   async exportXlsx(@CurrentUser() user: JwtPayload, @Param('campaignId') campaignId: string, @Query() q: SpinOutletFiltersDto) {
     const { buffer, filename } = await this.results.exportXlsx(user, campaignId, q);
+    return new StreamableFile(buffer, { type: XLSX_TYPE, disposition: `attachment; filename="${filename}"` });
+  }
+
+  /** Carries PAN numbers: Gifsy only, and every download is recorded. */
+  @Get('campaigns/:campaignId/ca-winners.xlsx')
+  @Header('Cache-Control', 'private, no-store')
+  @Roles(...SPIN_GIFSY_ROLES)
+  @HeavyOp()
+  async caWinnersXlsx(@CurrentUser() user: JwtPayload, @Param('campaignId') campaignId: string) {
+    const { buffer, filename } = await this.results.caWinnersXlsx(user, campaignId);
     return new StreamableFile(buffer, { type: XLSX_TYPE, disposition: `attachment; filename="${filename}"` });
   }
 

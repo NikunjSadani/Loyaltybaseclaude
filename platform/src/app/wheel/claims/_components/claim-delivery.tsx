@@ -190,7 +190,7 @@ function OutcomeForm({ campaignId, store, last, ...rest }: PartProps & { last?: 
           />
           <div className="grid gap-4 sm:grid-cols-2">
             <DateField label="Outcome date" min={min} max={today()} value={d.values.on} onChange={(v) => d.set('on', v)} error={errors.on} />
-            <TextField label={d.values.outcome === 'FAILED' ? 'Why did it fail?' : 'Note (optional)'} required={d.values.outcome === 'FAILED'} maxLength={500} value={d.values.note} onChange={(v) => d.set('note', v)} error={errors.note} />
+            <TextField label={d.values.outcome === 'FAILED' ? 'Why did it fail?' : 'Note (optional)'} required={d.values.outcome === 'FAILED'} maxLength={500} value={d.values.note} onChange={(v) => d.set('note', v)} error={errors.note} help={d.values.outcome === 'FAILED' ? 'The client can read this reason.' : undefined} />
           </div>
           <FileField
             label="Proof (optional)"

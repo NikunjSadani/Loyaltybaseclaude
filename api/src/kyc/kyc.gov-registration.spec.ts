@@ -2456,7 +2456,9 @@ describe('KycService — Government Registration Document (Lane B)', () => {
           mimeType: null,
         },
       ],
-      partner: { clientId: 'bajaj', gstNumber: null, panNumber: 'ABCDE1234F', bankAccountNumber: null, outlets: [] },
+      // A payout method on file (UPI) so the key-set checks below stay about the registration document — a partner
+      // with NO payout method would (correctly) add getOne's `payoutMissingAfterApproval` reviewer warning.
+      partner: { clientId: 'bajaj', gstNumber: null, panNumber: 'ABCDE1234F', bankAccountNumber: null, upiId: 'p@upi', outlets: [] },
       ...over,
     });
     const EXPECTED_GETONE_EXTRA = [

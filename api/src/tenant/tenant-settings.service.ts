@@ -234,6 +234,13 @@ export interface VisibilityConfigSettings {
    */
   allowApproveOverride?: boolean;
   /**
+   * Approve-override GRACE (owner 2027-01-01, TENANT-SCOPED — Bajaj sets 3): the override stays allowed for N whole IST
+   * days after the capture's window closes (until the end of day close+N, IST). Integer 0–10; 0 / ABSENT = no grace
+   * (exactly the 2026-12-23 rule). The key is only present on the effective config when the tenant stored an integer
+   * 1–10, so every other tenant's settings / config responses stay byte-identical. Only the override uses it.
+   */
+  overrideGraceDays?: number;
+  /**
    * Visibility campaigns (owner-approved 2026-12-31, PLATFORM-WIDE build, per-tenant switch — VISIBILITY-CAMPAIGNS-DESIGN.md):
    * when true, only outlets with an active campaign membership for the window's month are capturable and the client
    * Visibility Auditor flow is available. GIFSY_ADMIN-only to change; refused unless frequencyPerMonth === 1 (and the
@@ -258,6 +265,9 @@ export interface VisibilityConfigSettings {
    */
   campaignHistory?: boolean;
 }
+
+/** Valid range of `visibilityConfig.overrideGraceDays` (0 = no grace). */
+export const OVERRIDE_GRACE_DAYS_MAX = 10;
 
 /**
  * Per-tenant TDS treatment for VISIBILITY-stream payouts (docs/plans/
@@ -776,6 +786,7 @@ export class TenantSettingsService {
           ? { salesPhotoViewLevels: [...base.visibilityConfig.salesPhotoViewLevels] }
           : {}),
         ...(base.visibilityConfig.allowApproveOverride === true ? { allowApproveOverride: true } : {}),
+        ...(base.visibilityConfig.overrideGraceDays ? { overrideGraceDays: base.visibilityConfig.overrideGraceDays } : {}),
       },
       tdsPolicy:          { ...base.tdsPolicy },
     };
@@ -916,6 +927,12 @@ export class TenantSettingsService {
               ...(photoLevels.length ? { salesPhotoViewLevels: photoLevels } : {}),
               // Approve-override: present ONLY when stored strictly `true` (absent = OFF, byte-identical).
               ...(v.allowApproveOverride === true ? { allowApproveOverride: true } : {}),
+              // Override grace: present ONLY when stored as an integer 1..10 (absent / 0 / anything else = no grace).
+              ...(Number.isInteger(v.overrideGraceDays) &&
+              (v.overrideGraceDays as number) >= 1 &&
+              (v.overrideGraceDays as number) <= OVERRIDE_GRACE_DAYS_MAX
+                ? { overrideGraceDays: v.overrideGraceDays as number }
+                : {}),
               // Visibility campaigns: present ONLY when stored strictly `true` (absent = OFF, byte-identical).
               ...(v.campaigns === true ? { campaigns: true } : {}),
               // The lasting "this tenant has used campaigns" marker (owner 2027-01-02): present ONLY when stored strictly

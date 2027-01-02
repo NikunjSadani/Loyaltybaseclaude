@@ -32,8 +32,8 @@ export const SPIN_LIMITS = {
   OTP_GUESS_IP: { limit: 60, windowMs: 30 * MIN },
 } as const;
 
-/** Replaced PAN photos are kept this long for the history, then cleaned up (O2). */
-export const SPIN_PII_RETENTION_MS = 365 * 24 * 60 * MIN;
+/** Replaced files and edit history are kept this long: 7 years, never less (at most 2 leap days in it). Plan O2. */
+export const SPIN_PII_RETENTION_MS = (7 * 365 + 2) * 24 * 60 * MIN;
 
 /** Last paragraph of the terms when the campaign has no PAN wording of its own (O4). */
 export const DEFAULT_CONSENT_TEXT =

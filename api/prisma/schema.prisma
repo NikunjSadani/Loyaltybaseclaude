@@ -4198,6 +4198,45 @@ model SalesApplyJobMonth {
   @@map("sales_apply_job_months")
 }
 
+/// Payout Download "Apply UTR Results" run in the BACKGROUND by the sales-import worker (owner 2027-01-01; migration
+/// 20270101120000_payout_utr_apply_jobs). Read/written with raw SQL by UtrApplyJobsService (no generated client used).
+/// NOTE: a PARTIAL unique index `payout_utr_apply_jobs_active_download_key` ON ("clientId","downloadId") WHERE "status"
+/// IN ('QUEUED','RUNNING') is defined in the migration, not here. ⚠️ `prisma migrate dev` WILL generate a `DROP INDEX`
+/// for it — delete that line from any generated migration (without it two applies of one download can be queued).
+model PayoutUtrApplyJob {
+  id              String    @id @default(cuid())
+  clientId        String
+  downloadId      String
+  downloadCode    String
+  requestId       String? // the page's per-click id (a lost start answer is found by it)
+  fileName        String?
+  fileSha256      String
+  fileBytes       Bytes? // the uploaded file; cleared when the job ends
+  requestedById   String
+  requestedByName String
+  requestedByRole String
+  status          String    @default("QUEUED") // QUEUED | RUNNING | DONE | FAILED
+  stage           String    @default("QUEUED") // QUEUED | CHECKING | APPLYING | FINISHING | DONE
+  processed       Int       @default(0)
+  total           Int       @default(0)
+  claimToken      String?
+  heartbeatAt     DateTime?
+  attempts        Int       @default(0)
+  result          Json?
+  error           String?
+  lastError       String?
+  createdAt       DateTime  @default(now())
+  queuedAt        DateTime  @default(now()) // last time it became QUEUED: the 30-min expiry clock
+  startedAt       DateTime?
+  finishedAt      DateTime?
+
+  @@unique([clientId, requestId])
+  @@index([status, createdAt])
+  @@index([status, queuedAt])
+  @@index([clientId, downloadId, createdAt])
+  @@map("payout_utr_apply_jobs")
+}
+
 /// Immutable history of every apply (audit + "what was written").
 model SalesImportApply {
   id                  String   @id @default(cuid())

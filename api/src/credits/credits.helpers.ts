@@ -77,26 +77,35 @@ export const PAYOUT_FILE_HEADERS = [
 export const PAYOUT_COPY_TITLE_PREFIX = 'COPY of ';
 export const PAYOUT_COPY_STATUS_HEADER = 'Status now';
 
-/**
- * `copyMark` (owner 2026-12-22, "Download again" when rows changed since): replaces the title row with the COPY
- * warning and adds a "Status now" column. Absent → the file is exactly the original bank file.
- */
-export function generatePayoutFileBuffer(
-  batch: PayoutBatch,
-  copyMark?: { title: string; statusNow: string[] },
-): Buffer {
+/** The title row of a bank file: "Payout File — October 2026 (Visibility) — PD-2026-10-002". */
+export function payoutFileTitle(batch: Pick<PayoutBatch, 'period' | 'groupType' | 'fieldName' | 'fieldId' | 'id'>): string {
   const label = new Date(batch.period + '-01').toLocaleDateString('en-IN', {
     month: 'long',
     year: 'numeric',
   });
+  return `Payout File — ${label}${
+    batch.groupType === 'SEPARATE' ? ` (${batch.fieldName ?? batch.fieldId})` : ''
+  } — ${batch.id}`;
+}
 
+/**
+ * Human label appended to the title row of an UNMARKED rebuilt copy (owner 2027-01-01). Deliberately NOT the machine
+ * prefix PAYOUT_COPY_TITLE_PREFIX and no "Status now" column, so parseUtrUpload still accepts the file.
+ */
+export const PAYOUT_RECORD_COPY_LABEL = 'RECORD COPY: for entering UTR results only — do NOT send to the bank';
+
+/**
+ * `copyMark` (owner 2026-12-22, "Download again" when rows changed since): replaces the title row with the COPY
+ * warning and adds a "Status now" column. `opts.title` (owner 2027-01-01, record-only copy): replaces the title row
+ * only — no extra column. Both absent → the file is exactly the original bank file.
+ */
+export function generatePayoutFileBuffer(
+  batch: PayoutBatch,
+  copyMark?: { title: string; statusNow: string[] },
+  opts: { title?: string } = {},
+): Buffer {
   const wsData: (string | number | boolean)[][] = [
-    [
-      copyMark?.title ??
-        `Payout File — ${label}${
-          batch.groupType === 'SEPARATE' ? ` (${batch.fieldName ?? batch.fieldId})` : ''
-        } — ${batch.id}`,
-    ],
+    [copyMark?.title ?? opts.title ?? payoutFileTitle(batch)],
     copyMark ? [...PAYOUT_FILE_HEADERS, PAYOUT_COPY_STATUS_HEADER] : PAYOUT_FILE_HEADERS,
     ...batch.rows.map((r, i) => [
       batch.id,
@@ -496,7 +505,9 @@ export function parseUtrUpload(
     };
   }
 
-  // "Download again" (owner 2026-12-22): a MARKED copy (rows paid/changed since) is never a results file.
+  // "Download again" (owner 2026-12-22): a MARKED copy (rows paid/changed since) is never a results file. An UNMARKED
+  // rebuilt copy (owner 2027-01-01, Option B) carries the normal title + headers and is accepted: rows are matched by
+  // the "Outlet ID" column below (never by position), so its row order and today's Phone/Deactivated cells are inert.
   // Belt-and-braces (re-audit I1): the "Status now" column exists ONLY in a marked copy, so a copy whose title row was
   // edited or replaced is still refused.
   if (
@@ -505,7 +516,8 @@ export function parseUtrUpload(
   ) {
     return {
       headerError:
-        'This is a COPY of a payout file ("Download again"), made after some rows were already paid or changed — it cannot be used to upload UTR results. Fill in and upload the ORIGINAL file of this download.',
+        'This is a COPY of a payout file ("Download again"), made after some rows were already paid or changed (or one that could not be rebuilt exactly) — it cannot be used to upload UTR results. Fill in and upload the ORIGINAL file of this download. ' +
+        "If the original file is lost, contact Gifsy tech — the 'Download again' panel shows why this copy is marked.",
       rows: [],
       hasErrors: false,
       canProceed: false,

@@ -41,7 +41,7 @@ export default function DeliveryPage() {
         waiting={data && `${plural(data.counts.ON_THE_WAY, 'parcel')} under "On the way" now. The file can hold more: it also has parcels whose details must be checked again, and those are counted under "To check".`}
         button="Download the parcels on the way"
         fallbackName="wheel-on-the-way.xlsx"
-        fill="Fill in the outcome and its date, and a note if the delivery failed. Rows you leave empty are not changed."
+        fill="Fill in the outcome and its date, and a note if the delivery failed. The client can read the Note of a failed parcel. Rows you leave empty are not changed."
       />
       <Uploads campaignId={campaignId} />
     </div>

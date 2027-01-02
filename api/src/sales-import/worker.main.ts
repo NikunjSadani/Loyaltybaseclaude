@@ -45,19 +45,35 @@ async function main(): Promise<void> {
   const { SalesImportProcessorService } = await import('./ingest/sales-import-processor.service');
   const { SalesImportRetentionService } = await import('./ingest/sales-import-retention.service');
   const { SalesApplyJobsService } = await import('./apply/sales-apply-jobs.service');
+  const { UtrApplyJobsService } = await import('../credits/utr-apply-jobs.service');
   const { createWorkerLogger } = await import('../common/logging/worker-logger');
   // A real logger from the first line (NOT bufferLogs without a flush — that swallowed every processor error line).
   const app = await NestFactory.createApplicationContext(SalesImportWorkerModule, { logger: createWorkerLogger() });
   const proc = app.get(SalesImportProcessorService);
   const jobs = app.get(SalesApplyJobsService);
-  // Background Apply / Recalculate jobs (owner 2026-11-18) go FIRST (an admin is waiting on them; a file read can take
-  // minutes), then the imports, then any job queued meanwhile. Each drain stops claiming once a stop is requested.
-  // ONE hand-back list for this whole process run: a job handed back by the first drain is not re-claimed by the second
-  // (re-review M2) — the next execution / the 10-minute drain retries it.
+  const utrJobs = app.get(UtrApplyJobsService);
+  // Background UTR applies (owner 2027-01-01) and Apply / Recalculate jobs (owner 2026-11-18) go FIRST (an admin is
+  // waiting on them; a file read can take minutes), then the imports, then any job queued meanwhile. Each drain stops
+  // claiming once a stop is requested. ONE hand-back list per job table for this whole process run: a job handed back
+  // by the first drain is not re-claimed by the second (re-review M2) — the next execution / the 10-minute drain retries it.
   const handedBack: string[] = [];
-  const applied = await jobs.drain(stop, handedBack);
+  const utrHandedBack: string[] = [];
+  const none = { finished: 0, released: 0 };
+  const utrApplied = await utrJobs.drain(stop, utrHandedBack);
+  const applied = stop.requested ? none : await jobs.drain(stop, handedBack);
   const drained = await drainImports(proc, stop);
-  const appliedAfter = stop.requested ? { finished: 0, released: 0 } : await jobs.drain(stop, handedBack);
+  const utrAppliedAfter = stop.requested ? none : await utrJobs.drain(stop, utrHandedBack);
+  const appliedAfter = stop.requested ? none : await jobs.drain(stop, handedBack);
+  // A UTR apply handed back this run (temporary DB error / the payout file's lock was busy) gets ONE more try after a
+  // pause — the "kick after a hand-back" (UTR_APPLY_MAX_ATTEMPTS still bounds it; the 10-min drain is the backstop).
+  let utrRetried = none;
+  if (!stop.requested && utrApplied.released + utrAppliedAfter.released > 0) {
+    const { UTR_APPLY_RETRY_PAUSE_MS } = await import('../credits/utr-apply-job.contract');
+    for (let waited = 0; waited < UTR_APPLY_RETRY_PAUSE_MS && !stop.requested; waited += 1000) {
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    if (!stop.requested) utrRetried = await utrJobs.drain(stop, []);
+  }
   // S5: every drain also runs a bounded retention sweep across tenants (expired files, abandoned uploads). Skipped when
   // stopping (the next drain runs it).
   const retention = stop.requested ? null : await app.get(SalesImportRetentionService).sweep({ limit: 50 });
@@ -65,6 +81,11 @@ async function main(): Promise<void> {
   console.log(JSON.stringify({
     msg: 'sales-import worker done', ...drained,
     applyJobs: { finished: applied.finished + appliedAfter.finished, released: applied.released + appliedAfter.released },
+    utrApplyJobs: {
+      finished: utrApplied.finished + utrAppliedAfter.finished + utrRetried.finished,
+      released: utrApplied.released + utrAppliedAfter.released,
+      retryPass: utrRetried,
+    },
     retention, stoppedBy: stop.reason,
   }));
   // Audit L1: a stopped worker exits non-zero so Cloud Run's task retry picks the handed-back import up promptly.

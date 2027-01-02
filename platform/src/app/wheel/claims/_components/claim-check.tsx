@@ -338,7 +338,7 @@ export function OtherFiles({ campaignId, claim: c }: { campaignId: string; claim
             <p className="break-words text-sm font-medium text-gray-900">{f.label ?? 'File'}</p>
             <p className="text-xs text-gray-600">
               {f.kind === 'OLD' ? 'No longer used. Kept for the history' : f.kind === 'PROOF' ? 'Proof of the outcome' : 'Image on this claim'}
-              {f.addedAt && `, ${formatISTDateTime(f.addedAt)}`}
+              {f.addedAt && `, ${(f.kind === 'PROOF' ? formatISTDate : formatISTDateTime)(f.addedAt)}`}
             </p>
             <PrivateFile campaignId={campaignId} winId={c.winId} fileId={f.fileId} name={f.label ?? 'File'} />
           </li>

@@ -1089,6 +1089,141 @@ describe('VisibilityReviewService', () => {
       });
     });
 
+    // ── Owner 2027-01-01: per-tenant override GRACE (visibilityConfig.overrideGraceDays) ─────────────────────────
+    // The clock is PINNED (fake system time) to instants around the owner's worked example: the December 2026 window
+    // (freq 1 → 2026-12-P1, last day 31 Dec) with 3 days → allowed until 3 Jan 2027 23:59:59.999 IST.
+    describe('override grace period (tenant-scoped)', () => {
+      const DEC = '2026-12-P1';
+      const at = (iso: string) => jest.setSystemTime(new Date(iso));
+      const setGrace = (grace: unknown) =>
+        mockSettings.getEffectiveSettings.mockResolvedValue({
+          visibilityConfig: {
+            geoFence: { enabled: true, radiusMeters: 50 }, frequencyPerMonth: 1, allowApproveOverride: true,
+            ...(grace === undefined ? {} : { overrideGraceDays: grace }),
+          },
+        });
+      const twoPhotoForm = { fields: [
+        { id: 'front', type: 'CAMERA', label: 'Storefront', required: true, order: 1 },
+        { id: 'shelf', type: 'CAMERA', label: 'Shelf', required: true, order: 2 },
+      ] };
+      beforeEach(() => {
+        jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask', 'setTimeout', 'setInterval'] });
+      });
+      afterEach(() => jest.useRealTimers());
+
+      it('N=0 / absent (today\'s rule, every other tenant): refused from 1 Jan 00:00 IST; allowed on 31 Dec 23:59 IST', async () => {
+        for (const g of [undefined, 0]) {
+          setGrace(g);
+          mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap('CHANGES_REQUESTED', { photo: rejectedReview }, 2, DEC));
+          at('2026-12-31T18:30:00.000Z'); // 1 Jan 2027 00:00 IST
+          await expect(service.approve(gifsy, 'cap1', ov())).rejects.toThrow(OVERRIDE_WINDOW_CLOSED_MESSAGE);
+        }
+        expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+        at('2026-12-31T18:29:00.000Z'); // 31 Dec 23:59 IST — window still open
+        expect((await service.approve(gifsy, 'cap1', ov())).capture.status).toBe('APPROVED');
+      });
+
+      it('N=3: allowed on 1 Jan and at 3 Jan 23:59 IST (approve-all)', async () => {
+        setGrace(3);
+        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap('REJECTED', { photo: rejectedReview }, 2, DEC));
+        at('2027-01-01T06:00:00.000Z'); // 1 Jan 11:30 IST
+        expect((await service.approve(gifsy, 'cap1', ov())).capture.status).toBe('APPROVED');
+        at('2027-01-03T18:29:59.000Z'); // 3 Jan 23:59:59 IST
+        expect((await service.approve(gifsy, 'cap1', ov())).capture.status).toBe('APPROVED');
+        expect(events().every((e: { reasonCode: string }) => e.reasonCode === APPROVE_OVERRIDE_REASON_CODE)).toBe(true);
+      });
+
+      it('N=3: refused from 4 Jan 00:00 IST (and later), nothing written', async () => {
+        setGrace(3);
+        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap('CHANGES_REQUESTED', { photo: rejectedReview }, 2, DEC));
+        for (const t of ['2027-01-03T18:30:00.000Z' /* 4 Jan 00:00 IST */, '2027-01-20T06:00:00.000Z']) {
+          at(t);
+          const err = await service.approve(gifsy, 'cap1', ov()).catch((e) => e);
+          expect(err).toBeInstanceOf(BadRequestException);
+          expect(err.message).toBe(OVERRIDE_WINDOW_CLOSED_MESSAGE);
+        }
+        expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+        expect(mockPrisma.visibilityReviewEvent.createMany).not.toHaveBeenCalled();
+      });
+
+      it('N=3 per-photo override: 3 Jan 23:59 IST allowed, 4 Jan 00:00 IST refused', async () => {
+        setGrace(3);
+        mockPrisma.visibilityFormVersion.findUnique.mockResolvedValue({ formSchema: twoPhotoForm });
+        const twoCap = {
+          ...cap('CHANGES_REQUESTED', { shelf: rejectedReview }, 2, DEC),
+          formValues: { front: 'visibility-media/t1/f.jpg', shelf: 'visibility-media/t1/s.jpg' },
+        };
+        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(twoCap);
+        const v = view({ expectedRejectedFieldIds: ['shelf'] });
+        at('2027-01-03T18:30:00.000Z');
+        await expect(service.reviewPhoto(gifsy, 'cap1', 'shelf', 'APPROVED', undefined, undefined, v)).rejects.toThrow(OVERRIDE_WINDOW_CLOSED_MESSAGE);
+        expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+        at('2027-01-03T18:29:00.000Z');
+        await service.reviewPhoto(gifsy, 'cap1', 'shelf', 'APPROVED', undefined, undefined, v);
+        expect(mockPrisma.visibilityCapture.update).toHaveBeenCalledTimes(1);
+      });
+
+      it('an out-of-range / non-integer stored grace counts as 0 (never widens)', async () => {
+        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap('CHANGES_REQUESTED', { photo: rejectedReview }, 2, DEC));
+        at('2027-01-01T06:00:00.000Z');
+        for (const g of [11, -1, 2.5, '3', true]) {
+          setGrace(g);
+          await expect(service.approve(gifsy, 'cap1', ov())).rejects.toThrow(OVERRIDE_WINDOW_CLOSED_MESSAGE);
+        }
+      });
+
+      it('the grace never reaches a switch-OFF tenant (still refused with the no-override text)', async () => {
+        mockSettings.getEffectiveSettings.mockResolvedValue({
+          visibilityConfig: { geoFence: { enabled: true, radiusMeters: 50 }, frequencyPerMonth: 1, overrideGraceDays: 3 },
+        });
+        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap('CHANGES_REQUESTED', { photo: rejectedReview }, 2, DEC));
+        at('2027-01-01T06:00:00.000Z');
+        await expect(service.approve(gifsy, 'cap1', ov())).rejects.toThrow(PHOTO_REJECTED_APPROVE_MESSAGE);
+      });
+
+      it('non-override decisions are unchanged by the grace (normal approve + reject on a closed window)', async () => {
+        setGrace(3);
+        at('2027-01-20T06:00:00.000Z'); // after the grace
+        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(cap('SUBMITTED', null, 2, DEC));
+        expect((await service.approve(gifsy, 'cap1')).capture.status).toBe('APPROVED');
+        mockPrisma.visibilityFormVersion.findUnique.mockResolvedValue({ formSchema: twoPhotoForm });
+        mockPrisma.visibilityCapture.findFirst.mockResolvedValue({
+          ...cap('SUBMITTED', null, 2, DEC),
+          formValues: { front: 'visibility-media/t1/f.jpg', shelf: 'visibility-media/t1/s.jpg' },
+        });
+        await service.reviewPhoto(gifsy, 'cap1', 'front', 'REJECTED', 'BLURRY');
+        await service.reviewPhoto(gifsy, 'cap1', 'shelf', 'APPROVED');
+        expect(mockPrisma.visibilityCapture.update).toHaveBeenCalledTimes(3);
+      });
+
+      it('adminGetCapture: overrideGrace ONLY during the grace (switch ON); windowClosed unchanged', async () => {
+        mockPrisma.visibilityImageHash.findMany.mockResolvedValue([]);
+        const detailRow = { ...cap('CHANGES_REQUESTED', { photo: rejectedReview }, 2, DEC), submissions: [], imageHashes: [], submittedBy: null, approvedBy: null };
+        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(detailRow);
+        setGrace(3);
+        at('2026-12-31T06:00:00.000Z'); // window still open
+        expect('overrideGrace' in (await service.adminGetCapture(gifsy, 'cap1')).capture).toBe(false);
+        at('2027-01-02T06:00:00.000Z'); // inside the grace
+        const inGrace = (await service.adminGetCapture(gifsy, 'cap1')).capture;
+        expect(inGrace).toMatchObject({
+          windowClosed: true, overrideGrace: { windowClosedOn: '2026-12-31', allowedUntil: '2027-01-03' },
+        });
+        at('2027-01-03T18:30:00.000Z'); // 4 Jan 00:00 IST — grace over
+        const after = (await service.adminGetCapture(gifsy, 'cap1')).capture;
+        expect(after.windowClosed).toBe(true);
+        expect('overrideGrace' in after).toBe(false);
+        // N=0 → never present.
+        setGrace(0);
+        at('2027-01-02T06:00:00.000Z');
+        expect('overrideGrace' in (await service.adminGetCapture(gifsy, 'cap1')).capture).toBe(false);
+        // Switch OFF → never present.
+        mockSettings.getEffectiveSettings.mockResolvedValue({
+          visibilityConfig: { geoFence: { enabled: true, radiusMeters: 50 }, frequencyPerMonth: 1, overrideGraceDays: 3 },
+        });
+        expect('overrideGrace' in (await service.adminGetCapture(gifsy, 'cap1')).capture).toBe(false);
+      });
+    });
+
     it('adminGetCapture exposes allowApproveOverride ONLY when the switch is ON (absent otherwise)', async () => {
       mockPrisma.visibilityImageHash.findMany.mockResolvedValue([]);
       const detailRow = { ...cap('CHANGES_REQUESTED', { photo: rejectedReview }), submissions: [], imageHashes: [], submittedBy: null, approvedBy: null };

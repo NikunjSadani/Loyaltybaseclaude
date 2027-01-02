@@ -379,7 +379,7 @@ describe('delivered, failed, returned, lost, undone', () => {
     expect((await parcels(c.id))[0]).toMatchObject({ outcome: null, outcomeAt: null, outcomeById: null, proofKeys: [] });
     const h = (await changes(c.id)).at(-1)!;
     expect(h).toMatchObject({ action: 'DISPATCH_EDIT', reason: 'Wrong shop', replacedFileKeys: p.proofKeys });
-    expect(h.filesDeleteAfter!.getTime()).toBeGreaterThan(Date.now());
+    expect(h.filesDeleteAfter!.getTime()).toBeGreaterThan(Date.now() + 7 * 365 * 24 * 3_600_000);
     expect(await gift(w)).toEqual(before);
     okd(await outcome(w, c.id));
   });

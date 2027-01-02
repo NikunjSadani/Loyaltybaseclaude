@@ -276,6 +276,17 @@ export const UPLOAD_DEDUCTION_KIND = 'UPLOAD_DEDUCTION';
 export const UPLOAD_DEDUCTION_UNDO_KIND = 'UPLOAD_DEDUCTION_UNDO';
 
 /**
+ * Audit rows of the one-off Bajaj October points correction (ops script, run 2026-12-31). It changed the October
+ * credit IN PLACE (no new wallet_transactions row), so the wallets-in-debt screen reads the reason from these rows:
+ * one `audit_logs` row per corrected outlet, entityType OCT_POINTS_CORRECTION, entityId = the credit tx id, metadata
+ * { runId, walletId, outletCode, batchId, delta (<0 = points taken off), … }. A run undone by the script's INVERSE mode
+ * has an OCT_POINTS_CORRECTION_INVERSE row with the same metadata.runId → not a reason any more.
+ */
+export const OCT_CORRECTION_AUDIT_ENTITY = 'OCT_POINTS_CORRECTION';
+export const OCT_CORRECTION_INVERSE_ENTITY = 'OCT_POINTS_CORRECTION_INVERSE';
+export const OCT_CORRECTION_KIND = 'OCT_POINTS_CORRECTION';
+
+/**
  * One part of a deduction to give back, in GIVE-BACK order = the reverse of consumption (the deduction drew FIFO lots
  * first and booked the rest as debt, so the debt part comes back first, then the lots last-consumed-first). `expiresAt`:
  * 'NEW' = the tenant's normal expiry for a new credit (the debt part / a part whose lot is unknown); null = never expires;
@@ -3265,7 +3276,7 @@ export class WalletService {
         });
         const walletIds = wallets.map((w) => w.id);
         if (walletIds.length === 0) {
-          return { total, agg, wallets, outlets: [], allocations: [], lastNonNeg: [], reversalRows: [], deductionRows: [], undoRows: [] };
+          return { total, agg, wallets, outlets: [], allocations: [], lastNonNeg: [], reversalRows: [], deductionRows: [], undoRows: [], correctionRows: [] };
         }
         const outlets = await tx.outlet.findMany({
           // B8: deleted outlets are not listed
@@ -3331,7 +3342,23 @@ export class WalletService {
               select: { reversedCreditTxId: true, points: true },
             })
           : [];
-        return { total, agg, wallets, outlets, allocations, lastNonNeg, reversalRows, deductionRows, undoRows };
+        // The Bajaj October points correction (OCT_CORRECTION_AUDIT_ENTITY) — no passbook row of its own, so its audit rows
+        // are the reason. Scoped to the LISTED wallets (already this tenant's); a run with an INVERSE row is excluded.
+        // A failure here fails the whole read → the screen's loud error state (never a silently missing reason).
+        // The corrected credit tx (entityId) gives its passbook seq / time → the same "current negative stretch" boundary
+        // the reversal + upload-deduction reasons use (the correction kept the row's seq; it only changed its points).
+        const correctionRows = await tx.$queryRaw<
+          Array<{ id: string; creditTxId: string; metadata: Prisma.JsonValue; oldValues: Prisma.JsonValue; createdAt: Date; creditSeq: number | null; creditAt: Date | null }>
+        >(
+          Prisma.sql`SELECT a.id, a."entityId" AS "creditTxId", a.metadata, a."oldValues", a."createdAt",
+                            t.seq AS "creditSeq", t."createdAt" AS "creditAt"
+                     FROM audit_logs a
+                     LEFT JOIN wallet_transactions t ON t.id = a."entityId" AND t."walletId" = a.metadata->>'walletId'
+                     WHERE a."entityType" = ${OCT_CORRECTION_AUDIT_ENTITY} AND a.metadata->>'walletId' = ANY(${walletIds}::text[])
+                       AND NOT EXISTS (SELECT 1 FROM audit_logs i WHERE i."entityType" = ${OCT_CORRECTION_INVERSE_ENTITY}
+                                       AND i.metadata->>'runId' = a.metadata->>'runId')`,
+        );
+        return { total, agg, wallets, outlets, allocations, lastNonNeg, reversalRows, deductionRows, undoRows, correctionRows };
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 30_000, maxWait: 10_000 },
     );
@@ -3354,6 +3381,76 @@ export class WalletService {
     }
     const deductionsBy = new Map<string, DedRow[]>();
     for (const d of (snap.deductionRows ?? []) as DedRow[]) deductionsBy.set(d.walletId, [...(deductionsBy.get(d.walletId) ?? []), d]);
+    // October points correction — a reason ONLY when it is behind the CURRENT negative stretch (its credit tx comes after
+    // the wallet's last row at or above zero: seq on sequenced history, else time — the reversal/deduction boundary) AND
+    // it put points on the DEBT: per credit tx, net over every (non-inverted) run of debtRestored + owedAsDebt − debtRepaid
+    // (the script's metadata keys; points absorbed by holdings — takenFromHoldings — are not debt). Net ≤ 0 → not a reason
+    // (so the real "imported / earlier history" note still shows). A row without those keys (and not a plain increase) is
+    // still listed, without a figure — never silently dropped.
+    type CorrRow = {
+      id: string; creditTxId: string; metadata: Prisma.JsonValue; oldValues: Prisma.JsonValue; createdAt: Date;
+      creditSeq: number | null; creditAt: Date | null;
+    };
+    const obj = (v: unknown): Record<string, unknown> | null =>
+      v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+    const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+    const lastNonNegBy = new Map(
+      ((snap.lastNonNeg ?? []) as Array<{ walletId: string; _max: { seq: number | null; createdAt: Date | null } }>).map((g) => [g.walletId, g._max]),
+    );
+    const sequenced = new Map(wallets.map((w) => [w.id, (w.movementSeq ?? 0) > 0]));
+    const inCurrentStretch = (walletId: string, seq: number | null, at: Date | null) => {
+      const last = lastNonNegBy.get(walletId);
+      if (last?.seq != null && sequenced.get(walletId) && seq != null) return seq > last.seq;
+      if (last?.createdAt && at) return new Date(at).getTime() > new Date(last.createdAt).getTime();
+      return true; // no boundary known (no row ever at or above zero / no seq or time on the credit) → keep, never drop silently
+    };
+    const corrGroups = new Map<string, { walletId: string; creditTxId: string; rows: Array<{ r: CorrRow; m: Record<string, unknown> }> }>();
+    for (const r of (snap.correctionRows ?? []) as CorrRow[]) {
+      const m = obj(r.metadata);
+      if (!m || typeof m.walletId !== 'string') continue;
+      const key = `${m.walletId}|${r.creditTxId}`;
+      const g = corrGroups.get(key) ?? { walletId: m.walletId, creditTxId: r.creditTxId, rows: [] };
+      g.rows.push({ r, m });
+      corrGroups.set(key, g);
+    }
+    const correctionsBy = new Map<string, Array<{
+      kind: typeof OCT_CORRECTION_KIND; auditId: string; creditTransactionId: string; runId: string | null; batchId: string | null;
+      outletCode: string | null; debtAddedPoints: number | null; at: Date | null; approvedAt: Date | null;
+    }>>();
+    for (const g of corrGroups.values()) {
+      const first = g.rows[0].r;
+      const oldTx = obj(obj(first.oldValues)?.creditTx);
+      const seq = first.creditSeq ?? num(oldTx?.seq);
+      if (!inCurrentStretch(g.walletId, seq, first.creditAt ? new Date(first.creditAt) : null)) continue;
+      let net = 0;
+      let unknown = false;
+      for (const { m } of g.rows) {
+        const restored = num(m.debtRestored);
+        const owed = num(m.owedAsDebt);
+        if (restored === null || owed === null) {
+          const delta = num(m.delta);
+          if (delta !== null && delta >= 0) continue; // a plain increase can't have added debt
+          unknown = true;
+          continue;
+        }
+        net += restored + owed - (num(m.debtRepaid) ?? 0);
+      }
+      if (!unknown && net <= 0) continue;
+      const latest = g.rows.reduce((a, b) => (new Date(b.r.createdAt).getTime() > new Date(a.r.createdAt).getTime() ? b : a));
+      const at = latest.r.createdAt ? new Date(latest.r.createdAt) : null;
+      correctionsBy.set(g.walletId, [...(correctionsBy.get(g.walletId) ?? []), {
+        kind: OCT_CORRECTION_KIND,
+        auditId: latest.r.id,
+        creditTransactionId: g.creditTxId,
+        runId: typeof latest.m.runId === 'string' ? latest.m.runId : null,
+        batchId: typeof latest.m.batchId === 'string' ? latest.m.batchId : null,
+        outletCode: typeof latest.m.outletCode === 'string' ? latest.m.outletCode : null,
+        /** Points the correction put on the wallet's debt (net over runs); null when the audit rows don't say. */
+        debtAddedPoints: unknown ? null : net,
+        at,
+        approvedAt: at,
+      }]);
+    }
     const currentBy = new Map<string, Set<string>>();
     for (const r of snap.reversalRows as RevRow[]) {
       if (!r.creditReversalId) continue;
@@ -3407,6 +3504,7 @@ export class WalletService {
             approvedAt: d.createdAt,
           };
         });
+        const correctionSources = correctionsBy.get(w.id) ?? [];
         return {
           walletId: w.id,
           partnerId: w.partnerId,
@@ -3415,11 +3513,13 @@ export class WalletService {
           balance: w.redeemablePoints,
           debtPoints: w.debtPoints,
           owedPoints: -w.redeemablePoints,
-          sources: [...sources, ...deductionSources].sort(
+          sources: [...sources, ...deductionSources, ...correctionSources].sort(
             (x, y) => (x.approvedAt?.getTime() ?? 0) - (y.approvedAt?.getTime() ?? 0),
           ),
           note:
-            sources.length || deductionSources.length ? null : 'No reversal behind it — negative from imported / earlier history',
+            sources.length || deductionSources.length || correctionSources.length
+              ? null
+              : 'No reversal behind it — negative from imported / earlier history',
         };
       }),
     };

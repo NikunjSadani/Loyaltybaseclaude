@@ -95,6 +95,8 @@ export interface SetVisibilityConfigInput {
   salesPhotoViewLevels?: string[];
   /** Approve-override (optional, tenant-scoped): reviewers may approve over a rejection; ABSENT = carried over. */
   allowApproveOverride?: boolean;
+  /** Override grace (optional, tenant-scoped): whole IST days after a window closes, 0–10; ABSENT = carried over. */
+  overrideGraceDays?: number;
   /** Visibility campaigns (optional, Gifsy Admin only, needs frequencyPerMonth 1); ABSENT = carried over. */
   campaigns?: boolean;
 }

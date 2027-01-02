@@ -238,6 +238,62 @@ export function livePayoutRail(stored: PayoutRailValues): PayoutRail | null {
   return null;
 }
 
+/**
+ * THE "no payout method on file" definition (owner 2027-01-01): the partner's RAW stored routing values carry NO
+ * complete rail — no non-empty UPI ID AND not (a non-empty account number AND a non-empty IFSC). Bank name / account
+ * holder alone route nothing and don't count. A stored-but-hidden (unverified self-captured) rail IS on file.
+ * Pass the RAW partner columns (never the display-hidden copy). Mirror: platform/src/lib/payout-rail.ts (the wizard
+ * reads the server's verdict, existingKyc.payoutNotOnFile — it never re-judges).
+ */
+export function isPayoutMissingOnFile(stored: PayoutRailValues | null | undefined): boolean {
+  // OWNER DECISION 2027-01-01 ("any payout on file counts"): a UPI ID or a complete bank account on file counts as
+  // payment details REGARDLESS of the outlet mandate / tenant UPI gate (the allowed-rails reading was reverted). The
+  // rail a NEW entry may use still follows the mandate + UPI gate (resolveReKycPayout / the wizard).
+  return livePayoutRail(stored ?? {}) === null;
+}
+
+/**
+ * Approval race (owner 2027-01-01): ANY re-KYC submitted while NO payout method was on file (admin-flagged payment,
+ * blanket re-KYC, or the nothing-on-file opening) records the live routing values it saw (canonical) under this key. Approval REFUSES (409) when the
+ * row-locked partner's routing differs — a payout saved after submission is never silently overwritten. Internal
+ * bookkeeping: never written to the partner, stripped from every outward surface (stripPayoutCarried).
+ */
+export const PAYOUT_ON_FILE_SNAPSHOT_KEY = 'payoutOnFileAtSubmit';
+
+/** The canonical routing snapshot recorded under PAYOUT_ON_FILE_SNAPSHOT_KEY (ChannelPartner keys; '' = empty). */
+export function payoutOnFileSnapshot(live: LivePayoutRouting | null | undefined): Record<string, string> {
+  const l = (live ?? {}) as Record<string, unknown>;
+  return {
+    upiId: canonicalRouting('upiId', l.upiId) ?? '',
+    bankAccountNumber: canonicalRouting('bankAccountNumber', l.bankAccountNumber) ?? '',
+    ifscCode: canonicalRouting('ifscCode', l.ifscCode) ?? '',
+  };
+}
+
+/** True when the proposal carries a draft-time snapshot and the live (row-locked) routing no longer matches it. */
+export function payoutOnFileChangedSinceSubmit(proposal: Record<string, unknown>, live: LivePayoutRouting): boolean {
+  const snap = proposal[PAYOUT_ON_FILE_SNAPSHOT_KEY];
+  if (!snap || typeof snap !== 'object' || Array.isArray(snap)) return false;
+  const now = payoutOnFileSnapshot(live);
+  const was = snap as Record<string, unknown>;
+  return (Object.keys(now) as (keyof typeof now)[]).some((k) => (typeof was[k] === 'string' ? was[k] : '') !== now[k]);
+}
+
+/** 400 when a re-KYC could set a payout method, none is on file, and the rep chose / entered none (both rails allowed). */
+export const NO_PAYOUT_ON_FILE_MESSAGE =
+  'This outlet has no payment details on file — choose Bank or UPI and enter the payment details before submitting.';
+
+/** The NO_PAYOUT_ON_FILE message for the rails the mandate / tenant UPI gate permit (names only what the rep can pick). */
+export function noPayoutOnFileMessage(permitted: readonly PayoutRail[]): string {
+  if (permitted.length === 1 && permitted[0] === 'bank') {
+    return 'This outlet has no payment details on file — enter the bank details before submitting.';
+  }
+  if (permitted.length === 1 && permitted[0] === 'upi') {
+    return 'This outlet has no payment details on file — enter a UPI ID before submitting.';
+  }
+  return NO_PAYOUT_ON_FILE_MESSAGE;
+}
+
 export interface ReKycPayoutInput {
   /** body.paymentMode as sent (anything other than 'upi' | 'bank' counts as not sent). */
   requestedMode: unknown;
@@ -291,10 +347,23 @@ export function resolveReKycPayoutRail(input: Omit<ReKycPayoutInput, 'submitted'
  *     fields of the other rail are ignored.
  *  d. payoutRail (and paymentMode) = C only when a routing field of C is staged — only then does
  *     approval clear the other rail.
+ *  e. C null, NO payout method on file (isPayoutMissingOnFile) and a permitted rail IS reachable → error
+ *     NO_PAYOUT_ON_FILE_MESSAGE (never a silent re-KYC that leaves the partner unpayable).
  */
 export function resolveReKycPayout(input: ReKycPayoutInput): ReKycPayoutDecision {
   const rail = resolveReKycPayoutRail(input);
-  if (!rail) return { rail: null, stageFields: [], payoutRail: null, error: null };
+  if (!rail) {
+    // e. NO SILENT PASS-THROUGH (owner 2027-01-01): the partner has NO payout method on file and the rep COULD set one
+    //    (a permitted rail is reachable — e.g. the payment group is open) but chose none → refuse with a reason the rep
+    //    can act on. A re-KYC that can't reach any rail (payment locked) is never refused for it.
+    const usable = (['bank', 'upi'] as const).filter(
+      (r) => input.isRailAllowed(r) && isPayoutRailReachable(r, input.editable, input.stored),
+    );
+    if (usable.length > 0 && isPayoutMissingOnFile(input.stored)) {
+      return { rail: null, stageFields: [], payoutRail: null, error: noPayoutOnFileMessage(usable) };
+    }
+    return { rail: null, stageFields: [], payoutRail: null, error: null };
+  }
   const { editable, submitted, stored } = input;
   if (!isPayoutRailCompleteForSubmission(rail, editable, submitted, stored)) {
     const missing = missingEditablePayoutRoutingFields(rail, editable, submitted);
@@ -417,9 +486,12 @@ export function payoutCarriedChanged(proposal: Record<string, unknown>, live: Li
 /** The proposal WITHOUT the internal payoutCarried bookkeeping (for every outward-facing surface). */
 export function stripPayoutCarried<T>(proposal: T): T {
   if (!proposal || typeof proposal !== 'object' || Array.isArray(proposal)) return proposal;
-  if (!(PAYOUT_CARRIED_KEY in (proposal as Record<string, unknown>))) return proposal;
-  const { [PAYOUT_CARRIED_KEY]: _omit, ...rest } = proposal as Record<string, unknown>;
+  const p = proposal as Record<string, unknown>;
+  // Both internal bookkeeping keys (payoutCarried + the nothing-on-file snapshot) — may hold hidden live values.
+  if (!(PAYOUT_CARRIED_KEY in p) && !(PAYOUT_ON_FILE_SNAPSHOT_KEY in p)) return proposal;
+  const { [PAYOUT_CARRIED_KEY]: _omit, [PAYOUT_ON_FILE_SNAPSHOT_KEY]: _omit2, ...rest } = p;
   void _omit;
+  void _omit2;
   return rest as T;
 }
 

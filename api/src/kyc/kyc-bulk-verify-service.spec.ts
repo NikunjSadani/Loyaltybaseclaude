@@ -220,6 +220,32 @@ describe('KycService.bulkVerify (Task 3.4c)', () => {
       expect(result.errors).toHaveLength(0);
     });
 
+    it('audit #5: an approving row whose approval leaves NO payout method → a per-row warning (none when a payout stays)', async () => {
+      const file = { buffer: makeXlsx([allApproveRow(SUB_ID)]), size: 1 } as Express.Multer.File;
+      mockPrisma.kycSubmission.findMany
+        .mockResolvedValueOnce([{ id: SUB_ID }]) // pending ids
+        .mockResolvedValueOnce([{
+          id: SUB_ID, proposedPartner: { phone: '9000000001' },
+          partner: { upiId: null, bankAccountNumber: null, ifscCode: null, outlets: [{ reKycFlags: { mobileNumber: true } }] },
+        }]);
+      const res = (await service.bulkVerify(gifsy, file, false)) as { warnings?: Array<{ submissionId: string; message: string }> };
+      expect(res.warnings).toEqual([expect.objectContaining({ submissionId: SUB_ID, message: 'Approving leaves this outlet unable to receive payouts' })]);
+
+      mockPrisma.kycSubmission.findMany
+        .mockResolvedValueOnce([{ id: SUB_ID }])
+        .mockResolvedValueOnce([{
+          id: SUB_ID, proposedPartner: null,
+          partner: { upiId: 'a@upi', bankAccountNumber: null, ifscCode: null, outlets: [{ reKycFlags: null }] },
+        }]);
+      const ok = (await service.bulkVerify(gifsy, file, false)) as { warnings?: unknown[] };
+      expect(ok.warnings).toBeUndefined();
+
+      // read failure → LOUD per-row "couldn't check", never silent
+      mockPrisma.kycSubmission.findMany.mockResolvedValueOnce([{ id: SUB_ID }]).mockRejectedValueOnce(new Error('db down'));
+      const failed = (await service.bulkVerify(gifsy, file, false)) as { warnings?: Array<{ message: string }> };
+      expect(failed.warnings?.[0].message).toBe("Couldn't check payment details — please verify before approving");
+    });
+
     it('memory-safety: parse errors are capped at 500 with the true total + truncated flag', async () => {
       mockPrisma.kycSubmission.findMany.mockResolvedValueOnce([{ id: SUB_ID }]);
       const rows = Array.from({ length: 520 }, (_, i) => allApproveRow(`UNKNOWN-${i}`));

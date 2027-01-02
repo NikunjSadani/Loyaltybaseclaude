@@ -204,7 +204,7 @@ describe('zonal admin (ZONAL_ADMIN) on wheel routes: marked reads only', () => {
 
 describe('the real SpinResultsController (registered through SpinModule)', () => {
   const READS = ['campaigns', 'summary', 'outlets', 'outlet', 'winners'];
-  const NOT_ZONAL: Array<[string, string]> = [['exportXlsx', 'GET'], ['panPhotoLink', 'POST'], ['panPhoto', 'GET']];
+  const NOT_ZONAL: Array<[string, string]> = [['exportXlsx', 'GET'], ['caWinnersXlsx', 'GET'], ['panPhotoLink', 'POST'], ['panPhoto', 'GET']];
   const real = (handler: string, method = 'GET'): Route => ({ controller: SpinResultsController, handler, method });
   const ALL = [...READS.map((h) => real(h)), ...NOT_ZONAL.map(([h, m]) => real(h, m))];
 
@@ -231,7 +231,7 @@ describe('the real SpinResultsController (registered through SpinModule)', () =>
     ['scratchwheel', 'pass'],
     ['wheelonly', 'pass'],
     ['bothbad', 'pass'],
-  ])('zonal admin of %s: the five reads follow the table; the download and PAN photo routes are always refused', async (clientId, want) => {
+  ])('zonal admin of %s: the five reads follow the table; the download and PAN routes are always refused', async (clientId, want) => {
     const { guard } = makeGuard();
     const z = u('ZONAL_ADMIN', clientId);
     const refused = { message: SPIN_ZONAL_READ_ONLY_MESSAGE, details: { code: SPIN_ONLY_BLOCKED_CODE } };

@@ -66,7 +66,7 @@ const detailOf = (k: Kind) => ({
   ],
   claim: {
     ...claimOf(k),
-    deliveries: [{ attemptNo: 1, courier: 'BlueDart', trackingNumber: 'T1', dispatchedAt: '2026-10-01T09:00:00Z', outcome: 'FAILED', outcomeAt: '2026-10-02T09:00:00Z', ...(k === 'GIFSY' ? { outcomeNote: 'Shop shut', failedParcel: null } : {}) }],
+    deliveries: [{ attemptNo: 1, courier: 'BlueDart', trackingNumber: 'T1', dispatchedAt: '2026-10-01T09:00:00Z', outcome: 'FAILED', outcomeAt: '2026-10-02T09:00:00Z', ...(head(k) ? { outcomeNote: 'Shop shut', failedParcel: null } : {}) }],
   },
 });
 const counts = { outletsListed: 1234, outletsSpun: 800, spinsTotal: 3000, spinsUsed: 1700, spinsUnused: 1300, wins: 40, notChosen: 3, chosen: 0, submitted: 30, checked: 0, sentBack: 0, forfeited: 7, cancelled: 0 };
@@ -107,8 +107,8 @@ afterEach(() => vi.unstubAllGlobals());
 
 const text = () => document.body.textContent ?? '';
 /** What must never be drawn for people who are not sent it, not even as a label. */
-const GIFSY_ONLY = /PAN|chance|already won|re-?check|why it lost|opened from|shop shut|who gave/i;
-const HEAD_ONLY = /asha@example|email|cases|employee code|₹|gift value|winner's name|asha rao|main rd|address|not mapped to anyone/i;
+const GIFSY_ONLY = /PAN|chance|already won|re-?check|why it lost|opened from|who gave/i;
+const HEAD_ONLY = /asha@example|email|cases|employee code|₹|gift value|winner's name|asha rao|main rd|address|not mapped to anyone|shop shut/i;
 
 describe('home', () => {
   it('lists campaigns with state and India-time dates, and links to the results', async () => {
@@ -392,6 +392,32 @@ describe('lists', () => {
   });
 });
 
+describe('the winners for the CA', () => {
+  const NAME = 'Download winners for the CA';
+  it.each([...KINDS.map((k) => [k] as const)])('%s: the button is there for Gifsy only', async (k) => {
+    who.role = k === 'GIFSY' ? 'GIFSY_ADMIN' : 'CLIENT_ADMIN';
+    answers[`${API}/c1/summary`] = data(summaryOf(k));
+    render(<WheelSummaryPage />);
+    await screen.findByRole('list', { name: 'Totals' });
+    if (k === 'GIFSY') expect(await screen.findByRole('button', { name: NAME })).toBeInTheDocument();
+    else expect(screen.queryByRole('button', { name: NAME })).not.toBeInTheDocument();
+    if (k !== 'GIFSY') expect(text()).not.toMatch(/PAN/);
+  });
+
+  it('saves the file; a refusal is shown', async () => {
+    who.role = 'GIFSY_ADMIN';
+    answers[`${API}/c1/summary`] = data(summaryOf('GIFSY'));
+    const url = `${API}/c1/ca-winners.xlsx`;
+    answers[url] = { ...(refusal(500, 'Something broke') as object), headers: { 'content-type': 'application/json' } };
+    render(<WheelSummaryPage />);
+    fireEvent.click(await screen.findByRole('button', { name: NAME }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Download of the winners for the CA failed: Something broke');
+    answers[url] = { blob: new Blob(['x']), headers: { 'content-type': 'application/vnd.ms-excel', 'content-disposition': 'attachment; filename="ca.xlsx"' } };
+    fireEvent.click(screen.getByRole('button', { name: NAME }));
+    expect(await screen.findByText('Saved ca.xlsx.')).toBeInTheDocument();
+  });
+});
+
 describe('outlet detail', () => {
   const openDetail = async (k: Kind, change: (d: ReturnType<typeof detailOf>) => object = (d) => d) => {
     answers[`${API}/c1/outlets/e1`] = data(change(detailOf(k)));
@@ -413,8 +439,10 @@ describe('outlet detail', () => {
       'Gift', ...(head(k) ? ['Gift value'] : []), 'Delivery', ...(head(k) ? ["Winner's name", 'Address'] : []),
       ...(k === 'GIFSY' ? ['Who gave the details', 'PAN number', 'Where the PAN came from'] : []),
       ...parcel,
-      ...(k === 'GIFSY' ? ['What happened to the parcel', 'Note'] : []),
+      ...(head(k) ? ['What happened to the parcel', 'Why it failed'] : []),
     ]);
+    // Parcel dates are days: no time beside them.
+    for (const day of ['01 Oct 2026', '02 Oct 2026']) expect(screen.getByText(day)).toBeInTheDocument();
     const spins = screen.getByRole('table', { name: 'Spin history' });
     expect(within(spins).getAllByRole('columnheader').map((h) => h.textContent)).toEqual(['Spin', 'Result', 'Time', ...(k === 'GIFSY' ? ['Why it lost', 'Win chance used', 'Opened from'] : [])]);
     expect(within(screen.getByRole('list', { name: 'What has happened so far' })).getAllByRole('listitem').map((l) => l.textContent)).toEqual([

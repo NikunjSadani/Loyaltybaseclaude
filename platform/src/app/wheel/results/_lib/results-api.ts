@@ -166,6 +166,8 @@ export const summaryUrl = (campaignId: string) => `${campaignApi(campaignId)}/su
 export const listUrl = (campaignId: string, list: 'outlets' | 'winners', query: string) => withQuery(`${campaignApi(campaignId)}/${list}`, query);
 export const outletUrl = (campaignId: string, entryId: string) => `${campaignApi(campaignId)}/outlets/${enc(entryId)}`;
 export const exportUrl = (campaignId: string, query: string) => withQuery(`${campaignApi(campaignId)}/export.xlsx`, query);
+/** The winners with PAN numbers, for the CA. Gifsy only; always the whole campaign. */
+export const caWinnersUrl = (campaignId: string) => `${campaignApi(campaignId)}/ca-winners.xlsx`;
 export const panPhotoLinkUrl = (campaignId: string, winId: string) => `${campaignApi(campaignId)}/winners/${enc(winId)}/pan-photo-link`;
 
 /** The screens. */

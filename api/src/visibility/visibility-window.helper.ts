@@ -169,6 +169,44 @@ export function isWindowClosed(windowKey: string, nowUtc: Date, freq: number): b
   return compareYmd(windowEnd, today) < 0;
 }
 
+/**
+ * Approve-override grace (owner 2027-01-01): the IST calendar dates of a window's LAST day (`closedOn`) and of the last
+ * day the override is still allowed (`graceUntil` = closedOn + graceDays). Both 'YYYY-MM-DD'. Reuses the SAME window end
+ * as isWindowClosed (windowBoundsForKey) — no second notion of "closed". Throws like isWindowClosed on a bad key/freq.
+ */
+export function overrideGraceDates(
+  windowKey: string,
+  freq: number,
+  graceDays: number,
+): { closedOn: string; graceUntil: string } {
+  const m = WINDOW_KEY_RE.exec(windowKey);
+  if (!m) {
+    throw new Error(`Invalid window key "${windowKey}" — expected YYYY-MM-Pn`);
+  }
+  const year = Number(m[1]);
+  const monthNum = Number(m[2]);
+  const { endDay } = windowBoundsForKey(windowKey, freq);
+  const grace = Number.isInteger(graceDays) && graceDays > 0 ? graceDays : 0;
+  const ymd = (d: Date) => d.toISOString().slice(0, 10);
+  // Pure calendar arithmetic on UTC dates (day overflow rolls months/years) — timezone-independent.
+  return {
+    closedOn: ymd(new Date(Date.UTC(year, monthNum - 1, endDay))),
+    graceUntil: ymd(new Date(Date.UTC(year, monthNum - 1, endDay + grace))),
+  };
+}
+
+/**
+ * True iff the approve-override is no longer allowed: today's IST date is strictly after the window's last day +
+ * graceDays. graceDays 0 ⇒ EXACTLY isWindowClosed (the 2026-12-23 rule). E.g. the Dec window (ends 31 Dec) with 3 days
+ * → allowed through 3 Jan 23:59:59.999 IST, over from 4 Jan 00:00 IST.
+ */
+export function isOverrideGraceOver(windowKey: string, nowUtc: Date, freq: number, graceDays: number): boolean {
+  const { graceUntil } = overrideGraceDates(windowKey, freq, graceDays);
+  const t = istParts(nowUtc);
+  const today = `${t.year}-${String(t.monthNum).padStart(2, '0')}-${String(t.day).padStart(2, '0')}`;
+  return graceUntil < today;
+}
+
 /** Compare two {year, monthNum, day} calendar dates: <0, 0, or >0. */
 function compareYmd(
   a: { year: number; monthNum: number; day: number },

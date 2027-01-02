@@ -544,7 +544,7 @@ describe('edit', () => {
     expect(await row(win.id)).toMatchObject({ kycSubmissionId: null, submittedAt: win.submittedAt, consentText: 'as ticked' });
     const [c] = await changes(win.id);
     expect(c).toMatchObject({ action: 'CLAIM_EDIT', reason: 'Phoned the outlet', actorUserId: 'admin1', before: { panNumber: PAN, panSource: 'KYC', claimStatus: 'CHECKED' }, after: { panNumber: NEW_PAN, panSource: 'GIFSY', claimStatus: 'SUBMITTED' }, replacedFileKeys: [] });
-    expect(c.filesDeleteAfter!.getTime()).toBeGreaterThan(fromNow(364 * 24 * HOUR).getTime());
+    expect(c.filesDeleteAfter!.getTime()).toBeGreaterThan(fromNow(7 * 365 * 24 * HOUR).getTime());
   });
 
   it('an address edit keeps CHECKED, and warns once a parcel has left', async () => {

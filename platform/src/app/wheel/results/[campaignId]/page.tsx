@@ -7,7 +7,7 @@ import { useParams } from 'next/navigation';
 import { Card } from '@/components/ui/card';
 import { cn } from '@/lib/utils';
 import { ErrorBox, Loading } from '../../../scratch/_components/scratch-shared';
-import { CampaignHeader, Empty, ExcelDownload, LINK, TableBox } from '../_components/results-ui';
+import { CaListDownload, CampaignHeader, Empty, ExcelDownload, LINK, TableBox } from '../_components/results-ui';
 import { listPath, listUrl, summaryUrl, useLoad, type ClaimStatus, type Counts, type ListReply, type OutletRow, type SummaryReply } from '../_lib/results-api';
 import { CLAIM_TEXT, count, noOutletsText, plural } from '../_lib/results-text';
 
@@ -23,7 +23,14 @@ export default function WheelSummaryPage() {
         campaignId={campaignId}
         tab="Summary"
         reply={reply}
-        actions={reply && <ExcelDownload campaign={reply.campaign} scope={reply.scope} query="" filtered={false} />}
+        actions={
+          reply && (
+            <div className="flex w-full flex-col gap-4 sm:w-auto">
+              <ExcelDownload campaign={reply.campaign} scope={reply.scope} query="" filtered={false} />
+              <CaListDownload campaign={reply.campaign} />
+            </div>
+          )
+        }
       />
       {load.status === 'loading' && <Loading label="Loading the summary…" />}
       {load.status === 'error' && <ErrorBox message={`Couldn't load the summary: ${load.message}`} onRetry={retry} />}

@@ -50,6 +50,7 @@ import {
   type GovRegistrationDocType,
 } from '../common/gov-registration';
 import { hasReKycFlags, reKycTextIssues, type ReKycFlags } from '../common/rekyc-fields';
+import { isCompletePayoutRail, isPayoutMissingOnFile } from '../common/payout-rail.helper';
 import { loadGovRegistrationDocs } from '../kyc/gov-registration-scope';
 import {
   SS_SUBMITTER_MESSAGE, SUBSTOCKIST_POLICY, isSubstockistSubmitterLevel, substockistPanIssueOnFile,
@@ -3778,6 +3779,34 @@ export class SalesService {
                           pincode: outlet.pincode,
                         }),
                       }
+                    : {}),
+                  // Field-flagged re-KYC only: "nothing on file ⇒ payment opens" (owner 2027-01-01). TRUE when the
+                  // partner has NO payout method on file (RAW columns — isPayoutMissingOnFile, the SAME verdict
+                  // KycService.create() applies) → the wizard opens the payment group (rekyc-fields withPayoutNotOnFile)
+                  // and requires it. Key absent otherwise (every other payload unchanged).
+                  ...(hasReKycFlags(outlet.reKycFlags as ReKycFlags) &&
+                  isPayoutMissingOnFile({
+                    upiId: partner.upiId,
+                    accountNumber: partner.bankAccountNumber,
+                    ifscCode: partner.ifscCode,
+                  })
+                    ? { payoutNotOnFile: true as const }
+                    : {}),
+                  // Audit #8: a payout captured at redemption and NOT yet verified IS on file but is hidden from the rep
+                  // (blank fields above) → the wizard explains why payment stays locked. Key absent otherwise.
+                  ...(!payoutVerified &&
+                  hasReKycFlags(outlet.reKycFlags as ReKycFlags) &&
+                  !isPayoutMissingOnFile({
+                    upiId: partner.upiId,
+                    accountNumber: partner.bankAccountNumber,
+                    ifscCode: partner.ifscCode,
+                  })
+                    ? { payoutHiddenOnFile: true as const }
+                    : {}),
+                  // Audit #7 (cheque-wording parity): a COMPLETE bank account (account + IFSC) is on file — RAW columns,
+                  // so a hidden / unverified one counts — exactly the server's hadAccount rule for the cheque message.
+                  ...(isCompletePayoutRail('bank', { accountNumber: partner.bankAccountNumber, ifscCode: partner.ifscCode })
+                    ? { bankOnFile: true as const }
                     : {}),
                   ...(govRegDocsBySubmission
                     ? {

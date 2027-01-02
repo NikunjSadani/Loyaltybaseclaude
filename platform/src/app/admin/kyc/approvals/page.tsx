@@ -126,6 +126,8 @@ interface KycVerifyPreviewResult {
   errorCount?: number
   errorsTruncated?: boolean
   summary: { rowsParsed: number; fieldsSet: number; errors: number }
+  /** Non-blocking per-row warnings (e.g. "Approving leaves this outlet unable to receive payouts"). */
+  warnings?: { rowNumber: number; submissionId: string; message: string }[]
 }
 
 /** One failed submission on commit. outletCode / outletName / rowNumber are shown when the API sends them
@@ -651,6 +653,14 @@ export default function KycApprovalsPage() {
                   total={previewResult.errorCount}
                   truncated={previewResult.errorsTruncated}
                 />
+              )}
+              {(previewResult.warnings ?? []).length > 0 && (
+                <ul data-testid="bulk-verify-warnings" role="status"
+                  className="mt-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-2 space-y-0.5">
+                  {(previewResult.warnings ?? []).map((w) => (
+                    <li key={`${w.rowNumber}-${w.submissionId}`}>Row {w.rowNumber} ({w.submissionId}): {w.message}</li>
+                  ))}
+                </ul>
               )}
             </div>
           )}

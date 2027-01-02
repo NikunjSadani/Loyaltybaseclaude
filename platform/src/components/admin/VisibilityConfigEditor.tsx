@@ -15,6 +15,8 @@
  *     sales app; none ticked = OFF.
  *   - allowApproveOverride (optional, tenant-scoped, default OFF): reviewers may approve a capture whose photo
  *     was rejected ("Approve anyway"), recorded as an override.
+ *   - overrideGraceDays (optional, tenant-scoped, default 0, owner-only): days after a window closes during which the
+ *     override is still allowed (0–10).
  *   - campaigns (optional, per-tenant switch, default OFF — VISIBILITY-CAMPAIGNS-DESIGN.md): Gifsy Admin only, needs
  *     frequency 1 (the server refuses otherwise; its reason is shown). Sent only when changed, like the override.
  *
@@ -50,6 +52,9 @@ const DEFAULT_CONFIG: VisibilityConfig = {
   programs: [],
   subPrograms: [],
 };
+
+/** Override grace days as stored: an integer 0–10, anything else = 0 (same rule as the API reader). */
+const graceOf = (v: unknown): number => (Number.isInteger(v) && (v as number) >= 0 && (v as number) <= 10 ? (v as number) : 0);
 
 const strList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
 
@@ -129,6 +134,9 @@ export function VisibilityConfigEditor() {
   // tab saving other settings can never flip it back.
   const isOwner = useIsGifsyAdmin();
   const [loadedOverride, setLoadedOverride] = useState(false);
+  // Override grace (owner 2027-01-01): same rules as the switch — owner-only, sent ONLY when changed.
+  const [loadedGrace, setLoadedGrace] = useState(0);
+  const graceDays = config.overrideGraceDays ?? 0;
   // Visibility campaigns switch (VISIBILITY-CAMPAIGNS-DESIGN.md): same owner-only + send-only-when-changed rules.
   const [loadedCampaigns, setLoadedCampaigns] = useState(false);
 
@@ -154,9 +162,11 @@ export function VisibilityConfigEditor() {
         subPrograms: strList(d?.subPrograms),
         salesPhotoViewLevels: strList(d?.salesPhotoViewLevels),
         allowApproveOverride: d?.allowApproveOverride === true,
+        overrideGraceDays: graceOf(d?.overrideGraceDays),
         campaigns: d?.campaigns === true,
       });
       setLoadedOverride(d?.allowApproveOverride === true);
+      setLoadedGrace(graceOf(d?.overrideGraceDays));
       setLoadedCampaigns(d?.campaigns === true);
     } else {
       setLoadError(res.error);
@@ -267,6 +277,8 @@ export function VisibilityConfigEditor() {
       ...((config.allowApproveOverride === true) !== loadedOverride
         ? { allowApproveOverride: config.allowApproveOverride === true }
         : {}),
+      // Override grace: sent ONLY when changed here (absent → the server keeps the stored value).
+      ...(graceDays !== loadedGrace ? { overrideGraceDays: graceDays } : {}),
       // Campaigns switch: sent ONLY when changed here (absent → the server keeps the stored value).
       ...(campaignsChanged ? { campaigns: config.campaigns === true } : {}),
     });
@@ -274,6 +286,7 @@ export function VisibilityConfigEditor() {
     if (res.success) {
       // The saved value is now the baseline (a second save without touching the toggle omits it again).
       setLoadedOverride(config.allowApproveOverride === true);
+      setLoadedGrace(graceDays);
       setLoadedCampaigns(config.campaigns === true);
       setMsg({ kind: 'ok', text: 'Visibility configuration saved.' });
       // The Campaigns tab / screens follow the tenant settings — refresh them so the change shows now.
@@ -501,6 +514,30 @@ export function VisibilityConfigEditor() {
             )}
           </div>
         </label>
+        {/* Override grace (owner 2027-01-01): days after a window closes during which "Approve anyway" still works. */}
+        <div className="flex items-start gap-3 pl-12" data-testid="visibility-override-grace">
+          <div className="space-y-1">
+            <label htmlFor="override-grace-days" className="text-xs font-medium text-gray-800">
+              Override grace period (days after the window closes)
+            </label>
+            <div className="flex items-center gap-2">
+              <select id="override-grace-days" value={graceDays} disabled={!isOwner}
+                aria-describedby="override-grace-help"
+                onChange={(e) => setConfig((c) => ({ ...c, overrideGraceDays: Number(e.target.value) }))}
+                className="border border-gray-300 rounded-lg px-2.5 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary)] disabled:opacity-60 disabled:cursor-not-allowed">
+                {Array.from({ length: 11 }, (_, n) => (
+                  <option key={n} value={n}>{n === 0 ? '0 — none' : `${n} day${n === 1 ? '' : 's'}`}</option>
+                ))}
+              </select>
+            </div>
+            <p id="override-grace-help" className="text-[11px] text-gray-500">
+              &quot;Approve anyway&quot; stays available for this many days after a window closes (until 11:59 pm IST on
+              the last grace day); 0 = only while the window is open. Applies only when the override above is on.
+              Compute the month&apos;s points only after the grace period ends.
+              {!isOwner && ' Only a Gifsy Admin can change this.'}
+            </p>
+          </div>
+        </div>
       </div>
 
       {/* Visibility campaigns (per-tenant switch, OFF by default; Gifsy Admin only; needs 1 capture a month) */}

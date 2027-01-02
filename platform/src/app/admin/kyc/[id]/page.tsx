@@ -27,6 +27,7 @@ import { readUnassumedGifsy } from '@/lib/kyc-doc-label';
 import { getAssumedBrand, getStoredUser } from '@/lib/auth-client';
 import {
   hasReKycFlags, reKycRemarks, flaggedLabels, flaggedDocTypes, type ReKycFlags, NOT_ON_FILE_FIELD_LABELS,
+  PAYOUT_MISSING_REVIEW_WARNING, viewerCanActNow,
 } from '@/lib/rekyc-fields';
 import type { EntityType, GSTRegistrationType } from '@/lib/invoice';
 import { SoDeclarationView } from '@/components/so-declaration-view';
@@ -121,6 +122,10 @@ interface ApiKycDetail {
   reKycFlags?: ReKycFlags;
   // Re-KYC "nothing on file": captured where NOTHING was on file (server getOne). Absent when none.
   reKycNotOnFile?: { fields: string[]; docTypes: string[] };
+  // Server getOne: approving leaves the outlet with NO payout method (bank or UPI). Absent otherwise.
+  payoutMissingAfterApproval?: boolean;
+  // Server live-approval view: the caller is the live approver at a field stage.
+  canAct?: boolean;
   // Wave-3 grouped child: per-field "current value matches the approved parent" map,
   // server-computed PRE-MASK (safe under PII masking). Keyed on panNumber/gstNumber/
   // bankAccountNumber/ifscCode/upiId/bankName/bankAccountHolder/ownerName/businessName/phone.
@@ -266,6 +271,9 @@ type KycDetailShape = {
   verificationItems: Array<{ fieldKey: string; decision: string; remark?: string | null; source?: string | null }>;
   reKycFlags: ReKycFlags;
   reKycNotOnFile?: { fields: string[]; docTypes: string[] };
+  payoutMissingAfterApproval: boolean;
+  /** Server live-approval view: this viewer is the live approver at a FIELD stage (absent / false otherwise). */
+  canAct: boolean;
   addressNameMismatch: boolean;
   // Re-KYC staged identity/payout changes (proposed vs current), or undefined when none.
   proposedChanges?: ProposedChanges;
@@ -674,6 +682,8 @@ function mapApiKycDetail(s: ApiKycDetail): KycDetailShape {
     id:               s.id,
     reKycFlags:       s.reKycFlags ?? null,
     reKycNotOnFile:   s.reKycNotOnFile ?? undefined,
+    payoutMissingAfterApproval: s.payoutMissingAfterApproval === true,
+    canAct: s.canAct === true,
     addressNameMismatch: s.addressNameMismatch === true,
     proposedChanges,
     parentVerified:   s.parentVerified ?? undefined,
@@ -1924,6 +1934,12 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
               newlyCapturedFieldLabels={kyc.reKycNotOnFile?.fields.map((f) => NOT_ON_FILE_FIELD_LABELS[f] ?? f)}
               approveDisabled={approveBlocked}
               approveDisabledReason={approveBlockedReason}
+              // Server getOne payoutMissingAfterApproval (awaiting review only) — shown beside the Approve action.
+              approveWarning={
+                kyc.payoutMissingAfterApproval && viewerCanActNow(kyc.status, kyc.canAct, perms.role)
+                  ? PAYOUT_MISSING_REVIEW_WARNING
+                  : undefined
+              }
             />
           </div>
 

@@ -202,6 +202,58 @@ describe('VISCFG — VisibilityConfigEditor', () => {
     expect(setConfig.mock.calls[0][0]).not.toHaveProperty('allowApproveOverride');
   });
 
+  it('VISCFG13: override grace hydrates (0 default / stored 3), is omitted when untouched, sent when changed; help text', async () => {
+    const base = { outletScope: ['SSS'], frequencyPerMonth: 1, allowedSalesLevels: ['SO'], geoFence: { enabled: false, radiusMeters: 50 } };
+    getConfig.mockResolvedValue({ success: true, data: base });
+    const { unmount } = render(<VisibilityConfigEditor />);
+    const sel = (await screen.findByLabelText('Override grace period (days after the window closes)')) as HTMLSelectElement;
+    expect(sel.value).toBe('0');
+    expect(sel.options).toHaveLength(11); // 0–10
+    expect(screen.getByTestId('visibility-override-grace')).toHaveTextContent(
+      "Compute the month's points only after the grace period ends.",
+    );
+    fireEvent.click(screen.getByRole('button', { name: /save configuration/i }));
+    await waitFor(() => expect(setConfig).toHaveBeenCalledTimes(1));
+    expect(setConfig.mock.calls[0][0]).not.toHaveProperty('overrideGraceDays');
+    setConfig.mockClear();
+    fireEvent.change(sel, { target: { value: '3' } });
+    fireEvent.click(screen.getByRole('button', { name: /save configuration/i }));
+    await waitFor(() => expect(setConfig).toHaveBeenCalledTimes(1));
+    expect(setConfig.mock.calls[0][0].overrideGraceDays).toBe(3);
+    // Saved value is the new baseline → the next untouched save omits it.
+    await screen.findByText('Visibility configuration saved.');
+    setConfig.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: /save configuration/i }));
+    await waitFor(() => expect(setConfig).toHaveBeenCalledTimes(1));
+    expect(setConfig.mock.calls[0][0]).not.toHaveProperty('overrideGraceDays');
+    unmount();
+    // A stored 3 hydrates as 3; setting 0 sends 0 (clears it).
+    setConfig.mockClear();
+    getConfig.mockResolvedValue({ success: true, data: { ...base, overrideGraceDays: 3 } });
+    render(<VisibilityConfigEditor />);
+    const sel2 = (await screen.findByLabelText('Override grace period (days after the window closes)')) as HTMLSelectElement;
+    await waitFor(() => expect(sel2.value).toBe('3'));
+    fireEvent.change(sel2, { target: { value: '0' } });
+    fireEvent.click(screen.getByRole('button', { name: /save configuration/i }));
+    await waitFor(() => expect(setConfig).toHaveBeenCalledTimes(1));
+    expect(setConfig.mock.calls[0][0].overrideGraceDays).toBe(0);
+  });
+
+  it('VISCFG14: a non-owner sees the grace select DISABLED; their save omits the key', async () => {
+    isOwner = false;
+    getConfig.mockResolvedValue({
+      success: true,
+      data: { outletScope: ['SSS'], frequencyPerMonth: 1, allowedSalesLevels: ['SO'], geoFence: { enabled: false, radiusMeters: 50 }, overrideGraceDays: 3 },
+    });
+    render(<VisibilityConfigEditor />);
+    const sel = await screen.findByLabelText('Override grace period (days after the window closes)');
+    expect(sel).toBeDisabled();
+    expect(screen.getByTestId('visibility-override-grace')).toHaveTextContent('Only a Gifsy Admin can change this.');
+    fireEvent.click(screen.getByRole('button', { name: /save configuration/i }));
+    await waitFor(() => expect(setConfig).toHaveBeenCalledTimes(1));
+    expect(setConfig.mock.calls[0][0]).not.toHaveProperty('overrideGraceDays');
+  });
+
   it('VISCFG10: a stored ON switch hydrates as ON', async () => {
     getConfig.mockResolvedValue({
       success: true,

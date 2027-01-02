@@ -35,7 +35,7 @@ import {
   ReversalAction,
 } from './dto/credits.dto';
 import { CreditAwardType } from '@prisma/client';
-import { PAYOUT_FILE_HEADERS } from './credits.helpers';
+import { PAYOUT_FILE_HEADERS, PAYOUT_RECORD_COPY_LABEL, generatePayoutFileBuffer } from './credits.helpers';
 import { RAISED_UNDER_OLD_ENGINE_MESSAGE, ReversalAttentionException, walletNotSequencedMessage } from '../wallet/reversal-policy';
 
 // ─── Mock wallet service ──────────────────────────────────────────────────────
@@ -2893,6 +2893,127 @@ describe('CreditsService', () => {
       expect(mockNotifications.notifyUserWithChannels).toHaveBeenCalledTimes(1);
     });
 
+    it('owner 2027-01-01 (Option B): an UNMARKED rebuilt copy (rows in a different order, today\'s Phone/Deactivated) applies each UTR to the RIGHT outlet\'s payouts', async () => {
+      mockPrisma.creditPayoutDownload.findFirst.mockResolvedValue({
+        id: 'd1', downloadCode, period: '2026-05', downloadedBy: 'g1',
+        entries: [
+          { id: 'e1', outletId: 'O1', status: 'PROCESSING', utr: null, amountPaise: BigInt(10000) },
+          { id: 'e2', outletId: 'O2', status: 'PROCESSING', utr: null, amountPaise: BigInt(7500) },
+          { id: 'e3', outletId: 'O2', status: 'PROCESSING', utr: null, amountPaise: BigInt(2500) },
+        ],
+      });
+      mockPrisma.creditPayoutEntry.findMany.mockResolvedValue([]);
+      mockTx.creditPayoutEntry.findMany
+        .mockResolvedValueOnce([
+          { id: 'e1', outletId: 'O1', status: 'PROCESSING', amountPaise: BigInt(10000), tdsDeductedPaise: 0n, tdsSection: null, period: '2026-05' },
+          { id: 'e2', outletId: 'O2', status: 'PROCESSING', amountPaise: BigInt(7500), tdsDeductedPaise: 0n, tdsSection: null, period: '2026-05' },
+          { id: 'e3', outletId: 'O2', status: 'PROCESSING', amountPaise: BigInt(2500), tdsDeductedPaise: 0n, tdsSection: null, period: '2026-05' },
+        ])
+        .mockResolvedValueOnce([{ id: 'e1', status: 'PAID' }, { id: 'e2', status: 'PAID' }, { id: 'e3', status: 'PAID' }]);
+      mockPrisma.outlet.findMany.mockResolvedValue([
+        { outletCode: 'O1', name: 'A', partnerId: 'p1', partner: { ownerName: 'A', phone: '9900000041' } },
+        { outletCode: 'O2', name: 'B', partnerId: 'p2', partner: { ownerName: 'B', phone: '9900000042' } },
+      ]);
+      // The same builder the copy uses, WITHOUT a copy mark (what an unmarked rebuilt copy is): O2 before O1, and
+      // Phone/Deactivated cells that differ from the original — the upload must ignore both.
+      const row = (outletId: string, amount: number, phone: string, isDeactivated: boolean) => ({
+        outletId, outletName: outletId, phone, bankName: '', accountNumber: '', ifscCode: '', upiId: '', kycStatus: 'APPROVED',
+        amount, isDeactivated, utrStatus: 'PENDING', entryIds: [],
+      });
+      const copy = generatePayoutFileBuffer({
+        id: downloadCode, creditBatchId: 'MULTI', period: '2026-05', groupType: 'STANDARD', status: 'OPEN',
+        downloadedAt: '2026-06-01T00:00:00Z', downloadedBy: 'g1', totalAmount: 200, bankSnapshots: [],
+        rows: [row('O2', 100, '9000000000', true), row('O1', 100, '9111111111', false)],
+      } as any, undefined, { title: `Payout File — May 2026 — ${downloadCode} — ${PAYOUT_RECORD_COPY_LABEL}` });
+      const aoa = XLSX.utils.sheet_to_json<any[]>(XLSX.read(copy, { type: 'buffer' }).Sheets.Payout, { header: 1, defval: '' });
+      const utrCol = aoa[1].indexOf('UTR');
+      const okCol = aoa[1].indexOf('Success/Failure');
+      for (const r of aoa.slice(2)) {
+        r[utrCol] = r[1] === 'O1' ? 'UTRALPHA0001' : 'UTRBETA00002';
+        r[okCol] = 'Success';
+      }
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'Payout');
+      const file = { buffer: XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer } as Express.Multer.File;
+
+      const res = (await service.uploadUtr(gifsy, 'd1', file, true)) as { applied: boolean; paidCount: number };
+      expect(res.applied).toBe(true);
+      expect(res.paidCount).toBe(2);
+      const flips = mockTx.creditPayoutEntry.updateMany.mock.calls.map((c: any[]) => c[0]);
+      expect(flips).toContainEqual({
+        where: { id: { in: ['e2', 'e3'] }, status: 'PROCESSING' },
+        data: { status: 'PAID', utr: 'UTRBETA00002', paidAt: expect.any(Date) },
+      });
+      expect(flips).toContainEqual({
+        where: { id: { in: ['e1'] }, status: 'PROCESSING' },
+        data: { status: 'PAID', utr: 'UTRALPHA0001', paidAt: expect.any(Date) },
+      });
+    });
+
+    it('owner 2027-01-01 end-to-end: the REAL rebuilt copy (payoutDownloadCopyFile) → uploadUtr flips only entries still PROCESSING, per outlet', async () => {
+      const rec = {
+        id: 'd1', clientId: 'deoleo', downloadCode, period: '2026-05', groupType: 'STANDARD', fieldId: null, fieldName: null,
+        downloadedBy: 'g1', downloadedAt: new Date('2026-06-01T05:00:00Z'), totalAmountPaise: BigInt(20000),
+        bankSnapshots: [
+          { outletId: 'O1', bankName: 'HDFC', accountNumber: '111', ifscCode: 'HDFC0001', upiId: '', phone: '9900000001', isDeactivated: false },
+          { outletId: 'O2', bankName: 'SBI', accountNumber: '222', ifscCode: 'SBIN0002', upiId: '', phone: '9900000002', isDeactivated: false },
+        ],
+        entries: [
+          { id: 'e1', outletId: 'O1', status: 'PROCESSING', utr: null, amountPaise: BigInt(10000) },
+          { id: 'e2', outletId: 'O2', status: 'PROCESSING', utr: null, amountPaise: BigInt(7500) },
+          { id: 'e3', outletId: 'O2', status: 'PROCESSING', utr: null, amountPaise: BigInt(2500) },
+        ],
+      };
+      mockPrisma.creditPayoutDownload.findFirst.mockResolvedValue(rec);
+      // Linked entries in a different order from the original file (O2 first).
+      const linked = [
+        { id: 'e2', outletId: 'O2', outletName: 'Beta', amountPaise: BigInt(7500), tdsDeductedPaise: BigInt(0), status: 'PROCESSING', utr: null },
+        { id: 'e3', outletId: 'O2', outletName: 'Beta', amountPaise: BigInt(2500), tdsDeductedPaise: BigInt(0), status: 'PROCESSING', utr: null },
+        { id: 'e1', outletId: 'O1', outletName: 'Alpha', amountPaise: BigInt(10000), tdsDeductedPaise: BigInt(0), status: 'PROCESSING', utr: null },
+      ];
+      mockPrisma.creditPayoutEntry.findMany.mockImplementation(async ({ where }: any) => {
+        if (where?.downloadId === 'd1') return linked;
+        if (where?.id?.in) return linked.filter((e) => where.id.in.includes(e.id)).map((e) => ({ id: e.id, status: 'PROCESSING', downloadId: 'd1' }));
+        return [];
+      });
+      mockPrisma.outlet.findMany.mockResolvedValue([
+        { outletCode: 'O1', name: 'A', phone: '', isActive: true, partnerId: 'p1', partner: { ownerName: 'A', phone: '9900000041', bankAccountNumber: '111' } },
+        { outletCode: 'O2', name: 'B', phone: '', isActive: true, partnerId: 'p2', partner: { ownerName: 'B', phone: '9900000042', bankAccountNumber: '222' } },
+      ]);
+      (mockPrisma as any).auditLog = { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({}) };
+
+      const copy = await service.payoutDownloadCopyFile(gifsy, 'd1', { acknowledgeRecordOnly: true });
+      expect(copy.preview).toMatchObject({ source: 'REBUILT', marked: false, rebuiltUnmarked: true });
+      const aoa = XLSX.utils.sheet_to_json<any[]>(XLSX.read(copy.buffer, { type: 'buffer' }).Sheets.Payout, { header: 1, defval: '' });
+      expect(String(aoa[0][0])).toContain('RECORD COPY');
+      expect(aoa.slice(2).map((r) => r[1])).toEqual(['O2', 'O1']);
+      const utrCol = aoa[1].indexOf('UTR');
+      const okCol = aoa[1].indexOf('Success/Failure');
+      for (const r of aoa.slice(2)) {
+        r[utrCol] = r[1] === 'O1' ? 'UTRALPHA0001' : 'UTRBETA00002';
+        r[okCol] = 'Success';
+      }
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'Payout');
+      const file = { buffer: XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer } as Express.Multer.File;
+
+      // Between the copy and the upload, e3 was settled by another apply: only PROCESSING entries may flip.
+      mockTx.creditPayoutEntry.findMany
+        .mockResolvedValueOnce([
+          { id: 'e1', outletId: 'O1', status: 'PROCESSING', amountPaise: BigInt(10000), tdsDeductedPaise: 0n, tdsSection: null, period: '2026-05' },
+          { id: 'e2', outletId: 'O2', status: 'PROCESSING', amountPaise: BigInt(7500), tdsDeductedPaise: 0n, tdsSection: null, period: '2026-05' },
+          { id: 'e3', outletId: 'O2', status: 'PAID', amountPaise: BigInt(2500), tdsDeductedPaise: 0n, tdsSection: null, period: '2026-05' },
+        ])
+        .mockResolvedValueOnce([{ id: 'e1', status: 'PAID' }, { id: 'e2', status: 'PAID' }, { id: 'e3', status: 'PAID' }]);
+      const res = (await service.uploadUtr(gifsy, 'd1', file, true)) as { applied: boolean; paidCount: number };
+      expect(res.applied).toBe(true);
+      const flips = mockTx.creditPayoutEntry.updateMany.mock.calls.map((c: any[]) => c[0]);
+      expect(flips).toContainEqual({ where: { id: { in: ['e2'] }, status: 'PROCESSING' }, data: { status: 'PAID', utr: 'UTRBETA00002', paidAt: expect.any(Date) } });
+      expect(flips).toContainEqual({ where: { id: { in: ['e1'] }, status: 'PROCESSING' }, data: { status: 'PAID', utr: 'UTRALPHA0001', paidAt: expect.any(Date) } });
+      expect(flips.some((f: any) => f.where?.id?.in?.includes('e3'))).toBe(false);
+      delete (mockPrisma as any).auditLog;
+    });
+
     it('owner 2026-11-25 "TDS invoice only on success": the 194C TDS hook runs for exactly the rows this apply PAID — never a FAILED one', async () => {
       mockPrisma.creditPayoutDownload.findFirst.mockResolvedValue({
         id: 'd1', downloadCode, period: '2026-05', downloadedBy: 'g1',
@@ -3239,6 +3360,147 @@ describe('CreditsService', () => {
         expect(mockTx.tdsDeductionEntry.createMany).toHaveBeenCalledTimes(1); // reversal NOT repeated
         expect(mockTx.autoInvoice.updateMany).toHaveBeenCalledTimes(1); // no re-lock attempt
         expect(entries.map((e) => e.status)).toEqual(['PAID', 'FAILED']);
+      });
+
+      // ─── Background UTR apply (owner 2027-01-01): runUtrApplyJob == the synchronous apply + job hooks ───
+      describe('background job run (runUtrApplyJob)', () => {
+        const bytesOf = (f: Express.Multer.File) => new Uint8Array(f.buffer);
+        /** The same DB, fresh: run the synchronous apply, capture its answer + every write; then reset. */
+        async function syncRun(initial: Ent[]) {
+          setupDb(initial);
+          const res = await service.uploadUtr(gifsy, 'd1', mixedFile(), true);
+          const writes = {
+            flips: mockTx.creditPayoutEntry.updateMany.mock.calls.map((c) => c[0]),
+            tds: mockTx.tdsDeductionEntry.createMany.mock.calls.map((c) => c[0]),
+            invoices: mockTx.autoInvoice.updateMany.mock.calls.map((c) => c[0]),
+            status: mockTx.creditPayoutDownload.updateMany.mock.calls.map((c) => c[0]),
+            userCalls: mockNotifications.notifyUser.mock.calls.map((c) => c[0]),
+            channelCalls: mockNotifications.notifyUserWithChannels.mock.calls.map((c) => c[0]),
+            finalStatuses: entries.map((e) => e.status),
+          };
+          jest.clearAllMocks();
+          return { res, writes };
+        }
+        // The in-tx outlet read the job uses for its outbox rows (same shape as the post-commit read).
+        const txOutlets = () =>
+          mockTx.outlet.findMany.mockImplementation(async (a?: { where?: { outletCode?: { in?: string[] } } }) =>
+            (a?.where?.outletCode?.in ?? []).map((code) => ({
+              outletCode: code,
+              partner: { ownerName: `Owner ${code}`, phone: `99000000${code.slice(1).padStart(2, '0')}`, userId: `u-${code}` },
+            })),
+          );
+
+        it('writes EXACTLY what the synchronous apply writes, returns the same answer, marks DONE inside the SAME transaction', async () => {
+          jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] });
+          jest.setSystemTime(new Date('2026-07-06T10:00:00.000Z'));
+          try {
+            const initial = [ent('e1', 'O1'), ent('e2', 'O2', { tdsDeductedPaise: 50000n, tdsSection: 'SEC_194C' })];
+            const sync = await syncRun(initial);
+
+            setupDb(initial);
+            txOutlets();
+            const order: string[] = [];
+            const inTx = jest.fn(async (tx: unknown, result: unknown) => {
+              expect(tx).toBe(mockTx); // the apply's own transaction
+              order.push('inTx');
+              void result;
+            });
+            const progress: Array<{ stage: string; processed: number; total: number }> = [];
+            const res = await service.runUtrApplyJob(gifsy, 'd1', bytesOf(mixedFile()), {
+              inTx, outbox: { sourceId: 'job-1' }, onProgress: (p) => { progress.push({ ...p }); },
+            });
+
+            // Same answer, same money writes, same final entry states.
+            expect(res).toEqual(sync.res);
+            expect(inTx).toHaveBeenCalledTimes(1);
+            expect(inTx.mock.calls[0][1]).toEqual(sync.res); // the DONE row carries exactly the answer
+            expect(mockTx.creditPayoutEntry.updateMany.mock.calls.map((c) => c[0])).toEqual(sync.writes.flips);
+            expect(mockTx.tdsDeductionEntry.createMany.mock.calls.map((c) => c[0])).toEqual(sync.writes.tds);
+            expect(mockTx.autoInvoice.updateMany.mock.calls.map((c) => c[0])).toEqual(sync.writes.invoices);
+            expect(mockTx.creditPayoutDownload.updateMany.mock.calls.map((c) => c[0])).toEqual(sync.writes.status);
+            expect(entries.map((e) => e.status)).toEqual(sync.writes.finalStatuses);
+            // ONE transaction, same options as before (all-or-nothing, 180 s).
+            expect(mockPrisma.$transaction).toHaveBeenCalledTimes(1);
+            expect(mockPrisma.$transaction.mock.calls[0][1]).toEqual({ timeout: 180_000, maxWait: 20_000 });
+            // Money NIT2: the job waits at most 10 s for the per-download lock (then the default again); the synchronous apply never sets it.
+            const rawSql = mockTx.$executeRaw.mock.calls.map((c: unknown[]) => String((c[0] as { sql?: string })?.sql ?? ''));
+            expect(rawSql).toEqual(expect.arrayContaining(["SET LOCAL lock_timeout = '10s'", 'SET LOCAL lock_timeout = DEFAULT']));
+            expect(sync.writes.flips.length).toBeGreaterThan(0);
+
+            // Nothing SENT from the job; the same messages are OUTBOX rows written in the transaction.
+            expect(mockNotifications.notifyUser).not.toHaveBeenCalled();
+            expect(mockNotifications.notifyUserWithChannels).not.toHaveBeenCalled();
+            expect(mockOutbox.enqueueMany).toHaveBeenCalledTimes(1);
+            expect(mockOutbox.enqueueMany.mock.calls[0][0]).toBe(mockTx);
+            expect(outboxRows.map((r) => [r.sourceType, r.sourceId, r.kind, r.dedupeKey])).toEqual([
+              ['PAYOUT_UTR_APPLY', 'job-1', 'PAYOUT_CREDITED_BELL', 'O1'],
+              ['PAYOUT_UTR_APPLY', 'job-1', 'PAYOUT_CREDITED', 'O1'],
+            ]);
+            // The drain makes the same WhatsApp call the synchronous apply made (only the PAID outlet, once).
+            await flushOutbox();
+            expect(mockNotifications.notifyUserWithChannels.mock.calls.map((c) => c[0])).toEqual(sync.writes.channelCalls);
+            expect(mockNotifications.notifyUser.mock.calls.map((c) => c[0])).toEqual([
+              { userId: 'u-O1', subject: 'Payout credited', body: 'Your payout of ₹100.00 for May 2026 has been credited to your bank (UTR UTR11112222).', url: '/partner/wallet', event: 'PAYOUT_CREDITED' },
+            ]);
+
+            // Progress: checking → applying (0 / 2) → finishing (2 / 2).
+            expect(progress[0]).toEqual({ stage: 'CHECKING', processed: 0, total: 0 });
+            expect(progress).toContainEqual({ stage: 'APPLYING', processed: 0, total: 2 });
+            expect(progress.at(-1)).toEqual({ stage: 'FINISHING', processed: 2, total: 2 });
+          } finally {
+            jest.useRealTimers();
+          }
+        });
+
+        it('idempotent re-run: the same file again (job retried after a crash that DID commit) writes nothing, queues no message', async () => {
+          setupDb([ent('e1', 'O1'), ent('e2', 'O2', { tdsDeductedPaise: 50000n, tdsSection: 'SEC_194C' })]);
+          txOutlets();
+          await service.runUtrApplyJob(gifsy, 'd1', bytesOf(mixedFile()), { outbox: { sourceId: 'job-1' }, inTx: jest.fn() });
+          expect(outboxRows).toHaveLength(2);
+          outboxRows.length = 0;
+          mockOutbox.enqueueMany.mockClear();
+          mockTx.tdsDeductionEntry.createMany.mockClear();
+
+          const inTx = jest.fn();
+          const again = await service.runUtrApplyJob(gifsy, 'd1', bytesOf(mixedFile()), { outbox: { sourceId: 'job-2' }, inTx });
+          expect(again).toMatchObject({ applied: true, noop: true, paidCount: 0, failedCount: 0, skippedCount: 2, message: 'Already applied — nothing to change' });
+          expect(inTx).toHaveBeenCalledTimes(1); // the no-op still ends the job DONE, inside its (lock + recompute) transaction
+          expect(mockOutbox.enqueueMany).not.toHaveBeenCalled(); // nobody notified twice
+          expect(mockTx.tdsDeductionEntry.createMany).not.toHaveBeenCalled(); // reversal not repeated
+          expect(entries.map((e) => e.status)).toEqual(['PAID', 'FAILED']);
+        });
+
+        it('all-or-nothing: a throw from the DONE write (lost claim) propagates out of the transaction — nothing is committed by the caller', async () => {
+          setupDb([ent('e1', 'O1')]);
+          txOutlets();
+          const lost = new Error('claim lost');
+          await expect(
+            service.runUtrApplyJob(gifsy, 'd1', bytesOf(buildUtrFile([[downloadCode, 'O1', 'UTR11112222', 'Success', '']])), {
+              outbox: { sourceId: 'job-1' }, inTx: async () => { throw lost; },
+            }),
+          ).rejects.toBe(lost);
+          // The real $transaction rolls every write of the callback back on this throw; nothing is sent post-commit either.
+          expect(mockNotifications.notifyUser).not.toHaveBeenCalled();
+          expect(mockNotifications.notifyUserWithChannels).not.toHaveBeenCalled();
+        });
+
+        it('the same refusals as the synchronous apply: 404 outside the tenant, 400 on a file with errors (nothing written)', async () => {
+          mockPrisma.creditPayoutDownload.findFirst.mockResolvedValue(null);
+          await expect(service.runUtrApplyJob(gifsy, 'd1', bytesOf(mixedFile()), { outbox: { sourceId: 'j' } })).rejects.toBeInstanceOf(NotFoundException);
+          await expect(service.precheckUtrApply(gifsy, 'd1', mixedFile())).rejects.toBeInstanceOf(NotFoundException);
+
+          setupDb([ent('e1', 'O1')]);
+          const bad = buildUtrFile([[downloadCode, 'O1', '', 'Success', '']]); // missing UTR → ERROR row
+          await expect(service.runUtrApplyJob(gifsy, 'd1', bytesOf(bad), { outbox: { sourceId: 'j' } })).rejects.toBeInstanceOf(BadRequestException);
+          await expect(service.precheckUtrApply(gifsy, 'd1', bad)).rejects.toThrow('Cannot apply — parse result has errors or no valid rows');
+          await expect(service.precheckUtrApply(gifsy, 'd1', undefined)).rejects.toThrow('No file uploaded');
+          expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+          // The precheck of a good file: tenant-scoped lookup, OK-row total, nothing written.
+          setupDb([ent('e1', 'O1'), ent('e2', 'O2')]);
+          await expect(service.precheckUtrApply(gifsy, 'd1', mixedFile())).resolves.toEqual({ downloadId: 'd1', downloadCode, total: 2 });
+          expect(mockPrisma.creditPayoutDownload.findFirst.mock.calls.at(-1)![0].where).toEqual({ id: 'd1', clientId: 'deoleo' });
+          expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+        });
       });
 
       it('an all-already-applied file applies as a no-op (no entry writes, no notifications) and previews as noop', async () => {

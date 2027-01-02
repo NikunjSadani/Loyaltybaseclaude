@@ -45,7 +45,8 @@ export class SalesImportDrainController {
     const want = Buffer.from(expected);
     if (got.length !== want.length || !timingSafeEqual(got, want)) throw new ForbiddenException('Invalid drain secret');
     // Background Apply / Recalculate jobs (2026-11-18) run in the same worker: a queued (or stale) job is a reason to kick.
-    if (!(await hasClaimableImports(this.prisma)) && !(await this.jobs.hasClaimable())) {
+    // The background UTR apply (2027-01-01) runs in the same worker too (registered on the runner).
+    if (!(await hasClaimableImports(this.prisma)) && !(await this.jobs.hasClaimable()) && !(await this.runner.hasExtraClaimable())) {
       const deadline = Date.now() + DRAIN_DEADLINE_MS;
       await this.retention.sweep({ limit: 50, deadline }); // never throws; starts nothing that could pass the deadline
       return { kicked: false };
