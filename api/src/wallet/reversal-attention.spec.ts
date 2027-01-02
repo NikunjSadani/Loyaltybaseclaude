@@ -588,6 +588,11 @@ describe('GET reversal-engine/wallets-in-debt (audit item 9 + fix rounds 3/4 + o
         id: o.id ?? `octfix_${walletId}_${o.runId ?? 'r564557c37277'}`,
         creditTxId: `tx_${walletId}`,
         createdAt: o.at ?? corrAt,
+        // Where the October credit sits in the passbook. The service must IGNORE these: comparing them with the last ≥ 0
+        // row hid the reason on prod. Kept in the fixture so that going back to that comparison fails the tests below.
+        creditSeq: 8,
+        creditAt: new Date('2026-11-05T06:00:00Z'),
+        oldValues: { creditTx: { id: `tx_${walletId}`, points: 2000, seq: 8 } },
         metadata: {
           runId: o.runId ?? 'r564557c37277', reason: 'Owner-requested …', batchId: 'CB-2026-10-001', outletCode: 'O1', walletId,
           delta: o.delta ?? -(restored + owed + holdings),
@@ -636,6 +641,16 @@ describe('GET reversal-engine/wallets-in-debt (audit item 9 + fix rounds 3/4 + o
       const recovered = new Date(corrAt.getTime() + 86_400_000);
       const { svc } = harness([], [{ walletId: 'w1', _max: { seq: 30, createdAt: recovered } }], [], false, [corr('w1', { owed: 100 })]);
       expect((await svc.walletsInDebt('bajaj')).wallets[0]).toMatchObject({ sources: [], note: expect.stringMatching(/imported/) });
+    });
+
+    it('a run before the wallet recovered is not counted; a later run on the same credit is (filtered per run, before netting)', async () => {
+      const recovered = new Date(corrAt.getTime() + 86_400_000);
+      const later = new Date(corrAt.getTime() + 2 * 86_400_000);
+      const { svc } = harness([], [{ walletId: 'w1', _max: { seq: 30, createdAt: recovered } }], [], false, [
+        corr('w1', { owed: 100, runId: 'rA' }),
+        corr('w1', { owed: 50, runId: 'rB', at: later }),
+      ]);
+      expect((await svc.walletsInDebt('bajaj')).wallets[0].sources).toMatchObject([{ kind: 'OCT_POINTS_CORRECTION', debtAddedPoints: 50, runId: 'rB' }]);
     });
 
     it('keeps existing reasons — a reversal AND the correction are both listed, oldest first', async () => {
