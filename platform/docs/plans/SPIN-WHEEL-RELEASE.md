@@ -11,7 +11,7 @@ Prepared 2027-01-02. **Not released. Every step marked OWNER needs the owner's o
 - No new secret or setting. `EDGE_SECRET`, `GCS_BUCKET` and `MSG91_AUTH_KEY` are present on production (names checked 2027-01-02).
 
 ## Steps
-1. Full gates green on the release branch. Then push the **branch** (OWNER: needs an OK) and run the GitHub workflow
+1. Full gates green on the release branch (done 2027-01-02 on `bfe68a83`). Then push the **branch** (OWNER: needs an OK) and run the GitHub workflow
    "Pre-release — real-Postgres DB tests" on it. The production release requires those tests, two wheel race suites are new in
    them, and they have time limits that were only ever met on the laptop.
 2. OWNER: go-ahead, naming production.
