@@ -13,9 +13,6 @@
 import { describe, it, expect } from 'vitest';
 import {
   isFeatureEnabled,
-  getApprovalLevel,
-  getPartnerClass,
-  validateClientConfig,
   buildCssVariables,
   type ClientConfig,
   type FeatureKey,
@@ -23,8 +20,7 @@ import {
 import { DEOLEO_CONFIG } from '../client-registry';
 import { DEFAULT_CLIENT_CONFIG } from '../default-client-config';
 
-// A fully-populated config for exercising the pure helpers (independent of the
-// reduced registry). Spreads DEFAULT then adds the rich fields the helpers read.
+// A config with features switched on for isFeatureEnabled (independent of the reduced registry).
 const RICH_CONFIG: ClientConfig = {
   ...DEFAULT_CLIENT_CONFIG,
   slug: 'rich',
@@ -36,19 +32,6 @@ const RICH_CONFIG: ClientConfig = {
     nonKycOutletCampaigns: true,
     multiLevelApproval: true,
   },
-  partnerClasses: [
-    { key: 'GOLD',     displayName: 'Gold',     color: '#d97706', order: 1 },
-    { key: 'SILVER',   displayName: 'Silver',   color: '#6b7280', order: 2 },
-    { key: 'STANDARD', displayName: 'Standard', color: '#2563eb', order: 3 },
-  ],
-  approvalHierarchy: {
-    levels: [
-      { roleKey: 'L1', displayName: 'Sales Officer', shortName: 'SO', canInitiateKyc: true, canApproveKyc: false, canViewAllOutlets: false },
-      { roleKey: 'L2', displayName: 'Regional Sales Manager', shortName: 'RSM', canInitiateKyc: false, canApproveKyc: true, canViewAllOutlets: true },
-    ],
-    requireGifsyFinalApproval: true,
-  },
-  invoicing: { ...DEFAULT_CLIENT_CONFIG.invoicing, sellerGstin: '19AABCT1234A1ZX', sellerState: 'West Bengal' },
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -105,95 +88,6 @@ describe('isFeatureEnabled', () => {
     expect(() =>
       isFeatureEnabled(RICH_CONFIG, 'nonExistentFlag' as FeatureKey),
     ).not.toThrow();
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// getApprovalLevel
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('getApprovalLevel', () => {
-  it('returns the matching level', () => {
-    const lvl = getApprovalLevel(RICH_CONFIG, 'L1');
-    expect(lvl).not.toBeNull();
-    expect(lvl!.roleKey).toBe('L1');
-  });
-
-  it('returns null for a non-existent level key', () => {
-    expect(getApprovalLevel(RICH_CONFIG, 'L99')).toBeNull();
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// getPartnerClass
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('getPartnerClass', () => {
-  it('returns the matching partner class config', () => {
-    const gold = getPartnerClass(RICH_CONFIG, 'GOLD');
-    expect(gold).not.toBeNull();
-    expect(gold!.key).toBe('GOLD');
-    expect(gold!.displayName).toBeDefined();
-    expect(gold!.color).toBeDefined();
-  });
-
-  it('returns null for an unknown class key', () => {
-    expect(getPartnerClass(RICH_CONFIG, 'DIAMOND')).toBeNull();
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// validateClientConfig
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('validateClientConfig', () => {
-  it('returns an error when slug is empty', () => {
-    const errs = validateClientConfig({ ...RICH_CONFIG, slug: '' });
-    expect(errs.some((e) => /slug/i.test(e))).toBe(true);
-  });
-
-  it('returns an error when displayName is empty', () => {
-    const errs = validateClientConfig({
-      ...RICH_CONFIG,
-      branding: { ...RICH_CONFIG.branding, displayName: '' },
-    });
-    expect(errs.some((e) => /displayName|name/i.test(e))).toBe(true);
-  });
-
-  it('returns an error when primaryColor is not a valid hex', () => {
-    const errs = validateClientConfig({
-      ...RICH_CONFIG,
-      branding: { ...RICH_CONFIG.branding, primaryColor: 'not-a-color' },
-    });
-    expect(errs.some((e) => /color/i.test(e))).toBe(true);
-  });
-
-  it('returns an error when approval hierarchy has zero levels', () => {
-    const errs = validateClientConfig({
-      ...RICH_CONFIG,
-      approvalHierarchy: { ...RICH_CONFIG.approvalHierarchy, levels: [] },
-    });
-    expect(errs.some((e) => /level|hierarchy/i.test(e))).toBe(true);
-  });
-
-  it('returns an error when no partner classes are defined', () => {
-    const errs = validateClientConfig({
-      ...RICH_CONFIG,
-      partnerClasses: [],
-    });
-    expect(errs.some((e) => /partner class/i.test(e))).toBe(true);
-  });
-
-  it('returns an error when invoicing seller name is empty', () => {
-    const errs = validateClientConfig({
-      ...RICH_CONFIG,
-      invoicing: { ...RICH_CONFIG.invoicing, sellerLegalName: '' },
-    });
-    expect(errs.some((e) => /seller|invoic/i.test(e))).toBe(true);
-  });
-
-  it('a fully-populated rich config validates with zero errors', () => {
-    expect(validateClientConfig(RICH_CONFIG)).toEqual([]);
   });
 });
 

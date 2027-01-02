@@ -1619,10 +1619,7 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
   const isApproved = kyc.status === KYCStatus.APPROVED;
 
   /* ── Who can act on this entry? ── */
-  // The routed first-approver can act at ANY level the reporting chain escalated to (skip-vacant):
-  // SO → ASM → RSM/State-Head. Mirrors the backend `canFirstApprove` (SALES_STATE_HEAD ↔
-  // PENDING_RSM_APPROVAL) so an escalated approver (e.g. ASM vacant → RSM) can actually sign off,
-  // not just see the queue. Applies to STANDARD and SO Declaration alike.
+  // Applies to STANDARD and SO Declaration alike.
   // Live hierarchy (2026-12-22): the SERVER says whether this caller is the live approver (canAct) — the exact
   // check the approve / reject endpoints apply — so an escalated approver at ANY level (incl. an NSM / SALES_HO) gets
   // the buttons and a non-live manager never does. No role-vs-status guess on the client.

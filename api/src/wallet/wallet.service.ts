@@ -601,7 +601,7 @@ export class WalletService {
    * Only a wallet that already has UN-sequenced history — the wallet backfill has not processed it yet, or BLOCKED it —
    * keeps the pre-engine write path (owner Q1 2026-11-16: never a mixed history, never a blocked earn / redeem); POINTS
    * reversals on such a wallet are refused (WALLET_NOT_SEQUENCED / WALLET_NEEDS_ATTENTION) and the wallet is counted
-   * by reversalReadiness() until the backfill sequences it.
+   * by the readiness figures (readinessOf) until the backfill sequences it.
    */
   private async applyMovement(
     tx: Prisma.TransactionClient,
@@ -670,7 +670,7 @@ export class WalletService {
    *     'V2': its first movement is seq 1. Every NEW wallet of every tenant lands here.
    *  3. movementSeq = 0 WITH history (the backfill has not processed the wallet yet, or BLOCKED it) → 'UNSEQUENCED':
    *     the pre-engine write path (owner Q1: never a mixed history, never a blocked earn / redeem). Logged LOUDLY;
-   *     POINTS reversals on it are refused; counted by reversalReadiness() / the attention banner / the ops digest.
+   *     POINTS reversals on it are refused; counted by the attention banner / the ops digest.
    * Call under the wallet row lock (the backfill takes the same lock). Reads only through the caller's `tx`.
    */
   async movementPath(
@@ -3526,19 +3526,6 @@ export class WalletService {
   }
 
   // ─── Reversal engine call-outs (policy round A — owner rule "no silent pass-throughs") ─────────────────────
-
-  /**
-   * Read-only per-tenant readiness (two counts): wallets with points history the wallet backfill has not sequenced
-   * (each refuses POINTS reversals) and BLOCKED wallets. Feeds the attention banner (via reversalAttention) and the
-   * daily ops digest. A tenant with no history at all (a fresh program, Deoleo today) is ready with nothing to do.
-   */
-  async reversalReadiness(clientId: string): Promise<ReversalReadiness> {
-    const [unsequenced, blocked] = await Promise.all([
-      this.prisma.wallet.count({ where: unsequencedWithHistoryWhere(clientId) }),
-      this.prisma.wallet.count({ where: blockedWalletsWhere(clientId) }),
-    ]);
-    return readinessOf(unsequenced ?? 0, blocked ?? 0);
-  }
 
   /**
    * Everything about the tenant's POINTS reversals that needs GIFSY to act, with reasons — feeds

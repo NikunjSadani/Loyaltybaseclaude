@@ -1161,8 +1161,8 @@ export class KycService {
   /**
    * Roles that READ tenant-wide (no sales-subtree scoping): the admins plus the
    * tenant-side read-only observer MIS_USER (DATA-VISIBILITY Q5). Used ONLY for
-   * read-access scoping — NOT for writes (MIS can't approve: canFirstApprove is
-   * false for it) and NOT for PII unmasking (masking still keys off isAdmin, so
+   * read-access scoping — NOT for writes (MIS can't approve: assertLiveApprover
+   * refuses it) and NOT for PII unmasking (masking still keys off isAdmin, so
    * MIS sees PAN/bank as last-4).
    */
   private canReadTenantWide(role: string): boolean {
@@ -5588,7 +5588,7 @@ export class KycService {
     }
 
     // …and only by its LIVE approver ("follow the live hierarchy", owner 2026-12-22): the person the reporting chain
-    // points to NOW. The stored level no longer vetoes them (canFirstApprove is not applied to the stored status); a
+    // points to NOW. The stored level does not veto them; a
     // same-level manager in another branch, a peer or a manager above the live approver is still rejected.
     const live = await this.assertLiveApprover(user, submission);
     // The level that is ACTUALLY acting (stored when it differs from the routed one).

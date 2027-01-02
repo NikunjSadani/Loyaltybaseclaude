@@ -86,60 +86,6 @@ export const MASTER_OUTLET_TYPES: OutletType[] = [
   },
 ];
 
-// ── Query helpers ─────────────────────────────────────────────────────────────
-
-/** Returns only the outlet types that are currently active. */
-export function getActiveOutletTypes(types: OutletType[]): OutletType[] {
-  return types.filter((t) => t.isActive);
-}
-
-/**
- * Returns whether the caller role is permitted to manage the global outlet
- * type master list (create / rename / toggle).
- */
-export function canManageOutletTypes(role: string): boolean {
-  return role === 'GIFSY_ADMIN';
-}
-
-// ── Mutations (return new arrays / objects — no mutation) ─────────────────────
-
-/**
- * Returns a new types array with the display name of the given code updated.
- * The stable `code` field is never touched.
- * Throws if the caller is not GIFSY_ADMIN.
- */
-export function applyOutletTypeRename(
-  types: OutletType[],
-  code: string,
-  newName: string,
-  callerRole: string,
-): OutletType[] {
-  if (callerRole !== 'GIFSY_ADMIN') {
-    throw new Error(
-      `Permission denied: only GIFSY_ADMIN can rename outlet types. Attempted by ${callerRole}.`,
-    );
-  }
-  return types.map((t) => (t.code === code ? { ...t, name: newName } : t));
-}
-
-/**
- * Returns a new types array with the isActive flag of the given code updated.
- * Throws if the caller is not GIFSY_ADMIN.
- */
-export function applyOutletTypeToggle(
-  types: OutletType[],
-  code: string,
-  isActive: boolean,
-  callerRole: string,
-): OutletType[] {
-  if (callerRole !== 'GIFSY_ADMIN') {
-    throw new Error(
-      `Permission denied: only GIFSY_ADMIN can toggle outlet types. Attempted by ${callerRole}.`,
-    );
-  }
-  return types.map((t) => (t.code === code ? { ...t, isActive } : t));
-}
-
 // ── Per-tenant config ─────────────────────────────────────────────────────────
 
 /**

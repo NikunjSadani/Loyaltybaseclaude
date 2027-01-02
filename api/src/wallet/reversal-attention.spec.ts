@@ -163,13 +163,6 @@ describe('GET reversal-engine/attention (WalletService.reversalAttention)', () =
 });
 
 describe('reversal readiness (one engine since 2026-11-21)', () => {
-  it('reversalReadiness(clientId): the two tenant-scoped counts', async () => {
-    const { svc, calls } = attentionHarness(undefined, undefined, { pendingCount: 7, blockedCount: 2 });
-    await expect(svc.reversalReadiness('bajaj')).resolves.toMatchObject({ unsequencedWithHistory: 7, blocked: 2, ready: false });
-    const wheres = calls['wallet.count'].map((a: any) => a.where);
-    expect(wheres).toEqual(expect.arrayContaining([unsequencedWithHistoryWhere('bajaj'), blockedWalletsWhere('bajaj')]));
-  });
-
   it('unsequencedWithHistoryWhere is NULL-safe on backfillStatus (OR null / DONE — never `{ not: BLOCKED }`) and covers every figure + any row', () => {
     const w: any = unsequencedWithHistoryWhere('t1');
     expect(w.partner).toEqual({ clientId: 't1' });

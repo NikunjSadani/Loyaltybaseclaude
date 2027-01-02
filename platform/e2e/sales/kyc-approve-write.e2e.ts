@@ -9,8 +9,8 @@ import { cookieToken, requestAs } from '../helpers/write';
  *              advancing the submission from PENDING_SO_APPROVAL → PENDING_GIFSY.
  *   Stage 2 — GIFSY_ADMIN finalises via per-field verify or bulk-verify.
  *
- * What the SALES_SO role can approve:
- *   canFirstApprove('SALES_SO', status) is TRUE only for PENDING_SO_APPROVAL.
+ * What this SO can approve: a field-stage submission whose LIVE approver they are (the person the reporting chain
+ *   points to now — KycService.assertLiveApprover), not "any row at the SO level".
  *   The seed provides seed-kyc-4 (partner CP001/O001) in PENDING_SO_APPROVAL as the dedicated
  *   first-approve target (seed.ts §3.9). Its update path RE-ARMS the status to
  *   PENDING_SO_APPROVAL on every re-seed, so a fresh DB always has exactly this row to act on.
@@ -34,7 +34,7 @@ import { cookieToken, requestAs } from '../helpers/write';
  *   not optimistic UI state.
  *
  * Source: api/src/kyc/kyc.controller.ts — POST ':id/first-approve' + GET ':id'.
- *         api/src/kyc/kyc-approval.helper.ts — canFirstApprove + nextStatusAfterFirstApprove.
+ *         api/src/kyc/kyc.service.ts — assertLiveApprover; kyc-approval.helper.ts — nextStatusAfterFirstApprove.
  */
 test.describe('@sales KYC first-approve write-persistence (S2/W5)', () => {
   test('first-approve a PENDING_SO_APPROVAL submission → status becomes PENDING_GIFSY and persists', async ({
@@ -46,7 +46,7 @@ test.describe('@sales KYC first-approve write-persistence (S2/W5)', () => {
     const soAuth = { Authorization: `Bearer ${soToken}` };
 
     // ── Step 1: find a submission this SO can first-approve ──────────────────
-    // The SO can only act on PENDING_SO_APPROVAL (canFirstApprove gate in kyc.service.ts).
+    // The SO acts as the live approver (assertLiveApprover in kyc.service.ts) — here, of a PENDING_SO_APPROVAL row.
     // The seed provides seed-kyc-4 (partner CP001/O001) in PENDING_SO_APPROVAL — the update
     // path RE-ARMS it to PENDING_SO_APPROVAL on every re-seed (seed.ts §3.9), so a fresh DB
     // always has exactly this target.

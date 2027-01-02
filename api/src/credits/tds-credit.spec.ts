@@ -5,13 +5,13 @@ import { computeDeduction } from '../tds/tds-methodology.helper';
 import { toTdsRate } from '../tds/tds.helpers';
 import {
   deductWithCredits,
-  deductorScopeClientId,
   fyLabelOf,
-  inDeductorScope,
+  loadOpenTdsCredits,
   maskPan,
   releaseCreditApplications,
   reversalCreditCap,
   tdsAdjustmentNote,
+  writeCreditApplications,
   type OpenTdsCredit,
 } from './tds-credit';
 
@@ -186,6 +186,45 @@ describe('releaseCreditApplications', () => {
   });
 });
 
+// Merge decision 2026-11-19 (replaces D4): a TDS credit is used ONLY by the client that raised it, 194R and 194C alike.
+describe('a credit is used only by the client that raised it', () => {
+  it.each(['SEC_194R', 'SEC_194C'] as const)('%s: loading the open credits for a client never returns another client’s', async (section) => {
+    const rows = [
+      { ...credit('a', 'deoleo', 40_000n), section },
+      { ...credit('bb', 'bajaj', 30_000n), section },
+      { ...credit('ccc', 'bajaj', 20_000n, 20_000n), section }, // used up
+    ];
+    const findMany = jest.fn(async ({ where }: any) =>
+      rows.filter(
+        (r) => where.panNumber.in.includes(r.panNumber) && where.section.in.includes(r.section) && r.fyLabel === where.fyLabel
+          && (where.clientId === undefined || r.clientId === where.clientId),
+      ));
+    const open = await loadOpenTdsCredits({ tdsCredit: { findMany } } as any, {
+      pans: ['ABCDE1234F'], sections: [section], fyLabel: '2026-27', clientId: 'bajaj',
+    });
+    expect(open.map((c) => c.id)).toEqual(['bb']);
+  });
+
+  it('writing the use of another client’s credit matches no row → the download is refused and no use is recorded', async () => {
+    const stored = { id: 'c', clientId: 'deoleo', amountPaise: 40_000n, appliedPaise: 0n };
+    const makeTx = () => ({
+      // Emulates only the conditions the SQL really states: id, "clientId" and the amount cap.
+      $executeRaw: jest.fn(async (sql: TemplateStringsArray, amount: bigint, id: string, clientId: string) => {
+        expect(sql.join('?')).toContain('WHERE id = ? AND "clientId" = ? AND "appliedPaise" + ? <= "amountPaise"');
+        return stored.id === id && stored.clientId === clientId && stored.appliedPaise + amount <= stored.amountPaise ? 1 : 0;
+      }),
+      tdsCreditApplication: { createMany: jest.fn(async () => ({ count: 1 })) },
+    });
+    const draws = [{ tdsCreditId: 'c', payoutEntryId: 'e1', amountPaise: 10_000n, otherProgramme: true }];
+    const other = makeTx();
+    await expect(writeCreditApplications(other as any, draws, { clientId: 'bajaj', downloadId: 'd1' })).rejects.toThrow(/retry the download/);
+    expect(other.tdsCreditApplication.createMany).not.toHaveBeenCalled();
+    const own = makeTx();
+    await writeCreditApplications(own as any, draws, { clientId: 'deoleo', downloadId: 'd1' });
+    expect(own.tdsCreditApplication.createMany).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('helpers', () => {
   it('FY label (IST, Apr→Mar) and PAN mask', () => {
     expect(fyLabelOf('2026-10')).toBe('2026-27');
@@ -209,14 +248,6 @@ describe('fix round B — pure helpers', () => {
     // an open credit already carries part of the surplus → never double counted
     expect(reversalCreditCap(100_000n, { ledgerPaise: 350_000n, outstandingCreditsPaise: 100_000n, dueRemainingPaise: 250_000n, thresholdMetBefore: true, thresholdMetAfter: true }))
       .toEqual({ creditPaise: 0n, coversOtherPayoutsPaise: 100_000n, handBackPaise: 0n });
-  });
-
-  it('D4 deductor scope: 194C every tenant, 194R this client only', () => {
-    expect(deductorScopeClientId('SEC_194C', 'bajaj')).toBeNull();
-    expect(deductorScopeClientId('SEC_194R', 'bajaj')).toBe('bajaj');
-    expect(inDeductorScope('SEC_194C', 'bajaj', 'deoleo')).toBe(true);
-    expect(inDeductorScope('SEC_194R', 'bajaj', 'deoleo')).toBe(false);
-    expect(inDeductorScope('SEC_194R', 'bajaj', 'bajaj')).toBe(true);
   });
 
   it('one TDS line wording (credit / another programme / hand-back)', () => {

@@ -1,14 +1,7 @@
 /**
- * Platform admin helpers — pure functions used by the GIFSY super-admin UI.
- *
- * Key rule enforced here:
- *   CLIENT_ADMIN cannot modify any ClientConfig field.
- *   Only GIFSY_ADMIN can call applyFeatureFlagUpdate / any config mutation.
+ * Platform admin helpers — pure functions used by the GIFSY super-admin UI (slug + domain checks).
+ * Who may change a client's config is enforced by the API, not here.
  */
-
-import type { ClientConfig, FeatureKey } from './client-config';
-
-export type AdminRole = 'GIFSY_ADMIN' | 'CLIENT_ADMIN';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Reserved slugs
@@ -139,106 +132,4 @@ export function validateTenantDomain(domain: string): string | null {
     return `"${firstLabel}" is a reserved subdomain and cannot be assigned to a tenant.`;
   }
   return null;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// applyFeatureFlagUpdate
-// ─────────────────────────────────────────────────────────────────────────────
-
-/**
- * Returns a new ClientConfig with the specified feature flag updated.
- * Throws if the caller is not GIFSY_ADMIN — CLIENT_ADMIN cannot change flags.
- * Does NOT mutate the original config.
- */
-export function applyFeatureFlagUpdate(
-  config: ClientConfig,
-  key: FeatureKey,
-  value: boolean,
-  callerRole: AdminRole,
-): ClientConfig {
-  if (callerRole !== 'GIFSY_ADMIN') {
-    throw new Error(
-      `Permission denied: only GIFSY_ADMIN can modify feature flags. ` +
-      `Attempted by ${callerRole}.`,
-    );
-  }
-
-  return {
-    ...config,
-    features: {
-      ...config.features,
-      [key]: value,
-      // Keep partnerApp flags in sync with their parent module flags
-      partnerApp: {
-        ...config.features.partnerApp,
-        showInvoices:
-          key === 'visibilityInvoiceModule' ? value : config.features.partnerApp.showInvoices,
-        showWallet:
-          key === 'walletModule' ? value : config.features.partnerApp.showWallet,
-      },
-    },
-  };
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// canClientAdminModify
-// ─────────────────────────────────────────────────────────────────────────────
-
-/**
- * Returns whether a CLIENT_ADMIN is allowed to modify a given config path.
- *
- * The answer is always false — CLIENT_ADMIN cannot modify any part of the
- * ClientConfig.  This function exists as an explicit contract so every
- * access-control check reads clearly in code rather than being a bare `false`.
- */
-export function canClientAdminModify(_configPath: string): false {
-  return false;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// ClientSummary — lightweight view for the client list
-// ─────────────────────────────────────────────────────────────────────────────
-
-export interface ClientSummary {
-  slug: string;
-  displayName: string;
-  internalName: string;
-  status: ClientConfig['status'];
-  primaryColor: string;
-  enabledFeatureCount: number;
-  partnerClassCount: number;
-  onboardedAt: string;
-}
-
-/**
- * Builds a lightweight summary row for display in the GIFSY client list.
- */
-export function buildClientSummary(config: ClientConfig): ClientSummary {
-  const { features } = config;
-  const featureKeys: FeatureKey[] = [
-    'visibilityInvoiceModule',
-    'kycApprovalFlow',
-    'campaignEnrollmentForm',
-    'salesTeamApp',
-    'walletModule',
-    'referralModule',
-    'selfEnrollmentAllowed',
-    'nonKycOutletCampaigns',
-    'multiLevelApproval',
-  ];
-
-  const enabledFeatureCount = featureKeys.filter(
-    (k) => !!(features as unknown as Record<string, boolean>)[k],
-  ).length;
-
-  return {
-    slug:               config.slug,
-    displayName:        config.branding.displayName,
-    internalName:       config.internalName,
-    status:             config.status,
-    primaryColor:       config.branding.primaryColor,
-    enabledFeatureCount,
-    partnerClassCount:  config.partnerClasses.length,
-    onboardedAt:        config.onboardedAt,
-  };
 }

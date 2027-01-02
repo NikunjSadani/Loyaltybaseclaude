@@ -2259,12 +2259,6 @@ describe('AuthService', () => {
       }
     });
   });
-
-  describe('Business rule constants', () => {
-    it('should have POINTS_TO_PAISE conversion of 100 (1 point = ₹1)', () => {
-      expect(AuthService.POINTS_TO_PAISE).toBe(100);
-    });
-  });
 });
 
 /**

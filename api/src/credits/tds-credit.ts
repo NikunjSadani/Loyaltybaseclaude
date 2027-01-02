@@ -73,24 +73,7 @@ export function istDate(d: Date): string {
   return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' });
 }
 
-/**
- * Scope of a TDS figure = who the DEDUCTOR is (owner decision D4, 2026-11-16):
- *  - 194C — Gifsy deducts for every programme → the PAN across ALL tenants (Deoleo included): base, ledger and
- *    credits are shared; a credit raised in one programme is used by the next 194C payout on that PAN anywhere.
- *  - 194R — the CLIENT deducts → strictly within that client: base, ledger and credits of other clients never count.
- * Returns the clientId a figure must be restricted to, or null for "all tenants".
- */
-export function deductorScopeClientId(section: TdsSection | string, clientId: string): string | null {
-  return section === TdsSection.SEC_194C ? null : clientId;
-}
-
-/** Is a row of `rowClientId` inside the deductor scope of (section, clientId)? */
-export function inDeductorScope(section: TdsSection | string, clientId: string, rowClientId: string | null | undefined): boolean {
-  const s = deductorScopeClientId(section, clientId);
-  return s === null || rowClientId === s;
-}
-
-/** The plain-words scope of a credit (L2): "Scoped to FY 2026-27 · 194C · usable by any programme on this PAN". */
+/** The plain-words scope of a credit (L2) — every credit is used by the programme that raised it only. */
 export function creditScopeNote(section: TdsSection | string, fyLabel: string): string {
   return section === TdsSection.SEC_194C
     ? `Scoped to FY ${fyLabel} · 194C · this programme only (used against this programme's next 194C withholding)`
@@ -108,8 +91,8 @@ export interface OpenTdsCredit {
   createdAt: Date;
 }
 
-/** Credits with something left on the given PANs / sections in one FY, oldest first (FIFO use). Unscoped — the
- *  caller filters them to the deductor scope (inDeductorScope). */
+/** Credits with something left on the given PANs / sections in one FY, oldest first (FIFO use). A payout run MUST pass
+ *  `clientId`: a credit is used only by the client that raised it (merge decision 2026-11-19). */
 export async function loadOpenTdsCredits(
   db: Prisma.TransactionClient,
   q: { pans: string[]; sections: TdsSection[]; fyLabel: string; clientId?: string },

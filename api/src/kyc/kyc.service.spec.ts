@@ -37,7 +37,6 @@ import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { KYC_FIELD_KEYS } from './kyc-verification.helper';
 import { KYC_IN_FLIGHT_STATUSES } from '../common/kyc-rekyc.helper';
 import {
-  canFirstApprove,
   nextStatusAfterFirstApprove,
 } from './kyc-approval.helper';
 
@@ -858,14 +857,6 @@ describe('KycService', () => {
   });
 
   describe('approval routing helpers (pure)', () => {
-    it('canFirstApprove matches role to its pending status only', () => {
-      expect(canFirstApprove('SALES_SO', 'PENDING_SO_APPROVAL')).toBe(true);
-      expect(canFirstApprove('SALES_ASM', 'PENDING_ASM_APPROVAL')).toBe(true);
-      expect(canFirstApprove('SALES_STATE_HEAD', 'PENDING_RSM_APPROVAL')).toBe(true);
-      expect(canFirstApprove('SALES_SO', 'PENDING_ASM_APPROVAL')).toBe(false);
-      expect(canFirstApprove('GIFSY_ADMIN', 'PENDING_SO_APPROVAL')).toBe(false);
-    });
-
     it('nextStatusAfterFirstApprove funnels all field stages to PENDING_GIFSY', () => {
       expect(nextStatusAfterFirstApprove('PENDING_SO_APPROVAL')).toBe('PENDING_GIFSY');
       expect(nextStatusAfterFirstApprove('PENDING_ASM_APPROVAL')).toBe('PENDING_GIFSY');

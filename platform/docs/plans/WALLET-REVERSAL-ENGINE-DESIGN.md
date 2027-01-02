@@ -433,7 +433,8 @@ under LEGACY keeps the interim path even after the flag becomes V2. The flag onl
   `TDS_REVERSAL_ADJUSTMENT`, TDS payout report row `tdsNote`); approve outcome says "₹X over-deducted TDS handed back on
   the next payout"; the 194C liability row flags "₹X TDS withheld beyond what is now due — handed back on the next payout".
   No reversal on the PAN → the old branch, no line (Deoleo identical).
-- **D4 — scope by deductor** (`deductorScopeClientId` / `inDeductorScope`): 194C (Gifsy) → base, ledger and credits across
+- **D4 — scope by deductor** — **REPLACED 2026-11-19 (§8.3): a credit is used only by the client that raised it**; the
+  unused helpers were removed 2027-01-02. As first built: 194C (Gifsy) → base, ledger and credits across
   ALL tenants incl. Deoleo; a credit raised by another programme is used and said so ("₹X adjusted from earlier TDS
   credit (another programme)"; `otherProgrammePaise`; the guarded UPDATE allows a 194C credit for any payer).
   194R (the client) → base, ledger, credits and gross-up recovery strictly within the client (plan + position + report).

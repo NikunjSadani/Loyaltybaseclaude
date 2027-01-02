@@ -118,8 +118,6 @@ export class AuthService implements OnModuleInit {
     }
   }
 
-  static readonly POINTS_TO_PAISE = 100; // 1 point = ₹1 = 100 paise
-
   constructor(
     private readonly prisma:  PrismaService,
     private readonly jwt:     JwtService,

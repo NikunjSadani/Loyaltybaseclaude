@@ -3,9 +3,9 @@ import { aoaToSheetSafe } from '../common/xlsx';
 import { startOfIstDay } from '../common/ist-date';
 
 /**
- * Credits & Payouts — pure helpers, ported verbatim from the platform libs:
- *   - generatePayoutFileBuffer  (platform/src/lib/credits-payouts-payout-download.ts)
- *   - parseUtrUpload / isValidUtr (platform/src/lib/credits-payouts-utr.ts)
+ * Credits & Payouts — pure helpers (the only copy — the platform libs they were ported from are deleted):
+ *   - generatePayoutFileBuffer
+ *   - parseUtrUpload / isValidUtr
  *
  * These are deliberately self-contained (no DB, no Nest DI) — the service loads
  * data from Prisma and feeds it in, exactly as the source API routes did. The

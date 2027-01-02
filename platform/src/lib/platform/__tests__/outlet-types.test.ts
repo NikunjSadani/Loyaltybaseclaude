@@ -6,14 +6,9 @@
 import { describe, it, expect } from 'vitest';
 import {
   MASTER_OUTLET_TYPES,
-  getActiveOutletTypes,
-  canManageOutletTypes,
-  applyOutletTypeRename,
-  applyOutletTypeToggle,
   defaultOutletTypeClientConfig,
   getOutletTypeClientConfig,
   applyOutletTypeClientConfigUpdate,
-  type OutletType,
   type OutletTypeClientConfig,
 } from '../outlet-types';
 
@@ -42,101 +37,6 @@ describe('A – MASTER_OUTLET_TYPES', () => {
     expect(retailer.code).toBe('SSS');
     // name can be anything — the test just asserts it exists
     expect(retailer.name).toBeTruthy();
-  });
-});
-
-// ── B. getActiveOutletTypes ────────────────────────────────────────────────────
-
-describe('B – getActiveOutletTypes', () => {
-  it('B1: returns all when all are active', () => {
-    expect(getActiveOutletTypes(MASTER_OUTLET_TYPES)).toHaveLength(4);
-  });
-
-  it('B2: excludes inactive types', () => {
-    const mixed: OutletType[] = [
-      ...MASTER_OUTLET_TYPES.slice(0, 2),
-      { ...MASTER_OUTLET_TYPES[2], isActive: false },
-      { ...MASTER_OUTLET_TYPES[3], isActive: false },
-    ];
-    expect(getActiveOutletTypes(mixed)).toHaveLength(2);
-  });
-
-  it('B3: returns empty array when all are inactive', () => {
-    const all = MASTER_OUTLET_TYPES.map((t) => ({ ...t, isActive: false }));
-    expect(getActiveOutletTypes(all)).toHaveLength(0);
-  });
-});
-
-// ── C. canManageOutletTypes ───────────────────────────────────────────────────
-
-describe('C – canManageOutletTypes', () => {
-  it('C1: GIFSY_ADMIN can manage outlet types', () => {
-    expect(canManageOutletTypes('GIFSY_ADMIN')).toBe(true);
-  });
-
-  it('C2: CLIENT_ADMIN cannot manage outlet types', () => {
-    expect(canManageOutletTypes('CLIENT_ADMIN')).toBe(false);
-  });
-
-  it('C3: any sales role cannot manage outlet types', () => {
-    expect(canManageOutletTypes('SALES_SO')).toBe(false);
-    expect(canManageOutletTypes('SALES_ASM')).toBe(false);
-  });
-});
-
-// ── D. applyOutletTypeRename ──────────────────────────────────────────────────
-
-describe('D – applyOutletTypeRename', () => {
-  it('D1: renames display name while keeping code stable', () => {
-    const result = applyOutletTypeRename(MASTER_OUTLET_TYPES, 'SSS', 'Dealer', 'GIFSY_ADMIN');
-    const retailer = result.find((t) => t.code === 'SSS')!;
-    expect(retailer.name).toBe('Dealer');
-    expect(retailer.code).toBe('SSS');   // code unchanged
-  });
-
-  it('D2: returns a new array — does not mutate the original', () => {
-    const original = MASTER_OUTLET_TYPES;
-    const result = applyOutletTypeRename(original, 'SSS', 'Dealer', 'GIFSY_ADMIN');
-    expect(result).not.toBe(original);
-    expect(original.find((t) => t.code === 'SSS')!.name).not.toBe('Dealer');
-  });
-
-  it('D3: does not affect other outlet types', () => {
-    const result = applyOutletTypeRename(MASTER_OUTLET_TYPES, 'SSS', 'Dealer', 'GIFSY_ADMIN');
-    const wholesaler = result.find((t) => t.code === 'WHOLESALER')!;
-    expect(wholesaler.name).toBe('Wholesaler');
-  });
-
-  it('D4: throws if caller is not GIFSY_ADMIN', () => {
-    expect(() =>
-      applyOutletTypeRename(MASTER_OUTLET_TYPES, 'SSS', 'Dealer', 'CLIENT_ADMIN')
-    ).toThrow('GIFSY_ADMIN');
-  });
-});
-
-// ── E. applyOutletTypeToggle ──────────────────────────────────────────────────
-
-describe('E – applyOutletTypeToggle', () => {
-  it('E1: deactivates an outlet type', () => {
-    const result = applyOutletTypeToggle(MASTER_OUTLET_TYPES, 'WHOLESALER', false, 'GIFSY_ADMIN');
-    expect(result.find((t) => t.code === 'WHOLESALER')!.isActive).toBe(false);
-  });
-
-  it('E2: reactivates an outlet type', () => {
-    const deactivated = applyOutletTypeToggle(MASTER_OUTLET_TYPES, 'WHOLESALER', false, 'GIFSY_ADMIN');
-    const reactivated = applyOutletTypeToggle(deactivated, 'WHOLESALER', true, 'GIFSY_ADMIN');
-    expect(reactivated.find((t) => t.code === 'WHOLESALER')!.isActive).toBe(true);
-  });
-
-  it('E3: does not mutate original', () => {
-    applyOutletTypeToggle(MASTER_OUTLET_TYPES, 'WHOLESALER', false, 'GIFSY_ADMIN');
-    expect(MASTER_OUTLET_TYPES.find((t) => t.code === 'WHOLESALER')!.isActive).toBe(true);
-  });
-
-  it('E4: throws if caller is not GIFSY_ADMIN', () => {
-    expect(() =>
-      applyOutletTypeToggle(MASTER_OUTLET_TYPES, 'WHOLESALER', false, 'SALES_HO')
-    ).toThrow('GIFSY_ADMIN');
   });
 });
 

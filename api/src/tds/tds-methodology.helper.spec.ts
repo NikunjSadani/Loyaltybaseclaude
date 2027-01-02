@@ -3,7 +3,6 @@ import {
   deriveFrozenSection,
   computeDeduction,
   computeGrossUpTdsInvoiceBasePaise,
-  proRataRecovery,
   allocateProRataRecovery,
 } from './tds-methodology.helper';
 import { rate194C, rate194R } from './tds.helpers';
@@ -140,22 +139,6 @@ describe('tds-methodology.helper', () => {
       expect(
         computeGrossUpTdsInvoiceBasePaise(10_000_000n, rate194C(true, 'COMPANY'), true),
       ).toBe(204_100n);
-    });
-  });
-
-  // ─── proRataRecovery (standalone single share) ───────────────────────────────
-  describe('proRataRecovery', () => {
-    it('rounds one tenant share = total × base / panBase (half-up)', () => {
-      // total ₹1,000 = 100,000 paise; tenant base 1/3 of pan base → 33,333.33 → 33,333.
-      expect(
-        proRataRecovery({ panTdsTotalPaise: 100_000n, tenantBasePaise: 100n, panBasePaise: 300n }),
-      ).toBe(33_333n);
-    });
-
-    it('guards panBase = 0 → 0 (no divide-by-zero)', () => {
-      expect(
-        proRataRecovery({ panTdsTotalPaise: 100_000n, tenantBasePaise: 100n, panBasePaise: 0n }),
-      ).toBe(0n);
     });
   });
 

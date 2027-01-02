@@ -14,11 +14,9 @@ export default defineConfig({
     // Async RTL queries get a matching 15 s default via `configure({ asyncUtilTimeout })` in setup.
     testTimeout: 30_000,
     hookTimeout: 30_000,
-    // Default lane = deterministic unit/component tests only (per docs/plans/01-how-we-test.md:
-    // "No real network/DB/clock"). Live DB-integration tests use the `*-live.test.ts` suffix and
-    // run in a separate lane: `npm run test:integration` (vitest.integration.config.ts).
+    // Deterministic unit/component tests only (per docs/plans/01-how-we-test.md: "No real network/DB/clock").
     // `e2e/**` holds the Playwright go-live harness (runs via `npm run e2e`, NOT vitest).
-    exclude: [...configDefaults.exclude, '**/*-live.test.ts', 'e2e/**'],
+    exclude: [...configDefaults.exclude, 'e2e/**'],
   },
   resolve: {
     alias: {

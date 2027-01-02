@@ -12,7 +12,6 @@
  *   - deriveFrozenSection            — which 194 section an entry is stamped with at confirm
  *   - computeDeduction               — DEDUCT (withhold-from-payout) with cumulative carry-forward
  *   - computeGrossUpTdsInvoiceBasePaise — GROSS-UP "TDS invoice" body amount
- *   - proRataRecovery                — one tenant's pro-rata recovery share (standalone)
  *   - allocateProRataRecovery        — EXACT-summing pro-rata split across tenants (largest-remainder)
  *
  * Terminology on TdsRate {num, den} (see tds.helpers): `num` is the statutory rate
@@ -120,23 +119,6 @@ export function computeGrossUpTdsInvoiceBasePaise(
 }
 
 // ─── Pro-rata recovery (GROSS-UP: attribute deposited TDS back to tenants) ────
-
-/**
- * One tenant's STANDALONE pro-rata recovery share = round(panTdsTotal × tenantBase / panBase),
- * round-half-up. Guard panBase <= 0 → 0. Use this for a single dashboard line where an exact
- * cross-tenant reconciliation is NOT required. When you need the shares to sum EXACTLY to the
- * deposited total, use allocateProRataRecovery (rounding here can drift by ±1 paise/tenant).
- */
-export function proRataRecovery(input: {
-  panTdsTotalPaise: bigint;
-  tenantBasePaise: bigint;
-  panBasePaise: bigint;
-}): bigint {
-  const { panTdsTotalPaise, tenantBasePaise, panBasePaise } = input;
-  if (panBasePaise <= 0n) return 0n;
-  const half = panBasePaise / 2n;
-  return (panTdsTotalPaise * tenantBasePaise + half) / panBasePaise;
-}
 
 /**
  * EXACT-summing pro-rata split of a PAN's deposited TDS across its contributing tenants,

@@ -7,9 +7,9 @@
  *
  * The field-sales hierarchy is XSR → SO → ASM → RSM → ZNM → NSM.
  * Initial-status routing is now DB-backed (KycService.resolveInitialRouting),
- * walking the real SalesUser reporting tree (the former hardcoded constant is retired)
- * constant. The pure helpers here handle everything that happens AFTER a
- * submission exists (first-approve gate, status transitions, role mapping).
+ * walking the real SalesUser reporting tree (the former hardcoded constant is retired).
+ * The pure helpers here handle status transitions and role mapping. WHO may first-approve
+ * is decided by KycService.assertLiveApprover (the live hierarchy), never by role + status.
  */
 
 export type SalesRole = 'XSR' | 'SO' | 'ASM' | 'RSM' | 'ZNM' | 'NSM';
@@ -44,20 +44,6 @@ export function statusForApproverCode(levelCode: string): string {
     NSM: 'PENDING_RSM_APPROVAL',
   };
   return map[levelCode] ?? 'PENDING_SO_APPROVAL';
-}
-
-/**
- * Returns true when `backendRole` is the correct first-approver for `kycStatus`.
- *   SALES_SO         → PENDING_SO_APPROVAL
- *   SALES_ASM        → PENDING_ASM_APPROVAL
- *   SALES_STATE_HEAD → PENDING_RSM_APPROVAL
- */
-export function canFirstApprove(backendRole: string, kycStatus: string): boolean {
-  return (
-    (backendRole === 'SALES_SO' && kycStatus === 'PENDING_SO_APPROVAL') ||
-    (backendRole === 'SALES_ASM' && kycStatus === 'PENDING_ASM_APPROVAL') ||
-    (backendRole === 'SALES_STATE_HEAD' && kycStatus === 'PENDING_RSM_APPROVAL')
-  );
 }
 
 /**

@@ -314,66 +314,6 @@ export function isFeatureEnabled(config: ClientConfig, key: FeatureKey): boolean
   return !!(config.features as unknown as Record<string, boolean>)[key];
 }
 
-/**
- * Returns the approval level config for a given roleKey, or null if not found.
- */
-export function getApprovalLevel(
-  config: ClientConfig,
-  roleKey: string,
-): ApprovalLevelConfig | null {
-  return config.approvalHierarchy.levels.find((l) => l.roleKey === roleKey) ?? null;
-}
-
-/**
- * Returns the partner class config for a given key (e.g. "GOLD"), or null.
- */
-export function getPartnerClass(
-  config: ClientConfig,
-  key: string,
-): PartnerClassConfig | null {
-  return config.partnerClasses.find((c) => c.key === key) ?? null;
-}
-
-/**
- * Validates a ClientConfig and returns an array of human-readable error strings.
- * Empty array = valid.
- */
-export function validateClientConfig(config: ClientConfig): string[] {
-  const errors: string[] = [];
-
-  if (!config.slug.trim()) {
-    errors.push('slug is required and must not be empty.');
-  } else if (!/^[a-z0-9-]+$/.test(config.slug)) {
-    errors.push('slug must be lowercase alphanumeric with hyphens only.');
-  }
-
-  if (!config.branding.displayName.trim()) {
-    errors.push('branding.displayName is required.');
-  }
-
-  if (!/^#[0-9a-fA-F]{6}$/.test(config.branding.primaryColor)) {
-    errors.push('branding.primaryColor must be a valid 6-digit hex color (e.g. #16a34a).');
-  }
-
-  if (config.approvalHierarchy.levels.length === 0) {
-    errors.push('approvalHierarchy must have at least one level.');
-  }
-
-  if (config.partnerClasses.length === 0) {
-    errors.push('At least one partner class must be defined.');
-  }
-
-  if (!config.invoicing.sellerLegalName.trim()) {
-    errors.push('invoicing.sellerLegalName is required.');
-  }
-
-  if (!config.invoicing.sellerGstin.trim()) {
-    errors.push('invoicing.sellerGstin is required.');
-  }
-
-  return errors;
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // CSS variable builder
 // ─────────────────────────────────────────────────────────────────────────────

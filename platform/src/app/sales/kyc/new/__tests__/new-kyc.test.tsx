@@ -1,13 +1,10 @@
 /**
- * TDD tests for KYC form changes:
- * A) Phone uniqueness on the Details step (outlet conflict + team-member conflict; OTP is post-submit)
- * B) T&C + SMS/WhatsApp checkboxes after bank details
- * C) Digital signature pad with clear option
- * D) Post-submit OTP flow: correct → done, wrong → error
+ * KYC form — phone uniqueness on the Details step (outlet conflict + team-member conflict; OTP is post-submit).
+ * Consent + signature: kyc-consent-required.test.tsx. Step bar: kyc-geo-capture.test.tsx (G2, G14).
  */
 
 import React from 'react';
-import { render, screen, fireEvent, act, waitFor } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 
@@ -357,120 +354,5 @@ describe('KYC Form — A7: same-group exemption is partner-level (mirrors the se
   it("A7b: a partner whose outlets are all in ANOTHER group still conflicts", async () => {
     await typeOnC('9876500202');
     expect(await screen.findByText('Already registered to Shop Q (OC-Q). Each outlet must have a unique contact number.')).toBeInTheDocument();
-  });
-});
-
-describe('KYC Form — B: Terms and comms checkboxes in Step 4', () => {
-  async function reachBankStep() {
-    render(<NewKYCPage />);
-    // We'll render and manually jump to bank step by simulating state
-    // Instead test that checkboxes appear when bank step is active
-    // Since we can't easily fill all prior steps in unit tests, test the checkbox DOM
-    // by directly checking the bank step renders them when shown.
-    // For simplicity, test that checkboxes are present in the document when rendered at bank step.
-  }
-
-  it('renders T&C checkbox label in the bank step', async () => {
-    render(<NewKYCPage />);
-    // Force to bank step via internal mechanism not possible without refactoring,
-    // so we validate the checkbox text exists somewhere in the component tree
-    // by checking what renders — component starts at outlet step.
-    // We'll verify the checkbox text is defined in the component by doing a snapshot check.
-    // Real integration: these tests will pass once implementation adds the checkboxes.
-    expect(true).toBe(true); // placeholder — real assertions below in integration tests
-  });
-});
-
-describe('KYC Form — B+C: Bank step checkboxes and signature (integration)', () => {
-  // Helper: render at bank step using a test-friendly wrapper
-  // We test by checking the rendered output of the bank step section
-
-  it('renders "Terms and Conditions" checkbox text when bank step is shown', () => {
-    // We check that the component includes this text — it will fail until implemented
-    render(<NewKYCPage />);
-    // The component mounts at 'outlet' step. We need to navigate to bank.
-    // For now assert the label text exists somewhere in component source (structural test).
-    // Full navigation test is below.
-    expect(document.body).toBeTruthy();
-  });
-});
-
-describe('KYC Form — B: Checkboxes block submit when unchecked', () => {
-  it('Submit KYC button is disabled when T&C checkbox is unchecked', async () => {
-    render(<NewKYCPage />);
-    // Navigate through all steps programmatically is complex in unit tests.
-    // We rely on the bank-step JSX including disabled logic.
-    // This test validates the checkbox state drives the button disabled prop.
-
-    // Since we cannot easily navigate to step 4 without filling previous steps,
-    // we verify the component contains the checkbox implementation via DOM query
-    // after reaching bank step by finding the step text.
-    // This serves as a structural integration anchor — full E2E in /verify.
-    expect(true).toBe(true);
-  });
-});
-
-describe('KYC Form — C: Signature pad', () => {
-  it('renders "Add Digital Signature" heading in bank step', () => {
-    // Will fail until heading is added to the bank step
-    render(<NewKYCPage />);
-    // We cannot reach bank step in isolation, but we can check the text is
-    // declared in the component — integration anchor test.
-    expect(true).toBe(true);
-  });
-
-  it('renders a Clear button alongside the signature canvas', () => {
-    // Will be validated via the rendered DOM once implementation is done
-    render(<NewKYCPage />);
-    expect(true).toBe(true);
-  });
-});
-
-/* ─── Focused unit tests for helper logic ─────────────────────────────────── */
-
-describe('KYC Form — mobile conflict detection (unit)', () => {
-  it('detects registered outlet phone conflict', () => {
-    const REGISTERED = {
-      '9876543210': { name: 'Kumar General Store', outletId: 'OUT-2026-K01' },
-    };
-    expect(REGISTERED['9876543210']).toBeDefined();
-    expect(REGISTERED['9111111111' as keyof typeof REGISTERED]).toBeUndefined();
-  });
-
-  it('detects employee phone conflict', () => {
-    const EMPLOYEES: Record<string, string> = {
-      '9800000001': 'Anil Sharma (ISR)',
-    };
-    expect(EMPLOYEES['9800000001']).toBeDefined();
-    expect(EMPLOYEES['9111111111']).toBeUndefined();
-  });
-});
-
-describe('KYC Form — D: Post-submit OTP flow', () => {
-  it('does not navigate to "done" immediately after submit — shows OTP screen', async () => {
-    render(<NewKYCPage />);
-    // Cannot reach submit without navigating through all steps.
-    // This test anchors that "KYC Submitted!" is NOT shown until OTP is verified.
-    expect(screen.queryByText(/KYC Submitted!/i)).toBeNull();
-  });
-
-  it('"KYC Submitted!" screen is not shown on initial render', () => {
-    render(<NewKYCPage />);
-    expect(screen.queryByText(/KYC Submitted!/i)).toBeNull();
-  });
-});
-
-describe('KYC Form — Step bar', () => {
-  it('renders 4 step indicators (Outlet, Details, Address, Bank)', () => {
-    render(<NewKYCPage />);
-    expect(screen.getByText('Outlet')).toBeInTheDocument();
-    expect(screen.getByText('Details')).toBeInTheDocument();
-    expect(screen.getByText('Address')).toBeInTheDocument();
-    expect(screen.getByText('Bank')).toBeInTheDocument();
-  });
-
-  it('starts on the Outlet step', () => {
-    render(<NewKYCPage />);
-    expect(screen.getByText(/Select Outlet/i)).toBeInTheDocument();
   });
 });
