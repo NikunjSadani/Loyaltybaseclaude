@@ -168,9 +168,24 @@ certificate, or the PAN card when there is no GSTIN".
 ## 5. Approval + the Bajaj Sub-D ASM declaration (owner-approved 2027-01-02)
 
 The approval is the tenant's normal chain and endpoints (`POST /v1/kyc/:id/first-approve`, Gifsy review). No new
-statuses. **Gate:** `asmDeclarationApplies(clientId, kycPolicy)` = the tenant is `bajaj` AND the submission's stored
-`kycPolicy` is `SUBSTOCKIST` (`api/src/kyc/asm-declaration.ts`). Any other tenant / policy: nothing below happens, the
-first-approve ignores the new fields, and no response gains a key.
+statuses. **Gate (owner 2027-01-02): the KYC's OWN outlet must be a Sub-Stockist one** —
+`KycService.asmDeclarationNeeded` = the tenant is `bajaj` AND the stored `kycPolicy` is `SUBSTOCKIST`
+(`asmDeclarationApplies`) AND the submission's `outletId` is an outlet whose type has the `(bajaj, type)` config
+`kycPolicy = SUBSTOCKIST`. The partner-level policy itself (`kycPolicyForOutletId`) and every other Sub-Stockist rule
+are unchanged, so an owner's KYC filed through their OTHER (non-Sub-D) outlet keeps the Sub-Stockist submission rules
+but needs **no** declaration (it would otherwise name the wrong outlet). A legacy row with **no `outletId`** still
+REQUIRES it; the outlet it names is the partner's primary live outlet (primary first, then oldest). The same gate is used
+by the declaration read + OTP, first-approve, the detail / list markers, the fast-track exclusion, the filing-time address
+check and both exports (batched per page for the list and the review dump; the Outlet Master already reads each outlet's
+own type). A read error never hides the declaration: first-approve refuses, the detail / list mark it expected, the
+review dump fails loudly. Any other tenant / policy: nothing below happens, the first-approve ignores the new fields,
+and no response gains a key.
+
+**No Sub-Stockist outlet's KYC can reach Gifsy unsigned:** its stored policy is always SUBSTOCKIST (the partner-level
+policy includes the outlet's own type), a sales submitter is always routed to a manager bucket, the only ways from a
+manager bucket to `PENDING_GIFSY` are first-approve (declaration enforced) and the Gifsy-reject fast-track (excluded),
+and the Gifsy PATCH writer cannot set `PENDING_GIFSY`. One edge remains: if Gifsy turns the outlet type's switch OFF
+while such a KYC is in the manager stage, the gate (which reads the current config) no longer asks for it.
 
 ### 5.1 Which step signs (from the chain code — `KycService.approvalStep`)
 The declaration is required on the manager step whose approval moves the KYC to **`PENDING_GIFSY`**:

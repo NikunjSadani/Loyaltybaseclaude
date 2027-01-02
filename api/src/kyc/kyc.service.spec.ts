@@ -11812,6 +11812,69 @@ describe('KycService', () => {
         mockStorage.downloadBytes.mockResolvedValue({ bytes: SIG_PNG, contentType: 'image/png' });
         mockStorage.uploadFile.mockResolvedValue('https://storage.googleapis.com/bucket/x');
         nearbyOutlets();
+        // The declaration gate's outlet half: outlet 'o1' is of the Sub-Stockist type (config SUBSTOCKIST); any other
+        // outlet of the same owner (e.g. 'o2', a retailer) is not.
+        mockPrisma.outletTypeClientConfig.findFirst.mockImplementation(async (a: { where?: Record<string, any> }) =>
+          a?.where?.kycPolicy === 'SUBSTOCKIST' && a?.where?.outletType?.outlets?.some?.id === 'o1' ? { id: 'cfg-ss' } : null,
+        );
+      });
+
+      it('GATE: the KYC’s OWN outlet decides — a Sub-Stockist outlet needs it; the same owner’s other outlet does NOT', async () => {
+        soApproved();
+        // Sub-Stockist outlet o1 → required; a plain approve is refused.
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL' }));
+        await expect(decl(bAsm)).resolves.toMatchObject({ requiredAtThisStep: true });
+        await expect(service.firstApprove(bAsm, 's1', GEO)).rejects.toThrow('Sign the declaration');
+        const where = mockPrisma.outletTypeClientConfig.findFirst.mock.calls[0][0].where;
+        expect(where).toEqual({
+          clientId: 'bajaj', kycPolicy: 'SUBSTOCKIST', outletType: { outlets: { some: { id: 'o1', clientId: 'bajaj' } } },
+        });
+        // Same owner (partner p1, stored policy SUBSTOCKIST), filed through its retailer outlet o2 → no declaration.
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL', outletId: 'o2' }));
+        await expect(decl(bAsm)).resolves.toEqual({ kycPolicy: SS, requiredAtThisStep: false });
+        await expect(service.sendApproverDeclarationOtp(bAsm, 's1', GEO_Q)).rejects.toThrow('No declaration is needed');
+        await expect(service.firstApprove(bAsm, 's1', {})).resolves.toMatchObject({ nextStatus: 'PENDING_GIFSY' });
+        expect(mockTx.kycDocument.create).not.toHaveBeenCalled();
+        expect(mockTx.kycSubmission.update).not.toHaveBeenCalled();
+      });
+
+      it('GATE: no outletId (legacy partner-only row) → STILL required; the outlet named = the partner’s primary live outlet', async () => {
+        soApproved();
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_ASM_APPROVAL', outletId: null, outlet: null }));
+        mockPrisma.outlet.findFirst.mockResolvedValue({ ...OUTLET, name: 'Primary Shop', outletCode: 'SS-PRI' });
+        const v = await decl(bAsm);
+        expect(v.requiredAtThisStep).toBe(true);
+        expect(v.text).toContain('Sub-D M/s Primary Shop (Sub-D DMS Code SS-PRI)');
+        expect(mockPrisma.outlet.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+          where: { partnerId: 'p1', clientId: 'bajaj', deletedAt: null },
+          orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }],
+        }));
+        await expect(service.firstApprove(bAsm, 's1', GEO)).rejects.toThrow('Sign the declaration');
+      });
+
+      it('GATE: the fast-track exclusion follows the own outlet too (Sub-D outlet / no outlet → excluded; other outlet → normal path)', async () => {
+        const ft = service as unknown as {
+          resolveGifsyRejectFastTrack: (u: JwtPayload, s: Record<string, unknown>, routed: string) => Promise<unknown>;
+          isGifsyRejectFastTrack: (c: string) => Promise<boolean>;
+        };
+        const spy = jest.spyOn(ft, 'isGifsyRejectFastTrack').mockResolvedValue(false);
+        await ft.resolveGifsyRejectFastTrack(bIsr, { id: 's1', partnerId: 'p1', kycPolicy: SS, outletId: 'o1' }, 'PENDING_SO_APPROVAL');
+        await ft.resolveGifsyRejectFastTrack(bIsr, { id: 's1', partnerId: 'p1', kycPolicy: SS, outletId: null }, 'PENDING_SO_APPROVAL');
+        expect(spy).not.toHaveBeenCalled();
+        await ft.resolveGifsyRejectFastTrack(bIsr, { id: 's1', partnerId: 'p1', kycPolicy: SS, outletId: 'o2' }, 'PENDING_SO_APPROVAL');
+        expect(spy).toHaveBeenCalledTimes(1);
+        spy.mockRestore();
+      });
+
+      it('GATE (exports): the review-dump cell is blank for the owner’s non-Sub-D outlet, "not on file" for a Sub-D / no-outlet row', () => {
+        const cell = (service as unknown as {
+          asmDeclarationExportCell: (s: Record<string, unknown>, o: string | null, set: Set<string>) => unknown;
+        }).asmDeclarationExportCell.bind(service);
+        const row = (outletId: string | null) => ({ kycPolicy: SS, outletId, approverDeclaration: null, user: { clientId: 'bajaj' } });
+        const ss = new Set(['o1']);
+        expect(cell(row('o1'), 'https://api', ss)).toEqual({ signed: false });
+        expect(cell(row(null), 'https://api', ss)).toEqual({ signed: false });
+        expect(cell(row('o2'), 'https://api', ss)).toBeNull();
       });
       afterEach(() => {
         if (savedFixed === undefined) delete process.env.FIXED_OTP;
