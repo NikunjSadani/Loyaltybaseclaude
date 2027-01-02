@@ -319,6 +319,125 @@ describe('Admin KYC Dashboard — page month', () => {
     expect((screen.getByTestId('kyc-month-filter') as HTMLSelectElement).value).toBe(PREV);
   });
 
+  describe('"Approved in <month>" card', () => {
+    const row = (n: number, o: Record<string, unknown> = {}) => ({
+      outletCode: `OC-${n}`, outletName: `Shop ${n}`, outletType: 'SSS', kind: 'FIRST_TIME', note: null,
+      // 00:01 IST on the 1st = still the day before in UTC.
+      approvedAt: new Date(`${PREV}-01T00:01:00+05:30`).toISOString(), ...o,
+    });
+    /** CUR: 28 approvals (20 + 7 + 1 not known); PREV: 0. The list endpoint pages 25 at a time. */
+    function mockApproved(list: { fail?: () => boolean; total?: number; hold?: Promise<void> } = {}) {
+      const fn = vi.fn(async (url: string) => {
+        const u = String(url);
+        if (u.startsWith('/api/auth/me')) return { ok: true, status: 200, json: async () => ({ success: true, data: { id: 'u1', clientId: 'bajaj' } }) };
+        const sp = new URL(u, 'http://x').searchParams;
+        if (u.startsWith('/api/admin/dashboard/kyc/approved-outlets')) {
+          if (list.hold) await list.hold;
+          if (list.fail?.()) return { ok: false, status: 500, json: async () => ({}) };
+          const all = [row(1, { kind: 'RE_KYC' }), row(2, { kind: 'UNKNOWN', note: 'No earlier approval is on record' }), ...Array.from({ length: 26 }, (_, i) => row(i + 3))];
+          const page = Number(sp.get('page'));
+          return { ok: true, status: 200, json: async () => ({ success: true, data: { total: list.total ?? all.length, page, pageSize: 25, rows: all.slice((page - 1) * 25, page * 25) } }) };
+        }
+        const m = monthOf(u);
+        const cur = m === CUR;
+        return { ok: true, status: 200, json: async () => ({ success: true, data: {
+          ...PAYLOAD,
+          monthFilter: { month: m, currentMonth: CUR },
+          approvedInMonth: m === 'all' ? null : cur ? 28 : 0,
+          approvedInMonthSplit: m === 'all' ? null : cur ? { firstTime: 20, reKyc: 7, unknown: 1 } : { firstTime: 0, reKyc: 0, unknown: 0 },
+        } }) };
+      });
+      vi.stubGlobal('fetch', fn);
+      return fn;
+    }
+    const card = () => screen.getByTestId('kyc-approved-card');
+    const listUrls = (fn: ReturnType<typeof vi.fn>) => kycUrls(fn).filter((u) => u.includes('/approved-outlets'));
+
+    it('replaces "In Pipeline"; shows the SLA box figure, the split, and that it follows the month', async () => {
+      const fn = mockApproved();
+      render(<KycDashboardPage />);
+      await screen.findByTestId('kyc-dashboard');
+      expect(screen.queryByText('In Pipeline')).not.toBeInTheDocument();
+      expect(card()).toHaveTextContent(`Approved in ${monthLabel(CUR)}`);
+      expect(screen.getByTestId('kyc-approved-card-value')).toHaveTextContent(/^28$/);
+      expect(screen.getByTestId('kyc-approved-in-month')).toHaveTextContent(`Approved in ${monthLabel(CUR)}: 28`);
+      expect(screen.getByTestId('kyc-approved-card-split')).toHaveTextContent('20 first-time · 7 re-KYC · 1 not known');
+      expect(card()).toHaveTextContent('Follows the Month filter');
+      expect(screen.getByTestId('kyc-headline-exception')).toHaveTextContent(`except “Approved in ${monthLabel(CUR)}”, which follows the Month filter`);
+      expect(listUrls(fn)).toEqual([]); // the list is only read when opened
+    });
+
+    it('changing the month changes this card, not the "today" cards; zero and All time are said plainly and do not open', async () => {
+      mockApproved();
+      render(<KycDashboardPage />);
+      await screen.findByTestId('kyc-dashboard');
+      fireEvent.change(screen.getByTestId('kyc-month-filter'), { target: { value: PREV } });
+      await waitFor(() => expect(card()).toHaveTextContent(`No KYC approved in ${monthLabel(PREV)}`));
+      expect(screen.getByTestId('kyc-approved-card-value')).toHaveTextContent(/^0$/);
+      expect(card().tagName).toBe('DIV');
+      expect(screen.getByText('734 / 1,000 approved')).toBeInTheDocument();
+      expect(screen.getByText('pending field approval').parentElement).toHaveTextContent('470');
+
+      fireEvent.change(screen.getByTestId('kyc-month-filter'), { target: { value: 'all' } });
+      await waitFor(() => expect(card()).toHaveTextContent('Pick a month above to see its approvals'));
+      expect(screen.getByTestId('kyc-approved-card-value')).toHaveTextContent('—');
+      expect(card().tagName).toBe('DIV');
+      expect(screen.getByText('734 / 1,000 approved')).toBeInTheDocument();
+    });
+
+    it('an older API without the fields → "Not available right now", never a made-up 0', async () => {
+      mockFetchOk();
+      render(<KycDashboardPage />);
+      await screen.findByTestId('kyc-dashboard');
+      expect(card()).toHaveTextContent('—');
+      expect(card()).toHaveTextContent('Not available right now');
+    });
+
+    it('opens the outlets with the same filters, loading first; the count equals the card; pages through all of them', async () => {
+      setOutletTypeOverrides(BAJAJ_OVERRIDES);
+      let release!: () => void;
+      const fn = mockApproved({ hold: new Promise<void>((r) => { release = r; }) });
+      render(<KycDashboardPage />);
+      await screen.findByTestId('kyc-dashboard');
+      fireEvent.change(screen.getByTestId('kyc-program-filter'), { target: { value: 'Silver Scheme' } });
+      await waitFor(() => expect(kycUrls(fn)).toContain(`/api/admin/dashboard/kyc?programName=Silver%20Scheme&month=${CUR}`));
+      await waitFor(() => expect(card()).toBeEnabled());
+      await waitFor(() => expect(screen.queryByTestId('kyc-dashboard-refetching')).not.toBeInTheDocument());
+      fireEvent.click(card());
+      expect(await screen.findByRole('dialog', { name: `KYC approved in ${monthLabel(CUR)}` })).toBeInTheDocument();
+      expect(screen.getByTestId('kyc-approved-list-loading')).toBeInTheDocument();
+      release();
+      await waitFor(() => expect(screen.getByTestId('kyc-approved-list-count')).toHaveTextContent('Showing 1–25 of 28 outlets'));
+      const q = new URL(listUrls(fn)[0], 'http://x').searchParams;
+      expect(Object.fromEntries(q)).toEqual({ month: CUR, page: '1', pageSize: '25', programName: 'Silver Scheme' });
+      const first = screen.getByText('OC-1').closest('tr')!;
+      for (const t of ['Shop 1', 'RLP', 'Re-KYC']) expect(first).toHaveTextContent(t);
+      expect(first).toHaveTextContent(/0?1 \w+ \d{4}/); // the IST day, not the UTC day before
+      expect(screen.getByText('OC-2').closest('tr')).toHaveTextContent('Not knownNo earlier approval is on record');
+      expect(screen.getByText('OC-3').closest('tr')).toHaveTextContent('First-time');
+      expect(screen.queryByTestId('kyc-approved-list-changed')).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+      await waitFor(() => expect(screen.getByTestId('kyc-approved-list-count')).toHaveTextContent('Showing 26–28 of 28 outlets'));
+      expect(screen.getByText('OC-28')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled();
+    });
+
+    it('a failed list says so and can be retried; a total that moved since the card loaded is called out', async () => {
+      let fail = true;
+      mockApproved({ fail: () => fail, total: 29 });
+      render(<KycDashboardPage />);
+      await screen.findByTestId('kyc-dashboard');
+      fireEvent.click(card());
+      expect(await screen.findByTestId('kyc-approved-list-error')).toHaveTextContent('Request failed (500)');
+      expect(screen.queryByText('OC-1')).not.toBeInTheDocument();
+      fail = false;
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      expect(await screen.findByText('OC-1')).toBeInTheDocument();
+      expect(screen.getByTestId('kyc-approved-list-changed')).toHaveTextContent('the card shows 28');
+    });
+  });
+
   it('KM6: loading shows the picker; a refetch keeps the old labels + "Updating…"; a failed month refetch shows the error, no numbers, picker still usable', async () => {
     let release: (() => void) | null = null;
     const fn = mockFetchByMonth({

@@ -47,7 +47,9 @@ const mockPrisma = {
   outletType: { findMany: jest.fn() },
   // User Accounts Outlet ID column / search (user-outlet-ids.helper).
   channelPartner: { findMany: jest.fn() },
-  kycSubmission: { count: jest.fn() },
+  // findMany / wallet: first-time vs re-KYC of the month's approvals (rules: dashboards/kyc-approved-in-month.pglite.spec.ts).
+  kycSubmission: { count: jest.fn(), findMany: jest.fn(async () => []) },
+  wallet: { findMany: jest.fn(async () => []) },
   kycStatusHistory: { findMany: jest.fn() },
   programSetting: { findMany: jest.fn(), findFirst: jest.fn(), findUnique: jest.fn(), upsert: jest.fn() },
   pointExpiryConfig: {
@@ -3314,7 +3316,7 @@ describe('AdminCoreService', () => {
         const r0 = responses[0] as { universe: { addressableOutlets: number }; notOutletTypeScoped: string[] };
         expect(r0.universe.addressableOutlets).toBe(5);
         expect(Object.keys(r0)).toEqual([
-          'scope', 'monthFilter', 'approvedInMonth', 'availablePrograms', 'availableOutletTypes', 'notOutletTypeScoped',
+          'scope', 'monthFilter', 'approvedInMonth', 'approvedInMonthSplit', 'availablePrograms', 'availableOutletTypes', 'notOutletTypeScoped',
           'universe', 'headline', 'funnel', 'buckets', 'sla', 'quality', 'coverageBy',
         ]);
       });

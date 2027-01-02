@@ -176,7 +176,14 @@ import {
 import { loadMonthStatusCounts } from '../visibility/visibility-metrics';
 import { effectiveMonth, monthEcho, monthRange, toDashboardMonth } from './dashboards/dashboard-month';
 import { isFastTrackRow } from '../kyc/kyc-fast-track.helper';
-import { kycAddressableOutletWhere, kycPendingAge, KYC_LATEST_SUBMISSION_SELECT } from './dashboards/kyc-pending-sla';
+import { kycAddressableOutletWhere, kycPendingAge } from './dashboards/kyc-pending-sla';
+import {
+  classifyKycApprovals,
+  isKycApprovedInMonth,
+  KYC_DASHBOARD_PARTNER_SELECT,
+  splitKycApprovals,
+} from './dashboards/kyc-approved-in-month';
+import { BILLING_LIST_DEFAULT_PAGE_SIZE, BILLING_LIST_MAX_PAGE_SIZE, intParam } from './dashboards/billing-progress-dashboard.service';
 import {
   OTP_EXPIRY_MINUTES,
   OTP_MAX_ATTEMPTS,
@@ -3484,7 +3491,9 @@ export class AdminCoreService {
    * Dashboard month (`month=YYYY-MM | all`, default the current IST month — dashboard-month.ts):
    *   - `sla.*` = KYCs APPROVED in the month (latest submission's approvedAt in the IST month);
    *   - `quality.topRejectionReasons` = rejections recorded in the month (KycStatusHistory.createdAt — indexed);
-   *   - `approvedInMonth` = how many outlets' KYC was approved in the month (the SLA cohort; null under All time);
+   *   - `approvedInMonth` = how many outlets' KYC was approved in the month (the SLA cohort; null under All time), and
+   *     `approvedInMonthSplit` = the same outlets as first-time / re-KYC / unknown (dashboards/kyc-approved-in-month.ts;
+   *     the outlets themselves: kycApprovedOutlets below);
    *   - everything else — universe, headline, funnel, buckets, coverageBy and `quality.reUploadRatePct` (the share of
    *     submissions sitting in RE_UPLOAD_REQUIRED right now) — is a snapshot of today, unchanged by the month.
    * Under All time every figure is exactly the pre-month one.
@@ -3504,22 +3513,9 @@ export class AdminCoreService {
     const dm = toDashboardMonth(monthInput, 'month', new Date(now));
     const inMonth = (d: Date | null | undefined): boolean =>
       dm.kind === 'all' || (!!d && d.getTime() >= dm.start.getTime() && d.getTime() < dm.endExclusive.getTime());
-    // Optional program scope. Only empty / whitespace / undefined → no filter (default dashboard,
-    // unchanged); every other value (incl. a program literally named "ALL") is a real filter that
-    // must match an actual outlet.programName. The FE sources the dropdown from availablePrograms
-    // (real distinct values) below, so the value always matches real data.
-    const programFilter =
-      programName && programName.trim().length > 0 ? programName.trim() : null;
-    // Whitespace-tolerant program match (same as Overview / Program Health): the trimmed selection matches every
-    // stored raw variant. The catalog is read FIRST only when filtering; unfiltered it runs in the Promise.all
-    // below exactly as before (same query), so the default dashboard is unchanged.
-    const filterCatalog = programFilter ? await loadProgramCatalog(this.prisma, clientId) : null;
-    const programVariants = programFilter && filterCatalog ? filterCatalog.variantsOf(programFilter) : null;
-    // Program + outlet-type scope on the outlet itself (each key absent when its filter is off → unchanged where).
-    const outletProgramWhere = {
-      ...(programVariants ? { programName: programNameIn(programVariants) } : {}),
-      ...outletTypeWhere(outletType),
-    };
+    // Optional program scope (shared with the approved-outlets list — kycOutletScope). Unfiltered, the catalog runs in
+    // the Promise.all below.
+    const { filterCatalog, programVariants, outletProgramWhere } = await this.kycOutletScope(clientId, programName, outletType);
     // Ties a KycSubmission to the selected program via its owning partner's outlets: a submission
     // carries no programName; its owner ChannelPartner reaches outlets through the OutletOwner
     // relation (Outlet.programName). GRAIN NOTE: quality/rejection are owner(submission)-grain, so
@@ -3566,10 +3562,11 @@ export class AdminCoreService {
           where: kycAddressableOutletWhere(clientId, outletProgramWhere),
           select: {
             id: true,
+            partnerId: true,
             state: true,
             programName: true,
             outletType: { select: { code: true } },
-            partner: { select: KYC_LATEST_SUBMISSION_SELECT },
+            partner: { select: KYC_DASHBOARD_PARTNER_SELECT },
           },
         }),
 
@@ -3641,7 +3638,8 @@ export class AdminCoreService {
     let rejectedCount = 0; // currently-REJECTED only (for approvalRate denom)
     let inProgress = 0; // DRAFT
     let notStarted = 0; // no submission
-    let approvedInMonth = 0; // latest submission APPROVED with approvedAt in the picked month (the SLA cohort)
+    // Latest submission APPROVED with approvedAt in the picked month (the SLA cohort) — isKycApprovedInMonth.
+    const approvedCohort: typeof addressableOutlets = [];
 
     // Per-stage SLA bucket detail.
     let pendingFieldWithin = 0;
@@ -3762,7 +3760,7 @@ export class AdminCoreService {
       // SLA). Gifsy review = LATEST Gifsy entry → approval (restart-on-re-entry, matching the
       // Gifsy SLA). For a clean (never-bounced) KYC first === latest, so both are unchanged; for
       // a bounced KYC this keeps the first Gifsy review + rework out of the "field" tile.
-      if (isApproved && sub && dm.kind === 'month' && sub.approvedAt && inMonth(sub.approvedAt)) approvedInMonth += 1;
+      if (isKycApprovedInMonth(sub, dm)) approvedCohort.push(o);
       // Month: only KYCs approved IN the month are sampled (All time: every approved KYC, as before).
       if (isApproved && sub && sub.submittedAt && (dm.kind === 'all' || inMonth(sub.approvedAt))) {
         const submittedTs = sub.submittedAt.getTime();
@@ -3790,6 +3788,12 @@ export class AdminCoreService {
     }
 
     const inPipeline = pendingField + awaitingGifsy;
+
+    // First-time vs re-KYC of the month's approvals (reads only the cohort's own submissions; nothing under All time).
+    const approvedInMonthSplit =
+      dm.kind === 'month'
+        ? splitKycApprovals(approvedCohort, await classifyKycApprovals(this.prisma, clientId, approvedCohort))
+        : null;
 
     // ── Headline metrics ──
     const coveragePct =
@@ -3844,7 +3848,8 @@ export class AdminCoreService {
       // The applied dashboard month ('all' = All time) + the current IST month.
       monthFilter: monthEcho(dm, new Date(now)),
       // KYCs approved in the picked month (null under All time — the headline `approved` is the all-time count).
-      approvedInMonth: dm.kind === 'month' ? approvedInMonth : null,
+      approvedInMonth: dm.kind === 'month' ? approvedCohort.length : null,
+      approvedInMonthSplit,
       // Full tenant program list (real distinct outlet.programName values) for the FE dropdown —
       // ALWAYS the complete list, never narrowed by the active filter.
       availablePrograms,
@@ -3910,6 +3915,83 @@ export class AdminCoreService {
         outletType: serialiseCoverage(byType),
         program: serialiseCoverage(byProgram),
       },
+    };
+  }
+
+  /**
+   * The KYC dashboard's program + outlet-type scope, shared by the dashboard and its approved-outlets list.
+   * Only empty / whitespace / undefined → no program filter; every other value (incl. a program literally named "ALL")
+   * is a real filter. Whitespace-tolerant (same as Overview / Program Health): the trimmed selection matches every stored
+   * raw variant. The catalog is read only when filtering. Each where key is absent when its filter is off.
+   */
+  private async kycOutletScope(clientId: string, programName: string | null | undefined, outletType: string | null) {
+    const programFilter = programName && programName.trim().length > 0 ? programName.trim() : null;
+    const filterCatalog = programFilter ? await loadProgramCatalog(this.prisma, clientId) : null;
+    const programVariants = programFilter && filterCatalog ? filterCatalog.variantsOf(programFilter) : null;
+    const outletProgramWhere = {
+      ...(programVariants ? { programName: programNameIn(programVariants) } : {}),
+      ...outletTypeWhere(outletType),
+    };
+    return { filterCatalog, programVariants, outletProgramWhere };
+  }
+
+  /**
+   * GET /v1/admin/dashboard/kyc/approved-outlets — the outlets behind the KYC dashboard's "Approved in <month>" card.
+   * Same tenant scope (user.clientId), filters, population and rule as kycDashboard's `approvedInMonth`, so `total` equals
+   * it. Query: month=YYYY-MM (default the current IST month; `all` → 400) · programName · outletType · page · pageSize
+   * (≤ 200). Newest approval first. Carries no phone, PAN or bank data.
+   */
+  async kycApprovedOutlets(user: JwtPayload, rawQuery: unknown) {
+    const q = (rawQuery && typeof rawQuery === 'object' ? rawQuery : {}) as Record<string, unknown>;
+    const clientId = user.clientId;
+    const outletType = normalizeFilterParam(q.outletType, 'outletType');
+    const programName = normalizeFilterParam(q.programName, 'programName');
+    const pageSize = intParam(q.pageSize, 'pageSize', BILLING_LIST_DEFAULT_PAGE_SIZE, 1, BILLING_LIST_MAX_PAGE_SIZE);
+    const wantedPage = intParam(q.page, 'page', 1, 1, Number.MAX_SAFE_INTEGER);
+    const dm = toDashboardMonth(q.month, 'month');
+    if (dm.kind !== 'month') {
+      throw new BadRequestException('Pick one month (YYYY-MM) — the approved-outlets list has no "all" view.');
+    }
+    const { outletProgramWhere } = await this.kycOutletScope(clientId, programName, outletType);
+
+    const candidates = await this.prisma.outlet.findMany({
+      where: {
+        ...kycAddressableOutletWhere(clientId, outletProgramWhere),
+        // Only narrows what is read: an outlet whose LATEST submission was approved in the month always matches this;
+        // isKycApprovedInMonth below (the dashboard's own rule) decides.
+        partner: { kycSubmissions: { some: { status: 'APPROVED', approvedAt: { gte: dm.start, lt: dm.endExclusive } } } },
+      },
+      select: {
+        id: true,
+        outletCode: true,
+        name: true,
+        partnerId: true,
+        outletType: { select: { code: true } },
+        partner: { select: KYC_DASHBOARD_PARTNER_SELECT },
+      },
+    });
+    const cohort = candidates
+      .filter((o) => isKycApprovedInMonth(o.partner?.kycSubmissions[0], dm))
+      .map((o) => ({ ...o, approvedAt: o.partner!.kycSubmissions[0].approvedAt! }))
+      .sort((a, b) => b.approvedAt.getTime() - a.approvedAt.getTime() || a.outletCode.localeCompare(b.outletCode));
+    const classes = await classifyKycApprovals(this.prisma, clientId, cohort);
+
+    const total = cohort.length;
+    const page = Math.min(wantedPage, Math.max(1, Math.ceil(total / pageSize)));
+    return {
+      month: dm.month,
+      total,
+      split: splitKycApprovals(cohort, classes),
+      page,
+      pageSize,
+      rows: cohort.slice((page - 1) * pageSize, page * pageSize).map((o) => ({
+        outletCode: o.outletCode,
+        outletName: o.name,
+        outletType: o.outletType?.code ?? null,
+        kind: classes.get(o.id)?.kind ?? 'UNKNOWN',
+        note: classes.get(o.id)?.note ?? null,
+        approvedAt: o.approvedAt.toISOString(),
+      })),
     };
   }
 

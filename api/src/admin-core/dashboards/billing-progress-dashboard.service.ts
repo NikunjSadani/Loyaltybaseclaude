@@ -21,7 +21,8 @@ export const BILLING_CACHE_TTL_MS = 30_000;
 /** Hard cap — each entry holds a whole month's per-outlet rows (≈6.5k at Bajaj). */
 export const BILLING_CACHE_MAX_ENTRIES = 10;
 
-function intParam(raw: unknown, name: string, def: number, min: number, max: number): number {
+/** Optional whole-number query param (page / pageSize): blank → `def`, above `max` → `max`, anything else invalid → 400. */
+export function intParam(raw: unknown, name: string, def: number, min: number, max: number): number {
   if (raw === undefined || raw === null || raw === '') return def;
   const n = typeof raw === 'number' ? raw : typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : NaN;
   if (!Number.isInteger(n) || n < min) throw new BadRequestException(`\`${name}\` must be a whole number ≥ ${min}.`);

@@ -77,6 +77,13 @@ export class AdminDashboardController {
     return this.svc.kycDashboard(user, programName, parseDashboardMonth(month), outletType);
   }
 
+  /** The outlets behind "Approved in <month>": the same month / programName / outletType · page · pageSize (≤200). */
+  @Get('kyc/approved-outlets')
+  @RequirePermission('reports:read')
+  kycApprovedOutlets(@CurrentUser() user: JwtPayload, @Query() q: Record<string, unknown>) {
+    return this.svc.kycApprovedOutlets(user, q);
+  }
+
   /** Program Health — brand-admin view (activation, participation, points economy,
    *  target achievement hero, redemptions). Tenant-scoped. Optional `program` + `outletType` filters (AND). */
   @Get('program-health')

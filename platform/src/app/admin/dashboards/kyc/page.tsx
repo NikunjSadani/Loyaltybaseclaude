@@ -11,7 +11,7 @@ import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
 
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  Store, Clock, CheckCircle, XCircle,
+  Store, CheckCircle, XCircle,
   AlertTriangle, AlertCircle, TrendingUp,
   Eye, Slash, Loader2,
 } from 'lucide-react';
@@ -22,12 +22,14 @@ import { ProgramFilter } from '@/components/admin/dashboard/ProgramFilter';
 import { ALL_TIME, dashboardMonthLabel, useDashboardMonth, withMonthParam } from '@/lib/dashboard-month';
 import { MonthPicker, SnapshotTag } from '@/components/admin/dashboard/MonthPicker';
 import { isNotOutletTypeScoped, useDashboardOutletType, withOutletTypeParam } from '@/lib/dashboard-outlet-type';
-import { NotOutletTypeScopedNote, OutletTypeFilter, PartnerTotalsNote } from '@/components/admin/dashboard/OutletTypeFilter';
+import { KycApprovedCard, type KycApprovalSplit } from '@/components/admin/dashboard/KycApprovedCard';
+import { NotOutletTypeScopedNote,OutletTypeFilter, PartnerTotalsNote } from '@/components/admin/dashboard/OutletTypeFilter';
 
 // Dashboard month (owner 2026-12-02 — ONE Month picker next to the Program filter; default the current IST month):
 //  - follows the month: SLA averages / compliance / sample (KYCs APPROVED in the month), top rejection reasons
-//    (rejections recorded in the month) and "Approved in <month>" (hidden under All time);
-//  - "right now" snapshots, tagged so whatever month is picked: headline cards, pipeline, bottleneck buckets,
+//    (rejections recorded in the month) and "Approved in <month>" — in the SLA box (hidden under All time) and, the same
+//    figure, as a card in the top row (KycApprovedCard, owner 2027-01-02; it replaced "In Pipeline");
+//  - "right now" snapshots, tagged so whatever month is picked: the other headline cards, pipeline, bottleneck buckets,
 //    re-upload rate, coverage breakdown.
 
 // Program filter: the SHARED dashboard program (src/lib/dashboard-program.ts) — "All programs" sentinel =
@@ -62,6 +64,8 @@ interface KycDashboardData {
   monthFilter?: { month: string; currentMonth: string };
   /** KYCs approved in the month (the SLA cohort); null under All time. Older API: absent. */
   approvedInMonth?: number | null;
+  /** The same outlets as first-time / re-KYC / not known; null under All time. Older API: absent. */
+  approvedInMonthSplit?: KycApprovalSplit | null;
   availablePrograms: string[];
   /** The tenant's distinct live outlet types (Outlet type dropdown source). Older API: absent → []. */
   availableOutletTypes?: string[];
@@ -471,11 +475,16 @@ export default function AdminKycDashboardPage() {
         </div>
       </div>
 
-      {/* ── Headline stat cards (today's position — not affected by the month) ── */}
+      {/* ── Headline stat cards (today's position — not affected by the month, except "Approved in <month>") ── */}
       <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-2">
         <p className="text-xs font-semibold text-gray-400 uppercase tracking-wide">Where KYC stands today</p>
         <SnapshotTag testId="snapshot-tag-headline" />
+        <span className="text-[11px] text-gray-500" data-testid="kyc-headline-exception">
+          {dataMonth === ALL_TIME
+            ? 'except “Approved in a month”, which needs a month'
+            : `except “Approved in ${periodLabel}”, which follows the Month filter`}
+        </span>
         {(nts('headline') || nts('universe')) && <NotOutletTypeScopedNote />}
       </div>
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
@@ -485,11 +494,11 @@ export default function AdminKycDashboardPage() {
           sub={`${fmtInt(headline.approved)} / ${fmtInt(universe.addressableOutlets)} approved`}
           icon={CheckCircle} iconBg="bg-green-100" iconColor="text-green-700" valColor="text-green-700"
         />
-        <StatCard
-          label="In Pipeline"
-          value={fmtInt(headline.inPipeline)}
-          sub="submitted, not yet approved"
-          icon={Clock} iconBg="bg-blue-100" iconColor="text-blue-600" valColor="text-blue-700"
+        <KycApprovedCard
+          count={data.approvedInMonth}
+          split={data.approvedInMonthSplit}
+          filters={{ month: dataMonth, ...dataFilters }}
+          refetching={refetching}
         />
         <StatCard
           label="Awaiting Gifsy"
