@@ -5,10 +5,14 @@
  * REAL step picker (platform/src/lib/gift-orders.ts) and is compared with the server's REAL refusal functions.
  * Nothing is copied here: a change on either side that the other does not follow fails this spec.
  */
-import { PayoutMode, RedemptionStatus } from '@prisma/client';
+import { HttpException } from '@nestjs/common';
+import { PayoutMode,RedemptionStatus } from '@prisma/client';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { giftOrderSteps, isTerminalStatus } from '../../../platform/src/lib/gift-orders';
-import { RewardsService, digitalVoucherDeliveryRefusal, manualTransitionRefusal } from './rewards.service';
+import {
+  RewardsService, digitalVoucherDeliveryRefusal, hubbleReconcileFlags, hubbleWaitInfo, manualTransitionRefusal,
+} from './rewards.service';
+import { planVoucherWrite } from './voucher-write-guard';
 
 const CODE = 'AMZN-9876-5432-QRST';
 const at = new Date();
@@ -39,6 +43,13 @@ const TYPES: Record<string, Record<string, unknown>> = {
     voucherCode: CODE, voucherProvider: 'Croma',
     metadata: flagged('HUBBLE_SUCCESS_MANUAL_CODE_PRESENT', { hubbleStatus: 'MANUAL_OVERRIDE' }),
   },
+  'Hubble: indeterminate, no attempt recorded': { metadata: flagged('HUBBLE_INDETERMINATE') },
+  'Hubble: failed, manual code present': {
+    voucherCode: CODE, voucherProvider: 'Croma', metadata: flagged('HUBBLE_FAILED_VOUCHER_PRESENT', PLACED),
+  },
+  'Hubble: override on an order Hubble had issued': {
+    voucherCode: CODE, voucherProvider: 'Croma', metadata: { hubbleStatus: 'MANUAL_OVERRIDE', hubbleVoucher: { id: 'v1' } },
+  },
   'Hubble: released': { metadata: { ...PLACED, hubbleStatus: 'RELEASED' } },
   'Hubble: released, provider kept': { voucherProvider: 'Hubble', metadata: { hubbleStatus: 'RELEASED' } },
 };
@@ -59,7 +70,7 @@ const CHANNELS = [null, 'GIFSY_WAREHOUSE', 'DIGITAL_VOUCHER'];
 
 const rowOf = (type: string, status: string, fulfilmentChannel: string | null) => ({
   id: 'o1', orderNumber: 'RDM-1', redemptionMode: PayoutMode.GIFT_CARD, voucherCode: null, voucherPin: null,
-  voucherProvider: null, metadata: null, quantity: 1, totalPointsCost: 500, valuePaise: 50000n, createdAt: at, updatedAt: at,
+  voucherProvider: null, metadata: null, pointsDeducted: 500, quantity: 1, totalPointsCost: 500, valuePaise: 50000n, createdAt: at, updatedAt: at,
   reward: { name: 'Gift' }, partner: { businessName: 'S', clientId: null }, fulfilledByVendor: null, statusHistory: [],
   ...TYPES[type], status, fulfilmentChannel,
 });
@@ -74,8 +85,83 @@ async function responseFor(row: ReturnType<typeof rowOf>, viewer: string) {
   return JSON.parse(JSON.stringify(await service.getFulfilmentOrder(user, 'o1')));
 }
 
+type Row = ReturnType<typeof rowOf>;
+const accepts = (fn: () => unknown) => {
+  try { fn(); return true; } catch { return false; }
+};
+/** The server takes a code typed into this page's Fulfilment details. */
+const canSaveCodeHere = (row: Row) => accepts(() => planVoucherWrite(row as never, { voucherCode: 'NEW-CODE-123456' }));
+/** The server takes "Fulfil manually", and Gift Catalogue shows its button (flag open, or still waiting on Hubble). */
+const canFulfilManually = (row: Row) =>
+  accepts(() => planVoucherWrite(row as never, { voucherCode: 'NEW-CODE-123456' }, { manualOverride: { reason: 'r', actorId: 'g1', at } })) &&
+  (hubbleReconcileFlags(row.metadata).hubbleNeedsReconcile || hubbleWaitInfo(row as never).hubbleHanded);
+
+/** Runs the REAL "Voucher cancelled with vendor" and says whether the order can then be refunded. */
+async function cancelUnlocksRefund(row: Row): Promise<boolean> {
+  let after = { ...row };
+  const tx = {
+    $executeRaw: async () => 0,
+    redemptionOrder: {
+      updateMany: async ({ data }: { data: object }) => { after = { ...after, ...data }; return { count: 1 }; },
+      findUniqueOrThrow: async () => after,
+    },
+    cancelledVoucherCode: { createMany: async () => ({ count: 1 }) },
+    auditLog: { create: async () => ({}) },
+  };
+  const prisma = { redemptionOrder: { findFirst: async () => row }, $transaction: async (run: (t: unknown) => unknown) => run(tx) };
+  const none = {} as never;
+  const service = new RewardsService(prisma as never, none, none, none, none, none);
+  try {
+    await service.voucherCancelledWithVendor(VIEWERS['Gifsy admin (full code)'].user, 'o1', 'vendor confirmed');
+  } catch (e) {
+    if (e instanceof HttpException) return false; // refused by the server
+    throw e; // a broken fake must not look like a refusal
+  }
+  return ['CANCELLED', 'RETURNED', 'FAILED'].some((to) => manualTransitionRefusal(after as never, to, {}) === null);
+}
+
 describe('gift order page steps = server rules', () => {
   const cases = Object.keys(VIEWERS).flatMap((v) => Object.keys(TYPES).map((t): [string, string] => [v, t]));
+
+  it.each(cases)('%s — %s: the note names a route the server accepts, and never misses one', async (viewer, type) => {
+    for (const status of STATUSES.filter((s) => !isTerminalStatus(s))) {
+      for (const channel of CHANNELS) {
+        const row = rowOf(type, status, channel);
+        const { steps, note } = giftOrderSteps(await responseFor(row, viewer));
+        if (note === null) continue;
+        const named = {
+          status, channel,
+          saveHere: /Fulfilment details above/.test(note),
+          manual: /"Fulfil manually"/.test(note),
+          cancel: /"Voucher cancelled with vendor"/.test(note),
+        };
+        const needsCode = digitalVoucherDeliveryRefusal(row as never, 'DELIVERED', {}) !== null && status === 'DISPATCHED';
+        const noCode = !String(row.voucherCode ?? '').trim();
+        const isCash = /^cash/.test(type);
+        // A missing code is the blocker when nothing else is offered, or when only Delivered is held back.
+        const codeWouldHelp = noCode && !isCash && (steps.length === 0 || needsCode);
+        expect(named).toEqual({
+          status, channel,
+          saveHere: codeWouldHelp && canSaveCodeHere(row),
+          manual: codeWouldHelp && !canSaveCodeHere(row) && canFulfilManually(row),
+          cancel: steps.length === 0 && !isCash && (await cancelUnlocksRefund(row)),
+        });
+      }
+    }
+  });
+
+  it('the two reviewed cases, in words', async () => {
+    const note = async (type: string, status: string, channel: string | null) =>
+      giftOrderSteps(await responseFor(rowOf(type, status, channel), 'Gifsy admin (full code)')).note;
+    // Hubble marker, no code: this page cannot save one.
+    for (const t of ['Hubble: never placed (not configured)', 'Hubble: indeterminate, no attempt recorded']) {
+      expect(await note(t, 'DISPATCHED', 'DIGITAL_VOUCHER')).toMatch(/"Fulfil manually" in Gift Catalogue → Fulfilment/);
+    }
+    // Hubble failed, a manual code is stored: returnable once the code is cancelled.
+    expect(await note('Hubble: failed, manual code present', 'DELIVERED', null)).toMatch(/must first record "Voucher cancelled with vendor"/);
+    // Hubble DID issue on top of the manual code: cancelling that code changes nothing.
+    expect(await note('Hubble: manual override, flagged later', 'DELIVERED', null)).toMatch(/cannot be cancelled or returned by hand/);
+  });
 
   it.each(cases)('%s — %s: every status and channel', async (viewer, type) => {
     for (const status of STATUSES) {

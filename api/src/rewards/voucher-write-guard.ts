@@ -289,15 +289,33 @@ export function isHubbleNeverPlaced(order: {
 /**
  * Read-only flags for the Gifsy order page: would `manualTransitionRefusal` refuse a forward / a refund move
  * because of Hubble? Built from the same predicates it uses, and carrying no code, provider or metadata.
+ * The other three tell the page which way out to name when a step is missing:
+ *  - hubbleCodeLocked: no code yet, and planVoucherWrite takes one only as a manual override;
+ *  - hubbleNeedsReconcile: the flag is open (Gift Catalogue then offers "Fulfil manually");
+ *  - voucherCancelUnlocksRefund: recording "Voucher cancelled with vendor" is accepted for the stored code AND
+ *    leaves the order refundable (HUBBLE_FAILED_VOUCHER_PRESENT is released by that action; other markers stay).
  */
 export function hubbleTransitionFlags(order: {
   voucherCode?: string | null;
   voucherProvider?: string | null;
   metadata?: Prisma.JsonValue | null;
-}): { hubbleForwardBlocked: boolean; hubbleRefundBlocked: boolean } {
+}): {
+  hubbleForwardBlocked: boolean;
+  hubbleRefundBlocked: boolean;
+  hubbleCodeLocked: boolean;
+  hubbleNeedsReconcile: boolean;
+  voucherCancelUnlocksRefund: boolean;
+} {
+  const issued = norm(order.voucherCode) !== null;
+  const marked = hasHubbleMarkers(order);
+  const m = metaObj(order.metadata);
   return {
-    hubbleForwardBlocked: isHubbleHandedOff(order) && norm(order.voucherCode) === null,
-    hubbleRefundBlocked: hasHubbleMarkers(order) && !isHubbleNeverPlaced(order),
+    hubbleForwardBlocked: isHubbleHandedOff(order) && !issued,
+    hubbleRefundBlocked: marked && !isHubbleNeverPlaced(order),
+    hubbleCodeLocked: marked && !issued,
+    hubbleNeedsReconcile: m.hubbleNeedsReconcile === true,
+    voucherCancelUnlocksRefund:
+      issued && !isHubbleIssuedCode(order) && (!marked || m.hubbleReconcileReason === 'HUBBLE_FAILED_VOUCHER_PRESENT'),
   };
 }
 

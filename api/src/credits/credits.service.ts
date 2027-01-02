@@ -450,7 +450,7 @@ interface PayoutTdsPlan {
    */
   creditDraws: CreditDraw[];
   /**
-   * entryId → { TDS due on it, credit used for it (of which from another programme — 194C), D3 hand-back } for every
+   * entryId → { TDS due on it, this client's own credit used for it, D3 hand-back } for every
    * entry a credit or a reversal hand-back reduced (download notice / summary + audit).
    */
   creditByEntry: Map<
@@ -4866,7 +4866,7 @@ export class CreditsService {
         }
         // Policy round B: TDS credits used by this file (guarded — a credit is never used beyond its amount) + an
         // audit row naming every adjusted entry. None for a tenant without credits. Fix round B: the per-entry lines
-        // (incl. "another programme" and the D3 hand-back) are stored too — the download summary endpoint reads them.
+        // (incl. the D3 hand-back) are stored too — the download summary endpoint reads them.
         const adj = tdsAdjustmentLines(tdsPlan.creditByEntry, entryById);
         if (tdsPlan.creditDraws.length > 0) {
           await writeCreditApplications(tx, tdsPlan.creditDraws, { clientId: user.clientId, downloadId: rec.id });

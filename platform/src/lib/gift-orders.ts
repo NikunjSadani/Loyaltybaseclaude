@@ -108,14 +108,29 @@ export function isTerminalStatus(status?: string | null): boolean {
  * code: a digital voucher cannot be marked Delivered before its code is saved (`digitalVoucherDeliveryRefusal`).
  */
 export function giftOrderSteps(
-  order: TransitionableOrder & { fulfilmentChannel?: string | null },
+  order: TransitionableOrder & {
+    fulfilmentChannel?: string | null;
+    hubbleCodeLocked?: boolean;
+    voucherCancelUnlocksRefund?: boolean;
+  },
 ): { steps: string[]; note: string | null } {
   const issued = hasIssuedVoucher(order.voucherCode) || order.voucherIssued === true;
   const allowed = nextStatusOptions(order);
   const needsCode = allowed.includes('DELIVERED') && isVoucherChannel(order.fulfilmentChannel) && !issued;
   const steps = needsCode ? allowed.filter((s) => s !== 'DELIVERED') : allowed;
   if (needsCode) {
-    return { steps, note: 'To mark this order Delivered, first save its voucher code in Fulfilment details above.' };
+    if (!order.hubbleCodeLocked) {
+      return { steps, note: 'To mark this order Delivered, first save its voucher code in Fulfilment details above.' };
+    }
+    return {
+      steps,
+      // "Fulfil manually" is offered there only while the Hubble flag is open.
+      note: order.hubbleNeedsReconcile
+        ? 'This order is marked for Hubble, so its voucher code cannot be saved on this page. To mark it Delivered, a ' +
+          'Gifsy admin must first add the code with "Fulfil manually" in Gift Catalogue → Fulfilment.'
+        : 'This order is marked for Hubble, so its voucher code cannot be saved by hand and it cannot be marked Delivered. ' +
+          'Ask the Gifsy tech team to check it.',
+    };
   }
   if (steps.length > 0 || isTerminalStatus(order.status)) return { steps, note: null };
 
@@ -133,18 +148,27 @@ export function giftOrderSteps(
         'A Gifsy admin can use "Retry with Hubble" or "Fulfil manually" in Gift Catalogue → Fulfilment.',
     };
   }
-  if (order.hubbleRefundBlocked) {
+  if (order.hubbleForwardBlocked && order.status === 'DISPATCHED' && order.hubbleNeedsReconcile) {
     return {
       steps,
-      note: 'This order was sent to Hubble, so a voucher may already exist. It cannot be cancelled or returned by hand.',
+      note:
+        'This voucher is with Hubble and no code has come back yet, so the order cannot be moved or refunded by hand. ' +
+        'A Gifsy admin can add the code with "Fulfil manually" in Gift Catalogue → Fulfilment.',
     };
   }
-  if (issued) {
+  // Before the Hubble refund block: after a failed Hubble order, cancelling the manual code lifts that block too.
+  if (order.voucherCancelUnlocksRefund ?? (issued && !order.hubbleRefundBlocked)) {
     return {
       steps,
       note:
         'A voucher code was issued for this order, so its points cannot be refunded yet. A Gifsy admin must first record ' +
         '"Voucher cancelled with vendor" in Gift Catalogue → Fulfilment.',
+    };
+  }
+  if (order.hubbleRefundBlocked || issued) {
+    return {
+      steps,
+      note: 'This order was sent to Hubble, so a voucher may already exist. It cannot be cancelled or returned by hand.',
     };
   }
   return { steps, note: 'No status change is available for this order right now.' };
@@ -482,6 +506,10 @@ export interface GiftOrderDetail extends GiftOrderSummary {
   /** Server: Hubble blocks forward / refund steps on this order (see TransitionableOrder). */
   hubbleForwardBlocked?: boolean;
   hubbleRefundBlocked?: boolean;
+  /** Server: which way out to name when a step is missing (hubbleTransitionFlags in voucher-write-guard.ts). */
+  hubbleCodeLocked?: boolean;
+  hubbleNeedsReconcile?: boolean;
+  voucherCancelUnlocksRefund?: boolean;
   voucherProvider?: string | null;
   /**
    * Server-computed: a set-once PIN / provider may still be added to the STORED code (paid, on an
