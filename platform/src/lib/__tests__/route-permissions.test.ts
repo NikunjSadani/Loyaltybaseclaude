@@ -37,6 +37,12 @@ describe('requiredPermissionForPath()', () => {
     expect(requiredPermissionForPath('/admin/tds-recovery')).toBe('payouts:view_tds');
   });
 
+  it('visibility campaigns + audit routes are gated (sibling paths of /admin/visibility); auditor access is a write', () => {
+    expect(requiredPermissionForPath('/admin/visibility-campaigns')).toBe('visibility:read');
+    expect(requiredPermissionForPath('/admin/visibility-audit')).toBe('visibility:read');
+    expect(requiredPermissionForPath('/admin/visibility-audit/access')).toBe('visibility:write');
+  });
+
   it('inherits the section permission for deep sub-paths', () => {
     expect(requiredPermissionForPath('/admin/users/123/edit')).toBe('users:read');
     expect(requiredPermissionForPath('/admin/credits-payouts/upload')).toBe('credits:read');

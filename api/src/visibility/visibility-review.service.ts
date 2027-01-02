@@ -5,7 +5,17 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
+import { NotificationsService } from '../notifications/notifications.service';
+import {
+  GIFSY_VIEW_ONLY_MESSAGE,
+  hasCampaignScopeConfig,
+  HOLD_ALREADY_MESSAGE,
+  HOLD_ONLY_PENDING_MESSAGE,
+  STANDING_CAMPAIGN_LABEL,
+} from './campaigns/campaigns.contract';
+import { getCampaignFormVersion, isCampaignCaptureRef, resolveCampaignFormVersion } from './campaigns/campaign-form.helper';
 import { Prisma, VisibilityCaptureStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { TenantService } from '../tenant/tenant.service';
@@ -119,6 +129,25 @@ export interface ApproveCaptureOptions extends OverrideViewOptions {
   expectedRejectedFieldIds?: string[];
 }
 
+/** Visibility campaigns: the hold columns a decision / re-take clears (only written when the capture WAS held). */
+const HOLD_CLEARED = { holdAt: null, holdByUserId: null, holdReason: null } as const;
+
+/** Visibility campaigns notification titles (campaign tenants only). */
+export const RETAKE_NEEDED_SUBJECT = 'Re-take needed';
+export const HOLD_NOTIFY_SUBJECT = 'Visibility capture on hold — waiting for head office';
+
+/** The capture row as loaded by loadCapture (every scalar column). */
+export type ReviewCaptureRow = Prisma.VisibilityCaptureGetPayload<Record<string, never>>;
+
+/**
+ * Visibility campaigns — a decision made on the CLIENT audit path (/v1/visibility/audit). Absent on every Gifsy path.
+ * `actorRole` is written on the review event; `lockInTx` runs inside the write transaction (auditor grant FOR SHARE).
+ */
+export interface ClientReviewContext {
+  actorRole: string;
+  lockInTx?: (tx: Prisma.TransactionClient) => Promise<void>;
+}
+
 /**
  * The controlled reject-reason vocabulary for the Visibility review queue (D12).
  * Re-exported from the DTO's single source of truth so callers can import it from the
@@ -145,6 +174,30 @@ function outletProgram(
     outletState: clean(outlet?.state),
     outletZone: clean(outlet?.zone),
   };
+}
+
+/**
+ * Visibility campaigns leak guard: drop the campaign-only columns from a whole-row capture read (capture campaignId +
+ * hold columns, each submission's campaignId) so a tenant WITHOUT the switch gets exactly the pre-campaign payload.
+ * Keys that are absent stay absent (no `undefined` keys are introduced). The static type is kept (runtime keys removed).
+ */
+export function stripCampaignColumns<T extends object>(row: T): T {
+  const {
+    campaignId: _campaignId,
+    holdAt: _holdAt,
+    holdByUserId: _holdByUserId,
+    holdReason: _holdReason,
+    ...rest
+  } = row as T & { campaignId?: unknown; holdAt?: unknown; holdByUserId?: unknown; holdReason?: unknown };
+  const subs = (rest as { submissions?: unknown }).submissions;
+  if (Array.isArray(subs)) {
+    (rest as { submissions?: unknown }).submissions = subs.map((s) => {
+      if (!s || typeof s !== 'object') return s;
+      const { campaignId: _subCampaignId, ...sRest } = s as { campaignId?: unknown };
+      return sRest;
+    });
+  }
+  return rest as unknown as T;
 }
 
 /**
@@ -185,12 +238,15 @@ export function capturedFieldLabels(
 @Injectable()
 export class VisibilityReviewService {
   private readonly guideLogger = new Logger('VisibilityGuideRead');
+  private readonly notifyLogger = new Logger('VisibilityAuditNotify');
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly tenant: TenantService,
     private readonly tenantSettings: TenantSettingsService,
     private readonly guide: VisibilityGuideService,
+    // Visibility campaigns notifications only (@Global module; optional so the review works without it).
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
 
   private assertGifsy(user: JwtPayload): void {
@@ -203,6 +259,21 @@ export class VisibilityReviewService {
   private async assertEnabled(clientId: string): Promise<void> {
     if (!(await this.tenant.resolveVisibilityEnabled(clientId))) {
       throw new ForbiddenException('Visibility is not enabled for this tenant.');
+    }
+  }
+
+  /**
+   * Q4 (owner 2027-01-01): on a tenant with campaign scope information (hasCampaignScopeConfig — the campaigns switch on
+   * OR recorded campaign periods; tenant-level, not per capture) the CLIENT reviews its own photos (Visibility Auditor +
+   * head office) and Gifsy is VIEW-ONLY → every Gifsy review decision (approve / reject / per-photo review) is refused
+   * 403 GIFSY_VIEW_ONLY_MESSAGE, nothing written. A tenant without any campaign config (Bajaj) → no-op (one settings
+   * read; the decision then runs exactly as before). Read FRESH (cache busted, same as getConfigFresh in the capture
+   * service): a just-turned-on switch must stop Gifsy decisions at once on every API instance, never after the TTL.
+   */
+  private async assertGifsyMayDecide(clientId: string): Promise<void> {
+    this.tenantSettings.invalidate(clientId);
+    if (hasCampaignScopeConfig((await this.tenantSettings.getEffectiveSettings(clientId))?.visibilityConfig)) {
+      throw new ForbiddenException(GIFSY_VIEW_ONLY_MESSAGE);
     }
   }
 
@@ -269,6 +340,18 @@ export class VisibilityReviewService {
     }
   }
 
+  /**
+   * S5 switch-off parity for the Gifsy DECISION responses (approve / reject / per-photo review): the written row comes
+   * back with every column, so on a tenant WITHOUT the switch the campaign columns (campaignId + hold*) are stripped —
+   * the payload is exactly the pre-campaign one. Settings are read only when such a key is present; switch on → as is.
+   */
+  private async decisionParity<R extends { capture: object }>(clientId: string, res: R): Promise<R> {
+    const keys = ['campaignId', 'holdAt', 'holdByUserId', 'holdReason'];
+    if (!res?.capture || !keys.some((k) => Object.prototype.hasOwnProperty.call(res.capture, k))) return res;
+    if (hasCampaignScopeConfig((await this.tenantSettings.getEffectiveSettings(clientId))?.visibilityConfig)) return res;
+    return { ...res, capture: stripCampaignColumns(res.capture) };
+  }
+
   /** Load a capture (tenant enforced from the row); 404 on miss. */
   private async loadCapture(user: JwtPayload, captureId: string) {
     const capture = await this.prisma.visibilityCapture.findFirst({
@@ -291,12 +374,22 @@ export class VisibilityReviewService {
     outletId: string;
     formVersion: number;
     formValues: Prisma.JsonValue | null;
+    campaignId?: string | null;
   }): Promise<{
     schema: VisibilityFormSchema | null;
     merged: Record<string, unknown>;
     formValues: Record<string, unknown>;
   }> {
-    const schema = await this.resolveFormSnapshot(capture.clientId, capture.formVersion);
+    // Campaign capture → its campaign form whenever the tenant carries the LASTING campaign marker (hasCampaignScopeConfig —
+    // the same rule as the detail view; owner 2027-01-02: a switch-off never changes which form a campaign capture is
+    // judged against). Settings are read ONLY for a capture that carries a campaignId — never for a tenant without
+    // campaigns, whose reads stay exactly as before.
+    const campaignId =
+      isCampaignCaptureRef(capture) &&
+      hasCampaignScopeConfig((await this.tenantSettings.getEffectiveSettings(capture.clientId))?.visibilityConfig)
+        ? capture.campaignId
+        : null;
+    const schema = await this.resolveFormSnapshot(capture.clientId, capture.formVersion, campaignId);
     const outlet = await this.prisma.outlet.findFirst({
       where: { id: capture.outletId, clientId: capture.clientId },
       // Both outlet-context clause sources (`__subProgram__`, `__program__`).
@@ -320,8 +413,15 @@ export class VisibilityReviewService {
     capture: { id: string; currentVersion: number; status: VisibilityCaptureStatus | string; updatedAt?: Date | null },
     data: Prisma.VisibilityCaptureUncheckedUpdateInput,
     events: ReviewEventInput[],
+    /**
+     * Visibility campaigns (client audit paths only; every existing caller passes nothing → unchanged):
+     * `lockInTx` runs first inside the transaction (the auditor grant `FOR SHARE`, so a revoke waits for this decision);
+     * `mirrorSubmission: false` skips the submission photoReviews mirror (a hold changes no photo decision).
+     */
+    persistOpts: { lockInTx?: (tx: Prisma.TransactionClient) => Promise<void>; mirrorSubmission?: boolean } = {},
   ) {
     return this.prisma.$transaction(async (tx) => {
+      if (persistOpts.lockInTx) await persistOpts.lockInTx(tx);
       // Lost-update guard: the decision was computed from the row as READ above, so write only if
       // the row is still exactly that one (same status, version and updatedAt). Postgres re-checks
       // this WHERE under the row lock, so of two concurrent reviews / a review racing a resubmit only
@@ -344,10 +444,12 @@ export class VisibilityReviewService {
         }
         throw e;
       }
-      await tx.visibilityCaptureSubmission.updateMany({
-        where: { captureId: capture.id, version: capture.currentVersion },
-        data: { photoReviews: data.photoReviews ?? Prisma.JsonNull },
-      });
+      if (persistOpts.mirrorSubmission !== false) {
+        await tx.visibilityCaptureSubmission.updateMany({
+          where: { captureId: capture.id, version: capture.currentVersion },
+          data: { photoReviews: data.photoReviews ?? Prisma.JsonNull },
+        });
+      }
       // Permanent review history — same transaction, so a decision is never stored without its event.
       await appendReviewEvents(tx, events);
       return updated;
@@ -359,6 +461,8 @@ export class VisibilityReviewService {
     capture: { id: string; clientId: string; outletId: string; windowKey: string; currentVersion: number },
     user: JwtPayload,
     at: Date,
+    /** Client audit paths only — the Gifsy paths never pass it (the event row is then exactly as before). */
+    actorRole?: string,
   ) {
     return {
       clientId: capture.clientId,
@@ -369,6 +473,7 @@ export class VisibilityReviewService {
       actorUserId: user.sub,
       actorName: user.name ?? null,
       createdAt: at,
+      ...(actorRole ? { actorRole } : {}),
     };
   }
 
@@ -395,6 +500,7 @@ export class VisibilityReviewService {
     }
     const capture = await this.loadCapture(user, captureId);
     await this.assertEnabled(capture.clientId);
+    await this.assertGifsyMayDecide(capture.clientId);
     if (capture.status === 'APPROVED') {
       throw new BadRequestException('This capture is already approved.');
     }
@@ -414,7 +520,7 @@ export class VisibilityReviewService {
     }
     // Approving a photo that is ALREADY approved changes nothing → no write, no second history event.
     if (decision === 'APPROVED' && readPhotoReviews(capture.photoReviews)[fieldId]?.status === 'APPROVED') {
-      return { capture };
+      return this.decisionParity(capture.clientId, { capture });
     }
 
     // Approving a photo that is currently REJECTED (owner decision 2026-12-23, ⚠️ PLATFORM-WIDE, approved): with the
@@ -455,6 +561,9 @@ export class VisibilityReviewService {
       rejectionReason: null,
       rejectionReasonCode: null,
       ...(derived === 'APPROVED' ? { approvedByUserId: user.sub } : {}),
+      // Visibility campaigns: a Gifsy decision that moves a HELD capture out of "waiting for review" clears the hold.
+      // A capture that was never held (every tenant without campaigns) gets no extra keys → identical write.
+      ...(capture.holdAt && derived !== 'SUBMITTED' ? HOLD_CLEARED : {}),
     };
     const base = this.eventBase(capture, user, now);
     const events: ReviewEventInput[] = [
@@ -478,7 +587,12 @@ export class VisibilityReviewService {
       events.push({ ...base, action: 'CHANGES_REQUESTED_RESULT', statusAfter: derived });
     }
     const updated = await this.persistReview(capture, data, events);
-    return { capture: updated };
+    // Campaign captures only (campaignId is never set without the switch): the rep hears "Re-take needed" — once (S11:
+    // not again when the capture was already REJECTED / CHANGES_REQUESTED).
+    if (derived === 'CHANGES_REQUESTED' && capture.status !== 'CHANGES_REQUESTED' && capture.status !== 'REJECTED') {
+      await this.notifyRetakeNeeded(capture);
+    }
+    return this.decisionParity(capture.clientId, { capture: updated });
   }
 
   /**
@@ -497,6 +611,27 @@ export class VisibilityReviewService {
     this.assertGifsy(user);
     const capture = await this.loadCapture(user, captureId);
     await this.assertEnabled(capture.clientId);
+    await this.assertGifsyMayDecide(capture.clientId);
+    return this.decisionParity(capture.clientId, await this.approveCore(user, capture, opts));
+  }
+
+  /**
+   * Client audit path (/v1/visibility/audit — Visibility Auditor / head office; an assumed Gifsy is view-only there and
+   * never reaches this). The CALLER (VisibilityAuditService) has already run every gate (role, grant, visibility on,
+   * PHOTO_APPROVAL, campaigns on, Gifsy refused, hold rules) on this freshly loaded row (standing or campaign capture). Never an override; records actorRole; the auditor grant is
+   * re-checked FOR SHARE inside the write transaction via `ctx.lockInTx`.
+   */
+  async approveAsClient(user: JwtPayload, capture: ReviewCaptureRow, ctx: ClientReviewContext) {
+    return this.approveCore(user, capture, { overrideRejected: false }, ctx);
+  }
+
+  /** The shared approve-ALL body (Gifsy + client paths). `client` absent = the Gifsy path, exactly as before. */
+  private async approveCore(
+    user: JwtPayload,
+    capture: ReviewCaptureRow,
+    opts: ApproveCaptureOptions,
+    client?: ClientReviewContext,
+  ) {
     if (capture.status === 'APPROVED') {
       throw new BadRequestException('This capture is already approved.');
     }
@@ -549,10 +684,14 @@ export class VisibilityReviewService {
       photoReviews: Object.keys(next).length
         ? (next as unknown as Prisma.InputJsonValue)
         : Prisma.JsonNull,
+      // Visibility campaigns: a decision clears a hold — but only when it actually moves the capture out of "waiting"
+      // (S6: an approve that leaves it SUBMITTED because a required photo is missing keeps the hold). Never-held capture
+      // (every tenant without campaigns) → no keys.
+      ...(capture.holdAt && derived !== 'SUBMITTED' ? HOLD_CLEARED : {}),
     }, [
       overridden.length > 0
         ? {
-            ...this.eventBase(capture, user, now),
+            ...this.eventBase(capture, user, now, client?.actorRole),
             action: 'CAPTURE_APPROVED_ALL',
             statusAfter: derived,
             reasonCode: APPROVE_OVERRIDE_REASON_CODE,
@@ -560,8 +699,8 @@ export class VisibilityReviewService {
               .map((id) => (schema?.fields ?? []).find((f) => f.id === id)?.label || id)
               .join(', ')}`,
           }
-        : { ...this.eventBase(capture, user, now), action: 'CAPTURE_APPROVED_ALL', statusAfter: derived },
-    ]);
+        : { ...this.eventBase(capture, user, now, client?.actorRole), action: 'CAPTURE_APPROVED_ALL', statusAfter: derived },
+    ], client?.lockInTx ? { lockInTx: client.lockInTx } : {});
     return { capture: updated };
   }
 
@@ -580,6 +719,37 @@ export class VisibilityReviewService {
     }
     const capture = await this.loadCapture(user, captureId);
     await this.assertEnabled(capture.clientId);
+    await this.assertGifsyMayDecide(capture.clientId);
+    return this.decisionParity(capture.clientId, await this.rejectCore(user, capture, reasonCode, reason));
+  }
+
+  /**
+   * Client audit path reject (see approveAsClient — the caller ran every gate and validated reasonCode). Records
+   * actorRole; the auditor grant is re-checked FOR SHARE inside the write transaction via `ctx.lockInTx`.
+   */
+  async rejectAsClient(
+    user: JwtPayload,
+    capture: ReviewCaptureRow,
+    reasonCode: string,
+    reason: string | undefined,
+    ctx: ClientReviewContext,
+  ) {
+    return this.rejectCore(user, capture, reasonCode, reason, ctx);
+  }
+
+  /** The shared reject-ALL body (Gifsy + client paths). `client` absent = the Gifsy path, exactly as before. */
+  private async rejectCore(
+    user: JwtPayload,
+    capture: ReviewCaptureRow,
+    reasonCode: string,
+    reason?: string,
+    client?: ClientReviewContext,
+  ) {
+    if (!(VISIBILITY_REJECT_REASONS as readonly string[]).includes(reasonCode)) {
+      throw new BadRequestException(
+        `reasonCode must be one of: ${VISIBILITY_REJECT_REASONS.join(', ')}`,
+      );
+    }
     if (capture.status === 'APPROVED') {
       throw new BadRequestException('An approved capture cannot be rejected.');
     }
@@ -607,14 +777,144 @@ export class VisibilityReviewService {
       photoReviews: Object.keys(next).length
         ? (next as unknown as Prisma.InputJsonValue)
         : Prisma.JsonNull,
+      // Visibility campaigns: a decision clears a hold. Never-held capture (every tenant without campaigns) → no keys.
+      ...(capture.holdAt ? HOLD_CLEARED : {}),
     }, [{
-      ...this.eventBase(capture, user, now),
+      ...this.eventBase(capture, user, now, client?.actorRole),
       action: 'CAPTURE_REJECTED_ALL',
       statusAfter: 'REJECTED',
       reasonCode,
       reason: reason ?? null,
-    }]);
+    }], client?.lockInTx ? { lockInTx: client.lockInTx } : {});
+    // Campaign captures only (campaignId is never set without the switch): the rep hears "Re-take needed" — once (S11:
+    // a capture that was already REJECTED / CHANGES_REQUESTED has already been told).
+    if (capture.status !== 'REJECTED' && capture.status !== 'CHANGES_REQUESTED') {
+      await this.notifyRetakeNeeded(capture);
+    }
     return { capture: updated };
+  }
+
+  /**
+   * Client audit path "On hold" (Visibility Auditor / head office). NOT a status: the capture stays SUBMITTED and gets
+   * holdAt / holdByUserId / holdReason + a CAPTURE_ON_HOLD event (with actorRole). The caller (VisibilityAuditService)
+   * has run every gate incl. "only pending, not already held" and the reason rules. Same lost-update guard as a decision
+   * (a concurrent approve / re-take → 409, nothing written). The submission photoReviews mirror is skipped (no photo
+   * decision changes). Every CLIENT_ADMIN of the tenant is notified (in-app + push).
+   */
+  async holdAsClient(user: JwtPayload, capture: ReviewCaptureRow, reason: string, ctx: ClientReviewContext) {
+    if (capture.status !== 'SUBMITTED') throw new BadRequestException(HOLD_ONLY_PENDING_MESSAGE);
+    if (capture.holdAt) throw new BadRequestException(HOLD_ALREADY_MESSAGE);
+    const now = new Date();
+    const updated = await this.persistReview(
+      capture,
+      { holdAt: now, holdByUserId: user.sub, holdReason: reason },
+      [{
+        ...this.eventBase(capture, user, now, ctx.actorRole),
+        action: 'CAPTURE_ON_HOLD',
+        statusAfter: 'SUBMITTED',
+        reason,
+      }],
+      { mirrorSubmission: false, ...(ctx.lockInTx ? { lockInTx: ctx.lockInTx } : {}) },
+    );
+    await this.notifyHeldToClientAdmins(capture, user, reason);
+    return { capture: updated };
+  }
+
+  // ── Visibility campaigns: notifications (campaign captures only; best-effort, never fail the decision) ──────────
+
+  /**
+   * True when the capture's tenant carries the LASTING campaign marker (hasCampaignScopeConfig — switch on, or
+   * campaignHistory, or recorded periods; owner 2027-01-02: after a switch-off the client keeps reviewing, so hold →
+   * client admins and reject / re-take → rep keep going). For standing AND campaign captures alike (owner 2027-01-01).
+   * A tenant that never switched on (Bajaj) → false: nothing is sent (one cached settings read).
+   */
+  private async isCampaignCapture(capture: { clientId: string; campaignId?: string | null }): Promise<boolean> {
+    if (!this.notifications) return false;
+    try {
+      return hasCampaignScopeConfig((await this.tenantSettings.getEffectiveSettings(capture.clientId)).visibilityConfig);
+    } catch {
+      return false;
+    }
+  }
+
+  private async pushInApp(userId: string, subject: string, body: string, url: string): Promise<void> {
+    if (!this.notifications) return;
+    try {
+      await this.notifications.writeInApp({ userId, subject, body, url });
+      await this.notifications.enqueue({ userId, channel: 'PUSH', subject, body, variables: { url } });
+    } catch (e) {
+      this.notifyLogger.warn(`[visibility-audit] notification failed for ${userId}: ${(e as Error)?.message ?? e}`);
+    }
+  }
+
+  /**
+   * "Re-take needed" to the capturing rep after a reject / a move into Needs re-take — only while the rep can still
+   * re-take (the window is open). After the month ended nothing is sent: the reviewer was warned instead.
+   */
+  private async notifyRetakeNeeded(capture: ReviewCaptureRow): Promise<void> {
+    if (!(await this.isCampaignCapture(capture))) return;
+    try {
+      const freq = (await this.tenantSettings.getEffectiveSettings(capture.clientId)).visibilityConfig.frequencyPerMonth ?? 1;
+      if (windowClosedSafe(capture.windowKey, new Date(), freq)) return;
+      if (!capture.submittedBySalesUserId) {
+        this.notifyLogger.warn(`[visibility-audit] capture ${capture.id} has no capturing rep — no re-take notification sent`);
+        return;
+      }
+      const rep = await this.prisma.salesUser.findFirst({
+        where: { id: capture.submittedBySalesUserId, clientId: capture.clientId },
+        select: { userId: true },
+      });
+      if (!rep?.userId) {
+        // S11: said, never silent — the rep has no login to notify.
+        this.notifyLogger.warn(
+          `[visibility-audit] capture ${capture.id}: rep ${capture.submittedBySalesUserId} has no user login — no re-take notification sent`,
+        );
+        return;
+      }
+      // S5 (2027-01-02): name the STREAM (an outlet can have a standing AND a campaign capture the same month) and deep-link
+      // to it — `?outletId=` for a standing capture, `&campaignId=` added for a campaign capture.
+      const campaignId = capture.campaignId ?? null;
+      // Standing → "Standing visibility"; campaign → `campaign "<name>"` (a missing row → just "campaign").
+      let streamWords = `${STANDING_CAMPAIGN_LABEL} visibility`;
+      if (campaignId) {
+        const c = await this.prisma.visibilityCampaign.findFirst({
+          where: { id: campaignId, clientId: capture.clientId },
+          select: { name: true },
+        });
+        streamWords = c?.name ? `campaign "${c.name}"` : 'campaign';
+      }
+      const url =
+        `/sales/visibility?outletId=${encodeURIComponent(capture.outletId)}` +
+        (campaignId ? `&campaignId=${encodeURIComponent(campaignId)}` : '');
+      await this.pushInApp(
+        rep.userId,
+        RETAKE_NEEDED_SUBJECT,
+        `Outlet ${capture.outletCode}${capture.outletName ? ` (${capture.outletName})` : ''} — ${streamWords}: the visibility photo was not accepted. Please take it again this month.`,
+        url,
+      );
+    } catch (e) {
+      this.notifyLogger.warn(`[visibility-audit] re-take notification failed for ${capture.id}: ${(e as Error)?.message ?? e}`);
+    }
+  }
+
+  /** Every ACTIVE CLIENT_ADMIN of the tenant: "a capture is waiting for head office". */
+  private async notifyHeldToClientAdmins(capture: ReviewCaptureRow, actor: JwtPayload, reason: string): Promise<void> {
+    if (!(await this.isCampaignCapture(capture))) return;
+    try {
+      const admins = await this.prisma.user.findMany({
+        where: { clientId: capture.clientId, role: 'CLIENT_ADMIN', status: 'ACTIVE', deletedAt: null },
+        select: { id: true },
+      });
+      const body =
+        `${actor.name ?? 'An auditor'} put outlet ${capture.outletCode}${capture.outletName ? ` (${capture.outletName})` : ''} ` +
+        `on hold: ${reason}`;
+      for (const a of admins) {
+        if (a.id === actor.sub) continue; // the head-office user who held it does not notify themselves
+        await this.pushInApp(a.id, HOLD_NOTIFY_SUBJECT, body, `/admin/visibility-audit?capture=${encodeURIComponent(capture.id)}`);
+      }
+    } catch (e) {
+      this.notifyLogger.warn(`[visibility-audit] hold notification failed for ${capture.id}: ${(e as Error)?.message ?? e}`);
+    }
   }
 
   // ── Admin queue: list + detail (D12) ──────────────────────────────────────────
@@ -631,10 +931,21 @@ export class VisibilityReviewService {
     if (q.status) where.status = q.status;
     if (q.outletCode) where.outletCode = q.outletCode;
 
+    // Additive `windowClosed` (IST, the tenant's frequency): the queue shows a re-take / rejection left when its window
+    // closed as "Not approved — window closed" — the same words as the report screen + Excel (plainStatusOf).
+    const cfg = (await this.tenantSettings.getEffectiveSettings(user.clientId)).visibilityConfig;
+    const freq = cfg.frequencyPerMonth ?? 1;
+    // Q4 + two capture streams (owner 2027-01-01), campaign-scope tenants ONLY (switch on or recorded periods): Gifsy is
+    // view-only (top-level `reviewReadOnlyReason`), and a standing outlet in a live campaign has TWO captures for the
+    // same window (standing + campaign) → every row carries its stream (`campaignId` + `campaignName`, "Standing" for
+    // campaignId null) so the two are never confused. Every other tenant (Bajaj): no extra select, no extra key.
+    const campaignScoped = hasCampaignScopeConfig(cfg);
+
     const [rows, total] = await Promise.all([
       this.prisma.visibilityCapture.findMany({
         where,
         select: {
+          ...(campaignScoped ? { campaignId: true } : {}),
           id: true,
           outletId: true,
           outletCode: true,
@@ -662,10 +973,27 @@ export class VisibilityReviewService {
       }),
       this.prisma.visibilityCapture.count({ where }),
     ]);
-    // Additive `windowClosed` (IST, the tenant's frequency): the queue shows a re-take / rejection left when its window
-    // closed as "Not approved — window closed" — the same words as the report screen + Excel (plainStatusOf).
-    const freq = (await this.tenantSettings.getEffectiveSettings(user.clientId)).visibilityConfig.frequencyPerMonth ?? 1;
     const now = new Date();
+
+    let streamOf: ((campaignId: string | null | undefined) => { campaignId: string | null; campaignName: string }) | null =
+      null;
+    if (campaignScoped) {
+      const ids = [
+        ...new Set(rows.map((r) => (r as { campaignId?: string | null }).campaignId).filter((x): x is string => !!x)),
+      ];
+      const campaigns = ids.length
+        ? await this.prisma.visibilityCampaign.findMany({
+            where: { id: { in: ids }, clientId: user.clientId },
+            select: { id: true, name: true },
+          })
+        : [];
+      const names = new Map(campaigns.map((c) => [c.id, c.name]));
+      // A campaign row that no longer exists is said so — never a blank name (same words as the audit queue).
+      streamOf = (id) => ({
+        campaignId: id ?? null,
+        campaignName: id ? (names.get(id) ?? 'Unknown campaign') : STANDING_CAMPAIGN_LABEL,
+      });
+    }
 
     return {
       // Additive: programName / programCategory flattened from the live outlet master
@@ -674,8 +1002,10 @@ export class VisibilityReviewService {
         ...r,
         ...outletProgram(outlet),
         windowClosed: windowClosedSafe(r.windowKey, now, freq),
+        ...(streamOf ? streamOf((r as { campaignId?: string | null }).campaignId) : {}),
       })),
       pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+      ...(campaignScoped ? { reviewReadOnlyReason: GIFSY_VIEW_ONLY_MESSAGE } : {}),
     };
   }
 
@@ -686,8 +1016,26 @@ export class VisibilityReviewService {
    */
   async adminGetCapture(user: JwtPayload, captureId: string) {
     this.assertGifsy(user);
+    return this.captureDetail(user.clientId, captureId, { gifsy: true });
+  }
+
+  /**
+   * The single-capture detail WITHOUT the Gifsy role check — for VisibilityAuditService only, which has already run
+   * its own gates (role + grant + visibility on + PHOTO_APPROVAL + campaigns on) for `clientId`. Same object as
+   * adminGetCapture.
+   */
+  async captureDetailForClient(clientId: string, captureId: string) {
+    return this.captureDetail(clientId, captureId);
+  }
+
+  private async captureDetail(
+    clientId: string,
+    captureId: string,
+    /** The Gifsy review dialog (adminGetCapture) — NOT the client audit path (captureDetailForClient). */
+    opts: { gifsy?: boolean } = {},
+  ) {
     const capture = await this.prisma.visibilityCapture.findFirst({
-      where: { id: captureId, clientId: user.clientId },
+      where: { id: captureId, clientId },
       include: {
         // Additive: each version's submitter name (the per-photo attempts history shows who took each attempt).
         submissions: { orderBy: { version: 'desc' }, include: { submittedBy: { select: { user: { select: { name: true } } } } } },
@@ -699,14 +1047,33 @@ export class VisibilityReviewService {
     });
     if (!capture) throw new NotFoundException('Capture not found.');
     await this.assertEnabled(capture.clientId);
-    const { outlet: captureOutlet, ...captureRow } = capture;
+    const { outlet: captureOutlet, ...fullRow } = capture;
 
-    const schema = await this.resolveFormSnapshot(capture.clientId, capture.formVersion);
     // Per-photo geo-fence: the SAME policy the capture verdict uses (geo-fence.helper), so a badge can never disagree
     // with the verdict. Outlet-master tenants (Bajaj, features.outletMasterGeo): outlet-master coordinates (guarded by
     // isUsableReference), forced 200 m, accuracy buffer. Every other tenant: the outlet owner-partner's latest
     // APPROVED KYC board-photo geo + the tenant's configured radius, no buffer (exactly as before).
     const config = (await this.tenantSettings.getEffectiveSettings(capture.clientId)).visibilityConfig;
+    // Visibility campaigns: form resolution, label fallback, review-history columns (event actorRole), photo history AND
+    // the stream display keys all follow the LASTING campaign marker (hasCampaignScopeConfig — owner 2027-01-02: a
+    // switch-off changes nothing about how a past capture is shown). A tenant without it (Bajaj) gets exactly the
+    // pre-campaign detail.
+    const campaignsOn = hasCampaignScopeConfig(config);
+    // The form the capture was taken against: its campaign's form version on a campaigns tenant (switch off → the
+    // tenant form version, exactly as before — same rule as the capture service + the Excel export).
+    // A campaign capture is ALWAYS rendered against its campaign form when the tenant has campaign history (also after a
+    // switch-off) — same rule as the Excel export; Bajaj (no history, campaignId null) → the tenant form as before.
+    const schema = await this.resolveFormSnapshot(
+      capture.clientId,
+      capture.formVersion,
+      campaignsOn ? capture.campaignId : null,
+    );
+    // DISPLAY keys (capture campaignId + hold columns, `campaign` + `hold`) follow hasCampaignScopeConfig: a tenant
+    // switched OFF with recorded campaign periods still has two captures per outlet-month (standing + campaign), so the
+    // detail must say which stream it is. No switch, no periods (Bajaj) → stripped exactly as before.
+    const campaignDisplay = hasCampaignScopeConfig(config);
+    const captureRow = campaignDisplay ? fullRow : stripCampaignColumns(fullRow);
+    const campaignExtra = campaignDisplay ? await this.campaignDetailExtra(capture) : {};
     const fencePolicy = await this.photoFencePolicy(capture.clientId, capture.outletId, config.geoFence.radiusMeters);
     // Per-photo review state (VISIBILITY-PER-PHOTO-APPROVAL) — attach each CAMERA field's
     // review (APPROVED/REJECTED/null=pending) so the FE can render per-photo controls.
@@ -721,10 +1088,13 @@ export class VisibilityReviewService {
         ? Object.keys(capture.formValues)
         : [];
     if (storedKeys.some((k) => !(k in fieldLabels))) {
-      const current = await this.prisma.visibilityForm.findUnique({
-        where: { clientId: capture.clientId },
-        select: { formSchema: true },
-      });
+      // Campaign capture: the label fallback is ITS campaign's current published form, never the tenant form.
+      const current = campaignsOn && isCampaignCaptureRef(capture)
+        ? await resolveCampaignFormVersion(this.prisma, capture.clientId, capture.campaignId as string)
+        : await this.prisma.visibilityForm.findUnique({
+            where: { clientId: capture.clientId },
+            select: { formSchema: true },
+          });
       fieldLabels = capturedFieldLabels(
         capture.formValues,
         schema,
@@ -736,6 +1106,7 @@ export class VisibilityReviewService {
       capture.clientId,
       capture.id,
       capture.imageHashes.map((h) => h.hash),
+      campaignDisplay,
     );
     // An imported old-app capture (photos under /vendor-import/): its approvedBy is only the admin who ran
     // the import — the review is shown as the old app's approval, never as that admin's (B1).
@@ -745,8 +1116,9 @@ export class VisibilityReviewService {
       capture.id,
       capture.currentVersion,
       imported,
+      campaignsOn,
     );
-    const photoHistory = await this.capturePhotoHistory(capture, schema, reviewHistory, imported);
+    const photoHistory = await this.capturePhotoHistory(capture, schema, reviewHistory, imported, campaignsOn);
     // Visibility Guide (display only, D1/D2): what this outlet was expected to photograph in the CAPTURE's month.
     // Only for a client with an ENABLED guide — every other client gets no `guide` key (Deoleo byte-identical).
     // D-F3: a failed guide read never fails the review detail — the guide is omitted and `guideError: true` tells the
@@ -811,8 +1183,46 @@ export class VisibilityReviewService {
           const d = overrideGraceDates(capture.windowKey, freq, grace);
           return { overrideGrace: { windowClosedOn: d.closedOn, allowedUntil: d.graceUntil } };
         })(),
+        // Additive, campaign-scope tenants only (switch on or recorded periods): { campaign: { id, name } | null, hold }.
+        ...campaignExtra,
+        // Q4 (owner 2027-01-01), Gifsy detail on a campaign-scope tenant ONLY (switch on or recorded periods): Gifsy can
+        // view but not decide (approve / reject / photo-review → 403 with the same words). Absent for every other tenant
+        // (Bajaj byte-identical) and never on the client audit path.
+        ...(opts.gifsy && hasCampaignScopeConfig(config) ? { reviewReadOnlyReason: GIFSY_VIEW_ONLY_MESSAGE } : {}),
       },
     };
+  }
+
+  /** Campaign tenants only: the capture's campaign (id + name) and its hold (who / when / why). */
+  private async campaignDetailExtra(capture: {
+    clientId: string;
+    campaignId?: string | null;
+    holdAt?: Date | null;
+    holdByUserId?: string | null;
+    holdReason?: string | null;
+  }): Promise<{
+    campaign: { id: string; name: string } | null;
+    hold: { heldAt: string; heldBy: { id: string; name: string | null; role: string | null }; reason: string } | null;
+  }> {
+    const campaign = capture.campaignId
+      ? await this.prisma.visibilityCampaign.findFirst({
+          where: { id: capture.campaignId, clientId: capture.clientId },
+          select: { id: true, name: true },
+        })
+      : null;
+    let hold: { heldAt: string; heldBy: { id: string; name: string | null; role: string | null }; reason: string } | null =
+      null;
+    if (capture.holdAt) {
+      const by = capture.holdByUserId
+        ? await this.prisma.user.findFirst({ where: { id: capture.holdByUserId }, select: { id: true, name: true, role: true } })
+        : null;
+      hold = {
+        heldAt: new Date(capture.holdAt).toISOString(),
+        heldBy: { id: capture.holdByUserId ?? '', name: by?.name ?? null, role: by?.role ?? null },
+        reason: capture.holdReason ?? '',
+      };
+    }
+    return { campaign: campaign ?? null, hold };
   }
 
   /**
@@ -855,9 +1265,11 @@ export class VisibilityReviewService {
       formValues: Prisma.JsonValue | null;
       photoReviews: Prisma.JsonValue | null;
       receivedAt?: Date | null;
+      campaignId?: string | null;
       submissions?: Array<{
         version: number;
         formVersion: number;
+        campaignId?: string | null;
         formValues: Prisma.JsonValue | null;
         photoReviews: Prisma.JsonValue | null;
         createdAt: Date;
@@ -867,11 +1279,27 @@ export class VisibilityReviewService {
     schema: VisibilityFormSchema | null,
     events: HistoryEventRow[],
     imported: boolean,
+    /** Visibility campaigns switch (captureDetail already read it); off → campaign columns are ignored. */
+    campaignsOn = false,
   ): Promise<PhotoAttemptHistory[]> {
     const subs = capture.submissions ?? [];
-    const otherVersions = [...new Set(subs.map((s) => s.formVersion))].filter((v) => v !== capture.formVersion);
     const otherSchemas: Array<VisibilityFormSchema | null> = [];
-    for (const v of otherVersions) otherSchemas.push(await this.resolveFormSnapshot(capture.clientId, v));
+    if (!campaignsOn || (!isCampaignCaptureRef(capture) && !subs.some(isCampaignCaptureRef))) {
+      // Switch off, or no campaign anywhere (every tenant without the switch): exactly the reads of before.
+      const otherVersions = [...new Set(subs.map((s) => s.formVersion))].filter((v) => v !== capture.formVersion);
+      for (const v of otherVersions) otherSchemas.push(await this.resolveFormSnapshot(capture.clientId, v));
+    } else {
+      // Visibility campaigns: each older attempt's form is keyed by (its campaignId, its formVersion) — a submission
+      // carries its own campaignId; one without (taken before the outlet joined a campaign) is a tenant form version.
+      const own = `${capture.campaignId ?? ''}:${capture.formVersion}`;
+      const seen = new Set<string>([own]);
+      for (const s of subs) {
+        const k = `${s.campaignId ?? ''}:${s.formVersion}`;
+        if (seen.has(k)) continue;
+        seen.add(k);
+        otherSchemas.push(await this.resolveFormSnapshot(capture.clientId, s.formVersion, s.campaignId));
+      }
+    }
     const named = new Set(events.filter((e) => e.actorName).map((e) => e.actorUserId).filter(Boolean) as string[]);
     const reviewerIds = new Set<string>();
     for (const blob of [capture.photoReviews, ...subs.map((s) => s.photoReviews)]) {
@@ -897,7 +1325,14 @@ export class VisibilityReviewService {
    * name is the snapshot taken at the time; a row with no snapshot (backfill without a user match)
    * falls back to the user's CURRENT name, else null (the UI says "Unknown user" — never blank).
    */
-  private async loadReviewHistory(clientId: string, captureId: string, currentVersion: number, imported = false) {
+  private async loadReviewHistory(
+    clientId: string,
+    captureId: string,
+    currentVersion: number,
+    imported = false,
+    /** Visibility campaigns: include each event's actorRole (campaign tenants only — else the shape is unchanged). */
+    withActorRole = false,
+  ) {
     const found = await this.prisma.visibilityReviewEvent.findMany({
       where: { clientId, captureId },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
@@ -934,6 +1369,7 @@ export class VisibilityReviewService {
       actorName: r.actorName ?? (r.actorUserId ? names.get(r.actorUserId) ?? null : null),
       backfilled: r.backfilled,
       createdAt: r.createdAt,
+      ...(withActorRole ? { actorRole: r.actorRole ?? null } : {}),
     }));
     const latest = reviewHistory.find(
       (e) => e.version === currentVersion && e.action !== 'SUBMITTED' && e.action !== 'RESUBMITTED',
@@ -944,12 +1380,20 @@ export class VisibilityReviewService {
     return { reviewHistory, lastReview };
   }
 
-  /** Other captures (this tenant) sharing any of the given image hashes (dup flag). */
+  /**
+   * Other captures (this tenant) sharing any of the given image hashes (dup flag). Campaign tenants (`withStream`:
+   * switch on / recorded periods — owner sign-off 2027-01-01) also carry WHERE the photo was used before: the other
+   * capture's stream — `campaignId` (null = standing) + `stream` ("Standing" or the campaign name) — next to its outlet
+   * code and window. Bajaj (no campaign history) → exactly the old select + shape.
+   */
   private async findDuplicateMatches(
     clientId: string,
     captureId: string,
     hashes: string[],
-  ): Promise<Array<{ hash: string; captureId: string; outletCode: string; windowKey: string }>> {
+    withStream = false,
+  ): Promise<
+    Array<{ hash: string; captureId: string; outletCode: string; windowKey: string; campaignId?: string | null; stream?: string }>
+  > {
     const unique = [...new Set(hashes.filter((h) => typeof h === 'string' && h.length > 0))];
     if (unique.length === 0) return [];
 
@@ -958,24 +1402,60 @@ export class VisibilityReviewService {
       select: {
         hash: true,
         captureId: true,
-        capture: { select: { outletCode: true, windowKey: true } },
+        capture: {
+          select: withStream ? { outletCode: true, windowKey: true, campaignId: true } : { outletCode: true, windowKey: true },
+        },
       },
     });
-    return matches.map((m) => ({
-      hash: m.hash,
-      captureId: m.captureId,
-      outletCode: m.capture.outletCode,
-      windowKey: m.capture.windowKey,
-    }));
+    if (!withStream) {
+      return matches.map((m) => ({
+        hash: m.hash,
+        captureId: m.captureId,
+        outletCode: m.capture.outletCode,
+        windowKey: m.capture.windowKey,
+      }));
+    }
+    const ids = [
+      ...new Set(
+        matches.map((m) => (m.capture as { campaignId?: string | null }).campaignId).filter((x): x is string => !!x),
+      ),
+    ];
+    const names = new Map(
+      (ids.length
+        ? await this.prisma.visibilityCampaign.findMany({ where: { clientId, id: { in: ids } }, select: { id: true, name: true } })
+        : []
+      ).map((c) => [c.id, c.name]),
+    );
+    return matches.map((m) => {
+      const cid = (m.capture as { campaignId?: string | null }).campaignId ?? null;
+      return {
+        hash: m.hash,
+        captureId: m.captureId,
+        outletCode: m.capture.outletCode,
+        windowKey: m.capture.windowKey,
+        campaignId: cid,
+        stream: cid ? (names.get(cid) ?? 'Unknown campaign') : STANDING_CAMPAIGN_LABEL,
+      };
+    });
   }
 
   // ── Form-snapshot + value extraction (mirror scheme extractMedia/extractGeo) ────
 
-  /** The form-version snapshot a capture was taken against (D11), for field typing. */
+  /**
+   * The form-version snapshot a capture was taken against (D11), for field typing.
+   * Visibility campaigns: a capture taken under a campaign (campaignId set — only ever on a campaigns tenant) stores the
+   * CAMPAIGN form's version → read VisibilityCampaignFormVersion; a missing snapshot is null (never the tenant form,
+   * which is a different form with the same number). campaignId absent → exactly the tenant read of before.
+   */
   private async resolveFormSnapshot(
     clientId: string,
     formVersion: number,
+    campaignId?: string | null,
   ): Promise<VisibilityFormSchema | null> {
+    if (isCampaignCaptureRef({ campaignId })) {
+      const c = await getCampaignFormVersion(this.prisma, clientId, campaignId as string, formVersion);
+      return c ? (c.formSchema as unknown as VisibilityFormSchema) : null;
+    }
     const snap = await this.prisma.visibilityFormVersion.findUnique({
       where: { clientId_version: { clientId, version: formVersion } },
       select: { formSchema: true },

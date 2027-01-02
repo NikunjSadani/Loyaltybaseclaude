@@ -15,9 +15,12 @@
  *
  * Self-contained: loads the current form on mount and persists via
  * visibilityApi.upsertForm (versioned). It does NOT import the scheme feature.
+ *
+ * Optional `source` prop (Visibility campaigns): the SAME builder edits a campaign's own photo form through the
+ * caller's load / save / upload functions. Without it (Gifsy Form tab, Bajaj) behaviour is unchanged.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Plus, Trash2, ChevronUp, ChevronDown, ChevronRight, Type, Hash, List,
   Calendar, Camera, MapPin, Info, AlertCircle, CheckSquare, ToggleRight,
@@ -395,8 +398,13 @@ function ConditionEditor({
 // ── Camera sample-image uploader ──────────────────────────────────────────────
 
 function SampleImageUploader({
-  sampleImageKey, onChange,
-}: { sampleImageKey: string | undefined; onChange: (key: string | undefined) => void }) {
+  sampleImageKey, onChange, upload,
+}: {
+  sampleImageKey: string | undefined;
+  onChange: (key: string | undefined) => void;
+  /** Campaign forms upload through the campaign route (a client admin cannot use the Gifsy-only /media route). */
+  upload?: VisibilityFormBuilderSource['uploadMedia'];
+}) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -406,6 +414,14 @@ function SampleImageUploader({
     if (!file) return;
     setUploading(true);
     setError(null);
+    if (upload) {
+      const r = await upload(file);
+      setUploading(false);
+      if (r.success) onChange(r.key);
+      else setError(r.error || 'Upload failed');
+      if (inputRef.current) inputRef.current.value = '';
+      return;
+    }
     const res = await visibilityApi.uploadMedia(file);
     setUploading(false);
     if (res.success && res.data?.key) onChange(res.data.key);
@@ -484,7 +500,53 @@ function PreviewField({ field }: { field: VisibilityFormField }) {
 
 // ── Main component ────────────────────────────────────────────────────────────
 
-export function VisibilityFormBuilder() {
+/** A loaded campaign-form schema in the builder's shape (same coercions as the tenant-form load below). */
+function normaliseSourceSchema(fs: VisibilityFormSchema | null | undefined): VisibilityFormSchema {
+  const rawFields = Array.isArray(fs?.fields) ? fs!.fields : [];
+  return {
+    captureGpsOnSubmit: !!fs?.captureGpsOnSubmit,
+    // Coerce any persisted dead `ON_PHOTO` GPS trigger → `MANUAL` on load (per-photo geotag replaces it).
+    fields: rawFields.map((f) =>
+      f.captureTrigger === 'ON_PHOTO' ? { ...f, captureTrigger: 'MANUAL' as GpsCaptureTrigger } : f,
+    ),
+  };
+}
+
+/**
+ * Campaign source with a read-only reason: the expanded field settings go inside a DISABLED fieldset (every input,
+ * select, checkbox, upload and button in it is disabled natively). Otherwise the children render unwrapped — the tenant
+ * Form tab's markup is unchanged.
+ */
+function ReadOnlyFieldset({ readOnly, children }: { readOnly: boolean; children: ReactNode }) {
+  if (!readOnly) return <>{children}</>;
+  return <fieldset disabled className="contents" data-testid="form-builder-read-only-fields">{children}</fieldset>;
+}
+
+/**
+ * Optional alternate form source (Visibility campaigns — each campaign has its own versioned photo form, edited in
+ * THIS builder). Absent (the Gifsy Form tab) = the tenant form, loaded/saved exactly as before.
+ */
+export interface VisibilityFormBuilderSource {
+  /** The schema to edit (null = nothing authored yet). */
+  load(): Promise<{ success: true; schema: VisibilityFormSchema | null } | { success: false; error: string }>;
+  save(schema: VisibilityFormSchema): Promise<{ success: true } | { success: false; error: string }>;
+  uploadMedia(file: File): Promise<{ success: true; key: string } | { success: false; error: string }>;
+  /** The tenant's geo-fence switch (the caller reads it — a client admin cannot read /visibility/config). */
+  geoFenceEnabled: boolean;
+  saveLabel: string;
+  savedText: string;
+  /** Plain words when the form cannot be changed (e.g. an ended campaign) — Save is disabled and this is shown. */
+  readOnlyReason?: string | null;
+  /**
+   * How THIS editor can turn the geo-fence off, worded for their role (the geo-fence warning's way out). A client admin
+   * cannot reach the Config tab → "ask Gifsy …". Absent = the Gifsy Form tab wording ("… on the Config tab").
+   */
+  geoFenceOffHint?: string;
+  onSaved?(): void;
+  onDirtyChange?(dirty: boolean): void;
+}
+
+export function VisibilityFormBuilder({ source }: { source?: VisibilityFormBuilderSource } = {}) {
   // Tenant-configured Sub-Program values (outletCategories) — offered as the value options
   // when a condition keys on the Outlet Sub-Program source.
   const settings = useGifsySettings();
@@ -517,10 +579,29 @@ export function VisibilityFormBuilder() {
   // Whether the tenant's geo-fence is enabled (from config) — a form with no location
   // field silently defeats it (D10), so we warn + block save while that's the case.
   const [geoFenceEnabled, setGeoFenceEnabled] = useState(false);
+  // Campaign source only: the last loaded / saved schema (JSON) → "unsaved changes" for the caller's Publish button.
+  const [savedJson, setSavedJson] = useState<string | null>(null);
+  const sourceRef = useRef(source);
+  sourceRef.current = source;
+  const hasSource = !!source;
 
   const hydrate = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
+    const src = sourceRef.current;
+    if (src) {
+      const r = await src.load();
+      if (r.success) {
+        const next = normaliseSourceSchema(r.schema);
+        setValue(next);
+        setSavedJson(JSON.stringify(next));
+      } else {
+        setLoadError(r.error);
+      }
+      setGeoFenceEnabled(src.geoFenceEnabled);
+      setLoading(false);
+      return;
+    }
     // Load the form AND the config (the geo-fence cross-check needs the config's flag).
     const [res, cfgRes] = await Promise.all([
       visibilityApi.getForm(),
@@ -544,6 +625,16 @@ export function VisibilityFormBuilder() {
   }, []);
 
   useEffect(() => { void hydrate(); }, [hydrate]);
+
+  // Campaign source: tell the caller whether there are unsaved edits (it publishes only the SAVED draft).
+  const dirty = hasSource && savedJson !== null && JSON.stringify(value) !== savedJson;
+  useEffect(() => { sourceRef.current?.onDirtyChange?.(dirty); }, [dirty]);
+  const readOnlyReason = source?.readOnlyReason ?? null;
+  // Campaign source only (e.g. an ended campaign): every editing control is disabled, not just Save. Expanding a field
+  // to read its settings still works. Without a read-only reason (and always on the tenant Form tab) nothing changes.
+  const ro = !!readOnlyReason;
+  // The geo-fence warning's way out, worded for who is editing (the tenant Form tab = Gifsy → its Config tab).
+  const fenceOffHint = source?.geoFenceOffHint ?? 'disable the geo-fence on the Config tab';
 
   const fields = value.fields;
   const setFields = (next: VisibilityFormField[]) => setValue((v) => ({ ...v, fields: next }));
@@ -597,7 +688,22 @@ export function VisibilityFormBuilder() {
     const errs = validateVisibilityFormSchema(value);
     if (errs.length > 0) { setMsg({ kind: 'err', text: 'Fix the highlighted issues before saving.' }); return; }
     if (geoFenceNeedsGps) {
-      setMsg({ kind: 'err', text: 'The geo-fence is enabled for this tenant but this form records no location. Tick "Capture location with this photo" and "This photo must be inside the geo-fence" on a Camera field (or add a GPS field), or disable the geo-fence on the Config tab.' });
+      setMsg({ kind: 'err', text: `The geo-fence is enabled for this tenant but this form records no location. Tick "Capture location with this photo" and "This photo must be inside the geo-fence" on a Camera field (or add a GPS field), or ${fenceOffHint}.` });
+      return;
+    }
+    if (source) {
+      if (readOnlyReason || saving) return;
+      setSaving(true);
+      const snapshot = value;
+      const r = await source.save(snapshot);
+      setSaving(false);
+      if (r.success) {
+        setSavedJson(JSON.stringify(snapshot));
+        setMsg({ kind: 'ok', text: source.savedText });
+        source.onSaved?.();
+      } else {
+        setMsg({ kind: 'err', text: r.error });
+      }
       return;
     }
     setSaving(true);
@@ -631,7 +737,7 @@ export function VisibilityFormBuilder() {
           {/* Global settings */}
           <div className="bg-white border border-gray-200 rounded-xl p-4">
             <label className="flex items-start gap-3 cursor-pointer">
-              <button type="button" aria-pressed={value.captureGpsOnSubmit} aria-label="Capture GPS on submit"
+              <button type="button" aria-pressed={value.captureGpsOnSubmit} aria-label="Capture GPS on submit" disabled={ro}
                 onClick={() => setValue((v) => ({ ...v, captureGpsOnSubmit: !v.captureGpsOnSubmit }))}
                 className={`w-9 h-5 rounded-full transition-colors flex-shrink-0 mt-0.5 relative ${value.captureGpsOnSubmit ? 'bg-[var(--brand-primary)]' : 'bg-gray-200'}`}>
                 <div className={`w-4 h-4 bg-white rounded-full absolute top-0.5 shadow transition-all ${value.captureGpsOnSubmit ? 'left-4' : 'left-0.5'}`} />
@@ -664,7 +770,7 @@ export function VisibilityFormBuilder() {
                 location — the fence can never be checked (every capture would silently pass). On a Camera
                 field tick <strong>Capture location with this photo</strong> and <strong>This photo must be inside
                 the geo-fence</strong> (each photo then carries its own location), or add a <strong>GPS
-                Location</strong> field (or disable the geo-fence on the Config tab). Saving is blocked until then.
+                Location</strong> field (or {fenceOffHint}). Saving is blocked until then.
               </p>
             </div>
           )}
@@ -701,26 +807,27 @@ export function VisibilityFormBuilder() {
               <div key={field.id} className="bg-white border border-gray-200 rounded-xl overflow-hidden">
                 <div className="flex items-center gap-2 px-3 py-2.5">
                   <div className="flex flex-col gap-0.5">
-                    <button onClick={() => move(idx, -1)} disabled={idx === 0} className="p-0.5 text-gray-300 hover:text-gray-500 disabled:opacity-20"><ChevronUp className="w-3.5 h-3.5" /></button>
-                    <button onClick={() => move(idx, 1)} disabled={idx === fields.length - 1} className="p-0.5 text-gray-300 hover:text-gray-500 disabled:opacity-20"><ChevronDown className="w-3.5 h-3.5" /></button>
+                    <button onClick={() => move(idx, -1)} disabled={ro || idx === 0} className="p-0.5 text-gray-300 hover:text-gray-500 disabled:opacity-20"><ChevronUp className="w-3.5 h-3.5" /></button>
+                    <button onClick={() => move(idx, 1)} disabled={ro || idx === fields.length - 1} className="p-0.5 text-gray-300 hover:text-gray-500 disabled:opacity-20"><ChevronDown className="w-3.5 h-3.5" /></button>
                   </div>
                   <div className="p-1.5 rounded-lg flex-shrink-0 bg-gray-100 text-gray-600">{meta.icon}</div>
-                  <input type="text" value={field.label} onChange={(e) => patch(field.id, { label: e.target.value })}
+                  <input type="text" value={field.label} onChange={(e) => patch(field.id, { label: e.target.value })} disabled={ro}
                     placeholder={`${meta.label} label…`}
                     className="flex-1 text-xs border-0 focus:outline-none text-gray-800 placeholder-gray-300 bg-transparent" />
                   <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-gray-100 text-gray-500 hidden sm:inline">{meta.label}</span>
                   {field.visibleWhen && <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-violet-50 text-violet-600 border border-violet-200">If</span>}
-                  <button type="button" onClick={() => patch(field.id, { required: !field.required })}
+                  <button type="button" onClick={() => patch(field.id, { required: !field.required })} disabled={ro}
                     className={`text-[10px] px-2 py-0.5 rounded-full font-medium flex-shrink-0 ${field.required ? 'bg-red-50 text-red-600 border border-red-200' : 'bg-gray-100 text-gray-400 border border-transparent'}`}>
                     {field.required ? 'Required' : 'Optional'}
                   </button>
                   <button type="button" onClick={() => setExpandedId(isExpanded ? null : field.id)} className="p-1 text-gray-400 hover:text-gray-600">
                     {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
                   </button>
-                  <button type="button" onClick={() => removeField(field.id)} className="p-1 text-gray-300 hover:text-red-500"><Trash2 className="w-4 h-4" /></button>
+                  <button type="button" onClick={() => removeField(field.id)} disabled={ro} className="p-1 text-gray-300 hover:text-red-500"><Trash2 className="w-4 h-4" /></button>
                 </div>
 
                 {isExpanded && (
+                  <ReadOnlyFieldset readOnly={ro}>
                   <div className="border-t border-gray-100 p-3 space-y-3 bg-gray-50">
                     {/* Placeholder + help */}
                     <div className="grid grid-cols-2 gap-3">
@@ -778,6 +885,7 @@ export function VisibilityFormBuilder() {
                             className="w-full text-xs border border-gray-200 rounded-lg px-2.5 py-1.5" />
                         </div>
                         <SampleImageUploader sampleImageKey={field.sampleImageKey}
+                          upload={source?.uploadMedia}
                           onChange={(key) => patch(field.id, { sampleImageKey: key })} />
                         <label className="flex items-center gap-2 cursor-pointer text-[11px] text-gray-600">
                           <input type="checkbox" checked={field.noGallery ?? false} onChange={(e) => patch(field.id, { noGallery: e.target.checked })}
@@ -818,6 +926,7 @@ export function VisibilityFormBuilder() {
                         onChange={(c) => patch(field.id, { requiredWhen: c })} />
                     )}
                   </div>
+                  </ReadOnlyFieldset>
                 )}
               </div>
             );
@@ -847,7 +956,7 @@ export function VisibilityFormBuilder() {
               ))}
             </div>
           ) : (
-            <button type="button" onClick={() => setShowPicker(true)}
+            <button type="button" onClick={() => setShowPicker(true)} disabled={ro}
               className="w-full flex items-center justify-center gap-2 py-2.5 border-2 border-dashed border-gray-200 rounded-xl text-sm text-[var(--brand-primary)] font-medium hover:border-[var(--brand-primary)] hover:bg-green-50 transition-all">
               <Plus className="w-4 h-4" /> Add field
             </button>
@@ -884,11 +993,17 @@ export function VisibilityFormBuilder() {
         </p>
       )}
 
+      {readOnlyReason && (
+        <p role="status" data-testid="form-builder-read-only" className="text-xs text-gray-600 bg-gray-50 border border-gray-200 rounded-lg px-3 py-2">
+          {readOnlyReason}
+        </p>
+      )}
+
       <div className="flex justify-end">
-        <button onClick={save} disabled={saving || geoFenceNeedsGps}
+        <button onClick={save} disabled={saving || geoFenceNeedsGps || !!readOnlyReason}
           className="flex items-center gap-2 px-5 py-2.5 text-sm font-medium bg-[var(--brand-primary)] text-white rounded-lg hover:bg-[var(--brand-primary-dark)] transition-colors disabled:opacity-60 disabled:cursor-not-allowed">
           {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-          {saving ? 'Saving…' : 'Save form'}
+          {saving ? 'Saving…' : (source?.saveLabel ?? 'Save form')}
         </button>
       </div>
     </div>

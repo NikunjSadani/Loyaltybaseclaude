@@ -199,6 +199,26 @@ describe('Admin Operations Dashboard — real data', () => {
       expect(within(list).getByText(/— Window 1/)).toBeInTheDocument();
     });
 
+    it('campaign tenant: the duplicate line names the other capture\'s stream too; Bajaj (no stream) unchanged', async () => {
+      FLAGS.rows[0].duplicateOf = [
+        { outletCode: 'Z9', windowKey: '2026-08', campaignId: 'camp-1', stream: 'Diwali Display' },
+        { outletCode: 'Z8', windowKey: '2026-09', campaignId: null, stream: 'Standing' },
+        { outletCode: 'Z7', windowKey: '2026-07-P1' },
+      ] as typeof FLAGS.rows[0]['duplicateOf'];
+      try {
+        routeFetch();
+        render(<OperationsDashboardPage />);
+        const card = await screen.findByTestId('operations-visibility-card');
+        fireEvent.click(within(card).getByRole('button', { name: /see the 3 flagged captures/i }));
+        const list = await screen.findByTestId('operations-visibility-flags');
+        expect(
+          await within(list).findByText('— same photo as Z9 · Diwali Display (Aug 2026), Z8 · Standing (Sep 2026), Z7 (Jul 2026)', { exact: false }),
+        ).toBeInTheDocument();
+      } finally {
+        FLAGS.rows[0].duplicateOf = [{ outletCode: 'Z9', windowKey: '2026-08-P1' }];
+      }
+    });
+
     it('client roles (flagDetailsAvailable false): counts only, no outlet list button, no flags request', async () => {
       const fn = vi.fn(async () => ({ ok: true, json: async () => ({ ...BASE_PAYLOAD, visibility: { ...PHOTO, flagDetailsAvailable: false } }) }));
       vi.stubGlobal('fetch', fn);

@@ -12,6 +12,7 @@
  *       - Captures : VisibilityCaptureQueue   (real approve / reject queue)
  *       - Report   : VisibilityReportView     (per-window coverage + Excel export)
  *       - Guide    : VisibilityGuideEditor    (monthly "what to photograph" guide; VISIBILITY-GUIDE-DESIGN.md)
+ *       - Campaigns: CampaignsManager         (ONLY when the tenant's campaigns switch is on — VISIBILITY-CAMPAIGNS-DESIGN.md)
  *   - AMOUNT_UPLOAD → the back-office Excel bulk-upload surface
  *       (VisibilityAmountUploadPanel — records into OutletVisibilityRecord).
  *
@@ -20,7 +21,9 @@
  */
 
 import { useState } from 'react';
-import { Settings2, ClipboardList, Camera, BarChart3, BookOpen } from 'lucide-react';
+import { Settings2, ClipboardList, Camera, BarChart3, BookOpen, Flag } from 'lucide-react';
+import { useVisibilityCampaignsOn } from '@/lib/visibility-campaigns-gate';
+import { CampaignsManager, UNSAVED_CAMPAIGN_TEXT } from '@/components/admin/visibility-campaigns/CampaignsManager';
 import { useGifsySettings, useGifsySettingsReady } from '@/lib/gifsy-settings';
 import { VisibilityConfigEditor } from '@/components/admin/VisibilityConfigEditor';
 import { VisibilityFormBuilder } from '@/components/admin/VisibilityFormBuilder';
@@ -30,7 +33,7 @@ import { VisibilityAmountUploadPanel } from '@/components/admin/VisibilityAmount
 import { VisibilityGuideEditor } from '@/components/admin/VisibilityGuideEditor';
 import { confirmLeaveGuide } from '@/components/admin/VisibilityGuideEditorGuard';
 
-type Tab = 'config' | 'form' | 'captures' | 'report' | 'guide';
+type Tab = 'config' | 'form' | 'captures' | 'report' | 'guide' | 'campaigns';
 
 const TABS: { key: Tab; label: string; Icon: typeof Settings2 }[] = [
   { key: 'config',   label: 'Config',   Icon: Settings2 },
@@ -40,6 +43,8 @@ const TABS: { key: Tab; label: string; Icon: typeof Settings2 }[] = [
   // Visibility Guide (VISIBILITY-GUIDE-DESIGN.md §7) — what to photograph each month; display only.
   { key: 'guide',    label: 'Guide',    Icon: BookOpen },
 ];
+// Visibility campaigns (VISIBILITY-CAMPAIGNS-DESIGN.md "Screens") — ONLY when the tenant's campaigns switch is on.
+const CAMPAIGNS_TAB: { key: Tab; label: string; Icon: typeof Settings2 } = { key: 'campaigns', label: 'Campaigns', Icon: Flag };
 
 export default function VisibilityAdminPage() {
   const settings = useGifsySettings();
@@ -48,15 +53,24 @@ export default function VisibilityAdminPage() {
   const [tab, setTab] = useState<Tab>('config');
   // Unsaved guide edits (or an in-flight guide image upload) — ask before leaving the Guide tab.
   const [guideDirty, setGuideDirty] = useState(false);
+  // Unsaved campaign edits (details / photo form / a new campaign) — ask before leaving the Campaigns tab. Only a
+  // campaigns tenant ever has that tab, so every other tenant (Bajaj) is unaffected.
+  const [campaignsDirty, setCampaignsDirty] = useState(false);
   const selectTab = (next: Tab) => {
     if (next === tab) return;
     if (tab === 'guide' && !confirmLeaveGuide(guideDirty)) return;
     if (tab === 'guide') setGuideDirty(false);
+    if (tab === 'campaigns' && campaignsDirty && !window.confirm(UNSAVED_CAMPAIGN_TEXT)) return;
+    if (tab === 'campaigns') setCampaignsDirty(false);
     setTab(next);
   };
   // false only while hydrating (settings = SSR defaults, Visibility OFF) — never show the
   // "disabled" note on that default; render a neutral skeleton instead.
   const settingsReady = useGifsySettingsReady();
+  const { on: campaignsOn } = useVisibilityCampaignsOn();
+  const tabs = campaignsOn ? [...TABS, CAMPAIGNS_TAB] : TABS;
+  // The switch can go off while the tab is open (another tab / a save) — fall back to Config, never a blank panel.
+  const activeTab: Tab = tab === 'campaigns' && !campaignsOn ? 'config' : tab;
 
   if (!settingsReady) {
     return (
@@ -97,19 +111,20 @@ export default function VisibilityAdminPage() {
 
       {/* Tabs */}
       <div className="flex gap-1 border-b border-gray-200 overflow-x-auto">
-        {TABS.map(({ key, label, Icon }) => (
-          <button key={key} type="button" onClick={() => selectTab(key)} aria-pressed={tab === key}
-            className={`flex shrink-0 items-center gap-1.5 px-4 py-2 text-sm font-medium border-b-2 -mb-px transition-colors ${tab === key ? 'border-[var(--brand-primary)] text-[var(--brand-primary)]' : 'border-transparent text-gray-500 hover:text-gray-700'}`}>
+        {tabs.map(({ key, label, Icon }) => (
+          <button key={key} type="button" onClick={() => selectTab(key)} aria-pressed={activeTab === key}
+            className={`flex shrink-0 items-center gap-1.5 px-4 py-2 text-sm font-medium border-b-2 -mb-px transition-colors ${activeTab === key ? 'border-[var(--brand-primary)] text-[var(--brand-primary)]' : 'border-transparent text-gray-500 hover:text-gray-700'}`}>
             <Icon className="w-4 h-4" /> {label}
           </button>
         ))}
       </div>
 
-      {tab === 'config' && <VisibilityConfigEditor />}
-      {tab === 'form' && <VisibilityFormBuilder />}
-      {tab === 'captures' && <VisibilityCaptureQueue />}
-      {tab === 'report' && <VisibilityReportView variant="admin" />}
-      {tab === 'guide' && <VisibilityGuideEditor audience="gifsy" onDirtyChange={setGuideDirty} />}
+      {activeTab === 'config' && <VisibilityConfigEditor />}
+      {activeTab === 'form' && <VisibilityFormBuilder />}
+      {activeTab === 'captures' && <VisibilityCaptureQueue />}
+      {activeTab === 'report' && <VisibilityReportView variant="admin" />}
+      {activeTab === 'guide' && <VisibilityGuideEditor audience="gifsy" onDirtyChange={setGuideDirty} />}
+      {activeTab === 'campaigns' && <CampaignsManager onDirtyChange={setCampaignsDirty} />}
     </div>
   );
 }

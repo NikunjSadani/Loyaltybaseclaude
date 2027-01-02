@@ -62,8 +62,17 @@ import {
 import {
   VISIBILITY_KYC_DATE_FALLBACK_NOTE,
   VISIBILITY_NO_KYC_DATE_WHERE,
+  visibilityCampaignDueMembershipWhere,
   visibilityWindowUniverseWhere,
+  withoutCampaignScope,
 } from '../../../visibility/visibility-scope.helper';
+import {
+  AUDIT_REVIEW_STATE_LABEL,
+  CAMPAIGN_NOT_FOUND_MESSAGE,
+  campaignRuleApplies,
+  hasCampaignScopeConfig,
+  STANDING_CAMPAIGN_FILTER,
+} from '../../../visibility/campaigns/campaigns.contract';
 import { windowClosedSafe } from '../../../visibility/visibility-metrics';
 import { APPROVE_OVERRIDE_REASON_CODE } from '../../../visibility/visibility-review-events';
 import {
@@ -83,6 +92,7 @@ import {
   resolveGuideFor,
 } from '../../../visibility/visibility-guide.read';
 import { isGuideMonth } from '../../../visibility/visibility-guide.resolve';
+import { campaignFormKey, loadCampaignFormSchemas } from '../../../visibility/campaigns/campaign-form.helper';
 import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
 import { labelForCode, loadOutletTypeDisplayNamesByCode } from '../../../common/outlet-type-display';
 import { BATCH1_PAGE_SIZE, optionalString, rawObject, utcDateKey } from './common';
@@ -94,6 +104,65 @@ export interface VisibilityCapturesParams {
   windowKey?: string;
   /** Server-set origin (only used for photo links in a LOCAL environment). */
   requestOrigin?: string;
+  /** Visibility campaigns (campaigns-on tenants only): one campaign's visits + outlets. Ignored when the switch is off. */
+  campaignId?: string;
+}
+
+/**
+ * Visibility campaigns (VISIBILITY-CAMPAIGNS-DESIGN.md) — columns that exist ONLY for a tenant with
+ * `visibilityConfig.campaigns === true` (the same tenant-gated pattern as "Approved by override"). Every other tenant
+ * (Bajaj) keeps exactly today's headers, rows and About text.
+ *   - "Campaign" right after the outlet columns (Visibility + Not captured sheets);
+ *   - "Reviewed by role" right after "Reviewed on";
+ *   - "Held by" / "Held on" / "Hold reason" right after "Overall remark";
+ *   - Status "On hold" for a capture waiting for review that an auditor put on hold (SUBMITTED + holdAt).
+ */
+export const VISIBILITY_CAMPAIGN_HEADER = 'Campaign';
+export const VISIBILITY_REVIEWED_ROLE_HEADER = 'Reviewed by role';
+export const VISIBILITY_HOLD_HEADERS = ['Held by', 'Held on', 'Hold reason'] as const;
+/** The status word of a held capture (the contract's label — same words as the audit queue). */
+export const VISIBILITY_ON_HOLD_STATUS = AUDIT_REVIEW_STATE_LABEL.ON_HOLD;
+/** Campaign cell of a visit / outlet with no campaign (never a silent blank). */
+/** A visit / outlet with no campaign = the standing visibility scope (additive model, owner 2027-01-01). */
+export const NO_CAMPAIGN_CELL = 'Standing';
+/** Campaign cell when the stamped campaign can no longer be read. */
+export const CAMPAIGN_MISSING_CELL = 'Campaign no longer on file';
+
+/** Reviewer role in plain words (campaigns-on tenants only). An MIS user who reviews is a Visibility Auditor. */
+export const REVIEWER_ROLE_WORDS: Record<string, string> = {
+  GIFSY_ADMIN: 'Gifsy Admin',
+  GIFSY_STAFF: 'Gifsy Staff',
+  CLIENT_ADMIN: 'Head office (Client Admin)',
+  MIS_USER: 'Visibility Auditor',
+};
+export function reviewerRoleWords(role: string | null | undefined): string {
+  if (!role) return '';
+  return REVIEWER_ROLE_WORDS[role] ?? role;
+}
+
+/** Review-event actions that are a reviewer's DECISION (the "Reviewed by role" source). */
+const DECISION_ACTIONS = ['PHOTO_APPROVED', 'PHOTO_REJECTED', 'CAPTURE_APPROVED_ALL', 'CAPTURE_REJECTED_ALL'] as const;
+
+const BASE_IDX = (h: (typeof VISIBILITY_REPORT_BASE_HEADERS)[number]) => VISIBILITY_REPORT_BASE_HEADERS.indexOf(h);
+
+/**
+ * Campaigns-on only: the fixed Visibility-sheet cells (headers OR one row's values, in VISIBILITY_REPORT_BASE_HEADERS
+ * order) with the campaign cells placed — Campaign after "State", the role after "Reviewed on", the hold cells after
+ * "Overall remark". ONE function for headers and rows, so they can never drift apart.
+ */
+export function withCampaignCells<T>(base: readonly T[], extra: { campaign: T; role: T; hold: readonly [T, T, T] }): T[] {
+  const s = BASE_IDX('State');
+  const r = BASE_IDX('Reviewed on');
+  const o = BASE_IDX('Overall remark');
+  return [
+    ...base.slice(0, s + 1),
+    extra.campaign,
+    ...base.slice(s + 1, r + 1),
+    extra.role,
+    ...base.slice(r + 1, o + 1),
+    ...extra.hold,
+    ...base.slice(o + 1),
+  ];
 }
 
 /** The fixed columns of the "Visibility" sheet (per-photo groups follow). */
@@ -199,6 +268,56 @@ export function planPhotoColumns(current: Schema, usedNewestFirst: Schema[]): Ph
     counts.set(base.toLowerCase(), n);
     return { fieldId: f.id, label: n === 1 ? base : `${base} (${n})` };
   });
+}
+
+/** How many "used before" captures the Duplicate photo cell names (the rest → "+N more"). */
+export const DUPLICATE_CELL_LIST_CAP = 3;
+
+/**
+ * Campaign tenants (owner sign-off 2027-01-01): the Duplicate photo cell says WHERE the photo was used before — per page
+ * capture, the OTHER captures sharing a photo hash as "<outlet code> · <Standing | campaign name> · <window>". Only
+ * called for tenants with campaign history; Bajaj keeps duplicateCaptureIds ("Yes"/"No"), unchanged.
+ */
+async function duplicateSourcesByCapture(
+  ctx: ExportRunContext,
+  captureIds: string[],
+  campaignLabel: (id: string | null) => string,
+): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>();
+  if (captureIds.length === 0) return out;
+  const own = await ctx.prisma.visibilityImageHash.findMany({
+    where: { clientId: ctx.clientId, captureId: { in: captureIds } },
+    select: { hash: true, captureId: true },
+  });
+  const hashes = [...new Set(own.map((h) => h.hash))];
+  if (hashes.length === 0) return out;
+  const sharing = await ctx.prisma.visibilityImageHash.findMany({
+    where: { clientId: ctx.clientId, hash: { in: hashes } },
+    select: { hash: true, captureId: true, capture: { select: { outletCode: true, windowKey: true, campaignId: true } } },
+  });
+  const byHash = new Map<string, Map<string, string>>();
+  for (const h of sharing) {
+    const m = byHash.get(h.hash) ?? new Map<string, string>();
+    const c = h.capture as { outletCode?: string; windowKey?: string; campaignId?: string | null } | null;
+    m.set(h.captureId, `${c?.outletCode ?? ''} · ${campaignLabel(c?.campaignId ?? null)} · ${c?.windowKey ?? ''}`);
+    byHash.set(h.hash, m);
+  }
+  for (const o of own) {
+    const holders = byHash.get(o.hash);
+    if (!holders) continue;
+    const list = out.get(o.captureId) ?? [];
+    for (const [id, label] of holders) if (id !== o.captureId && !list.includes(label)) list.push(label);
+    if (list.length) out.set(o.captureId, list);
+  }
+  return out;
+}
+
+/** The Duplicate photo cell for a campaign tenant: "No", or "Yes — same photo as A · Standing · 2026-11-P1; …". */
+export function duplicateCellWithSources(sources: string[] | undefined): string {
+  if (!sources || sources.length === 0) return 'No';
+  const shown = sources.slice(0, DUPLICATE_CELL_LIST_CAP).join('; ');
+  const more = sources.length > DUPLICATE_CELL_LIST_CAP ? ` +${sources.length - DUPLICATE_CELL_LIST_CAP} more` : '';
+  return `Yes — same photo as ${shown}${more}`;
 }
 
 /** Ids (of the given page) whose photo hash also appears on a DIFFERENT capture of the tenant. */
@@ -314,6 +433,29 @@ function userNameCache(ctx: ExportRunContext) {
   };
 }
 
+/** User id → role (campaigns-on tenants only — the "Reviewed by role" fallback for events without actorRole). */
+function userRoleCache(ctx: ExportRunContext) {
+  const cache = new Map<string, string>();
+  return {
+    async load(ids: Iterable<string | null | undefined>) {
+      const missing = [...new Set([...ids].filter((i): i is string => !!i && !cache.has(i)))];
+      if (missing.length === 0) return;
+      const rows = await ctx.prisma.user.findMany({ where: { id: { in: missing } }, select: { id: true, role: true } });
+      for (const id of missing) cache.set(id, '');
+      for (const u of rows ?? []) cache.set(u.id, (u.role as string | null) ?? '');
+    },
+    role: (id: string | null | undefined) => (id ? cache.get(id) ?? '' : ''),
+  };
+}
+
+/** The campaign columns of a capture row (selected ONLY when the tenant's campaigns switch is on). */
+interface CampaignCaptureCols {
+  campaignId?: string | null;
+  holdAt?: Date | null;
+  holdByUserId?: string | null;
+  holdReason?: string | null;
+}
+
 const asValues = (v: Prisma.JsonValue | null | undefined): Record<string, unknown> =>
   v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
 
@@ -385,7 +527,43 @@ async function runVisibilityCaptures(
     : false;
   const scopeErr = visibilityReportScopeError(params, freq, ctx.now, windowHasCaptures);
   if (scopeErr) throw new BadRequestException(scopeErr);
-  const base: Prisma.VisibilityCaptureWhereInput = { clientId, windowKey: { in: scope.readWindows } };
+  // CAPTURE STREAMS (owner 2027-01-01): a tenant with campaign scope information (switch on OR recorded campaign
+  // periods — a switched-off tenant's past campaign months keep their campaign stream) has a STANDING capture stream
+  // (campaignId NULL) and a CAMPAIGN stream per live membership of a campaign month. `streamed` drives the Not
+  // captured sheet (one expected visit per outlet × window × stream) and the campaign-form lookup of campaign
+  // captures. Bajaj (no campaign key): false → today's workbook.
+  const streamed = hasCampaignScopeConfig(cfg);
+  // The campaign DISPLAY (Campaign / Reviewed-by-role / hold columns, the Not captured Campaign cell, the About rows) and
+  // the campaign filter follow the SAME rule: a switched-off tenant with recorded periods still has two captures per
+  // outlet-month in its campaign months, so every row must say its stream. Neither switch nor periods (Bajaj) → false,
+  // campaignFilter null, and every query, header, row and About line below is exactly today's. (Name kept: it means
+  // "campaign columns shown", not the switch — the export never changes capture behaviour.)
+  const campaignsOn = streamed;
+  let campaignFilter: string | null = null;
+  const campaignNameById = new Map<string, string>();
+  if (campaignsOn) {
+    const rows = await prisma.visibilityCampaign.findMany({ where: { clientId }, select: { id: true, name: true } });
+    for (const r of rows ?? []) campaignNameById.set(r.id, r.name);
+    if (params.campaignId) {
+      // "Standing (no campaign)" (additive model, owner 2027-01-01) or one campaign. Unknown / another tenant's
+      // campaign → a loud 400, never an empty file that reads as "no visits".
+      if (params.campaignId !== STANDING_CAMPAIGN_FILTER && !campaignNameById.has(params.campaignId)) {
+        throw new BadRequestException(CAMPAIGN_NOT_FOUND_MESSAGE);
+      }
+      campaignFilter = params.campaignId;
+    }
+  }
+  const standingOnly = campaignFilter === STANDING_CAMPAIGN_FILTER;
+  const campaignCell = (id: string | null | undefined): string =>
+    id && id !== STANDING_CAMPAIGN_FILTER ? campaignNameById.get(id) ?? CAMPAIGN_MISSING_CELL : NO_CAMPAIGN_CELL;
+  const captureCampaignWhere: Prisma.VisibilityCaptureWhereInput = standingOnly
+    ? { campaignId: null }
+    : campaignFilter
+      ? { campaignId: campaignFilter }
+      : {};
+  const base: Prisma.VisibilityCaptureWhereInput = campaignFilter
+    ? { clientId, windowKey: { in: scope.readWindows }, ...captureCampaignWhere }
+    : { clientId, windowKey: { in: scope.readWindows } };
   // Portal go-live = the earliest capture with no imported (old-app) photo. Windows before it are old-app history,
   // which only holds approved visits -> no "Missed" for them (shared helper, also used by the dashboards).
   const goLive = await visibilityPortalGoLive(prisma, clientId);
@@ -443,19 +621,56 @@ async function runVisibilityCaptures(
     for (const v of missing) schemaByVersion.set(v, undefined);
     for (const s of snaps) schemaByVersion.set(s.version, s.formSchema as unknown as Schema);
   };
+  // Campaigns on: a capture taken under a campaign stores the CAMPAIGN form's version (VisibilityCampaignFormVersion,
+  // per campaign) — never look it up in the tenant form versions. Keyed "<campaignId>:<version>".
+  const campaignSchemaByKey = new Map<string, Schema>();
+  const campaignKey = campaignFormKey;
+  const loadCampaignVersions = async (pairs: Array<{ campaignId: string; version: number }>) => {
+    const missing = pairs.filter((p) => !campaignSchemaByKey.has(campaignKey(p.campaignId, p.version)));
+    if (missing.length === 0) return;
+    const snaps = await loadCampaignFormSchemas(prisma, clientId, missing);
+    for (const p of missing) campaignSchemaByKey.set(campaignKey(p.campaignId, p.version), undefined);
+    for (const [k, s] of snaps) campaignSchemaByKey.set(k, s as unknown as Schema);
+  };
+  /** The form a capture / submission was validated against (tenant form unless taken under a campaign). */
+  const schemaOf = (campaignId: string | null | undefined, version: number): Schema =>
+    streamed && campaignId ? campaignSchemaByKey.get(campaignKey(campaignId, version)) : schemaByVersion.get(version);
+
   const usedVersions = (
-    await prisma.visibilityCapture.findMany({ where: base, distinct: ['formVersion'], select: { formVersion: true } })
+    await prisma.visibilityCapture.findMany({
+      where: streamed ? { AND: [base, { campaignId: null }] } : base,
+      distinct: ['formVersion'],
+      select: { formVersion: true },
+    })
   ).map((r) => r.formVersion);
   await loadVersions(usedVersions);
+  const usedCampaignForms = streamed
+    ? (
+        await prisma.visibilityCapture.findMany({
+          where: { AND: [base, { campaignId: { not: null } }] },
+          distinct: ['campaignId', 'formVersion'],
+          select: { campaignId: true, formVersion: true },
+        })
+      ).map((r) => ({ campaignId: r.campaignId as string, version: r.formVersion }))
+    : [];
+  await loadCampaignVersions(usedCampaignForms);
   const currentForm = await prisma.visibilityForm.findUnique({ where: { clientId }, select: { formSchema: true } });
   const columns = planPhotoColumns(
     (currentForm?.formSchema ?? undefined) as unknown as Schema,
-    [...usedVersions].sort((a, b) => b - a).map((v) => schemaByVersion.get(v)),
+    [
+      ...[...usedVersions].sort((a, b) => b - a).map((v) => schemaByVersion.get(v)),
+      // Campaign forms start as a copy of the tenant form (same field ids → same columns); a photo added on a campaign
+      // form gets its own column group after the tenant form's.
+      ...[...usedCampaignForms]
+        .sort((a, b) => b.version - a.version)
+        .map((p) => campaignSchemaByKey.get(campaignKey(p.campaignId, p.version))),
+    ],
   );
   const labelByField = new Map(columns.map((c) => [c.fieldId, c.label]));
 
   const people = await loadSalesDirectory(ctx);
   const users = userNameCache(ctx);
+  const userRoles = userRoleCache(ctx); // read only when campaigns are on
   // D10 — Visibility Guide: loaded ONCE per export (pure resolve per row). null = no enabled guide → no column at all.
   // D-F3: only a PHOTO_APPROVAL tenant can have a guide (visibility ON is already enforced above), so any other tenant
   // never queries the guide tables. A FAILED load never fails the export: the column stays and every cell says
@@ -479,7 +694,13 @@ async function runVisibilityCaptures(
   // Approve-override column: only for a tenant with the switch ON (Deoleo + every other tenant: unchanged columns).
   const withOverrideColumn = cfg.allowApproveOverride === true;
   const headers = [
-    ...VISIBILITY_REPORT_BASE_HEADERS,
+    ...(campaignsOn
+      ? withCampaignCells<string>(VISIBILITY_REPORT_BASE_HEADERS, {
+          campaign: VISIBILITY_CAMPAIGN_HEADER,
+          role: VISIBILITY_REVIEWED_ROLE_HEADER,
+          hold: VISIBILITY_HOLD_HEADERS,
+        })
+      : VISIBILITY_REPORT_BASE_HEADERS),
     ...(withOverrideColumn ? [VISIBILITY_OVERRIDE_HEADER] : []),
     ...columns.flatMap((c) => photoSuffixes.map((s) => `${c.label} – ${s}`)),
   ];
@@ -508,6 +729,13 @@ async function runVisibilityCaptures(
     const captures = await prisma.visibilityCapture.findMany({
       where,
       select: {
+        // Campaigns on ONLY: the stamped campaign + the hold columns (never selected for any other tenant).
+        // Switched-off tenant with past campaign periods: only the stream (campaign form lookup — no campaign column).
+        ...(campaignsOn
+          ? { campaignId: true, holdAt: true, holdByUserId: true, holdReason: true }
+          : streamed
+            ? { campaignId: true }
+            : {}),
         id: true,
         outletId: true,
         outletCode: true,
@@ -549,8 +777,22 @@ async function runVisibilityCaptures(
     const last = captures[captures.length - 1];
     after = { windowKey: last.windowKey, outletCode: last.outletCode, id: last.id };
 
-    await loadVersions(captures.map((c) => c.formVersion));
-    const dup = await duplicateCaptureIds(ctx, captures.map((c) => c.id));
+    const campCols = (c: (typeof captures)[number]) => c as unknown as CampaignCaptureCols;
+    if (streamed) {
+      await loadVersions(captures.filter((c) => !campCols(c).campaignId).map((c) => c.formVersion));
+      await loadCampaignVersions(
+        captures
+          .filter((c) => !!campCols(c).campaignId)
+          .map((c) => ({ campaignId: campCols(c).campaignId as string, version: c.formVersion })),
+      );
+    } else {
+      await loadVersions(captures.map((c) => c.formVersion));
+    }
+    // Campaign tenants: the duplicate cell names where the photo was used before (outlet · stream · window).
+    const dupSources = streamed
+      ? await duplicateSourcesByCapture(ctx, captures.map((c) => c.id), (id) => campaignCell(id))
+      : null;
+    const dup = dupSources ? new Set(dupSources.keys()) : await duplicateCaptureIds(ctx, captures.map((c) => c.id));
     const refByPartner = outletMasterGeo
       ? new Map<string, { lat: number; lng: number }>()
       : await referenceGeoByPartnerId(ctx, captures.map((c) => c.outlet?.partnerId ?? ''));
@@ -571,12 +813,32 @@ async function runVisibilityCaptures(
       for (const e of evs ?? []) overrideVersions.add(`${e.captureId}:${e.version}`);
     }
     await users.load(
-      captures.flatMap((c) => [c.approvedByUserId, ...Object.values(reviewsById.get(c.id) ?? {}).map((r) => r.reviewedByUserId)]),
+      captures.flatMap((c) => [
+        c.approvedByUserId,
+        ...Object.values(reviewsById.get(c.id) ?? {}).map((r) => r.reviewedByUserId),
+        ...(campaignsOn ? [campCols(c).holdByUserId] : []),
+      ]),
     );
+    // Campaigns on ONLY — "Reviewed by role": ONE batched read per page of the decision events of these captures (their
+    // actorRole, recorded from visibility campaigns onwards); older events have no role → the reviewer's user role.
+    const decisionRoles = new Map<string, string>(); // `${captureId}:${version}:${actorUserId}` → actorRole (latest)
+    if (campaignsOn) {
+      const evs = await prisma.visibilityReviewEvent.findMany({
+        where: { clientId, captureId: { in: captures.map((c) => c.id) }, action: { in: [...DECISION_ACTIONS] } },
+        select: { captureId: true, version: true, actorUserId: true, actorRole: true, createdAt: true },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      });
+      for (const e of evs ?? []) {
+        if (e.actorUserId && e.actorRole) decisionRoles.set(`${e.captureId}:${e.version}:${e.actorUserId}`, e.actorRole);
+      }
+      await userRoles.load(
+        captures.flatMap((c) => [c.approvedByUserId, ...Object.values(reviewsById.get(c.id) ?? {}).map((r) => r.reviewedByUserId)]),
+      );
+    }
 
     for (const c of captures) {
       const values = asValues(c.formValues);
-      const schema = schemaByVersion.get(c.formVersion);
+      const schema = schemaOf(streamed ? campCols(c).campaignId : null, c.formVersion);
       const fieldById = new Map(cameraFields(schema).map((f) => [f.id, f]));
       const evalValues = { ...values, ...outletContextValues({ programCategory: c.outlet?.programCategory, programName: c.outlet?.programName }) };
       const reviews = reviewsById.get(c.id) ?? {};
@@ -588,7 +850,11 @@ async function runVisibilityCaptures(
       windowsSeen.add(c.windowKey);
       // A re-take / rejection left when its window closed can no longer be resubmitted -> "Not approved — window closed"
       // (the report screen's rule, visibility-metrics plainStatusOf).
-      const statusWord = visibilityStatusWords(c.status, { windowClosed: windowClosedSafe(c.windowKey, ctx.now, freq) });
+      // Campaigns on: a capture waiting for review that an auditor put on hold reads "On hold" (it stays SUBMITTED).
+      const statusWord =
+        campaignsOn && c.status === 'SUBMITTED' && campCols(c).holdAt
+          ? VISIBILITY_ON_HOLD_STATUS
+          : visibilityStatusWords(c.status, { windowClosed: windowClosedSafe(c.windowKey, ctx.now, freq) });
       statusCounts.set(statusWord, (statusCounts.get(statusWord) ?? 0) + 1);
       // Review info must belong to the CURRENT version: a review older than this version's submission is a decision
       // carried forward from an earlier version (re-take flow) — never shown as the visit's reviewer.
@@ -699,7 +965,7 @@ async function runVisibilityCaptures(
           : locationWords(c.geoFenceOk === null ? 'unverifiable' : c.geoFenceOk ? 'inside' : 'outside', distance, accuracy);
       const rep = people.person(c.submittedBySalesUserId);
 
-      await main.addRow([
+      const fixedCells: XlsxCell[] = [
         c.outletCode,
         c.outlet?.name ?? c.outletName,
         c.outlet?.outletType ? labelForCode(typeDisplay, c.outlet.outletType.code, c.outlet.outletType.name ?? '') : '',
@@ -719,10 +985,31 @@ async function runVisibilityCaptures(
         istHumanDateTime(c.receivedAt),
         Math.max((c.currentVersion ?? 1) - 1, 0),
         location,
-        dup.has(c.id) ? 'Yes' : 'No',
+        dupSources ? duplicateCellWithSources(dupSources.get(c.id)) : dup.has(c.id) ? 'Yes' : 'No',
         reviewedBy,
         reviewedOn,
         remark,
+      ];
+      let rowCells: XlsxCell[] = fixedCells;
+      if (campaignsOn) {
+        const cc = campCols(c);
+        const reviewerId = lr ? lr.reviewedByUserId : capturedReviewer ? c.approvedByUserId : null;
+        const role = reviewerId
+          ? reviewerRoleWords(decisionRoles.get(`${c.id}:${c.currentVersion}:${reviewerId}`) ?? userRoles.role(reviewerId))
+          : '';
+        // Hold cells only while the capture IS on hold (a decision / re-take clears the hold columns).
+        const held = c.status === 'SUBMITTED' && !!cc.holdAt;
+        rowCells = withCampaignCells<XlsxCell>(fixedCells, {
+          campaign: campaignCell(cc.campaignId),
+          role,
+          hold: held
+            ? [users.name(cc.holdByUserId), istHumanDateTime(cc.holdAt as Date), cc.holdReason ?? '']
+            : ['', '', ''],
+        });
+      }
+
+      await main.addRow([
+        ...rowCells,
         ...(withOverrideColumn
           ? [c.status === 'APPROVED' && overrideVersions.has(`${c.id}:${c.currentVersion}`) ? 'Yes' : '']
           : []),
@@ -735,7 +1022,9 @@ async function runVisibilityCaptures(
 
   // ── Sheet 2: Review history (one row per submitted version per photo) ──
   const history = await out.addSheet('Review history', VISIBILITY_HISTORY_HEADERS);
-  const subBase: Prisma.VisibilityCaptureSubmissionWhereInput = { clientId, windowKey: { in: scope.readWindows } };
+  const subBase: Prisma.VisibilityCaptureSubmissionWhereInput = campaignFilter
+    ? { clientId, windowKey: { in: scope.readWindows }, capture: captureCampaignWhere }
+    : { clientId, windowKey: { in: scope.readWindows } };
   let subAfter: { windowKey: string; captureId: string; version: number } | null = null;
   for (;;) {
     const subs = await prisma.visibilityCaptureSubmission.findMany({
@@ -754,6 +1043,8 @@ async function runVisibilityCaptures(
           }
         : subBase,
       select: {
+        // Campaigns on ONLY: the campaign the version was submitted under (its form version is the campaign form's).
+        ...(streamed ? { campaignId: true } : {}),
         captureId: true,
         windowKey: true,
         version: true,
@@ -781,7 +1072,15 @@ async function runVisibilityCaptures(
     if (subs.length === 0) break;
     const lastSub = subs[subs.length - 1];
     subAfter = { windowKey: lastSub.windowKey, captureId: lastSub.captureId, version: lastSub.version };
-    await loadVersions(subs.map((s) => s.formVersion));
+    const subCampaign = (s: (typeof subs)[number]) => (s as unknown as { campaignId?: string | null }).campaignId ?? null;
+    if (streamed) {
+      await loadVersions(subs.filter((s) => !subCampaign(s)).map((s) => s.formVersion));
+      await loadCampaignVersions(
+        subs.filter((s) => !!subCampaign(s)).map((s) => ({ campaignId: subCampaign(s) as string, version: s.formVersion })),
+      );
+    } else {
+      await loadVersions(subs.map((s) => s.formVersion));
+    }
     const snapById: Array<Record<string, PhotoReview>> = subs.map((s) => readPhotoReviews(s.photoReviews));
     await users.load(
       subs.flatMap((s, i) => [s.capture?.approvedByUserId, ...Object.values(snapById[i]).map((r) => r.reviewedByUserId)]),
@@ -791,7 +1090,7 @@ async function runVisibilityCaptures(
       const values = asValues(s.formValues);
       const snap = snapById[i];
       const isCurrent = s.capture?.currentVersion === s.version;
-      for (const f of cameraFields(schemaByVersion.get(s.formVersion))) {
+      for (const f of cameraFields(schemaOf(streamed ? subCampaign(s) : null, s.formVersion))) {
         const media = readMediaValue(values[f.id]);
         if (!media.key) continue;
         const r = snap[f.id];
@@ -832,7 +1131,14 @@ async function runVisibilityCaptures(
   const historyRows = history.rowCount;
 
   // ── Sheet 3: Not captured (in-scope outlets × expected windows with no capture) ──
-  const notCaptured = await out.addSheet('Not captured', VISIBILITY_NOT_CAPTURED_HEADERS);
+  // Campaigns on: a "Campaign" column after "State" (the outlet's live campaign for the window's month).
+  const ncStateIdx = VISIBILITY_NOT_CAPTURED_HEADERS.indexOf('State');
+  const withNcCampaign = <T>(cells: readonly T[], campaign: T): T[] =>
+    campaignsOn ? [...cells.slice(0, ncStateIdx + 1), campaign, ...cells.slice(ncStateIdx + 1)] : [...cells];
+  const notCaptured = await out.addSheet(
+    'Not captured',
+    campaignsOn ? withNcCampaign<string>(VISIBILITY_NOT_CAPTURED_HEADERS, VISIBILITY_CAMPAIGN_HEADER) : VISIBILITY_NOT_CAPTURED_HEADERS,
+  );
   // Per expected window: 'old' = entirely before the portal go-live (or, with no portal capture yet, a month holding
   // imported history) -> one "Not tracked" row; 'part-old' = it holds imported captures or began before go-live ->
   // outlets are listed, but a CLOSED one reads PART_OLD_APP_STATUS instead of "Missed"; else normal.
@@ -859,23 +1165,27 @@ async function runVisibilityCaptures(
   let notStarted = 0;
   let partOldCount = 0;
   for (const w of oldWindows) {
-    await notCaptured.addRow([NOT_TRACKED_MESSAGE, '', '', '', '', '', '', '', '', '', w, VISIBILITY_WORDS.NOT_TRACKED]);
+    await notCaptured.addRow(
+      withNcCampaign<XlsxCell>([NOT_TRACKED_MESSAGE, '', '', '', '', '', '', '', '', '', w, VISIBILITY_WORDS.NOT_TRACKED], ''),
+    );
   }
   let noKycDateOutlets = 0;
-  if (cfg.outletScope.length > 0 && expectedWindows.length > 0) {
-    // Per window, THE per-window universe (visibilityWindowUniverseWhere — the report screen uses the same call): a
-    // CLOSED window = outlets that existed, were active and KYC-approved during it; an open / not-started window =
-    // today's in-scope outlets. Outlet type / programme are today's values (their history is not kept).
-    for (const w of expectedWindows) {
-      const info = windowInfo.get(w)!;
-      const inScope = visibilityWindowUniverseWhere(clientId, cfg, { start: info.start, end: info.end, closed: info.phase === 'closed' });
-      if (info.phase === 'closed') {
-        noKycDateOutlets = Math.max(
-          noKycDateOutlets,
-          await prisma.outlet.count({ where: { AND: [inScope, VISIBILITY_NO_KYC_DATE_WHERE] } }),
-        );
-      }
-      let oAfter: { outletCode: string; id: string } | null = null;
+  /**
+   * One pass over an outlet universe for window `w`, writing a row per missing visit. `stream`:
+   *   - 'all'      — Bajaj / every tenant without campaign scope information: any capture of the outlet-window counts
+   *                  (exactly today's queries and rows);
+   *   - 'standing' — the STANDING stream: only a capture with campaignId NULL counts; Campaign cell "Standing";
+   *   - 'campaign' — the CAMPAIGN streams: one expected visit per live membership of the window's month (optionally one
+   *                  campaign); only a capture of THAT campaign counts; Campaign cell = the campaign's name.
+   */
+  const notCapturedPass = async (
+    w: string,
+    info: { phase: string; partOld: boolean },
+    inScope: Prisma.OutletWhereInput,
+    stream: 'all' | 'standing' | 'campaign',
+  ) => {
+    const windowMonth = w.slice(0, 7);
+    let oAfter: { outletCode: string; id: string } | null = null;
       for (;;) {
         const outlets = await prisma.outlet.findMany({
           where: oAfter
@@ -903,11 +1213,46 @@ async function runVisibilityCaptures(
         const lastO = outlets[outlets.length - 1];
         oAfter = { outletCode: lastO.outletCode, id: lastO.id };
         const ids = outlets.map((o) => o.id);
+        // Captures that fill a visit: 'all' → any capture (today's query); 'standing' → campaignId NULL only;
+        // 'campaign' → campaign captures, matched per (outlet, campaign) below.
         const have = await prisma.visibilityCapture.findMany({
-          where: { clientId, outletId: { in: ids }, windowKey: { in: [w] } },
-          select: { outletId: true, windowKey: true },
+          where:
+            stream === 'all'
+              ? { clientId, outletId: { in: ids }, windowKey: { in: [w] } }
+              : stream === 'standing'
+                ? { clientId, outletId: { in: ids }, windowKey: { in: [w] }, campaignId: null }
+                : { clientId, outletId: { in: ids }, windowKey: { in: [w] }, campaignId: { not: null } },
+          select: stream === 'campaign' ? { outletId: true, windowKey: true, campaignId: true } : { outletId: true, windowKey: true },
         });
-        const haveSet = new Set(have.map((h) => h.outletId));
+        const haveSet = new Set(
+          have.map((h) =>
+            stream === 'campaign' ? `${h.outletId}|${(h as { campaignId?: string | null }).campaignId ?? ''}` : h.outletId,
+          ),
+        );
+        // CAMPAIGN streams: every live membership of the window's month of these outlets (one read per page) — each is
+        // one expected visit. (A page's outlets were chosen by "has such a membership", so each has ≥ 1.)
+        const streamsByOutlet = new Map<string, Array<string | null>>();
+        if (stream === 'campaign') {
+          const ms = await prisma.visibilityCampaignOutlet.findMany({
+            where: {
+              clientId,
+              outletId: { in: ids },
+              ...visibilityCampaignDueMembershipWhere(cfg, windowMonth),
+              ...(campaignFilter ? { campaignId: campaignFilter } : {}),
+            },
+            select: { outletId: true, campaignId: true },
+            orderBy: [{ addedAt: 'asc' }, { id: 'asc' }],
+          });
+          for (const m of ms ?? []) {
+            const list = streamsByOutlet.get(m.outletId) ?? [];
+            if (!list.includes(m.campaignId)) list.push(m.campaignId);
+            streamsByOutlet.set(m.outletId, list);
+          }
+        }
+        const expectedOf = (outletId: string): Array<string | null> =>
+          stream === 'campaign' ? streamsByOutlet.get(outletId) ?? [] : [null];
+        const isCaptured = (outletId: string, s: string | null) =>
+          stream === 'campaign' ? haveSet.has(`${outletId}|${s ?? ''}`) : haveSet.has(outletId);
         // Only ACTIVE, non-deleted reps.
         const assignments = await prisma.salesUserAssignment.findMany({
           where: { unassignedAt: null, outletId: { in: ids }, salesUser: { clientId, deletedAt: null, isActive: true } },
@@ -921,8 +1266,9 @@ async function runVisibilityCaptures(
           if (!list.includes(a.salesUserId)) list.push(a.salesUserId);
           repsByOutlet.set(a.outletId, list);
         }
-        for (const o of outlets) {
-          if (haveSet.has(o.id)) continue;
+        // One row per expected visit (outlet × stream) with no capture in that stream.
+        const missing = outlets.flatMap((o) => expectedOf(o.id).filter((s) => !isCaptured(o.id, s)).map((s) => ({ o, s })));
+        for (const { o, s } of missing) {
           const reps = repsByOutlet.get(o.id) ?? [];
           const repPeople = reps.map((id) => people.person(id));
           const managers = [...new Set(reps.map((id) => people.manager(id)).filter(Boolean))];
@@ -940,35 +1286,108 @@ async function runVisibilityCaptures(
             status = VISIBILITY_WORDS.NOT_STARTED;
             notStarted++;
           }
-          await notCaptured.addRow([
-            o.outletCode,
-            o.name,
-            o.outletType ? labelForCode(typeDisplay, o.outletType.code, o.outletType.name ?? '') : '',
-            o.programName ?? '',
-            o.programCategory ?? '',
-            o.city ?? '',
-            o.state ?? '',
-            repPeople.map((p) => p.name).filter(Boolean).join(', '),
-            repPeople.map((p) => p.code).filter(Boolean).join(', '),
-            managers.join(', '),
-            w,
-            status,
-          ]);
+          await notCaptured.addRow(
+            withNcCampaign<XlsxCell>(
+              [
+                o.outletCode,
+                o.name,
+                o.outletType ? labelForCode(typeDisplay, o.outletType.code, o.outletType.name ?? '') : '',
+                o.programName ?? '',
+                o.programCategory ?? '',
+                o.city ?? '',
+                o.state ?? '',
+                repPeople.map((p) => p.name).filter(Boolean).join(', '),
+                repPeople.map((p) => p.code).filter(Boolean).join(', '),
+                managers.join(', '),
+                w,
+                status,
+              ],
+              campaignsOn ? campaignCell(s) : '',
+            ),
+          );
         }
         if (outlets.length < BATCH1_PAGE_SIZE) break;
       }
+  };
+
+  if (expectedWindows.length > 0) {
+    // Per window, THE per-window universe (visibilityWindowUniverseWhere — the report screen uses the same call): a
+    // CLOSED window = outlets that existed, were active and KYC-approved during it; an open / not-started window =
+    // today's in-scope outlets. Outlet type / programme are today's values (their history is not kept).
+    for (const w of expectedWindows) {
+      const info = windowInfo.get(w)!;
+      const window = { start: info.start, end: info.end, closed: info.phase === 'closed' };
+      const windowMonth = w.slice(0, 7);
+      // `cfg` is the tenant's FULL effective config (incl. the campaign periods), so a campaign month's universe is
+      // standing ∪ the outlets in a live campaign for the window's month (the scope helper's additive clause).
+      const universe = visibilityWindowUniverseWhere(clientId, cfg, window);
+      if (!streamed) {
+        // Bajaj / every tenant without campaign scope information: exactly today's single pass.
+        if (cfg.outletScope.length === 0) continue;
+        if (info.phase === 'closed') {
+          noKycDateOutlets = Math.max(
+            noKycDateOutlets,
+            await prisma.outlet.count({ where: { AND: [universe, VISIBILITY_NO_KYC_DATE_WHERE] } }),
+          );
+        }
+        await notCapturedPass(w, info, universe, 'all');
+        continue;
+      }
+      // CAPTURE STREAMS: the standing stream (standing universe ↔ standing captures) and, in a campaign month, the
+      // campaign streams (universe outlets with a live membership of the month [of the filtered campaign] ↔ that
+      // campaign's captures). A standing outlet also in a campaign can be listed twice (once per stream).
+      const standing = visibilityWindowUniverseWhere(clientId, withoutCampaignScope(cfg), window);
+      const campaignScope: Prisma.OutletWhereInput | null =
+        !standingOnly && campaignRuleApplies(cfg, windowMonth)
+          ? {
+              AND: [
+                universe,
+                {
+                  visibilityCampaignOutlets: {
+                    // DUE memberships (captured-only in a switch-off month — owner 2027-01-02).
+                    some: { ...visibilityCampaignDueMembershipWhere(cfg, windowMonth), ...(campaignFilter ? { campaignId: campaignFilter } : {}) },
+                  },
+                },
+              ],
+            }
+          : null;
+      const wantStanding = !campaignFilter || standingOnly;
+      if (info.phase === 'closed') {
+        // "Outlets in this file with no KYC date": the union of the streams listed (an outlet in both counted once).
+        const kycScope = wantStanding ? (campaignScope ? { OR: [standing, campaignScope] } : standing) : campaignScope;
+        if (kycScope) {
+          noKycDateOutlets = Math.max(
+            noKycDateOutlets,
+            await prisma.outlet.count({ where: { AND: [kycScope, VISIBILITY_NO_KYC_DATE_WHERE] } }),
+          );
+        }
+      }
+      if (wantStanding) await notCapturedPass(w, info, standing, 'standing');
+      if (campaignScope) await notCapturedPass(w, info, campaignScope, 'campaign');
     }
   }
 
   // ── Sheet 4: About ──
   const about = await out.addSheet('About', ['Item', 'Details']);
   const scopeText = params.windowKey ? `Window ${params.windowKey} (${monthLabel(scope.month)})` : `${monthLabel(scope.month)} — every window of the month`;
+  // Campaigns on ONLY (every other tenant: none of these rows exist).
+  const campaignAboutRows = (rows: Array<[string, string]>): Array<[string, string]> => (campaignsOn ? rows : []);
   const aboutRows: Array<[string, string | number]> = [
     ['Report', 'Visibility (POSM) report'],
-    ['Covers', scopeText],
+    [
+      'Covers',
+      standingOnly
+        ? `${scopeText} — standing visits only (not the campaign visits)`
+        : campaignFilter
+          ? `${scopeText} — campaign "${campaignCell(campaignFilter)}" only`
+          : scopeText,
+    ],
     ['Generated on', `${istHumanDateTime(ctx.now)} (India time)`],
     ['Visits in the Visibility sheet', mainRows],
     ...VISIBILITY_STATUS_ORDER.map((w): [string, number] => [`  ${w}`, statusCounts.get(w) ?? 0]),
+    ...(campaignsOn
+      ? ([[`  ${VISIBILITY_ON_HOLD_STATUS}`, statusCounts.get(VISIBILITY_ON_HOLD_STATUS) ?? 0]] as Array<[string, number]>)
+      : []),
     ['  of which imported from the old app', importedCount],
     ['Rows in the Review history sheet', historyRows],
     ...(notTracked
@@ -982,6 +1401,10 @@ async function runVisibilityCaptures(
     ['', ''],
     ['STATUS', ''],
     ['Waiting for review', 'The rep has submitted the photos; nobody has decided on every photo yet.'],
+    ...campaignAboutRows([[
+      VISIBILITY_ON_HOLD_STATUS,
+      'A Visibility Auditor put this visit on hold for head office with a reason (see "Held by", "Held on" and "Hold reason"). It is still waiting for review — only head office (a Client Admin) can approve or reject it now (Gifsy is view-only for this client). It is not counted as "Waiting for review" above.',
+    ]]),
     ['Approved', 'Every required photo was approved. The visit counts as done for that window.'],
     ['Needs re-take', 'At least one photo was rejected and the window is still open. The rep must re-take it; the reason is in "Overall remark" and in the photo\'s own Reason column.'],
     ['Rejected', 'The whole visit was rejected by the reviewer and the window is still open. The rep must capture it again.'],
@@ -990,15 +1413,32 @@ async function runVisibilityCaptures(
     [VISIBILITY_WORDS.PART_OLD_APP, 'Not captured sheet: a closed window that was partly on the old app (it holds imported visits or began before this portal went live). The old app only sent approved visits, so the outlet may have been visited and not approved — it is not counted as Missed.'],
     ['', ''],
     ['COLUMNS', ''],
+    ...campaignAboutRows([[
+      VISIBILITY_CAMPAIGN_HEADER,
+      `Which visit this is: the campaign name for a campaign visit, "${NO_CAMPAIGN_CELL}" for the normal (standing) visit. A standing outlet that is also in a campaign is captured twice that month — once as "${NO_CAMPAIGN_CELL}" and once for the campaign — so it can have two rows (Visibility and Not captured sheets alike).`,
+    ]]),
     ['Source', `"${SOURCE_PORTAL}" = captured in this portal. "${SOURCE_IMPORTED}" = history brought over from the previous app (no rep, location or review history was recorded there).`],
     ['Captured by / Rep code / Rep designation', 'The sales rep who submitted the visit.'],
     ['Manager', 'The rep\'s first active manager up the reporting chain (vacant positions are skipped), shown as "Name (Designation)".'],
     ['Captured on / Submitted on', 'When the photo was taken on the phone / when it reached the server (India time). "Not recorded" = the phone sent no capture time ("Not recorded (old app)" for imported history).'],
     ['Re-takes', 'How many times the rep re-submitted this visit after a rejection.'],
     ['Location check', 'Whether the phone was inside the outlet\'s geo-fence: Inside fence / Outside fence / Unverifiable (no usable location), with the distance from the outlet and the phone\'s GPS accuracy.'],
-    ['Duplicate photo', '"Yes" when the same photo was also used on another visit.'],
+    [
+      'Duplicate photo',
+      streamed
+        ? '"Yes" when the same photo was also used on another visit — followed by where: the other visit\'s outlet code, its stream ("Standing" or the campaign name) and its window (first 3; "+N more").'
+        : '"Yes" when the same photo was also used on another visit.',
+    ],
     ['Reviewed by / Reviewed on', 'The person who made the latest review decision on the CURRENT version of this visit, and when (blank while the latest submission is still waiting for review).'],
+    ...campaignAboutRows([[
+      VISIBILITY_REVIEWED_ROLE_HEADER,
+      'What kind of reviewer made that decision: Visibility Auditor (a client MIS user with auditor access), Head office (Client Admin), or Gifsy Admin / Gifsy Staff.',
+    ]]),
     ['Overall remark', 'The reviewer\'s reason when the whole visit was rejected; otherwise each rejected photo with its reason.'],
+    ...campaignAboutRows([[
+      VISIBILITY_HOLD_HEADERS.join(' / '),
+      'Only for a visit that is On hold right now: who put it on hold, when (India time) and why. Blank once head office or Gifsy approves or rejects it, or the rep re-takes it.',
+    ]]),
     ['<Photo> – Photo', 'A clickable "Open photo" link (see PHOTO LINKS below). "Not applicable" = this photo was not required for the outlet. Blank = a required photo is missing.'],
     ...(withGuideColumn
       ? ([[
@@ -1018,12 +1458,16 @@ async function runVisibilityCaptures(
           `Excel allows about 65,000 links per sheet. The first ${VISIBILITY_LINK_LIMIT.perSheet} photos of a sheet are clickable; the remaining ${mainLinks.asText} (Visibility) and ${historyLinks.asText} (Review history) show the full photo address as text — copy it into the browser. Export one window to get every link clickable.`,
         ]] as Array<[string, string]>)
       : []),
+    ...campaignAboutRows([[
+      'CAMPAIGNS',
+      `This programme runs visibility campaigns. Every outlet in the normal visibility scope is captured once a month as usual ("${NO_CAMPAIGN_CELL}"). A campaign ADDS visits for its months: each outlet in a live campaign that month is captured once for the campaign, on the campaign's own photo form. A standing outlet that is also in a campaign is therefore captured twice that month — a "${NO_CAMPAIGN_CELL}" visit and a campaign visit — and each is counted, listed and missed on its own. An outlet that is only in a campaign (not in the normal scope) has only the campaign visit.${standingOnly ? ' This file covers the standing visits only.' : campaignFilter ? ` This file covers the campaign "${campaignCell(campaignFilter)}" only.` : ''} A Visibility Auditor can approve, reject or put a visit On hold; a held visit waits for head office.`,
+    ]]),
     ['REVIEW HISTORY', 'One row per submitted version per photo, with the decision recorded on that version. "Not recorded" = an older version whose decision was not kept. Full who/when history for whole-visit rejections is recorded from the next release onwards.'],
     [
       'NOT CAPTURED',
       notTracked
         ? `This month is imported old-app history${goLive ? ` (the portal went live on ${istHumanDateTime(goLive)})` : ''}. The old app only sent approved visits, so missing visits cannot be told apart from rejected ones — the sheet is not filled for imported months.`
-        : cfg.outletScope.length === 0
+        : cfg.outletScope.length === 0 && !streamed
           ? 'No outlet types are in the Visibility scope yet, so no outlet is listed as not captured.'
           : `Outlets in the Visibility scope (same rule as the report screen), per window: a closed window lists outlets that existed then — created before the window ended, not deactivated before it began, and KYC-approved before it ended; an open window lists today's in-scope outlets. Outlet type and programme are today's values. Only active assigned reps are shown. ${VISIBILITY_KYC_DATE_FALLBACK_NOTE}${noKycDateOutlets > 0 ? ` (${noKycDateOutlets} outlet${noKycDateOutlets === 1 ? '' : 's'} in this file had no KYC approval date.)` : ''}${goLive ? ` This portal went live on ${istHumanDateTime(goLive)}; earlier windows are old-app history.` : ''}${oldWindows.length ? ` Not tracked (old app only): ${oldWindows.join(', ')}.` : ''}`,
     ],
@@ -1053,6 +1497,9 @@ export const VISIBILITY_CAPTURES_KIND: ExportKindDef<VisibilityCapturesParams> =
     const windowKey = optionalString(r, 'windowKey')?.trim() || undefined;
     const month = optionalString(r, 'month')?.trim() || undefined;
     const requestOrigin = optionalString(r, 'requestOrigin')?.trim() || undefined;
+    // Campaigns-on tenants only (checked against the tenant's campaigns in run; ignored when the switch is off).
+    const campaignId = optionalString(r, 'campaignId')?.trim() || undefined;
+    if (campaignId && campaignId.length > 64) throw new BadRequestException('campaignId is not valid');
     if (windowKey && !WINDOW_RE.test(windowKey)) throw new BadRequestException('windowKey must look like 2026-11-P1');
     if (month && !MONTH_RE.test(month)) throw new BadRequestException('month must look like 2026-11');
     const futureErr = visibilityReportScopeError({ month, windowKey }, 4, new Date(), true); // future-month check only
@@ -1064,6 +1511,7 @@ export const VISIBILITY_CAPTURES_KIND: ExportKindDef<VisibilityCapturesParams> =
       ...(month ? { month } : {}),
       ...(windowKey ? { windowKey } : {}),
       ...(requestOrigin ? { requestOrigin } : {}),
+      ...(campaignId ? { campaignId } : {}),
     };
   },
   isHeavy: (p) => !p.windowKey,

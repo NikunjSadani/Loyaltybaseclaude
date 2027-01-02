@@ -9,6 +9,7 @@ import {
   countReviewActions,
   foldStatusCounts,
   loadFraudFlags,
+  loadMonthStreamParticipation,
   loadMonthStatusCounts,
   monthCaptureWhere,
   monthWindows,
@@ -222,7 +223,16 @@ describe('fraud flags (loadFraudFlags)', () => {
           return Promise.resolve(
             hashes
               .filter((h) => where.hash.in.includes(h.hash))
-              .map((h) => ({ hash: h.hash, captureId: h.captureId, capture: { outletCode: h.outletCode ?? h.captureId.toUpperCase(), windowKey: h.windowKey ?? '2026-10-P1' } })),
+              .map((h) => ({
+                hash: h.hash,
+                captureId: h.captureId,
+                capture: {
+                  outletCode: h.outletCode ?? h.captureId.toUpperCase(),
+                  windowKey: h.windowKey ?? '2026-10-P1',
+                  // Campaign-history tenants select the other capture's stream too.
+                  ...('campaignId' in h ? { campaignId: (h as { campaignId?: string | null }).campaignId } : {}),
+                },
+              })),
           );
         }),
       },
@@ -266,6 +276,26 @@ describe('fraud flags (loadFraudFlags)', () => {
     expect(byCode.A).toBeUndefined();
   });
 
+  it('campaign-history tenant: each duplicate match names the other capture\'s stream ("Standing" / campaign name) — owner 2027-01-01', async () => {
+    const captures = [cap('b')];
+    const hashes = [
+      { captureId: 'b', hash: 'h-dup' },
+      { captureId: 'z', hash: 'h-dup', outletCode: 'Z9', windowKey: '2026-08-P1', campaignId: 'camp1' },
+      { captureId: 'y', hash: 'h-dup', outletCode: 'Y1', windowKey: '2026-09-P1', campaignId: null },
+    ];
+    const prisma = prismaWith(captures, hashes);
+    prisma.visibilityCampaign = { findMany: jest.fn().mockResolvedValue([{ id: 'camp1', name: 'Diwali' }]) };
+    // Switched off after campaign months (recorded periods outside the flagged month → no membership reads).
+    const histCfg = { ...cfg, campaignPeriods: [{ fromMonth: '2026-01', toMonth: '2026-02' }] };
+    const res = await loadFraudFlags(prisma, 't1', histCfg, '2026-10', NOW, 1);
+    expect(res.rows[0].duplicateOf).toEqual(
+      expect.arrayContaining([
+        { outletCode: 'Z9', windowKey: '2026-08-P1', campaignId: 'camp1', stream: 'Diwali' },
+        { outletCode: 'Y1', windowKey: '2026-09-P1', campaignId: null, stream: 'Standing' },
+      ]),
+    );
+  });
+
   it('one photo shared by many captures: lists at most DUPLICATE_LIST_CAP others but keeps the full count', async () => {
     const n = 40;
     const captures = Array.from({ length: n }, (_, i) => cap(`c${i}`));
@@ -299,6 +329,93 @@ describe('fraud flags (loadFraudFlags)', () => {
     const res = await loadFraudFlags(p, 't1', cfg, '2026-10', NOW, 1);
     expect(res.outsideFence).toBe(1);
     expect(p.kycSubmission.findMany.mock.calls[0][0].where).toMatchObject({ partnerId: { in: ['p1'] }, status: 'APPROVED' });
+  });
+
+  it('campaign tenant (capture streams): standing captures + campaign captures of a LIVE membership of THAT campaign only', async () => {
+    const captures = [
+      cap('s', { geoFenceOk: false, campaignId: null }), // standing, flagged
+      cap('k', { geoFenceOk: false, campaignId: 'K1', outletId: 'o-k' }), // o-k in K1 → counted
+      cap('x', { geoFenceOk: false, campaignId: 'K1', outletId: 'o-x' }), // o-x has no live K1 membership → not counted
+    ];
+    const p = prismaWith(captures, []);
+    p.visibilityCampaignOutlet = { findMany: jest.fn().mockResolvedValue([{ outletId: 'o-k', campaignId: 'K1' }]) };
+    p.visibilityCampaignFormVersion = { findMany: jest.fn().mockResolvedValue([{ campaignId: 'K1', version: 1, formSchema: schema }]) };
+    // S3: a campaign month must be inside a recorded period (the on-without-periods fallback is current-month-onwards only).
+    const onCfg = { ...cfg, campaigns: true, campaignPeriods: [{ fromMonth: '2026-10', toMonth: null }] };
+    const res = await loadFraudFlags(p, 't1', onCfg as any, '2026-10', NOW, 1);
+    expect(res.submitted).toBe(2);
+    expect(res.rows.map((r) => r.outletCode).sort()).toEqual(['K', 'S']);
+    const where = p.visibilityCapture.findMany.mock.calls[0][0].where;
+    expect(where.OR[0]).toMatchObject({ campaignId: null, outlet: { outletType: { code: { in: ['SSS'] } } } });
+    expect(where.OR[1].campaignId).toEqual({ not: null });
+    expect(p.visibilityCapture.findMany.mock.calls[0][0].select.campaignId).toBe(true);
+  });
+
+  it('campaign tenant, no live membership this month → the campaign branch is not even queried', async () => {
+    const p = prismaWith([cap('s', { campaignId: null })], []);
+    p.visibilityCampaignOutlet = { findMany: jest.fn().mockResolvedValue([]) };
+    const onCfg = { ...cfg, campaigns: true, campaignPeriods: [{ fromMonth: '2026-10', toMonth: null }] };
+    const res = await loadFraudFlags(p, 't1', onCfg as any, '2026-10', NOW, 1);
+    expect(res.submitted).toBe(1);
+    expect(p.visibilityCapture.findMany.mock.calls[0][0].where.OR).toHaveLength(1);
+  });
+});
+
+describe('loadMonthStreamParticipation (campaign tenants — Operations funnel)', () => {
+  it('S4: DISTINCT OUTLETS — in scope = standing ∪ campaign members (one DB count); participating = outlets with a capture in their own stream', async () => {
+    // The full-universe count (standing OR live membership) → 6 distinct outlets; the standing-only count → 5.
+    const prisma = {
+      outlet: {
+        count: jest.fn().mockImplementation(({ where }: any) =>
+          Promise.resolve(JSON.stringify(where).includes('visibilityCampaignOutlets') ? 6 : 5),
+        ),
+      },
+      visibilityCapture: {
+        findMany: jest.fn().mockImplementation(({ where }: any) =>
+          Promise.resolve(
+            where.campaignId === null
+              ? [{ outletId: 'o1' }, { outletId: 'o2' }]
+              : [
+                  { outletId: 'o1', campaignId: 'K1' }, // live membership → counts
+                  { outletId: 'o9', campaignId: 'K1' }, // not a member of K1 → does not count
+                ],
+          ),
+        ),
+      },
+      visibilityCampaignOutlet: {
+        findMany: jest.fn().mockResolvedValue([
+          { outletId: 'o1', campaignId: 'K1' }, // standing AND in K1 → a second visit due
+          { outletId: 'o7', campaignId: 'K1' }, // campaign-only
+        ]),
+      },
+    } as any;
+    const cfg = { outletScope: ['SSS'], programs: [], subPrograms: [], campaigns: true, campaignPeriods: [{ fromMonth: '2026-11', toMonth: null }] };
+    // o1 (standing + K1 capture) counts ONCE, o2 standing → 2 participating outlets; o9 (not a K1 member) never counts.
+    expect(await loadMonthStreamParticipation(prisma, 't1', cfg, '2026-11')).toEqual({ inScope: 6, participating: 2 });
+    expect(prisma.outlet.count).toHaveBeenCalledTimes(1);
+    // The membership read is narrowed to the month's full universe (outlet guards).
+    expect(prisma.visibilityCampaignOutlet.findMany.mock.calls[0][0].where.outlet).toBeDefined();
+
+    // A month outside every campaign period → standing only.
+    prisma.visibilityCampaignOutlet.findMany.mockClear();
+    const off = await loadMonthStreamParticipation(prisma, 't1', { ...cfg, campaignPeriods: [{ fromMonth: '2026-12', toMonth: null }] }, '2026-11');
+    expect(off).toEqual({ inScope: 5, participating: 2 });
+    expect(prisma.visibilityCampaignOutlet.findMany).not.toHaveBeenCalled();
+  });
+  it('S4: a campaign-only outlet with its campaign capture adds ONE participating outlet', async () => {
+    const prisma = {
+      outlet: { count: jest.fn().mockResolvedValue(3) },
+      visibilityCapture: {
+        findMany: jest.fn().mockImplementation(({ where }: any) =>
+          Promise.resolve(where.campaignId === null ? [{ outletId: 'o1' }] : [{ outletId: 'o7', campaignId: 'K1' }, { outletId: 'o1', campaignId: 'K1' }]),
+        ),
+      },
+      visibilityCampaignOutlet: {
+        findMany: jest.fn().mockResolvedValue([{ outletId: 'o1', campaignId: 'K1' }, { outletId: 'o7', campaignId: 'K1' }]),
+      },
+    } as any;
+    const cfg = { outletScope: ['SSS'], programs: [], subPrograms: [], campaignHistory: true, campaignPeriods: [{ fromMonth: '2026-11', toMonth: '2026-11' }] };
+    expect(await loadMonthStreamParticipation(prisma, 't1', cfg, '2026-11')).toEqual({ inScope: 3, participating: 2 });
   });
 });
 

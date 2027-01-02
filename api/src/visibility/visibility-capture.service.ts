@@ -88,13 +88,34 @@ import {
 } from './visibility-photo-history';
 import { SubmitCaptureDto, ResubmitCaptureDto } from './dto/visibility-capture.dto';
 import {
-  OUT_OF_SCOPE_REASON_SELECT,
+  outOfScopeReasonSelect,
+  visibilityCampaignMembershipWhere,
   visibilityOutOfScopeReason,
   visibilityNotApplicable,
   visibilityUniverseBase,
   visibilityUniverseWhere,
+  liveCaptureScopeConfig,
+  withoutCampaignScope,
   withVisibilityProgramWhere,
 } from './visibility-scope.helper';
+import {
+  CAMPAIGN_FORM_NOT_PUBLISHED_MESSAGE,
+  CAMPAIGN_NOT_FOUND_MESSAGE,
+  CAMPAIGN_STREAM_NEEDS_OUTLET_MESSAGE,
+  CAMPAIGNS_OFF_MESSAGE,
+  campaignOnlyOutletMessage,
+  formatCampaignMonth,
+  hasCampaignScopeConfig,
+  isCampaignsOn,
+  monthOfWindowKey,
+  outletNotInCampaignMessage,
+} from './campaigns/campaigns.contract';
+import {
+  campaignFormKey,
+  isCampaignCaptureRef,
+  loadCampaignFormSchemas,
+  resolveCampaignFormVersion,
+} from './campaigns/campaign-form.helper';
 
 import { istMonthKey } from '../common/ist-date';
 import { guidePhotoFields, isGuideFolderKey } from './visibility-guide.read';
@@ -115,6 +136,50 @@ export const RECAPTURE_REOPEN_HINT = 'If you can’t see that field, the form wa
 /** Re-capture photo list refused on a tenant without photo-view levels (capture missing OR no longer re-capturable). */
 export const RECAPTURE_PHOTOS_UNAVAILABLE =
   "Your last photos aren't available — this visit can no longer be re-taken. Close and reopen to refresh.";
+
+/** Campaigns-on: 409 when an outlet has more than one live membership for the month (the overlap rule was broken). */
+export function campaignMembershipConflictMessage(outletCode: string, month: string, names: string[]): string {
+  const [a, b] = names;
+  return (
+    `Outlet ${outletCode} is in more than one live visibility campaign for ${formatCampaignMonth(month)} ` +
+    `("${a}" and "${b}"). Ask head office to remove it from one of them, then capture again.`
+  );
+}
+/** Campaigns-on: 409 when the outlet's live campaign changed between loading the form and saving the capture. */
+export const CAMPAIGN_CHANGED_MESSAGE =
+  "This outlet's visibility campaign changed while you were capturing. Close and reopen this outlet, then capture again.";
+
+/** The capture columns added for campaigns — never sent to a tenant without the switch (payloads stay identical). */
+const CAMPAIGN_CAPTURE_COLUMNS = ['campaignId', 'holdAt', 'holdByUserId', 'holdReason'] as const;
+
+/** The outlet fields a capture needs (loadInScopeOutlet + the campaign-stream load — one shape). */
+const CAPTURE_OUTLET_SELECT = {
+  id: true,
+  outletCode: true,
+  name: true,
+  partnerId: true,
+  // Outlet-master coords — the geo-fence REFERENCE when the tenant's outletMasterGeo
+  // feature is on (Bajaj). Nullable; a null → 'unverifiable' (allow, never block).
+  latitude: true,
+  longitude: true,
+  // Sub-program (Design B) — the authoritative outlet attribute that drives
+  // conditional capture fields (e.g. a `requiredWhen __subProgram__ == X` 2nd photo).
+  programCategory: true,
+  // APPLIES-TO program facet (visibility `programs` narrowing).
+  programName: true,
+  outletType: { select: { code: true } },
+} as const;
+
+/** One live campaign as the sales app shows it (instructions + reference images next to the outlet). */
+export interface SalesCampaignCard {
+  id: string;
+  name: string;
+  startMonth: string;
+  endMonth: string;
+  instructions: string | null;
+  /** Reference images: the media key + its auth-gated view path. */
+  sampleImages: Array<{ key: string; url: string }>;
+}
 
 /** Object-key tenant folder for all visibility media (mirrors VisibilityMediaService). */
 const MEDIA_FOLDER_PREFIX = 'visibility-media/';
@@ -227,8 +292,176 @@ export class VisibilityCaptureService {
     return settings.visibilityConfig;
   }
 
+  /**
+   * S2 (audit 2027-01-01): the config read FRESH (this instance's ≤5-min settings cache busted first) — for the writes
+   * that must see the campaigns switch as it is NOW (submit / resubmit → persistCapture, and the sales form the capture
+   * sheet renders). Without it a capture right after the switch turned on (on another instance) would be taken as a
+   * non-campaign capture with the tenant form. Same value for every other tenant — just one fresh settings read.
+   */
+  private async getConfigFresh(clientId: string): Promise<VisibilityConfigSettings> {
+    this.tenantSettings.invalidate(clientId);
+    return this.getConfig(clientId);
+  }
+
   private freqOf(config: VisibilityConfigSettings): number {
     return config.frequencyPerMonth;
+  }
+
+  // ── Visibility campaigns (visibilityConfig.campaigns === true ONLY — every helper below is unused otherwise) ──
+
+  /** The outlets' ACTIVE campaign memberships covering `month` (+ the campaign card fields). */
+  private async liveMemberships(
+    db: Pick<Prisma.TransactionClient, 'visibilityCampaignOutlet'>,
+    clientId: string,
+    outletIds: string[],
+    month: string,
+  ) {
+    if (outletIds.length === 0) return [];
+    return db.visibilityCampaignOutlet.findMany({
+      where: { clientId, outletId: { in: outletIds }, ...visibilityCampaignMembershipWhere(month) },
+      select: {
+        outletId: true,
+        campaignId: true,
+        campaign: {
+          select: { id: true, name: true, startMonth: true, endMonth: true, instructions: true, sampleImageKeys: true },
+        },
+      },
+      orderBy: { addedAt: 'asc' },
+    });
+  }
+
+  /** The campaign as the sales app shows it. */
+  private campaignCard(c: {
+    id: string;
+    name: string;
+    startMonth: string;
+    endMonth: string;
+    instructions: string | null;
+    sampleImageKeys: Prisma.JsonValue;
+  }): SalesCampaignCard {
+    const keys = Array.isArray(c.sampleImageKeys)
+      ? c.sampleImageKeys.filter((k): k is string => typeof k === 'string' && k.length > 0)
+      : [];
+    return {
+      id: c.id,
+      name: c.name,
+      startMonth: c.startMonth,
+      endMonth: c.endMonth,
+      instructions: c.instructions ?? null,
+      sampleImages: keys.map((key) => ({ key, url: `/v1/visibility/captures/media?key=${encodeURIComponent(key)}` })),
+    };
+  }
+
+  // ── Capture STREAMS (owner 2027-01-01) ──────────────────────────────────────────────────────────────────────────
+  // A standing outlet that is also in a live campaign for month M is captured TWICE that month: the STANDING stream
+  // (campaignId null, tenant form) and the CAMPAIGN stream (campaignId = that campaign, its published form). One capture
+  // per (outlet, window, stream) — enforced by the two partial unique indexes (migration 20270101110000).
+
+  /** A request's stream value → a campaign id, or null (= standing). Empty / non-string → standing. */
+  private streamOf(raw: unknown): string | null {
+    return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null;
+  }
+
+  /** Switch off: a campaign stream is refused (400) — every tenant without the switch only has the standing stream. */
+  private assertStreamAllowed(config: VisibilityConfigSettings, stream: string | null): void {
+    if (stream && !isCampaignsOn(config)) throw new BadRequestException(CAMPAIGNS_OFF_MESSAGE);
+  }
+
+  /**
+   * The capture-row where-clause of ONE stream. Tenants with campaign scope information (switch on, or recorded
+   * campaign periods) → `{ campaignId: <stream> }` (standing = null); every other tenant (Bajaj — every row is
+   * standing) → `{}`, so its queries are exactly the 3-key lookups of before.
+   */
+  private captureStreamWhere(config: VisibilityConfigSettings, stream: string | null): { campaignId?: string | null } {
+    return hasCampaignScopeConfig(config) ? { campaignId: stream } : {};
+  }
+
+  /** The campaign (this tenant) of a stream, with its card fields — 404 when unknown. */
+  private async streamCampaign(clientId: string, campaignId: string) {
+    const c = await this.prisma.visibilityCampaign.findFirst({
+      where: { id: campaignId, clientId },
+      select: { id: true, name: true, startMonth: true, endMonth: true, instructions: true, sampleImageKeys: true },
+    });
+    if (!c) throw new NotFoundException(CAMPAIGN_NOT_FOUND_MESSAGE);
+    return c;
+  }
+
+  /** The outlet's ACTIVE membership of ONE campaign covering `month` (null when none). */
+  private async streamMembership(
+    db: Pick<Prisma.TransactionClient, 'visibilityCampaignOutlet'>,
+    clientId: string,
+    outletId: string,
+    campaignId: string,
+    month: string,
+  ) {
+    return db.visibilityCampaignOutlet.findFirst({
+      where: { clientId, outletId, campaignId, ...visibilityCampaignMembershipWhere(month) },
+      select: { id: true },
+    });
+  }
+
+  /** The outlet-level guards of the scope (tenant, not deleted / deactivated, KYC-approved, not Parked…) — no type. */
+  private outletGuardsWhere(clientId: string, config: VisibilityConfigSettings): Prisma.OutletWhereInput {
+    const { outletType: _t, ...guards } = visibilityUniverseBase(clientId, config.outletScope);
+    void _t;
+    return guards;
+  }
+
+  /** The current window's month (IST) — the month a stream's campaign membership is judged for. */
+  private currentStreamMonth(config: VisibilityConfigSettings): string {
+    return monthOfWindowKey(currentWindowKey(new Date(), this.freqOf(config)));
+  }
+
+  /**
+   * True when the outlet may be captured in this stream now (decided in the DB): standing → THE standing scope
+   * (withoutCampaignScope — Bajaj: the same config object, exactly today's query); a campaign → the outlet-level guards
+   * AND a live membership of THAT campaign for the current window's month.
+   */
+  private async isOutletInStreamScope(
+    clientId: string,
+    outletId: string,
+    config: VisibilityConfigSettings,
+    stream: string | null,
+  ): Promise<boolean> {
+    if (!stream || !isCampaignsOn(config)) return this.isOutletInScope(clientId, outletId, withoutCampaignScope(config));
+    const row = await this.prisma.outlet.findFirst({
+      where: {
+        AND: [
+          { id: outletId },
+          this.outletGuardsWhere(clientId, config),
+          {
+            visibilityCampaignOutlets: {
+              some: { campaignId: stream, ...visibilityCampaignMembershipWhere(this.currentStreamMonth(config)) },
+            },
+          },
+        ],
+      },
+      select: { id: true },
+    });
+    return !!row;
+  }
+
+  /** The campaign's PUBLISHED photo form (what a campaign capture is validated against + stores). Unpublished → 400. */
+  private async campaignPublishedForm(
+    db: Prisma.TransactionClient | PrismaService,
+    clientId: string,
+    campaignId: string,
+  ): Promise<{ formSchema: VisibilityFormSchema; version: number }> {
+    const f = await resolveCampaignFormVersion(db as Prisma.TransactionClient, clientId, campaignId);
+    if (!f) throw new BadRequestException(CAMPAIGN_FORM_NOT_PUBLISHED_MESSAGE);
+    return { formSchema: f.formSchema as unknown as VisibilityFormSchema, version: f.version };
+  }
+
+  /**
+   * Switch off: a capture row WITHOUT the campaign columns (campaignId / hold*) so every response is byte-identical to
+   * before the columns existed. Same object when none of the keys is present. Switch on: the row unchanged.
+   */
+  private stripCampaignColumns<T extends object>(row: T, config: VisibilityConfigSettings): T {
+    if (isCampaignsOn(config) || !row || typeof row !== 'object') return row;
+    if (!CAMPAIGN_CAPTURE_COLUMNS.some((k) => Object.prototype.hasOwnProperty.call(row, k))) return row;
+    const out = { ...(row as Record<string, unknown>) };
+    for (const k of CAMPAIGN_CAPTURE_COLUMNS) delete out[k];
+    return out as T;
   }
 
   /**
@@ -239,10 +472,35 @@ export class VisibilityCaptureService {
    */
   async getSalesForm(
     user: JwtPayload,
-  ): Promise<{ formSchema: VisibilityFormSchema; version: number } | null> {
+    /** Campaign stream only: the outlet the sheet is for (its membership of the campaign is checked). Ignored otherwise. */
+    outletId?: string,
+    /** The capture STREAM (campaigns-on tenants): absent / empty = standing (tenant form); a campaign id = its form. */
+    campaignIdRaw?: string | null,
+  ): Promise<{ formSchema: VisibilityFormSchema; version: number; campaignId?: string } | null> {
     await this.assertEnabled(user.clientId);
     await this.assertPhotoMode(user.clientId);
-    await this.requireCallerSalesUser(user);
+    const caller = await this.requireCallerSalesUser(user);
+    const config = await this.getConfigFresh(user.clientId);
+    const stream = this.streamOf(campaignIdRaw);
+    this.assertStreamAllowed(config, stream);
+    if (stream) {
+      // CAMPAIGN stream: the campaign's published form — the one submit validates this stream against. The outlet must
+      // be in the caller's team and a live member of THIS campaign for the current window's month.
+      if (typeof outletId !== 'string' || !outletId) throw new BadRequestException(CAMPAIGN_STREAM_NEEDS_OUTLET_MESSAGE);
+      const reach = await this.reachOutletIds(user.clientId, caller.id);
+      if (!reach.has(outletId)) throw new ForbiddenException('This outlet is not within your team.');
+      const outlet = await this.prisma.outlet.findFirst({
+        where: { id: outletId, clientId: user.clientId, deletedAt: null },
+        select: { id: true },
+      });
+      if (!outlet) throw new NotFoundException('Outlet not found.');
+      const campaign = await this.streamCampaign(user.clientId, stream);
+      const m = await this.streamMembership(this.prisma, user.clientId, outletId, stream, this.currentStreamMonth(config));
+      if (!m) throw new BadRequestException(outletNotInCampaignMessage(campaign.name));
+      const f = await this.campaignPublishedForm(this.prisma, user.clientId, stream);
+      return { formSchema: f.formSchema, version: f.version, campaignId: stream };
+    }
+    // STANDING stream (and every tenant without the switch): the tenant form — exactly today's read.
     const form = await this.prisma.visibilityForm.findUnique({
       where: { clientId: user.clientId },
       select: { formSchema: true, version: true },
@@ -411,7 +669,13 @@ export class VisibilityCaptureService {
       }
     }
 
-    if (reach.size === 0 || config.outletScope.length === 0) {
+    // Visibility campaigns (switch on ONLY): the window's month — campaign outlets of that month are ADDED to the
+    // standing ones (owner 2027-01-01, additive model).
+    const campaignsOn = isCampaignsOn(config);
+    const campaignMonth = monthOfWindowKey(windowKey);
+
+    // An empty standing scope still lists the campaign outlets on a campaigns tenant.
+    if (reach.size === 0 || (config.outletScope.length === 0 && !campaignsOn)) {
       return {
         windowKey,
         window: { startDay, endDay },
@@ -425,10 +689,18 @@ export class VisibilityCaptureService {
     const outlets = await this.prisma.outlet.findMany({
       // THE single in-scope rule (visibilityUniverseBase — shared with the report / dashboards / digest) ∩ the
       // caller's reach. APPLIES-TO (D12): programs/subPrograms narrow the type scope (no-op when neither is set).
-      where: withVisibilityProgramWhere(
-        { ...visibilityUniverseBase(user.clientId, config.outletScope), id: { in: [...reach] } },
-        config,
-      ),
+      // Campaigns on: OR the outlets in a live campaign for this window's month (switch off → the exact call of before).
+      where: campaignsOn
+        ? withVisibilityProgramWhere(
+            { ...visibilityUniverseBase(user.clientId, config.outletScope), id: { in: [...reach] } },
+            config,
+            { month: campaignMonth },
+          )
+        : withVisibilityProgramWhere(
+            { ...visibilityUniverseBase(user.clientId, config.outletScope), id: { in: [...reach] } },
+            // Switched off: never the campaign outlets (a kept switch-off month, S2) — Bajaj: the same config object.
+            liveCaptureScopeConfig(config),
+          ),
       select: {
         id: true,
         outletCode: true,
@@ -445,7 +717,14 @@ export class VisibilityCaptureService {
     });
 
     const captures = await this.prisma.visibilityCapture.findMany({
-      where: { clientId: user.clientId, windowKey, outletId: { in: outlets.map((o) => o.id) } },
+      where: {
+        clientId: user.clientId,
+        windowKey,
+        outletId: { in: outlets.map((o) => o.id) },
+        // Switched off but campaign periods recorded: the standing stream only (a campaign capture taken earlier this
+        // month is not this list's row). Bajaj (no campaign config) / switch on → no key (on: both streams are read).
+        ...(!campaignsOn && hasCampaignScopeConfig(config) ? { campaignId: null } : {}),
+      },
       select: {
         outletId: true,
         id: true,
@@ -462,9 +741,53 @@ export class VisibilityCaptureService {
         // A3 UX: on a photo-view tenant a caller whose level is NOT listed still sees their OWN captures' photos (also
         // the photo-beside-reason submitter rule — only ever needed in exactly this case).
         ...(ownCaptureFlag ? { submittedBySalesUserId: true } : {}),
+        // Campaigns on: the stream the capture belongs to (its form labels the flagged photos). Never selected when off.
+        ...(campaignsOn ? { campaignId: true } : {}),
       },
     });
-    const byOutlet = new Map(captures.map((c) => [c.outletId, c]));
+    // The capture of each ROW: switch off → keyed by outlet (one stream); on → by (outlet, stream).
+    const streamKey = (outletId: string, campaignId: string | null) => (campaignId ? `${outletId}:${campaignId}` : outletId);
+    const byRow = new Map(
+      captures.map((c) => [
+        campaignsOn ? streamKey(c.outletId, (c as { campaignId?: string | null }).campaignId ?? null) : c.outletId,
+        c,
+      ]),
+    );
+    // The ROWS: switch off → one per outlet (exactly the list of before). On → one STANDING row per outlet in the
+    // standing scope, and one CAMPAIGN row per live membership (an outlet in both appears twice, each its own capture).
+    type EligibleRow = { o: (typeof outlets)[number]; campaignId: string | null; card: SalesCampaignCard | null };
+    let rows: EligibleRow[];
+    if (!campaignsOn) {
+      rows = outlets.map((o) => ({ o, campaignId: null, card: null }));
+    } else {
+      const ids = outlets.map((o) => o.id);
+      // THE standing rule (withoutCampaignScope), decided by the DB, among the listed outlets.
+      const standingIds = new Set(
+        config.outletScope.length > 0 && ids.length > 0
+          ? (
+              (await this.prisma.outlet.findMany({
+                where: withVisibilityProgramWhere(
+                  { ...visibilityUniverseBase(user.clientId, config.outletScope), id: { in: ids } },
+                  withoutCampaignScope(config),
+                ),
+                select: { id: true },
+              })) ?? []
+            ).map((r) => r.id)
+          : [],
+      );
+      const ms = await this.liveMemberships(this.prisma, user.clientId, ids, campaignMonth);
+      const campaignsByOutlet = new Map<string, Array<{ campaignId: string; card: SalesCampaignCard }>>();
+      for (const m of ms) {
+        const list = campaignsByOutlet.get(m.outletId) ?? [];
+        if (!list.some((x) => x.campaignId === m.campaignId)) list.push({ campaignId: m.campaignId, card: this.campaignCard(m.campaign) });
+        campaignsByOutlet.set(m.outletId, list);
+      }
+      rows = [];
+      for (const o of outlets) {
+        if (standingIds.has(o.id)) rows.push({ o, campaignId: null, card: null });
+        for (const c of campaignsByOutlet.get(o.id) ?? []) rows.push({ o, campaignId: c.campaignId, card: c.card });
+      }
+    }
     // Flagged-photo labels: only CHANGES_REQUESTED captures need their form (one batched read for the few versions).
     const schemas = await this.schemasForCaptures(
       user.clientId,
@@ -508,9 +831,12 @@ export class VisibilityCaptureService {
       levelAllowed,
       ...photoFlag,
       members,
-      outlets: outlets.map((o) => {
-        const cap = byOutlet.get(o.id) ?? null;
+      outlets: rows.map(({ o, campaignId, card }) => {
+        const cap = byRow.get(campaignsOn ? streamKey(o.id, campaignId) : o.id) ?? null;
         return {
+          // Campaigns on ONLY: the row's stream (null = standing) + a unique row key (`<outletId>` standing,
+          // `<outletId>:<campaignId>` campaign). Off → no keys (byte-identical payload).
+          ...(campaignsOn ? { rowKey: streamKey(o.id, campaignId), campaignId } : {}),
           outletId: o.id,
           outletCode: o.outletCode,
           outletName: o.name,
@@ -542,6 +868,8 @@ export class VisibilityCaptureService {
           (cap as { submittedBySalesUserId?: string | null }).submittedBySalesUserId === caller.id
             ? { ownCapture: true as const }
             : {}),
+          // Campaigns on: the row's campaign (instructions + reference images); null = the standing row. Off → no key.
+          ...(campaignsOn ? { campaign: card } : {}),
         };
       }),
     };
@@ -552,9 +880,16 @@ export class VisibilityCaptureService {
    * outlet-view "Visibility — this period" card (D13). Authorizes the caller can see
    * the outlet (downline reach).
    */
-  async getOutletStatus(user: JwtPayload, outletId: string) {
+  async getOutletStatus(
+    user: JwtPayload,
+    outletId: string,
+    /** Campaigns-on tenants: the STREAM whose windows are shown — absent / empty = standing; a campaign id = that one. */
+    campaignIdRaw?: string | null,
+  ) {
     await this.assertEnabled(user.clientId);
     const config = await this.getConfig(user.clientId);
+    const stream = this.streamOf(campaignIdRaw);
+    this.assertStreamAllowed(config, stream);
     const caller = await this.requireCallerSalesUser(user);
 
     const reach = await this.reachOutletIds(user.clientId, caller.id);
@@ -562,6 +897,13 @@ export class VisibilityCaptureService {
       throw new ForbiddenException('This outlet is not within your team.');
     }
 
+    const now = new Date();
+    const freq = this.freqOf(config);
+    const month = currentWindowKey(now, freq).slice(0, 7); // 'YYYY-MM'
+    // Visibility campaigns (switch on ONLY): scope + the reason are judged per STREAM for this month.
+    const campaignsOn = isCampaignsOn(config);
+    // Campaign stream: the campaign (404 when unknown) — its card is shown even when the outlet is not a member.
+    const streamCampaign = stream ? await this.streamCampaign(user.clientId, stream) : null;
     const outlet = await this.prisma.outlet.findFirst({
       where: { id: outletId, clientId: user.clientId, deletedAt: null },
       select: {
@@ -569,23 +911,53 @@ export class VisibilityCaptureService {
         outletCode: true,
         name: true,
         // The fields visibilityOutOfScopeReason reads (incl. the APPLIES-TO program facets) — not returned.
-        ...OUT_OF_SCOPE_REASON_SELECT,
+        // (Switch off → exactly OUT_OF_SCOPE_REASON_SELECT; on → + this month's live membership.)
+        ...outOfScopeReasonSelect(liveCaptureScopeConfig(config), { month }),
         outletType: { select: { code: true, name: true } },
       },
     });
     if (!outlet) throw new NotFoundException('Outlet not found.');
 
-    const now = new Date();
-    const freq = this.freqOf(config);
-    const month = currentWindowKey(now, freq).slice(0, 7); // 'YYYY-MM'
     const windowKeys = windowsForMonth(month, freq);
     const levelAllowed = config.allowedSalesLevels.includes(caller.levelCode);
     // THE single in-scope rule (visibilityUniverseWhere — the same one submit enforces and the report counts),
     // decided by the database; the reason only explains a "no" in plain words.
-    const inScope = await this.isOutletInScope(user.clientId, outletId, config);
-    const notInScopeReason = inScope
-      ? null
-      : visibilityOutOfScopeReason(outlet, config) ?? 'This outlet is not in the visibility scope.';
+    // Campaigns on: judged for THIS STREAM (standing → the standing scope; a campaign → the outlet-level guards + a live
+    // membership of that campaign). Off → exactly the call of before.
+    const inScope = campaignsOn
+      ? await this.isOutletInStreamScope(user.clientId, outletId, config, stream)
+      : await this.isOutletInScope(user.clientId, outletId, liveCaptureScopeConfig(config));
+    // Campaigns on: the outlet's live campaigns this month (every campaign stream it has). Off → no read, no key.
+    const liveCampaigns = campaignsOn
+      ? (await this.liveMemberships(this.prisma, user.clientId, [outletId], month)).map((m) => this.campaignCard(m.campaign))
+      : [];
+    let notInScopeReason: string | null = null;
+    if (!inScope) {
+      if (!campaignsOn) {
+        notInScopeReason =
+          visibilityOutOfScopeReason(outlet, liveCaptureScopeConfig(config)) ?? 'This outlet is not in the visibility scope.';
+      } else if (stream) {
+        const member = liveCampaigns.some((c) => c.id === stream);
+        // A member failing the outlet-level guards → that guard's words (the membership makes the type rule moot).
+        notInScopeReason = member
+          ? visibilityOutOfScopeReason(outlet, config, { month }) ?? 'This outlet is not in the visibility scope.'
+          : outletNotInCampaignMessage(streamCampaign!.name);
+      } else {
+        // Standing stream: the standing rules; a campaign-only outlet is told where its capture lives.
+        const standingReason = visibilityOutOfScopeReason(outlet, withoutCampaignScope(config));
+        const guardReason = visibilityOutOfScopeReason(outlet, config, { month });
+        notInScopeReason =
+          liveCampaigns.length > 0 && guardReason === null
+            ? campaignOnlyOutletMessage(liveCampaigns[0].name)
+            : standingReason ?? 'This outlet is not in the visibility scope.';
+      }
+    }
+    // Campaigns on: the STREAM's campaign card (null = the standing stream). Off → no key.
+    const campaign = campaignsOn
+      ? stream
+        ? liveCampaigns.find((c) => c.id === stream) ?? this.campaignCard(streamCampaign!)
+        : null
+      : undefined;
 
     // Sales photo view (tenant-scoped): the caller's level is listed in salesPhotoViewLevels (reach was checked above).
     // OFF → the exact select + response of before (no new keys).
@@ -600,9 +972,12 @@ export class VisibilityCaptureService {
       formVersion: number;
       photoReviews: Prisma.JsonValue | null;
     }> = await this.prisma.visibilityCapture.findMany({
-      where: { clientId: user.clientId, outletId, windowKey: { in: windowKeys } },
+      // The STREAM's captures only (campaign config tenants); Bajaj → exactly the where of before.
+      where: { clientId: user.clientId, outletId, windowKey: { in: windowKeys }, ...this.captureStreamWhere(config, stream) },
       select: photoView
-        ? SALES_PHOTO_CAPTURE_SELECT
+        ? campaignsOn
+          ? { ...SALES_PHOTO_CAPTURE_SELECT, campaignId: true }
+          : SALES_PHOTO_CAPTURE_SELECT
         : {
             id: true,
             windowKey: true,
@@ -614,6 +989,8 @@ export class VisibilityCaptureService {
             photoReviews: true,
             // Photo-view tenant, level not listed: the caller's OWN sent-back capture still shows its photo by the reason.
             ...((config.salesPhotoViewLevels ?? []).length > 0 ? { submittedBySalesUserId: true } : {}),
+            // Campaigns on: the capture's campaign (its form labels the photos). Never selected when off.
+            ...(campaignsOn ? { campaignId: true } : {}),
           },
     });
     const byWindow = new Map(captures.map((c) => [c.windowKey, c]));
@@ -671,8 +1048,12 @@ export class VisibilityCaptureService {
       /** Plain words why this outlet is not in scope (null when it is) — shown instead of the capture button. */
       notInScopeReason,
       /** Visibility never applies to this outlet (type / programme not covered) — the sales app hides the card. */
-      notApplicable: !inScope && visibilityNotApplicable(outlet, config),
+      // (A campaign stream always applies — its campaign chose the outlet; only its temporary states can refuse it.)
+      notApplicable: !inScope && !(campaignsOn && stream) && visibilityNotApplicable(outlet, config),
       canCapture: levelAllowed && inScope,
+      // Campaigns on ONLY: the stream shown (null = standing), its campaign card (null = standing), and every live
+      // campaign of the outlet this month (each is a stream of its own: `?campaignId=<id>`). Off → no keys.
+      ...(campaignsOn ? { campaignId: stream, campaign, campaigns: liveCampaigns } : {}),
       windows: windowKeys.map((key) => {
         const { startDay, endDay } = windowBoundsForKey(key, freq);
         const cap = byWindow.get(key) ?? null;
@@ -708,7 +1089,13 @@ export class VisibilityCaptureService {
    * outlet's LIVE state / programme / sub-programme and the photos the active form asks of this outlet (visible +
    * required, in form order). Never blocks capture and never feeds approval.
    */
-  async getOutletGuide(user: JwtPayload, outletId: string): Promise<{ guide: GuideResolution | null }> {
+  async getOutletGuide(
+    user: JwtPayload,
+    outletId: string,
+    /** Campaigns-on tenants: the capture STREAM the guide is for (absent = standing → the tenant form's photos). */
+    campaignIdRaw?: string | null,
+  ): Promise<{ guide: GuideResolution | null }> {
+    const stream = this.streamOf(campaignIdRaw);
     await this.assertEnabled(user.clientId);
     await this.assertPhotoMode(user.clientId);
     const caller = await this.requireCallerSalesUser(user);
@@ -727,11 +1114,7 @@ export class VisibilityCaptureService {
     try {
       // Cheap cached check first, so a client without an enabled guide (Deoleo) never reads the form for this.
       if (!(await this.guide.isGuideEnabled(user.clientId))) return { guide: null };
-      const form = await this.prisma.visibilityForm.findUnique({
-        where: { clientId: user.clientId },
-        select: { formSchema: true },
-      });
-      const schema = (form?.formSchema ?? null) as unknown as VisibilityFormSchema | null;
+      const schema = await this.guideFormSchema(user.clientId, outletId, stream);
       const fields = guidePhotoFields(schema, outletContextValues(outlet), {});
       // Cached per client (60 s, busted on guide writes); null if the guide was switched off in between.
       const guide = await this.guide.resolveForOutlet(
@@ -747,6 +1130,28 @@ export class VisibilityCaptureService {
       );
       throw new ServiceUnavailableException(GUIDE_UNAVAILABLE_MESSAGE);
     }
+  }
+
+  /**
+   * The form whose photos the guide lists for this outlet: the tenant form (exactly today's read — the STANDING stream)
+   * — or, campaigns on with a campaign stream asked for, that campaign's published form (the form the rep will fill)
+   * while the outlet is a live member this month. A non-member / unpublished campaign falls back to the tenant form
+   * here: the guide is display-only, and the capture sheet + submit refuse those cases explicitly.
+   */
+  private async guideFormSchema(clientId: string, outletId: string, stream: string | null): Promise<VisibilityFormSchema | null> {
+    const config = await this.getConfig(clientId);
+    if (stream && isCampaignsOn(config)) {
+      const m = await this.streamMembership(this.prisma, clientId, outletId, stream, this.currentStreamMonth(config));
+      if (m) {
+        const f = await resolveCampaignFormVersion(this.prisma as unknown as Prisma.TransactionClient, clientId, stream);
+        if (f) return f.formSchema as unknown as VisibilityFormSchema;
+      }
+    }
+    const form = await this.prisma.visibilityForm.findUnique({
+      where: { clientId },
+      select: { formSchema: true },
+    });
+    return (form?.formSchema ?? null) as unknown as VisibilityFormSchema | null;
   }
 
   // ── Sales photo view (tenant-scoped: visibilityConfig.salesPhotoViewLevels) ──────────
@@ -769,28 +1174,43 @@ export class VisibilityCaptureService {
   private async mayRecapture(
     config: VisibilityConfigSettings,
     caller: { levelCode: string },
-    capture: { status: string | null; windowKey: string; outletId: string },
-    loaders: { reach: () => Promise<Set<string>>; inScope: (outletId: string) => Promise<boolean> },
+    capture: { status: string | null; windowKey: string; outletId: string; campaignId?: string | null },
+    loaders: { reach: () => Promise<Set<string>>; inScope: (outletId: string, campaignId: string | null) => Promise<boolean> },
   ): Promise<boolean> {
     if (capture.status !== 'REJECTED' && capture.status !== 'CHANGES_REQUESTED') return false;
     if (!config.allowedSalesLevels.includes(caller.levelCode)) return false;
     if (capture.windowKey !== currentWindowKey(new Date(), this.freqOf(config))) return false;
     if (!(await loaders.reach()).has(capture.outletId)) return false;
-    return loaders.inScope(capture.outletId);
+    // The capture's OWN stream decides the scope (campaignId is only read on campaigns tenants).
+    return loaders.inScope(capture.outletId, this.streamOf(capture.campaignId));
   }
 
-  /** photo-approval mode AND the outlet in visibility scope — the non-row half of the re-capture right (uncached). */
-  private async recaptureOutletOk(clientId: string, outletId: string, config: VisibilityConfigSettings): Promise<boolean> {
+  /**
+   * photo-approval mode AND the outlet in visibility scope for the capture's stream — the non-row half of the re-capture
+   * right (uncached). Switch off → exactly the scope check of before.
+   */
+  private async recaptureOutletOk(
+    clientId: string,
+    outletId: string,
+    config: VisibilityConfigSettings,
+    stream: string | null = null,
+  ): Promise<boolean> {
     if ((await this.tenant.resolveVisibilityCaptureMode(clientId)) !== 'PHOTO_APPROVAL') return false;
-    return this.isOutletInScope(clientId, outletId, config);
+    if (isCampaignsOn(config)) return this.isOutletInStreamScope(clientId, outletId, config, stream);
+    return this.isOutletInScope(clientId, outletId, liveCaptureScopeConfig(config));
   }
 
-  /** recaptureOutletOk cached per (tenant, outlet) for REACH_TTL_MS — used ONLY by the media-stream check. */
-  private async cachedRecaptureOutletOk(clientId: string, outletId: string, config: VisibilityConfigSettings): Promise<boolean> {
-    const k = `${clientId}:${outletId}`;
+  /** recaptureOutletOk cached per (tenant, outlet, stream) for REACH_TTL_MS — used ONLY by the media-stream check. */
+  private async cachedRecaptureOutletOk(
+    clientId: string,
+    outletId: string,
+    config: VisibilityConfigSettings,
+    stream: string | null = null,
+  ): Promise<boolean> {
+    const k = stream ? `${clientId}:${outletId}:${stream}` : `${clientId}:${outletId}`;
     const hit = this.recaptureOutletCache.get(k);
     if (hit && hit.exp > Date.now()) return hit.value;
-    const value = await this.recaptureOutletOk(clientId, outletId, config);
+    const value = await this.recaptureOutletOk(clientId, outletId, config, stream);
     boundedSet(this.recaptureOutletCache, k, { value, exp: Date.now() + REACH_TTL_MS });
     return value;
   }
@@ -859,9 +1279,12 @@ export class VisibilityCaptureService {
     ]);
     const subRows = subs ?? [];
     // The capture's own form first (display order), then any older version's form (a field since removed keeps its label).
+    // Campaigns on: every version of a campaign capture was taken on that campaign's form (the key is absent otherwise).
+    const campaignId = (capture as { campaignId?: string | null }).campaignId;
+    const campaignKey = typeof campaignId === 'string' && campaignId ? { campaignId } : {};
     const forms = await this.schemasForCaptures(user.clientId, [
-      { id: capture.id, formVersion: (capture as { formVersion?: number | null }).formVersion ?? null },
-      ...subRows.map((s, i) => ({ id: `__sub${i}`, formVersion: s.formVersion })),
+      { id: capture.id, formVersion: (capture as { formVersion?: number | null }).formVersion ?? null, ...campaignKey },
+      ...subRows.map((s, i) => ({ id: `__sub${i}`, formVersion: s.formVersion, ...campaignKey })),
     ]);
     const photos = buildPhotoAttemptHistory(
       capture,
@@ -890,13 +1313,16 @@ export class VisibilityCaptureService {
     const viewOn = (config.salesPhotoViewLevels ?? []).length > 0;
     const capture = await this.prisma.visibilityCapture.findFirst({
       where: { id: captureId, clientId: user.clientId },
-      select: SALES_PHOTO_CAPTURE_SELECT,
+      // Campaigns on: + the capture's campaign (its form labels the photos). Off → exactly the select of before.
+      // Display: keyed on the LASTING marker (owner 2027-01-02 — a campaign capture keeps its form labels after a switch-off).
+      select: hasCampaignScopeConfig(config) ? { ...SALES_PHOTO_CAPTURE_SELECT, campaignId: true } : SALES_PHOTO_CAPTURE_SELECT,
     });
     const roleDenied = () => new ForbiddenException('Your role cannot view visibility photos.');
     const reach = this.lazy(() => this.reachOutletIds(user.clientId, caller.id));
     const loaders = {
       reach,
-      inScope: (outletId: string) => this.recaptureOutletOk(user.clientId, outletId, config),
+      inScope: (outletId: string, stream: string | null) =>
+        stream ? this.recaptureOutletOk(user.clientId, outletId, config, stream) : this.recaptureOutletOk(user.clientId, outletId, config),
     };
     if (!viewOn) {
       // Feature OFF: the re-capture right is the only way in; a missing capture is indistinguishable from a denied one.
@@ -1039,23 +1465,38 @@ export class VisibilityCaptureService {
    */
   private async recaptureMissingFor(
     clientId: string,
-    captures: Array<{ id: string; outletId: string; photoReviews: Prisma.JsonValue | null }>,
+    captures: Array<{ id: string; outletId: string; photoReviews: Prisma.JsonValue | null; campaignId?: string | null }>,
     captureSchemas: Map<string, VisibilityFormSchema | null>,
     ctxOf: (c: { outletId: string }) => Record<string, unknown>,
   ): Promise<Map<string, RecaptureMissingFields>> {
     const out = new Map<string, RecaptureMissingFields>();
     if (captures.length === 0) return out;
+    // Campaigns on: a campaign capture is re-taken on its CAMPAIGN's current published form (what persistCapture
+    // validates against). The key is only present on campaigns tenants — otherwise exactly the reads of before.
+    const campaignIds = [
+      ...new Set(captures.map((c) => c.campaignId).filter((v): v is string => typeof v === 'string' && v.length > 0)),
+    ];
+    const tenantCaps = captures.filter((c) => !(typeof c.campaignId === 'string' && c.campaignId));
     const [form, rows] = await Promise.all([
-      this.prisma.visibilityForm.findUnique({ where: { clientId }, select: { formSchema: true } }),
+      tenantCaps.length > 0
+        ? this.prisma.visibilityForm.findUnique({ where: { clientId }, select: { formSchema: true } })
+        : Promise.resolve(null),
       this.prisma.visibilityCapture.findMany({
         where: { clientId, id: { in: captures.map((c) => c.id) } },
         select: { id: true, formValues: true },
       }),
     ]);
-    const schema = (form?.formSchema ?? null) as unknown as VisibilityFormSchema | null;
-    if (!schema) return out;
+    const tenantSchema = (form?.formSchema ?? null) as unknown as VisibilityFormSchema | null;
+    const campaignSchemas = new Map<string, VisibilityFormSchema | null>();
+    for (const id of campaignIds) {
+      const f = await resolveCampaignFormVersion(this.prisma as unknown as Prisma.TransactionClient, clientId, id);
+      campaignSchemas.set(id, f ? (f.formSchema as unknown as VisibilityFormSchema) : null);
+    }
     const valuesById = new Map((rows ?? []).map((r) => [r.id, r.formValues]));
     for (const c of captures) {
+      const schema =
+        typeof c.campaignId === 'string' && c.campaignId ? campaignSchemas.get(c.campaignId) ?? null : tenantSchema;
+      if (!schema) continue;
       const fv = valuesById.get(c.id);
       const prior = fv && typeof fv === 'object' && !Array.isArray(fv) ? (fv as Record<string, unknown>) : {};
       const res = recaptureMissingFields(
@@ -1076,10 +1517,27 @@ export class VisibilityCaptureService {
    */
   private async schemasForCaptures(
     clientId: string,
-    captures: Array<{ id: string; formVersion: number | null | undefined }>,
+    captures: Array<{ id: string; formVersion: number | null | undefined; campaignId?: string | null }>,
   ): Promise<Map<string, VisibilityFormSchema | null>> {
     const schemas = new Map<string, VisibilityFormSchema | null>();
     if (captures.length === 0) return schemas;
+    // Campaigns on: a campaign capture's formVersion is a version of ITS CAMPAIGN's form (VisibilityCampaignFormVersion).
+    // `campaignId` is only ever read on campaigns tenants — otherwise every capture takes the tenant path below.
+    const campaignCaps = captures.filter(isCampaignCaptureRef);
+    if (campaignCaps.length > 0) {
+      const byKey = await loadCampaignFormSchemas(
+        this.prisma,
+        clientId,
+        campaignCaps.map((c) => ({ campaignId: c.campaignId as string, version: c.formVersion as number })),
+      );
+      // A campaign capture always stores a published campaign version; one not found has no form to show (null).
+      for (const c of campaignCaps) {
+        const snap = typeof c.formVersion === 'number' ? byKey.get(campaignFormKey(c.campaignId as string, c.formVersion)) : undefined;
+        schemas.set(c.id, (snap ?? null) as unknown as VisibilityFormSchema | null);
+      }
+      captures = captures.filter((c) => !isCampaignCaptureRef(c));
+      if (captures.length === 0) return schemas;
+    }
     const versions = [
       ...new Set(captures.map((c) => c.formVersion).filter((v): v is number => typeof v === 'number')),
     ];
@@ -1135,20 +1593,45 @@ export class VisibilityCaptureService {
    * The tenant's photo field ids (CAMERA, current form + every stored version) and the active form's sample-image keys,
    * cached per tenant for PHOTO_FIELDS_TTL_MS so an image request does not re-read every form version.
    */
-  private async photoFieldInfo(clientId: string): Promise<{ fieldIds: string[]; sampleKeys: Set<string> }> {
+  private async photoFieldInfo(
+    clientId: string,
+    campaignsOn = false,
+  ): Promise<{ fieldIds: string[]; sampleKeys: Set<string> }> {
     const hit = this.photoFieldCache.get(clientId);
     if (hit && hit.exp > Date.now()) return hit.value;
     const form = await this.prisma.visibilityForm.findUnique({ where: { clientId }, select: { formSchema: true } });
     const formSchema = (form?.formSchema ?? null) as unknown as VisibilityFormSchema | null;
     const versions =
       (await this.prisma.visibilityFormVersion.findMany({ where: { clientId }, select: { formSchema: true } })) ?? [];
+    // Campaigns on: every campaign form version's photo fields + sample images, and every campaign's reference images
+    // (the rep's capture sheet / campaign card shows them). Off → no extra reads.
+    const campaignVersions = campaignsOn
+      ? ((await this.prisma.visibilityCampaignFormVersion.findMany({ where: { clientId }, select: { formSchema: true } })) ?? [])
+      : [];
+    const campaignRefs = campaignsOn
+      ? ((await this.prisma.visibilityCampaign.findMany({ where: { clientId }, select: { sampleImageKeys: true } })) ?? [])
+      : [];
     const ids = new Set<string>();
-    for (const s of [formSchema, ...versions.map((v) => v.formSchema as unknown as VisibilityFormSchema)]) {
+    for (const s of [
+      formSchema,
+      ...versions.map((v) => v.formSchema as unknown as VisibilityFormSchema),
+      ...campaignVersions.map((v) => v.formSchema as unknown as VisibilityFormSchema),
+    ]) {
       for (const f of s?.fields ?? []) if (f.type === 'CAMERA') ids.add(f.id);
     }
     const sampleKeys = new Set(
       (formSchema?.fields ?? []).map((f) => f.sampleImageKey).filter((k): k is string => typeof k === 'string' && !!k),
     );
+    for (const v of campaignVersions) {
+      for (const f of (v.formSchema as unknown as VisibilityFormSchema | null)?.fields ?? []) {
+        if (typeof f.sampleImageKey === 'string' && f.sampleImageKey) sampleKeys.add(f.sampleImageKey);
+      }
+    }
+    for (const c of campaignRefs) {
+      for (const k of Array.isArray(c.sampleImageKeys) ? c.sampleImageKeys : []) {
+        if (typeof k === 'string' && k) sampleKeys.add(k);
+      }
+    }
     const value = { fieldIds: [...ids], sampleKeys };
     boundedSet(this.photoFieldCache, clientId, { value, exp: Date.now() + PHOTO_FIELDS_TTL_MS });
     return value;
@@ -1205,7 +1688,10 @@ export class VisibilityCaptureService {
     // (capture card + per-photo "Expected" line) — never a capture photo, so no team / month check applies.
     if (isGuideMediaKey(key, user.clientId)) return;
 
-    const { fieldIds, sampleKeys } = await this.photoFieldInfo(user.clientId);
+    // Display (photo viewing): the LASTING marker — a campaign capture's photos stay viewable after a switch-off.
+    const { fieldIds, sampleKeys } = hasCampaignScopeConfig(config)
+      ? await this.photoFieldInfo(user.clientId, true)
+      : await this.photoFieldInfo(user.clientId);
     if (sampleKeys.has(key)) return;
 
     // The caller's own upload of this month. The key is stamped with the UTC month; the UTC-month form is accepted ONLY
@@ -1222,7 +1708,13 @@ export class VisibilityCaptureService {
 
     if (fieldIds.length === 0) throw deny();
     const monthKeys = this.currentMonthWindowKeys(config);
-    const rowSelect = { outletId: true, formValues: true, submittedBySalesUserId: true, status: true, windowKey: true } as const;
+    // Campaigns on: + the capture's stream (a key of EITHER stream's capture is found; the re-capture right is judged
+    // on that capture's own stream). Off → exactly the select of before.
+    const rowSelect = (
+      hasCampaignScopeConfig(config)
+        ? { outletId: true, formValues: true, submittedBySalesUserId: true, status: true, windowKey: true, campaignId: true }
+        : { outletId: true, formValues: true, submittedBySalesUserId: true, status: true, windowKey: true }
+    ) as { outletId: true; formValues: true; submittedBySalesUserId: true; status: true; windowKey: true };
     // A2: the sales viewer sends the capture id (`c`) with each photo URL → one primary-key read, then verify the key is
     // really on that capture's current version. A missing / wrong hint falls back to the current-month scan.
     let current: Array<{
@@ -1231,6 +1723,7 @@ export class VisibilityCaptureService {
       submittedBySalesUserId: string | null;
       status?: string | null;
       windowKey?: string;
+      campaignId?: string | null;
     }> = [];
     const hint = typeof captureHint === 'string' && captureHint ? captureHint : undefined;
     if (hint) {
@@ -1264,11 +1757,19 @@ export class VisibilityCaptureService {
     const reach = this.lazy(() => this.cachedReach(user.clientId, caller.id));
     const loaders = {
       reach,
-      inScope: (outletId: string) => this.cachedRecaptureOutletOk(user.clientId, outletId, config),
+      inScope: (outletId: string, stream: string | null) =>
+        stream
+          ? this.cachedRecaptureOutletOk(user.clientId, outletId, config, stream)
+          : this.cachedRecaptureOutletOk(user.clientId, outletId, config),
     };
     // The re-capture right (owner 2026-12-10): the rep who may re-shoot this sent-back capture sees its photos.
     for (const c of current) {
-      const row = { status: c.status ?? null, windowKey: c.windowKey ?? '', outletId: c.outletId };
+      const row = {
+        status: c.status ?? null,
+        windowKey: c.windowKey ?? '',
+        outletId: c.outletId,
+        ...(c.campaignId !== undefined ? { campaignId: c.campaignId } : {}),
+      };
       if (await this.mayRecapture(config, caller, row, loaders)) return;
     }
     if (!viewLevels.includes(caller.levelCode)) throw deny();
@@ -1335,7 +1836,10 @@ export class VisibilityCaptureService {
   async submitCapture(user: JwtPayload, dto: SubmitCaptureDto) {
     await this.assertEnabled(user.clientId);
     await this.assertPhotoMode(user.clientId);
-    const config = await this.getConfig(user.clientId);
+    const config = await this.getConfigFresh(user.clientId);
+    // The capture STREAM (absent / null = standing). Switch off → a campaign stream is refused (400).
+    const stream = this.streamOf(dto.campaignId);
+    this.assertStreamAllowed(config, stream);
     const caller = await this.requireCallerSalesUser(user);
 
     // AUTH fail-closed (D8): allowed level AND the outlet in the caller's subtree.
@@ -1347,8 +1851,62 @@ export class VisibilityCaptureService {
       throw new ForbiddenException('This outlet is not within your team.');
     }
 
-    const outlet = await this.loadInScopeOutlet(user.clientId, dto.outletId, config);
-    return this.persistCapture(user, config, caller, outlet, dto.formValues, null, { captureGeo: dto.captureGeo, clientNow: dto.clientNow });
+    const outlet = await this.loadStreamOutlet(user.clientId, dto.outletId, config, stream);
+    return this.persistCapture(user, config, caller, outlet, dto.formValues, null, { captureGeo: dto.captureGeo, clientNow: dto.clientNow }, stream);
+  }
+
+  /**
+   * The outlet for a capture of ONE stream, or the refusal in plain words. Switch off → exactly loadInScopeOutlet of
+   * before. Campaigns on: STANDING → the standing scope (withoutCampaignScope); an outlet that is only in via a campaign
+   * has no standing stream (400 naming the campaign). CAMPAIGN → the outlet-level guards + a live membership of THAT
+   * campaign for the current window's month (not a member → 400 "not in the campaign … this month").
+   */
+  private async loadStreamOutlet(
+    clientId: string,
+    outletId: string,
+    config: VisibilityConfigSettings,
+    stream: string | null,
+  ) {
+    if (!isCampaignsOn(config)) return this.loadInScopeOutlet(clientId, outletId, liveCaptureScopeConfig(config));
+    const month = this.currentStreamMonth(config);
+    if (!stream) {
+      try {
+        return await this.loadInScopeOutlet(clientId, outletId, withoutCampaignScope(config));
+      } catch (e) {
+        if (!(e instanceof BadRequestException)) throw e;
+        // Not in the standing scope: a campaign-only outlet (guards fine, a live membership) is told where to capture.
+        const ms = await this.liveMemberships(this.prisma, clientId, [outletId], month);
+        if (ms.length > 0 && (await this.isOutletInStreamScope(clientId, outletId, config, ms[0].campaignId))) {
+          throw new BadRequestException(campaignOnlyOutletMessage(ms[0].campaign.name));
+        }
+        throw e;
+      }
+    }
+    const outlet = await this.prisma.outlet.findFirst({
+      where: {
+        AND: [
+          { id: outletId },
+          this.outletGuardsWhere(clientId, config),
+          { visibilityCampaignOutlets: { some: { campaignId: stream, ...visibilityCampaignMembershipWhere(month) } } },
+        ],
+      },
+      select: CAPTURE_OUTLET_SELECT,
+    });
+    if (outlet) return outlet;
+    const raw = await this.prisma.outlet.findFirst({
+      where: { id: outletId, clientId },
+      select: outOfScopeReasonSelect(config, { month }),
+    });
+    if (!raw || raw.deletedAt) throw new NotFoundException('Outlet not found.');
+    const campaign = await this.streamCampaign(clientId, stream);
+    if (!(await this.streamMembership(this.prisma, clientId, outletId, stream, month))) {
+      throw new BadRequestException(outletNotInCampaignMessage(campaign.name));
+    }
+    // A member that fails an outlet-level guard (removed / deactivated / Parked / KYC pending) → that guard's words.
+    throw new BadRequestException(
+      visibilityOutOfScopeReason({ ...raw, visibilityCampaignOutlets: [{}] }, config, { month }) ??
+        'This outlet is not in the visibility scope.',
+    );
   }
 
   /**
@@ -1380,7 +1938,7 @@ export class VisibilityCaptureService {
     if (!reach.has(dto.outletId)) {
       throw new ForbiddenException('This outlet is not within your team.');
     }
-    const outlet = await this.loadInScopeOutlet(user.clientId, dto.outletId, config);
+    const outlet = await this.loadInScopeOutlet(user.clientId, dto.outletId, liveCaptureScopeConfig(config));
 
     // The SAME resolution persistCapture uses (resolveFence) — no re-derived policy, so the two cannot drift.
     const geoFeatures = await this.resolveGeoFeatures(user.clientId);
@@ -1436,7 +1994,7 @@ export class VisibilityCaptureService {
   async resubmitCapture(user: JwtPayload, captureId: string, dto: ResubmitCaptureDto) {
     await this.assertEnabled(user.clientId);
     await this.assertPhotoMode(user.clientId);
-    const config = await this.getConfig(user.clientId);
+    const config = await this.getConfigFresh(user.clientId);
     const caller = await this.requireCallerSalesUser(user);
 
     const capture = await this.prisma.visibilityCapture.findFirst({
@@ -1471,8 +2029,11 @@ export class VisibilityCaptureService {
       throw new ForbiddenException('This outlet is not within your team.');
     }
 
-    const outlet = await this.loadInScopeOutlet(user.clientId, capture.outletId, config);
-    return this.persistCapture(user, config, caller, outlet, dto.formValues, capture, { captureGeo: dto.captureGeo, clientNow: dto.clientNow });
+    // The stream is the CAPTURE's own (a re-take never changes stream). A campaign capture with the switch now off → 400.
+    const stream = this.streamOf((capture as { campaignId?: string | null }).campaignId);
+    this.assertStreamAllowed(config, stream);
+    const outlet = await this.loadStreamOutlet(user.clientId, capture.outletId, config, stream);
+    return this.persistCapture(user, config, caller, outlet, dto.formValues, capture, { captureGeo: dto.captureGeo, clientNow: dto.clientNow }, stream);
   }
 
   /** True when the outlet is in visibility scope by THE single rule (visibilityUniverseWhere), decided in the DB. */
@@ -1500,28 +2061,15 @@ export class VisibilityCaptureService {
     const outlet = await this.prisma.outlet.findFirst({
       // An empty outletScope is `in: []` → matches nothing (D12: empty = none).
       where: { AND: [{ id: outletId }, visibilityUniverseWhere(clientId, config)] },
-      select: {
-        id: true,
-        outletCode: true,
-        name: true,
-        partnerId: true,
-        // Outlet-master coords — the geo-fence REFERENCE when the tenant's outletMasterGeo
-        // feature is on (Bajaj). Nullable; a null → 'unverifiable' (allow, never block).
-        latitude: true,
-        longitude: true,
-        // Sub-program (Design B) — the authoritative outlet attribute that drives
-        // conditional capture fields (e.g. a `requiredWhen __subProgram__ == X` 2nd photo).
-        programCategory: true,
-        // APPLIES-TO program facet (visibility `programs` narrowing).
-        programName: true,
-        outletType: { select: { code: true } },
-      },
+      select: CAPTURE_OUTLET_SELECT,
     });
     if (outlet) return outlet;
     // Not in scope (or unknown): explain it in plain words — evaluated LIVE on the outlet's current attributes (D9).
     const raw = await this.prisma.outlet.findFirst({
       where: { id: outletId, clientId },
-      select: OUT_OF_SCOPE_REASON_SELECT,
+      // Switch off → exactly OUT_OF_SCOPE_REASON_SELECT; campaigns on → + this month's live membership (so the reason
+      // can say "not in a live visibility campaign for <month>").
+      select: outOfScopeReasonSelect(config),
     });
     if (!raw || raw.deletedAt) throw new NotFoundException('Outlet not found.');
     throw new BadRequestException(
@@ -1561,13 +2109,34 @@ export class VisibilityCaptureService {
       formVersion?: number | null;
       /** The row as read before the transaction — the resubmit's lost-update guard compares against it. */
       updatedAt?: Date | null;
+      /** Campaigns on: the campaign the capture was taken under (a re-take keeps it). */
+      campaignId?: string | null;
     } | null,
     /** Location gate: the phone's submit-time fix + clock (requireLocation tenants only; see visibility-location.helper). */
     gateInput: { captureGeo?: unknown; clientNow?: unknown } = {},
+    /** The capture STREAM (campaign id; null = standing). Always null on a tenant without the switch. */
+    stream: string | null = null,
   ) {
-    const form = await this.prisma.visibilityForm.findUnique({
-      where: { clientId: user.clientId },
-    });
+    // ── VISIBILITY CAMPAIGNS (visibilityConfig.campaigns === true ONLY) ──────────────────────────────────────────
+    // TWO STREAMS (owner 2027-01-01): the caller names the stream. CAMPAIGN stream → stamped with that campaign and
+    // validated against + recording the campaign's published form (the outlet's live membership of it was checked by
+    // loadStreamOutlet and is re-checked inside the transaction). STANDING stream → the tenant form, no campaignId.
+    // One capture per (outlet, window, stream). Switch off → nothing here runs: the tenant form, no campaignId key
+    // anywhere (byte-identical writes).
+    const campaignsOn = isCampaignsOn(config);
+    const stampCampaignId: string | null = campaignsOn ? stream : null;
+    let form: { formSchema: Prisma.JsonValue; version: number } | null = null;
+    if (stampCampaignId) {
+      const cf = await this.campaignPublishedForm(this.prisma, user.clientId, stampCampaignId);
+      form = { formSchema: cf.formSchema as unknown as Prisma.JsonValue, version: cf.version };
+    }
+    // The capture-row where of THIS stream (campaign-config tenants: + campaignId; Bajaj: nothing — the 3-key lookup).
+    const streamWhere = this.captureStreamWhere(config, stampCampaignId);
+    if (!stampCampaignId) {
+      form = await this.prisma.visibilityForm.findUnique({
+        where: { clientId: user.clientId },
+      });
+    }
     if (!form) {
       throw new BadRequestException('No visibility form is configured for this tenant.');
     }
@@ -1592,16 +2161,11 @@ export class VisibilityCaptureService {
     // photos forward UNTOUCHED and accept new media ONLY for the non-approved CAMERA fields.
     // The prior row is the passed resubmit row, else the existing row for this window (so a
     // rep cannot bypass the merge by calling plain submit instead of resubmit).
+    // Campaigns: the prior row of THE SAME STREAM (a standing re-take never merges a campaign capture, or vice versa).
     const priorRow =
       existing ??
-      (await this.prisma.visibilityCapture.findUnique({
-        where: {
-          clientId_outletId_windowKey: {
-            clientId: user.clientId,
-            outletId: outlet.id,
-            windowKey,
-          },
-        },
+      (await this.prisma.visibilityCapture.findFirst({
+        where: { clientId: user.clientId, outletId: outlet.id, windowKey, ...streamWhere },
         select: {
           id: true,
           status: true,
@@ -1609,6 +2173,8 @@ export class VisibilityCaptureService {
           photoReviews: true,
           currentVersion: true,
           formVersion: true,
+          // Campaigns on: the prior version's form is a CAMPAIGN form version. Never selected when off.
+          ...(campaignsOn ? { campaignId: true } : {}),
         },
       }));
 
@@ -1636,7 +2202,12 @@ export class VisibilityCaptureService {
         typeof priorRow!.formVersion === 'number' && priorRow!.formVersion !== formVersion
           ? (
               await this.schemasForCaptures(user.clientId, [
-                { id: priorRow!.id, formVersion: priorRow!.formVersion },
+                {
+                  id: priorRow!.id,
+                  formVersion: priorRow!.formVersion,
+                  // Campaigns on only (the key is never read otherwise): the prior version's campaign form.
+                  ...(campaignsOn ? { campaignId: (priorRow as { campaignId?: string | null }).campaignId ?? null } : {}),
+                },
               ])
             ).get(priorRow!.id) ?? null
           : schema;
@@ -2047,6 +2618,8 @@ export class VisibilityCaptureService {
             outletId: outlet.id,
             windowKey,
             status: 'APPROVED',
+            // Per STREAM: an approved standing capture never satisfies the campaign stream (or vice versa).
+            ...streamWhere,
           },
           select: { id: true },
         });
@@ -2054,17 +2627,30 @@ export class VisibilityCaptureService {
           throw new ConflictException('This window is already satisfied by an approved capture.');
         }
 
-        // Re-read the current row inside the tx (or the passed REJECTED row for resubmit).
+        // Campaigns on: re-check the campaign stream INSIDE the transaction — the outlet's membership of THIS campaign
+        // must still be live for the window's month (removed / campaign ended / archived since the form was loaded →
+        // 409, reopen), never stamped stale. The standing stream does not depend on memberships.
+        if (campaignsOn) {
+          // S1 (audit 2027-01-01): hold the campaign tenant lock SHARED for the rest of this transaction — the SAME key
+          // the campaign service takes EXCLUSIVELY for every membership write (remove outlets, date edits, End now…:
+          // `pg_advisory_xact_lock(hashtext('viscamp:' || clientId))`). A remove-outlets running now waits for this
+          // capture to commit (and then sees it → "ends after this month", never a soft remove under a fresh capture);
+          // a remove that committed first is seen by the membership re-check below (→ refused). Captures do not block
+          // each other (shared).
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('viscamp:' || ${user.clientId}::text))`;
+          if (
+            stampCampaignId &&
+            !(await this.streamMembership(tx, user.clientId, outlet.id, stampCampaignId, monthOfWindowKey(windowKey)))
+          ) {
+            throw new ConflictException(CAMPAIGN_CHANGED_MESSAGE);
+          }
+        }
+
+        // Re-read the current row of THIS stream inside the tx (or the passed REJECTED row for resubmit).
         const current = existing
           ? await tx.visibilityCapture.findUnique({ where: { id: existing.id } })
-          : await tx.visibilityCapture.findUnique({
-              where: {
-                clientId_outletId_windowKey: {
-                  clientId: user.clientId,
-                  outletId: outlet.id,
-                  windowKey,
-                },
-              },
+          : await tx.visibilityCapture.findFirst({
+              where: { clientId: user.clientId, outletId: outlet.id, windowKey, ...streamWhere },
             });
 
         let capture;
@@ -2093,9 +2679,16 @@ export class VisibilityCaptureService {
               capturedAt: repGeo.capturedAt,
               receivedAt: now,
               submittedBySalesUserId: caller.id,
+              // Campaigns on ONLY: the campaign this capture was taken under (no key at all when off).
+              ...(stampCampaignId ? { campaignId: stampCampaignId } : {}),
             },
           });
         } else if (current.status === 'REJECTED' || current.status === 'CHANGES_REQUESTED') {
+          // Campaigns on: a re-take stays in the capture's own stream — one stamped with ANOTHER stream than the form
+          // just validated against is refused (never silently re-stamped).
+          if (campaignsOn && (current.campaignId ?? null) !== stampCampaignId) {
+            throw new ConflictException(CAMPAIGN_CHANGED_MESSAGE);
+          }
           // Lost-update guard (same rule as the review side, persistReview): the carried-forward reviews were built
           // from the row as READ before this transaction (`existing`). Write only if it is still exactly that row
           // (status, version, updatedAt) — Postgres re-checks this WHERE under the row lock — so a per-photo review
@@ -2135,6 +2728,13 @@ export class VisibilityCaptureService {
               approvedByUserId: null,
               reviewedAt: null,
               updatedAt: now,
+              // Campaigns on ONLY: keep / set the capture's campaign (no key at all when off).
+              ...(stampCampaignId ? { campaignId: stampCampaignId } : {}),
+              // A re-take re-opens the capture for review: any hold is cleared — written ONLY when one was set, so a
+              // capture that was never held gets exactly the update of before.
+              ...(current.holdAt != null || current.holdByUserId != null || current.holdReason != null
+                ? { holdAt: null, holdByUserId: null, holdReason: null }
+                : {}),
             },
           });
           } catch (e) {
@@ -2172,6 +2772,8 @@ export class VisibilityCaptureService {
             distanceMeters,
             geoFenceOk,
             submittedBySalesUserId: caller.id,
+            // Campaigns on ONLY: the version's campaign (no key at all when off).
+            ...(stampCampaignId ? { campaignId: stampCampaignId } : {}),
           },
         });
 
@@ -2199,7 +2801,9 @@ export class VisibilityCaptureService {
         );
 
         return {
-          capture,
+          // Switch off: the row WITHOUT the campaign / hold columns — the response is exactly what it was before
+          // those columns existed (the create/update return the whole row).
+          capture: this.stripCampaignColumns(capture, config),
           version,
           geoFenceOk,
           distanceMeters,

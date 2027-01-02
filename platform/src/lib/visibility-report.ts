@@ -121,6 +121,21 @@ export interface ReportOutletRow {
   reviewedBy: string | null;
   reviewedOn: string | null;
   imported: boolean;
+  /**
+   * Visibility campaigns tenants ONLY (TWO CAPTURE STREAMS, owner 2027-01-01): a standing outlet that is also in a live
+   * campaign has TWO rows for the month — `campaignId` null = the standing row, a string = that campaign's row. Rows are
+   * keyed by (outletId, windowKey, campaignId). Absent (Bajaj, switch off) → one row per outlet, as before.
+   */
+  campaignId?: string | null;
+  /** The campaign's name for a campaign row (null / absent = standing). */
+  campaignName?: string | null;
+  /** Server label of the row's stream: the campaign name, 'Standing', or 'Campaign no longer on file'. */
+  campaign?: string | null;
+}
+
+/** Unique key of one report outlet row — (outletId, windowKey) plus the capture stream on campaigns tenants. */
+export function reportOutletRowKey(r: Pick<ReportOutletRow, 'outletId' | 'windowKey' | 'campaignId'>): string {
+  return `${r.outletId}|${r.windowKey}|${r.campaignId ?? ''}`;
 }
 
 export interface ReportOutletsPage {
@@ -137,6 +152,11 @@ export interface ReportOutletsPage {
 export interface ReportQuery {
   month?: string;
   windowKey?: string;
+  /**
+   * Visibility campaigns tenants only: narrow to one campaign, or 'STANDING' (STANDING_CAMPAIGN_FILTER) for the
+   * standing outlets only (the API ignores it when the switch is off).
+   */
+  campaignId?: string;
 }
 
 export interface OutletsQuery extends ReportQuery {

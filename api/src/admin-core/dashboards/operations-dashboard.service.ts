@@ -14,11 +14,13 @@ import { PayoutsService } from '../../payouts/payouts.service';
 import { JwtPayload } from '../../common/decorators/current-user.decorator';
 import { isGifsyOperator } from '../../common/tenant-scope';
 import { visibilityUniverseWhere } from '../../visibility/visibility-scope.helper';
+import { hasCampaignScopeConfig } from '../../visibility/campaigns/campaigns.contract';
 import {
   approvalRatePct,
   FraudFlagResult,
   loadFraudFlags,
   loadMonthStatusCounts,
+  loadMonthStreamParticipation,
   monthCaptureWhere,
   resolveMonth,
 } from '../../visibility/visibility-metrics';
@@ -496,20 +498,32 @@ export class OperationsDashboardService {
   private async buildPhotoVisibility(clientId: string, month: string, flagDetails: boolean) {
     const cfg = (await this.tenantSettings.getEffectiveSettings(clientId)).visibilityConfig;
     const scoped = cfg.outletScope.length > 0;
+    // Tenants with campaign scope information (the lasting marker — hasCampaignScopeConfig): DISTINCT OUTLETS (S4,
+    // 2027-01-02 — the report's outletsInScope and the team view): in scope = standing-scope outlets ∪ outlets with a
+    // live campaign membership of the month; participating = of those, the outlets with a capture in their OWN stream.
+    // Every other tenant (Bajaj): exactly the queries of before.
+    const streamed = hasCampaignScopeConfig(cfg);
     const universe = visibilityUniverseWhere(clientId, cfg);
-    const [counts, flags, participating, inScope, importedMonth] = await Promise.all([
+    const participation: Promise<{ inScope: number; participating: number }> = streamed
+      ? loadMonthStreamParticipation(this.prisma, clientId, cfg, month)
+      : Promise.all([
+          scoped
+            ? this.prisma.visibilityCapture.findMany({
+                where: { ...monthCaptureWhere(clientId, month), outlet: universe },
+                select: { outletId: true },
+                distinct: ['outletId'],
+              })
+            : Promise.resolve([] as Array<{ outletId: string }>),
+          scoped ? this.prisma.outlet.count({ where: universe }) : Promise.resolve(0),
+        ]).then(([p, n]) => ({ participating: p.length, inScope: n }));
+    const [counts, flags, part, importedMonth] = await Promise.all([
       loadMonthStatusCounts(this.prisma, clientId, cfg, month, { now: new Date(), freq: cfg.frequencyPerMonth }),
       this.fraudFlags(clientId, cfg, month),
-      scoped
-        ? this.prisma.visibilityCapture.findMany({
-            where: { ...monthCaptureWhere(clientId, month), outlet: universe },
-            select: { outletId: true },
-            distinct: ['outletId'],
-          })
-        : Promise.resolve([] as Array<{ outletId: string }>),
-      scoped ? this.prisma.outlet.count({ where: universe }) : Promise.resolve(0),
+      participation,
       isVisibilityImportedMonth(this.prisma, clientId, month),
     ]);
+    const participating = part.participating;
+    const inScope = part.inScope;
     return {
       enabled: true,
       mode: 'PHOTO_APPROVAL' as const,
@@ -533,9 +547,10 @@ export class OperationsDashboardService {
       flagDetailsAvailable: flagDetails,
       importedMonth,
       ...(importedMonth ? { importedMonthNote: IMPORTED_MONTH_NOTE } : {}),
-      participatingOutlets: participating.length,
+      /** Distinct outlets (campaign-scope tenants too: an outlet in both streams counts ONCE — S4). */
+      participatingOutlets: participating,
       inScopeOutlets: inScope,
-      participationPct: importedMonth ? null : OperationsDashboardService.pct(participating.length, inScope),
+      participationPct: importedMonth ? null : OperationsDashboardService.pct(participating, inScope),
     };
   }
 

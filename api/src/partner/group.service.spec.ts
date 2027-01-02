@@ -13,7 +13,8 @@ import { PrismaService } from '../prisma/prisma.service';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { TenantService } from '../tenant/tenant.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
-import { visibilityUniverseWhere } from '../visibility/visibility-scope.helper';
+import { visibilityUniverseWhere, withoutCampaignScope } from '../visibility/visibility-scope.helper';
+import { istMonthKey } from '../common/ist-date';
 
 const mockPrisma = {
   channelPartner: { findFirst: jest.fn(), findMany: jest.fn() },
@@ -24,6 +25,8 @@ const mockPrisma = {
   kpiDef: { findMany: jest.fn() },
   outletVisibilityRecord: { findMany: jest.fn() },
   visibilityCapture: { findMany: jest.fn() },
+  // Campaign-scope tenants only (two capture streams): the live memberships of the window's month.
+  visibilityCampaignOutlet: { findMany: jest.fn() },
   leaderboardSnapshot: { findFirst: jest.fn() },
   leaderboardEntry: { findMany: jest.fn() },
   // fix round 3: the wallet totals + negative split are read in ONE array transaction
@@ -668,6 +671,78 @@ describe('GroupService.getVisibilityRollup', () => {
       expect(mockPrisma.visibilityCapture.findMany).not.toHaveBeenCalled();
       expect(result.counts.total).toBe(0);
       expect(result.counts.notInScope).toBe(6);
+    });
+
+    it('Bajaj-shaped (no switch, no periods): no membership read, no campaign key on any row', async () => {
+      mockPrisma.visibilityCapture.findMany.mockResolvedValueOnce([]);
+      const result = await makeService().getVisibilityRollup(user, {});
+      if (!result.available || !result.visibilityEnabled || result.mode !== 'PHOTO_APPROVAL') throw new Error('expected photo branch');
+      expect(mockPrisma.visibilityCampaignOutlet.findMany).not.toHaveBeenCalled();
+      for (const row of result.outlets) {
+        expect(row).not.toHaveProperty('campaignId');
+        expect(row).not.toHaveProperty('campaign');
+      }
+      expect(mockPrisma.visibilityCapture.findMany.mock.calls[0][0].select).not.toHaveProperty('campaignId');
+    });
+  });
+
+  // Two capture STREAMS (owner 2027-01-01) — a campaign-scope tenant: one row per (outlet, stream), like the report.
+  describe('PHOTO_APPROVAL tenant with campaign scope (switched OFF, campaign period covers this month)', () => {
+    const month = istMonthKey(new Date());
+    const cfg = {
+      outletScope: ['RETAILER'], frequencyPerMonth: 1, allowedSalesLevels: [], geoFence: { enabled: false, radiusMeters: 50 },
+      campaigns: false, campaignPeriods: [{ fromMonth: month, toMonth: month }],
+    };
+    const groupOutlets = [
+      { id: 'o1', outletCode: 'OUT-1', name: 'Standing + K1' },
+      { id: 'o2', outletCode: 'OUT-2', name: 'Standing only' },
+      { id: 'o7', outletCode: 'OUT-7', name: 'Campaign only (WHS)' },
+      { id: 'o9', outletCode: 'OUT-9', name: 'Neither' },
+    ];
+    beforeEach(() => {
+      mockPrisma.channelPartner.findFirst
+        .mockResolvedValueOnce({ id: 'parent1' })
+        .mockResolvedValueOnce({ groupId: 'parent1' })
+        .mockResolvedValueOnce({ businessName: 'HQ', ownerName: 'Boss' });
+      mockTenant.resolveVisibilityCaptureMode.mockResolvedValueOnce('PHOTO_APPROVAL');
+      mockTenantSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: cfg });
+      // shared group load → the streamed path's group load → the STANDING universe ids.
+      mockPrisma.outlet.findMany
+        .mockResolvedValueOnce(groupOutlets)
+        .mockResolvedValueOnce(groupOutlets)
+        .mockResolvedValueOnce([{ id: 'o1' }, { id: 'o2' }]);
+      mockPrisma.visibilityCampaignOutlet.findMany.mockResolvedValueOnce([
+        { outletId: 'o1', campaignId: 'K1', campaign: { name: 'Diwali' } },
+        { outletId: 'o7', campaignId: 'K1', campaign: { name: 'Diwali' } },
+      ]);
+    });
+
+    it('two rows for an outlet in both streams (told apart by campaignId / campaign); counts are over visits due', async () => {
+      const now = new Date();
+      mockPrisma.visibilityCapture.findMany.mockResolvedValueOnce([
+        { outletId: 'o1', campaignId: null, status: 'APPROVED', receivedAt: now, reviewedAt: now, currentVersion: 1 },
+        { outletId: 'o1', campaignId: 'K1', status: 'SUBMITTED', receivedAt: now, reviewedAt: null, currentVersion: 1 },
+      ]);
+      const result = await makeService().getVisibilityRollup(user, {});
+      if (!result.available || !result.visibilityEnabled || result.mode !== 'PHOTO_APPROVAL') throw new Error('expected photo branch');
+      expect(
+        result.outlets.map((o) => [o.outletCode, (o as { campaignId?: string | null }).campaignId, (o as { campaign?: string | null }).campaign, o.status, o.inScope]),
+      ).toEqual([
+        ['OUT-1', null, 'Standing', 'APPROVED', true],
+        ['OUT-1', 'K1', 'Diwali', 'SUBMITTED', true],
+        ['OUT-2', null, 'Standing', null, true],
+        ['OUT-7', 'K1', 'Diwali', null, true],
+        ['OUT-9', null, null, null, false],
+      ]);
+      expect(result.counts).toEqual({ total: 4, approved: 1, waiting: 1, needsRetake: 0, rejected: 0, notCaptured: 2, notInScope: 1 });
+      // Standing universe = the campaign clause dropped; memberships for the window's month, narrowed to this group.
+      expect(mockPrisma.outlet.findMany.mock.calls[2][0].where).toEqual({
+        AND: [visibilityUniverseWhere('deoleo', withoutCampaignScope(cfg)), { parentId: 'parent1' }],
+      });
+      const mWhere = mockPrisma.visibilityCampaignOutlet.findMany.mock.calls[0][0].where;
+      expect(mWhere).toMatchObject({ clientId: 'deoleo', removedAt: null, fromMonth: { lte: month }, toMonth: { gte: month } });
+      expect(mWhere.outlet).toEqual({ AND: [visibilityUniverseWhere('deoleo', cfg, { month }), { parentId: 'parent1' }] });
+      expect(mockPrisma.visibilityCapture.findMany.mock.calls[0][0].where.outletId.in.sort()).toEqual(['o1', 'o2', 'o7']);
     });
   });
 });

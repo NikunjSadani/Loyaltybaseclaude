@@ -1,6 +1,7 @@
 import { Type } from 'class-transformer';
-import { IsIn, IsInt, IsOptional, IsString, Matches, Max, Min } from 'class-validator';
+import { IsIn, IsInt, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
 import { PLAIN_STATUSES, PlainStatus } from '../visibility-metrics';
+import { VisibilityReportQueryDto } from './visibility-capture.dto';
 
 /** Month-wise visibility queries (VISIBILITY-POSM-DESIGN.md §17). */
 const MONTH = /^\d{4}-(0[1-9]|1[0-2])$/;
@@ -16,6 +17,23 @@ export class VisibilityMonthReportQueryDto {
   @IsOptional()
   @IsString()
   windowKey?: string;
+
+  /** Visibility campaigns (campaigns-on tenants only): narrow the report to one campaign. Ignored when the switch is off. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  campaignId?: string;
+}
+
+/**
+ * GET /v1/visibility/report/export — the existing export query (windowKey, month) + the campaigns-on-only campaign
+ * filter. Kept here (a subclass) so the shared capture DTO file is untouched.
+ */
+export class VisibilityReportExportQueryDto extends VisibilityReportQueryDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  campaignId?: string;
 }
 
 export const REPORT_GROUPS = ['programme', 'rep', 'manager'] as const;

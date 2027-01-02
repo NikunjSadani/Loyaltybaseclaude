@@ -107,6 +107,17 @@ export class SetVisibilityConfigDto {
   @Min(0)
   @Max(10)
   overrideGraceDays?: number;
+
+  /**
+   * Visibility campaigns (VISIBILITY-CAMPAIGNS-DESIGN.md): only outlets in a live campaign are capturable + the client
+   * Visibility Auditor flow. OPTIONAL — an ABSENT key carries over the stored value; stored only when `true`. A change is
+   * GIFSY_ADMIN-only and needs frequencyPerMonth 1 (checked in the service with plain messages).
+   */
+  // Strict boolean: the RAW value (the global implicit conversion would turn the string "false" into true).
+  @IsOptional()
+  @Transform(({ obj }) => (obj as Record<string, unknown>).campaigns)
+  @IsBoolean()
+  campaigns?: boolean;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

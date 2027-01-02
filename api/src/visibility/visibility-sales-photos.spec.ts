@@ -34,7 +34,7 @@ const mockPrisma = {
 };
 const mockMedia = { uploadMedia: jest.fn() };
 const mockTenant = { resolveVisibilityEnabled: jest.fn(), resolveVisibilityCaptureMode: jest.fn() };
-const mockSettings = { getEffectiveSettings: jest.fn() };
+const mockSettings = { getEffectiveSettings: jest.fn(), invalidate: jest.fn() };
 
 const user: JwtPayload = { sub: 'u1', role: 'SALES_ASM', clientId: 't1', phone: '9', name: 'Asha' };
 const admin: JwtPayload = { sub: 'a1', role: 'CLIENT_ADMIN', clientId: 't1', phone: '8', name: 'Admin' };

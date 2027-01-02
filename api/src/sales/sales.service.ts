@@ -31,7 +31,13 @@ import { TenantSettingsService } from '../tenant/tenant-settings.service';
 // READ-ONLY reuse of the visibility window-key math (pure helper, no DI) — the VISIBILITY
 // pseudo-KPI's "current window" MUST use the same formula the capture/notify services use.
 import { currentWindowKey } from '../visibility/visibility-window.helper';
-import { visibilityUniverseWhere } from '../visibility/visibility-scope.helper';
+import {
+  visibilityCampaignDueMembershipWhere,
+  visibilityUniverseWhere,
+  withoutCampaignScope,
+} from '../visibility/visibility-scope.helper';
+import { campaignRuleApplies, hasCampaignScopeConfig } from '../visibility/campaigns/campaigns.contract';
+import type { VisibilityConfigSettings } from '../tenant/tenant-settings.service';
 import { resolveTenantFeatures } from '../common/tenant-features.helper';
 import { pickDeliveryDefaults } from '../partner/delivery-defaults.helper';
 import { mapBounded } from '../common/map-bounded';
@@ -53,6 +59,17 @@ import { resolveEffectiveKycStatus, type KycSubmissionCandidate } from '../kyc/k
 import { outletPayability } from '../points-engine/points-compute-kyc';
 import { govRegAcceptedSubmissionWhere } from '../kyc/gov-registration-uniqueness';
 import { displayablePhone, isVacantDisplayName, isVacantLogin, isVacantPlaceholderUser } from '../admin-core/hierarchy-persistence';
+
+/**
+ * Two capture STREAMS (owner 2027-01-01) for the VISIBILITY pseudo-KPI — campaign-scope tenants only. `dueByOutlet`:
+ * outlet → the streams due in the current window (null = standing, else a campaign id); `approved`:
+ * `${outletId}|${campaignId ?? ''}` pairs with an APPROVED capture in that window. Bajaj: streamed false, both empty.
+ */
+interface VisibilityStreamStatus {
+  streamed: boolean;
+  dueByOutlet: Map<string, Array<string | null>>;
+  approved: Set<string>;
+}
 
 /** The re-entry statuses existingKyc is built for (mirrors the RE_ENTRY list in buildOutlets). */
 const GOV_REG_RE_ENTRY_STATUSES: string[] = ['DRAFT', 'REJECTED', 'RE_UPLOAD_REQUIRED', 'RESUBMISSION_REQUIRED', 'RE_KYC_REQUIRED'];
@@ -1024,9 +1041,16 @@ export class SalesService {
     // report, dashboards and rep capture list count the same outlets) — AFTER the same type/program filters the
     // other KPIs apply (`passes`). Numerator: of those, outlets with an APPROVED VisibilityCapture in the CURRENT
     // window. One in-scope query + one capture findMany over the root subtree's outlet ids — no N+1.
+    // Campaign-scope tenants (two capture streams): the denominator is still DISTINCT outlets (in the standing stream
+    // and/or a live campaign this month — the report's `outletsInScope`), and an outlet counts as achieved only when
+    // EVERY visit due this window (standing and/or each campaign) has its own APPROVED capture — never filled by a
+    // capture of another stream. `outletsAchieved` / `outletsWithTarget` therefore stay outlet counts.
     let visScope: string[] = [];
     const approvedVisOutletIds = new Set<string>();
     const visInScopeIds = new Set<string>();
+    // Campaign-scope tenants only (filled by loadVisibilityStreams; empty for Bajaj): per outlet, the streams due this
+    // window (null = standing, else the campaign id) and the (outlet, stream) pairs with an APPROVED capture.
+    const visStreams: VisibilityStreamStatus = { streamed: false, dueByOutlet: new Map(), approved: new Set() };
     if (visibilityEnabled) {
       const cfg = (await this.tenantSettings.getEffectiveSettings(user.clientId)).visibilityConfig;
       visScope = cfg.outletScope ?? [];
@@ -1034,7 +1058,12 @@ export class SalesService {
       const windowKey = currentWindowKey(new Date(), cfg.frequencyPerMonth);
       const allOutletIds = new Set<string>();
       for (const arr of outletsByUser.values()) for (const o of arr) allOutletIds.add(o.id);
-      if (visScope.length > 0 && allOutletIds.size > 0) {
+      if (hasCampaignScopeConfig(cfg)) {
+        // Two capture STREAMS (owner 2027-01-01) — campaign-scope tenants only (switch on or recorded periods).
+        visStreams.streamed = true;
+        if (allOutletIds.size > 0) await this.loadVisibilityStreams(user.clientId, cfg, windowKey, [...allOutletIds], visStreams);
+        for (const id of visStreams.dueByOutlet.keys()) visInScopeIds.add(id);
+      } else if (visScope.length > 0 && allOutletIds.size > 0) {
         // THE single in-scope rule (visibilityUniverseWhere — the report / dashboards / rep capture list use the
         // same one): active, KYC-approved, not deactivated / deleted, not Not-interested / Parked, type + programs.
         const ids = [...allOutletIds];
@@ -1070,7 +1099,12 @@ export class SalesService {
           if (!passes(o)) continue; // same outletType/program filter as the other KPIs
           if (!visInScopeIds.has(o.id)) continue; // THE in-scope rule (visibilityUniverseWhere, resolved above)
           den++;
-          if (approvedVisOutletIds.has(o.id)) num++; // current-window APPROVED capture
+          if (visStreams.streamed) {
+            // Two streams: the outlet is done only when EVERY visit due this window (standing and/or each live
+            // campaign) has its OWN approved capture — a campaign capture never fills the standing visit.
+            const due = visStreams.dueByOutlet.get(o.id) ?? [];
+            if (due.length > 0 && due.every((s) => visStreams.approved.has(`${o.id}|${s ?? ''}`))) num++;
+          } else if (approvedVisOutletIds.has(o.id)) num++; // current-window APPROVED capture
         }
       }
       const pct = den > 0 ? Math.floor((100 * num) / den) : null; // floored like every target % (owner 2026-11-27)
@@ -2451,6 +2485,61 @@ export class SalesService {
       });
     }
     return this.readOutletTargets(user.clientId, outletCodes, period, facets);
+  }
+
+  /**
+   * VISIBILITY pseudo-KPI on a campaign-scope tenant (switch on, or off with recorded campaign periods): the streams due
+   * per outlet in `windowKey` — the SAME rule as the report's open window (VisibilityReportService.buildSlots):
+   *   - STANDING: the outlet is in the standing universe (withoutCampaignScope) — skipped when the outlet scope is empty;
+   *   - CAMPAIGN: (the window's month inside a campaign period) one per live membership of the month whose outlet is in
+   *     the month's full universe;
+   * plus the (outlet, stream) pairs with an APPROVED capture in the window. Chunked like the single-stream path.
+   */
+  private async loadVisibilityStreams(
+    clientId: string,
+    cfg: VisibilityConfigSettings,
+    windowKey: string,
+    outletIds: string[],
+    into: VisibilityStreamStatus,
+  ): Promise<void> {
+    const month = windowKey.slice(0, 7);
+    const campaignMonth = campaignRuleApplies(cfg, month);
+    const addDue =(outletId: string, stream: string | null) => {
+      const list = into.dueByOutlet.get(outletId) ?? [];
+      if (!list.includes(stream)) list.push(stream);
+      into.dueByOutlet.set(outletId, list);
+    };
+    for (let i = 0; i < outletIds.length; i += 5000) {
+      const part = outletIds.slice(i, i + 5000);
+      if ((cfg.outletScope ?? []).length > 0) {
+        const rows = await this.prisma.outlet.findMany({
+          where: { AND: [{ id: { in: part } }, visibilityUniverseWhere(clientId, withoutCampaignScope(cfg))] },
+          select: { id: true },
+        });
+        for (const r of rows) addDue(r.id, null);
+      }
+      if (campaignMonth) {
+        // DUE memberships (owner 2027-01-02: captured-only in a switch-off month); outlet clauses AND-ed.
+        const due = visibilityCampaignDueMembershipWhere(cfg, month);
+        const ms = await this.prisma.visibilityCampaignOutlet.findMany({
+          where: {
+            clientId,
+            ...due,
+            outletId: { in: part },
+            outlet: due.outlet
+              ? { AND: [due.outlet as Prisma.OutletWhereInput, visibilityUniverseWhere(clientId, cfg, { month })] }
+              : visibilityUniverseWhere(clientId, cfg, { month }),
+          },
+          select: { outletId: true, campaignId: true },
+        });
+        for (const m of ms) addDue(m.outletId, m.campaignId);
+      }
+      const caps = await this.prisma.visibilityCapture.findMany({
+        where: { clientId, windowKey, status: 'APPROVED', outletId: { in: part } },
+        select: { outletId: true, campaignId: true },
+      });
+      for (const c of caps) into.approved.add(`${c.outletId}|${c.campaignId ?? ''}`);
+    }
   }
 
   /**

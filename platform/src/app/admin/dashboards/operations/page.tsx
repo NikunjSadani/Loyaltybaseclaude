@@ -130,7 +130,8 @@ interface FlagRow {
   status: PlainStatus;
   reasons: Array<'DUPLICATE_PHOTO' | 'OUTSIDE_FENCE'>;
   /** At most 10 listed; duplicateCount is the full figure. */
-  duplicateOf: Array<{ outletCode: string; windowKey: string }>;
+  /** `campaignId` / `stream` ("Standing" or the campaign name) arrive on campaign tenants only — absent on Bajaj. */
+  duplicateOf: Array<{ outletCode: string; windowKey: string; campaignId?: string | null; stream?: string }>;
   duplicateCount?: number;
   outsidePhotos: string[];
 }
@@ -783,7 +784,7 @@ function FlagList({ month, onClose }: { month: string; onClose: () => void }) {
                         <li key={reason}>
                           <span className="font-medium">{REASON_LABEL[reason]}</span>
                           {reason === 'DUPLICATE_PHOTO' && r.duplicateOf.length > 0 && (
-                            <span className="text-gray-500"> — same photo as {r.duplicateOf.slice(0, 3).map((d) => `${d.outletCode} (${monthLabel(d.windowKey.slice(0, 7))})`).join(', ')}{(r.duplicateCount ?? r.duplicateOf.length) > 3 ? ` +${(r.duplicateCount ?? r.duplicateOf.length) - 3} more` : ''}</span>
+                            <span className="text-gray-500"> — same photo as {r.duplicateOf.slice(0, 3).map((d) => `${d.outletCode}${d.stream ? ` · ${d.stream}` : ''} (${monthLabel(d.windowKey.slice(0, 7))})`).join(', ')}{(r.duplicateCount ?? r.duplicateOf.length) > 3 ? ` +${(r.duplicateCount ?? r.duplicateOf.length) - 3} more` : ''}</span>
                           )}
                           {reason === 'OUTSIDE_FENCE' && (
                             <span className="text-gray-500"> — {r.outsidePhotos.length ? r.outsidePhotos.join(', ') : 'recorded outside at capture'}</span>

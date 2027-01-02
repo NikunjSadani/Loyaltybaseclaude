@@ -16,6 +16,7 @@ import { VisibilityMediaService } from './visibility-media.service';
 import { outletContextValues, VisibilityFormSchema } from './visibility-types';
 import { EnabledGuide, guidePhotoFields, loadEnabledGuide } from './visibility-guide.read';
 import { visibilityUniverseWhere } from './visibility-scope.helper';
+import { hasCampaignScopeConfig } from './campaigns/campaigns.contract';
 import {
   formatGuideMonth,
   isGuideMediaKey,
@@ -23,6 +24,7 @@ import {
   normalizeGuideText,
   pickGuideVersion,
   resolveExpectedPosm,
+  shiftGuideMonth,
   validateGuideGrid,
 } from './visibility-guide.resolve';
 import {
@@ -158,14 +160,8 @@ async function loadGuideData(prisma: PrismaService, clientId: string): Promise<A
   };
 }
 
-/** 'YYYY-MM' shifted by n months. */
-export function shiftGuideMonth(month: string, n: number): string {
-  const y = Number(month.slice(0, 4));
-  const m = Number(month.slice(5, 7)) - 1 + n;
-  const year = y + Math.floor(m / 12);
-  const mm = ((m % 12) + 12) % 12;
-  return `${year}-${String(mm + 1).padStart(2, '0')}`;
-}
+/** 'YYYY-MM' shifted by n months — now in the pure leaf visibility-guide.resolve (re-exported for existing importers). */
+export { shiftGuideMonth };
 
 function emptyGrid(): VisibilityGuideGrid {
   return {
@@ -916,6 +912,10 @@ export class VisibilityGuideService {
     }
 
     const settings = await this.tenantSettings.getEffectiveSettings(clientId);
+    // Two capture STREAMS (owner 2027-01-01): these are DISTINCT outlets, deliberately the combined (standing ∪ live
+    // campaign) scope — the guide resolves for an outlet's state / programme in EITHER stream (the rep sees it on the
+    // standing and on each campaign capture), so a campaign-only outlet's state needs a mapping too; counting per
+    // stream would double-count an outlet in both. Same number as the report's `outletsInScope` for this month.
     const groups = await this.prisma.outlet.groupBy({
       by: ['state', 'programName', 'programCategory'],
       where: visibilityUniverseWhere(clientId, settings.visibilityConfig),
@@ -976,7 +976,15 @@ export class VisibilityGuideService {
       const settings = await this.tenantSettings.getEffectiveSettings(clientId);
       const inScope =
         (await this.prisma.outlet.count({
-          where: { AND: [visibilityUniverseWhere(clientId, settings.visibilityConfig), { id: o.id }] },
+          where: {
+            AND: [
+              // Campaigns-on tenants: membership for the previewed month (switch off → the exact call of before).
+              hasCampaignScopeConfig(settings.visibilityConfig)
+                ? visibilityUniverseWhere(clientId, settings.visibilityConfig, { month })
+                : visibilityUniverseWhere(clientId, settings.visibilityConfig),
+              { id: o.id },
+            ],
+          },
         })) > 0;
       outlet = {
         outletCode: o.outletCode,

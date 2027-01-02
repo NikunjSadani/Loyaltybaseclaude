@@ -260,6 +260,11 @@ export interface VisibilityConfig {
    * window closes. Present only when 1–10; absent = 0 (no grace).
    */
   overrideGraceDays?: number;
+  /**
+   * Visibility campaigns (VISIBILITY-CAMPAIGNS-DESIGN.md): ADDITIVE (owner 2027-01-01) — the standing outlets stay, and
+   * each live campaign adds its outlets for its months; the client Visibility Auditor reviews (standing + campaign). Present (true) only when ON; absent = OFF. Gifsy Admin only; needs frequencyPerMonth 1.
+   */
+  campaigns?: boolean;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -681,6 +686,30 @@ export interface SalesEligibleOutlet {
    * submitted this capture — they may still see their own capture's photos.
    */
   ownCapture?: true;
+  /**
+   * Visibility campaigns tenants ONLY (owner 2027-01-01 — TWO CAPTURE STREAMS): the list returns one row PER STREAM, so
+   * a standing outlet that is also in a live campaign appears TWICE (same outletId). `campaignId` null = the STANDING
+   * stream (tenant form); a string = that campaign's stream (campaign form). Absent (Bajaj, switch off) → one row per
+   * outlet, exactly as before.
+   */
+  campaignId?: string | null;
+  /** Stream key: `${outletId}` (standing) or `${outletId}:${campaignId}` (campaign). Campaigns tenants only. */
+  rowKey?: string;
+}
+
+/**
+ * The unique key of one sales list row: the server `rowKey` (campaigns tenants — one row per capture stream), else
+ * `${outletId}:${campaignId}` / `${outletId}` when only `campaignId` came, else the outletId (Bajaj and every other
+ * tenant — one row per outlet, the key of before).
+ */
+export function salesRowKey(o: Pick<SalesEligibleOutlet, 'outletId' | 'campaignId' | 'rowKey'>): string {
+  if (typeof o.rowKey === 'string' && o.rowKey) return o.rowKey;
+  return o.campaignId ? `${o.outletId}:${o.campaignId}` : o.outletId;
+}
+
+/** The campaign stream of a row (a string only for a CAMPAIGN row; undefined for standing / Bajaj rows). */
+export function salesRowCampaignId(o: Pick<SalesEligibleOutlet, 'campaignId'>): string | undefined {
+  return typeof o.campaignId === 'string' && o.campaignId ? o.campaignId : undefined;
 }
 
 /**
@@ -888,6 +917,24 @@ export interface OutletStatusResponse {
   windows: OutletStatusWindow[];
   /** Present (true) only when this tenant lets the caller's level view capture photos. */
   photoView?: true;
+  /**
+   * Visibility campaigns tenants ONLY (switch on — absent on Bajaj / every other tenant): the stream this response is
+   * for (null = the STANDING stream), that stream's campaign card (null = standing), and EVERY live campaign of the
+   * outlet this month — each is a capture stream of its own (`getOutletStatus(outletId, campaign.id)`).
+   */
+  campaignId?: string | null;
+  campaign?: OutletStatusCampaign | null;
+  campaigns?: OutletStatusCampaign[];
+}
+
+/** One live campaign card on the outlet status response (api `SalesCampaignCard`; only the fields the FE reads). */
+export interface OutletStatusCampaign {
+  id: string;
+  name: string;
+  startMonth?: string;
+  endMonth?: string;
+  instructions?: string | null;
+  sampleImages?: Array<{ key: string; url: string }>;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -981,6 +1028,12 @@ export interface VisibilityCaptureRow {
   outletZone?: string | null;
   /** The capture's window has closed (IST) — a re-take / rejection is then final ("Not approved — window closed"). */
   windowClosed?: boolean;
+  /**
+   * Visibility campaigns tenants (switch on, OR switched off with recorded campaign months): the capture's stream —
+   * `campaignId` null = standing; `campaignName` = the campaign's name, or "Standing". Absent (Bajaj) → no stream label.
+   */
+  campaignId?: string | null;
+  campaignName?: string | null;
 }
 
 export interface VisibilityCaptureListResponse {
@@ -1059,6 +1112,10 @@ export interface VisibilityDuplicateMatch {
   captureId: string;
   outletCode: string;
   windowKey: string;
+  /** Campaign tenants only: the other capture's campaign (null = Standing). Absent on Bajaj payloads. */
+  campaignId?: string | null;
+  /** Campaign tenants only: "Standing" or the campaign name. Absent on Bajaj payloads → today's wording. */
+  stream?: string;
 }
 
 /** Permanent review-history event kinds (mirrors the Prisma enum VisibilityReviewAction). */
@@ -1069,7 +1126,9 @@ export type VisibilityReviewAction =
   | 'PHOTO_REJECTED'
   | 'CAPTURE_APPROVED_ALL'
   | 'CAPTURE_REJECTED_ALL'
-  | 'CHANGES_REQUESTED_RESULT';
+  | 'CHANGES_REQUESTED_RESULT'
+  // Visibility campaigns (campaign tenants only): a client Visibility Auditor put the capture on hold for head office.
+  | 'CAPTURE_ON_HOLD';
 
 /** One permanent review-history event (append-only visibility_review_events). */
 export interface VisibilityReviewEvent {
@@ -1155,6 +1214,7 @@ export function reviewActionLabel(
         : 'Approved all photos';
     case 'CAPTURE_REJECTED_ALL': return 'Rejected the whole capture';
     case 'CHANGES_REQUESTED_RESULT': return `Capture moved to "${VISIBILITY_STATUS_WORDS.CHANGES_REQUESTED}"`;
+    case 'CAPTURE_ON_HOLD': return 'Put on hold for head office';
     default: return String(e.action);
   }
 }
@@ -1181,6 +1241,12 @@ export interface VisibilityCaptureDetail extends VisibilityCapture {
    * still running — "Approve anyway" then stays enabled. IST dates 'YYYY-MM-DD'. Absent otherwise.
    */
   overrideGrace?: { windowClosedOn: string; allowedUntil: string };
+  /**
+   * Visibility campaigns tenants ONLY (owner 2027-01-01): Gifsy is VIEW-ONLY on that tenant's visibility photos — the
+   * client's own Visibility Auditor + head office decide. Present → the Gifsy review screen hides every approve / reject
+   * / per-photo control and shows this text. Absent (Bajaj, every other tenant) → the review screen of before.
+   */
+  reviewReadOnlyReason?: string;
   /** Permanent review timeline, newest first (absent on an older API). */
   reviewHistory?: VisibilityReviewEvent[];
   /** Per photo field, every photo it held this window (oldest → newest) + decision / reason / reviewer. */

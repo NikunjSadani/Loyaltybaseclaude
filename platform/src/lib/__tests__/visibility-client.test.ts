@@ -70,6 +70,23 @@ describe('visibilityApi method → URL/verb map', () => {
     expect(calls[2].body).toEqual({ outletId: 'outlet-1', formValues: { photo: 'k' } });
   });
 
+  it('TWO CAPTURE STREAMS: form / outlet-status / submit carry campaignId only when given', () => {
+    visibilityApi.getSalesForm();
+    visibilityApi.getSalesForm('o 1');
+    visibilityApi.getSalesForm('o1', 'camp-1');
+    visibilityApi.getOutletStatus('o1', 'camp-1');
+    visibilityApi.submitCapture({ outletId: 'o1', campaignId: 'camp-1', formValues: { photo: 'k' } });
+
+    expect(calls.map((c) => `${c.verb} ${c.url}`)).toEqual([
+      'GET /api/visibility/sales/form',
+      'GET /api/visibility/sales/form?outletId=o%201',
+      'GET /api/visibility/sales/form?outletId=o1&campaignId=camp-1',
+      'GET /api/visibility/outlet/o1/status?campaignId=camp-1',
+      'POST /api/visibility/capture',
+    ]);
+    expect(calls[4].body).toEqual({ outletId: 'o1', campaignId: 'camp-1', formValues: { photo: 'k' } });
+  });
+
   it('review list + get + approve + reject', () => {
     visibilityApi.listCaptures({ status: 'SUBMITTED', windowKey: '2026-07-P2', page: 2 });
     visibilityApi.getCapture('cap-1');

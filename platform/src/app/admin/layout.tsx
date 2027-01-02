@@ -43,7 +43,12 @@ import {
   PiggyBank,
   HandCoins,
   LoaderPinwheel,
+  Flag,
+  ClipboardCheck,
 } from 'lucide-react';
+import { useVisibilityCampaignNav } from '@/lib/visibility-campaigns-access';
+import { hasCampaignAuditFor, isCampaignsOnFor, VISIBILITY_CAMPAIGNS_ROUTE } from '@/lib/visibility-campaigns-gate';
+import { VISIBILITY_AUDIT_ROUTE } from '@/lib/visibility-audit';
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { appDisplayName } from '@/lib/platform/app-display-name';
 import { useTenantFeatures, ADMIN_FEATURES_URL } from '@/lib/tenant-features';
@@ -141,6 +146,11 @@ const ALL_NAV_ITEMS = [
   // Tenant read-only POSM month report + Excel — CLIENT_ADMIN only (the backend report/tenant[/outlets] routes are
   // @Roles('CLIENT_ADMIN'); a MIS_USER would get a 403), so the item is hidden from MIS_USER.
   { href: '/admin/visibility-reports', label: 'Visibility Reports', icon: FileBarChart2, featureFlag: null, tenantReportOnly: true },
+  // Visibility campaigns (VISIBILITY-CAMPAIGNS-DESIGN.md "Screens"). Campaigns: only while the tenant's switch is on.
+  // Audit: while on OR after a switch-off when the tenant has campaign history (owner 2027-01-02). Campaigns: CLIENT_ADMIN. Audit: CLIENT_ADMIN + an MIS_USER holding a Visibility Auditor grant. Gifsy works from
+  // /admin/visibility, so neither item shows for Gifsy roles (see useVisibilityCampaignNav).
+  { href: VISIBILITY_CAMPAIGNS_ROUTE, label: 'Visibility Campaigns', icon: Flag, featureFlag: null, visibilityCampaignNav: 'campaigns' as const },
+  { href: VISIBILITY_AUDIT_ROUTE, label: 'Visibility Audit', icon: ClipboardCheck, featureFlag: null, visibilityCampaignNav: 'audit' as const },
   {
     href: '/admin/invoices',
     label: 'Visibility Invoices',
@@ -324,7 +334,15 @@ function AdminShell({ children }: { children: React.ReactNode }) {
   // useGifsySettings is hydration-safe (useSyncExternalStore): SSR + the hydration render both use
   // DEFAULT_SETTINGS (Visibility OFF); the cached/server value applies in the re-render right after
   // hydration — the same post-mount tick in which the role-gated items (adminSession) appear.
-  const visibilityEnabled = useGifsySettings().visibilityEnabled === true;
+  const gifsySettings = useGifsySettings();
+  const visibilityEnabled = gifsySettings.visibilityEnabled === true;
+  // Visibility campaigns switch (dormant by default — every tenant without it gets exactly the previous menu).
+  // The Audit entry also stays after a switch-off when the tenant has campaign history (owner 2027-01-02).
+  const campaignNav = useVisibilityCampaignNav(
+    adminSession.role,
+    isCampaignsOnFor(gifsySettings),
+    hasCampaignAuditFor(gifsySettings),
+  );
   const todayLabel = useTodayLabel();
   // Off-portal payments register nav (B7): GIFSY_ADMIN always; CLIENT_ADMIN only when the client has entries.
   const offPortalNavVisible = useOffPortalNavVisible(adminSession.role);
@@ -434,13 +452,16 @@ function AdminShell({ children }: { children: React.ReactNode }) {
         if ((item as { tenantReportOnly?: boolean }).tenantReportOnly && adminSession.canManageSchemes) return false;
         // Master Visibility switch gates the Visibility Approval page AND (ANDed with its own
         // featureFlag) the Visibility Invoices group — both hidden when Visibility is OFF.
+        // Visibility campaigns entries — switch + role (+ the MIS auditor grant), see useVisibilityCampaignNav.
+        const vcNav = (item as { visibilityCampaignNav?: 'campaigns' | 'audit' }).visibilityCampaignNav;
+        if (vcNav) return campaignNav[vcNav];
         if (item.href === '/admin/visibility') return visibilityEnabled;
         if (item.href === '/admin/visibility-reports') return visibilityEnabled && adminSession.role === 'CLIENT_ADMIN';
         if (item.href === '/admin/invoices' && !visibilityEnabled) return false;
         if (!item.featureFlag) return true;
         return !!(features as unknown as Record<string, boolean>)[item.featureFlag];
       }),
-    [menusAllowed, features, adminSession.canManageSchemes, adminSession.role, visibilityEnabled, offPortalNavVisible, assumed, landingSpinWheel],
+    [menusAllowed, features, adminSession.canManageSchemes, adminSession.role, visibilityEnabled, offPortalNavVisible, assumed, landingSpinWheel, campaignNav.campaigns, campaignNav.audit],
   );
 
   // Auto-expand the parent whose child matches the current path. Scans ALL_NAV_ITEMS (not the

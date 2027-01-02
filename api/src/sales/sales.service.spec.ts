@@ -38,6 +38,8 @@ const mockPrisma = {
   kycSubmission: { findFirst: jest.fn(), findMany: jest.fn() },
   // Current-window APPROVED captures for the VISIBILITY pseudo-KPI (team-view).
   visibilityCapture: { findMany: jest.fn() },
+  // Campaign-scope tenants only (two capture streams): the live campaign memberships of the window's month.
+  visibilityCampaignOutlet: { findMany: jest.fn() },
   // Visibility Guide: /sales/me's `visibilityGuideEnabled` (REAL VisibilityGuideService over this mock; default = no row).
   visibilityGuide: { findUnique: jest.fn() },
   visibilityGuideVersion: { findMany: jest.fn() },
@@ -2582,6 +2584,43 @@ describe('SalesService', () => {
         const so1 = res.members.find((m: { id: string }) => m.id === 'so1')!;
         // Only O1 qualifies → den 1, num 1 → 100%.
         expect(so1).toMatchObject({ outletsWithTarget: 1, outletsAchieved: 1, achievedPct: 100 });
+      });
+
+      // Two capture STREAMS (owner 2027-01-01): a campaign-scope tenant. o1 = standing AND in K1, o2 = standing only,
+      // o3 = campaign-only (K1). Approved this window: o1's STANDING capture and o3's K1 capture (o1's K1 visit open).
+      it('campaign-scope tenant: an outlet is achieved only when EVERY stream due has its own approved capture', async () => {
+        primeVisibility();
+        mockTenantSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: { ...VIS_CONFIG, campaigns: true } });
+        mockPrisma.outlet.findMany.mockImplementation(async () => [{ id: 'o1' }, { id: 'o2' }]); // the STANDING universe
+        mockPrisma.visibilityCampaignOutlet.findMany.mockResolvedValue([
+          { outletId: 'o1', campaignId: 'K1' },
+          { outletId: 'o3', campaignId: 'K1' },
+        ]);
+        mockPrisma.visibilityCapture.findMany.mockResolvedValue([
+          { outletId: 'o1', campaignId: null },
+          { outletId: 'o3', campaignId: 'K1' },
+        ]);
+        const res: any = await service.getTeamView(caller, { kpi: 'VISIBILITY' });
+        const so1 = res.members.find((m: { id: string }) => m.id === 'so1')!;
+        const so2 = res.members.find((m: { id: string }) => m.id === 'so2')!;
+        // so1: o1 (standing approved, K1 NOT) + o2 (standing not captured) → 0 of 2 outlets.
+        expect(so1).toMatchObject({ outletsWithTarget: 2, outletsAchieved: 0, achievedPct: 0 });
+        // so2: o3 campaign-only, its K1 visit approved → 1 of 1.
+        expect(so2).toMatchObject({ outletsWithTarget: 1, outletsAchieved: 1, achievedPct: 100 });
+        // Standing universe = the campaign clause dropped; memberships for the window's month; captures carry the stream.
+        const outWhere = mockPrisma.outlet.findMany.mock.calls[0][0].where;
+        expect(JSON.stringify(outWhere)).not.toContain('visibilityCampaignOutlets');
+        const mWhere = mockPrisma.visibilityCampaignOutlet.findMany.mock.calls[0][0].where;
+        const month = currentWindowKey(new Date(), 1).slice(0, 7);
+        expect(mWhere).toMatchObject({ clientId: 'deoleo', removedAt: null, fromMonth: { lte: month }, toMonth: { gte: month } });
+        expect(mockPrisma.visibilityCapture.findMany.mock.calls[0][0].select).toEqual({ outletId: true, campaignId: true });
+      });
+
+      it('Bajaj-shaped (no switch, no periods): no membership read and the capture select is unchanged', async () => {
+        primeVisibility();
+        await service.getTeamView(caller, { kpi: 'VISIBILITY' });
+        expect(mockPrisma.visibilityCampaignOutlet.findMany).not.toHaveBeenCalled();
+        expect(mockPrisma.visibilityCapture.findMany.mock.calls[0][0].select).toEqual({ outletId: true });
       });
 
       it('visibility DISABLED tenant: NO VISIBILITY anywhere and kpi=VISIBILITY falls through to OVERVIEW (byte-identical)', async () => {

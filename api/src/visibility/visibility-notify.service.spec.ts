@@ -24,6 +24,9 @@ import { NotificationsService } from '../notifications/notifications.service';
 const mockPrisma = {
   programSetting: { findMany: jest.fn() },
   outlet: { findMany: jest.fn() },
+  // Campaign tenants only (per-stream reminders) — a Bajaj-shaped run must never touch these.
+  visibilityCampaignOutlet: { findMany: jest.fn() },
+  visibilityCapture: { findMany: jest.fn() },
 };
 const mockTenant = {
   resolveVisibilityCaptureMode: jest.fn(),
@@ -215,5 +218,79 @@ describe('VisibilityNotifyService', () => {
     mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: { ...config, programs: [], subPrograms: [] } });
     await service.runWeeklyReminder();
     expect(mockPrisma.outlet.findMany.mock.calls[0][0].where).not.toHaveProperty('AND');
+  });
+
+  it('Bajaj-shaped tenant (no campaign key): no campaign table / capture read, the standing NOT filter has no campaignId', async () => {
+    mockPrisma.outlet.findMany.mockResolvedValue([outletAssignedTo('u1', 'SO')]);
+    await service.runWeeklyReminder();
+    expect(mockPrisma.visibilityCampaignOutlet.findMany).not.toHaveBeenCalled();
+    expect(mockPrisma.visibilityCapture.findMany).not.toHaveBeenCalled();
+    expect(JSON.stringify(mockPrisma.outlet.findMany.mock.calls[0][0].where)).not.toContain('campaign');
+  });
+
+  // ── Capture STREAMS (owner 2027-01-01): a campaign tenant is reminded per stream ─────────────
+  describe('campaign tenant — per-stream reminders', () => {
+    const member = (outletId: string, campaignId: string, userId: string | null) => ({
+      outletId,
+      campaignId,
+      outlet: { salesAssignments: userId ? [{ salesUser: { userId, hierarchyLevel: { code: 'SO' } } }] : [] },
+    });
+    beforeEach(() => {
+      mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: { ...config, campaigns: true } });
+    });
+
+    it('standing visits (no APPROVED standing capture) + campaign visits (no APPROVED capture of THAT campaign), aggregated per rep', async () => {
+      // Standing stream: o1 (u1) and o2 (u2) still need their standing photo.
+      mockPrisma.outlet.findMany.mockResolvedValue([
+        { id: 'o1', salesAssignments: [{ salesUser: { userId: 'u1', hierarchyLevel: { code: 'SO' } } }] },
+        { id: 'o2', salesAssignments: [{ salesUser: { userId: 'u2', hierarchyLevel: { code: 'SO' } } }] },
+      ]);
+      // Campaign streams this month: o1 in K1 (standing AND campaign → a 2nd visit for u1), o7 in K1 (campaign-only,
+      // u1), o8 in K1 (already approved for K1 → not pending).
+      mockPrisma.visibilityCampaignOutlet.findMany.mockResolvedValue([member('o1', 'K1', 'u1'), member('o7', 'K1', 'u1'), member('o8', 'K1', 'u3')]);
+      mockPrisma.visibilityCapture.findMany.mockResolvedValue([{ outletId: 'o8', campaignId: 'K1' }]);
+      const res = await service.runWeeklyReminder();
+
+      expect(res).toEqual({ tenants: 1, repsNotified: 2, outletsPending: 4 });
+      const byUser = Object.fromEntries(mockNotifications.enqueue.mock.calls.map((c) => [c[0].userId, c[0].body]));
+      expect(byUser['u1']).toContain('3 outlet visits');
+      expect(byUser['u2']).toContain('1 outlet visit still');
+      expect(byUser['u3']).toBeUndefined();
+
+      // Standing NOT filter looks only at STANDING approvals (a campaign approval never fills the standing visit).
+      const standingWhere = mockPrisma.outlet.findMany.mock.calls[0][0].where;
+      expect(standingWhere.NOT).toEqual({
+        visibilityCaptures: { some: { windowKey: expect.any(String), status: 'APPROVED', campaignId: null } },
+      });
+      expect(standingWhere.outletType).toEqual({ code: { in: ['SSS'] } });
+      // Memberships of the CURRENT month, outlet in the month's scope (standing ∪ campaign branch).
+      const mWhere = mockPrisma.visibilityCampaignOutlet.findMany.mock.calls[0][0].where;
+      expect(mWhere).toMatchObject({ clientId: 't1', removedAt: null, campaign: { archivedAt: null } });
+      expect(mWhere.outlet.OR).toHaveLength(2);
+      const capWhere = mockPrisma.visibilityCapture.findMany.mock.calls[0][0].where;
+      expect(capWhere).toMatchObject({ clientId: 't1', status: 'APPROVED', campaignId: { not: null }, outletId: { in: ['o1', 'o7', 'o8'] } });
+    });
+
+    it('the current month outside every campaign period → standing reminders only (no membership read)', async () => {
+      mockSettings.getEffectiveSettings.mockResolvedValue({
+        visibilityConfig: { ...config, campaigns: false, campaignPeriods: [{ fromMonth: '2020-01', toMonth: '2020-02' }] },
+      });
+      mockPrisma.outlet.findMany.mockResolvedValue([outletAssignedTo('u1', 'SO')]);
+      const res = await service.runWeeklyReminder();
+      expect(res).toEqual({ tenants: 1, repsNotified: 1, outletsPending: 1 });
+      expect(mockPrisma.visibilityCampaignOutlet.findMany).not.toHaveBeenCalled();
+      expect(mockNotifications.enqueue.mock.calls[0][0].body).toContain('1 outlet visit still');
+    });
+
+    it('S2 (2027-01-02): switched OFF with THIS month kept as a campaign month → no campaign visit is reminded', async () => {
+      const cur = new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 7); // IST month
+      mockSettings.getEffectiveSettings.mockResolvedValue({
+        visibilityConfig: { ...config, campaignHistory: true, campaignPeriods: [{ fromMonth: cur, toMonth: cur }] },
+      });
+      mockPrisma.outlet.findMany.mockResolvedValue([outletAssignedTo('u1', 'SO')]);
+      const res = await service.runWeeklyReminder();
+      expect(res).toEqual({ tenants: 1, repsNotified: 1, outletsPending: 1 });
+      expect(mockPrisma.visibilityCampaignOutlet.findMany).not.toHaveBeenCalled();
+    });
   });
 });

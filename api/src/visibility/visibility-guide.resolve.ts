@@ -42,6 +42,19 @@ export function isGuideMonth(v: unknown): v is string {
   return typeof v === 'string' && MONTH_RE.test(v);
 }
 
+/**
+ * 'YYYY-MM' shifted by n months. Lives in this PURE leaf (moved from visibility-guide.service, which re-exports it) so
+ * the campaigns contract can use it without importing the guide service (that import formed the cycle
+ * contract → guide.service → scope.helper → contract).
+ */
+export function shiftGuideMonth(month: string, n: number): string {
+  const y = Number(month.slice(0, 4));
+  const m = Number(month.slice(5, 7)) - 1 + n;
+  const year = y + Math.floor(m / 12);
+  const mm = ((m % 12) + 12) % 12;
+  return `${year}-${String(mm + 1).padStart(2, '0')}`;
+}
+
 /** 'YYYY-MM' → 'Nov 2026'. */
 export function formatGuideMonth(month: string): string {
   const m = MONTH_RE.exec(month);

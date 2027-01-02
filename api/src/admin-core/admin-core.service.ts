@@ -166,6 +166,13 @@ import {
 import { approvedPartnerIdsSql, loadApprovedOutletIds } from './dashboards/overview-kyc-scope';
 import { resolveVisibilityProgramLists } from '../visibility/visibility-scope.helper';
 import { resolveSalesPhotoViewLevels } from '../visibility/visibility-photo-levels';
+import {
+  CAMPAIGNS_FREQUENCY_LOCKED_MESSAGE,
+  CAMPAIGNS_HISTORY_FREQUENCY_LOCKED_MESSAGE,
+  CAMPAIGNS_REQUIRED_FREQUENCY,
+  CAMPAIGNS_SWITCH_SETTINGS_PANEL_MESSAGE,
+  hasCampaignScopeConfig,
+} from '../visibility/campaigns/campaigns.contract';
 import { loadMonthStatusCounts } from '../visibility/visibility-metrics';
 import { effectiveMonth, monthEcho, monthRange, toDashboardMonth } from './dashboards/dashboard-month';
 import { isFastTrackRow } from '../kyc/kyc-fast-track.helper';
@@ -2169,6 +2176,79 @@ export class AdminCoreService {
       }
       if ((sentGrace === undefined || sentGrace === null) && graceOf(storedGrace) > 0) {
         dto.value = { ...curGrace, overrideGraceDays: storedGrace } as typeof dto.value;
+      }
+      // Visibility campaigns (VISIBILITY-CAMPAIGNS-DESIGN.md): the switch is OWNER-ONLY and changed ONLY on
+      // PUT /visibility/config. This generic writer refuses any CHANGE to it, carries a stored `true` when the key is
+      // absent (stale-writer safety), and keeps the frequency locked at 1 while it is on. Nothing stored (Bajaj, Deoleo
+      // today) and nothing sent → no branch runs: the value persists exactly as sent.
+      const storedCampaigns = isPlainObj(stored?.settingValue)
+        ? (stored!.settingValue as { campaigns?: unknown }).campaigns === true
+        : false;
+      const curCampaigns = dto.value as Record<string, unknown>;
+      const sentCampaigns = curCampaigns.campaigns;
+      if (sentCampaigns !== undefined && sentCampaigns !== null && (sentCampaigns === true) !== storedCampaigns) {
+        throw new ForbiddenException(CAMPAIGNS_SWITCH_SETTINGS_PANEL_MESSAGE);
+      }
+      if (storedCampaigns) {
+        // An absent frequency reads back as the default (1); only a present value other than 1 is a change.
+        const f = curCampaigns.frequencyPerMonth;
+        if (f !== undefined && f !== null && Number(f) !== CAMPAIGNS_REQUIRED_FREQUENCY) {
+          throw new BadRequestException(CAMPAIGNS_FREQUENCY_LOCKED_MESSAGE);
+        }
+        if (sentCampaigns === undefined || sentCampaigns === null) {
+          dto.value = { ...curCampaigns, campaigns: true } as typeof dto.value;
+        }
+      } else if (isPlainObj(stored?.settingValue) && hasCampaignScopeConfig(stored!.settingValue as Record<string, unknown>)) {
+        // Owner 2027-01-02: a tenant that EVER ran campaigns (lasting marker / periods) keeps one capture a month.
+        const f = curCampaigns.frequencyPerMonth;
+        if (f !== undefined && f !== null && Number(f) !== CAMPAIGNS_REQUIRED_FREQUENCY) {
+          throw new BadRequestException(CAMPAIGNS_HISTORY_FREQUENCY_LOCKED_MESSAGE);
+        }
+      }
+      // The month campaigns were first switched on (owner 2027-01-01) is SERVER-SET on PUT /visibility/config only:
+      // this writer refuses any change to it and carries a stored value when the key is absent. Nothing stored and
+      // nothing sent (Bajaj) → no branch runs.
+      const storedFromMonth = isPlainObj(stored?.settingValue)
+        ? (stored!.settingValue as { campaignsFromMonth?: unknown }).campaignsFromMonth
+        : undefined;
+      const curFrom = dto.value as Record<string, unknown>;
+      const sentFromMonth = curFrom.campaignsFromMonth;
+      if (sentFromMonth !== undefined && sentFromMonth !== null && sentFromMonth !== storedFromMonth) {
+        throw new ForbiddenException(CAMPAIGNS_SWITCH_SETTINGS_PANEL_MESSAGE);
+      }
+      if ((sentFromMonth === undefined || sentFromMonth === null) && typeof storedFromMonth === 'string') {
+        dto.value = { ...curFrom, campaignsFromMonth: storedFromMonth } as typeof dto.value;
+      }
+      // The months campaigns ran (`campaignPeriods`, owner 2027-01-01) — server-owned the same way: an ABSENT key carries
+      // the stored periods; any different value → 403; nothing stored and nothing sent (Bajaj) → no branch runs.
+      const storedPeriods = isPlainObj(stored?.settingValue)
+        ? (stored!.settingValue as { campaignPeriods?: unknown }).campaignPeriods
+        : undefined;
+      const curPeriods = dto.value as Record<string, unknown>;
+      const sentPeriods = curPeriods.campaignPeriods;
+      if (
+        sentPeriods !== undefined &&
+        sentPeriods !== null &&
+        JSON.stringify(sentPeriods) !== JSON.stringify(storedPeriods ?? null)
+      ) {
+        throw new ForbiddenException(CAMPAIGNS_SWITCH_SETTINGS_PANEL_MESSAGE);
+      }
+      if ((sentPeriods === undefined || sentPeriods === null) && Array.isArray(storedPeriods) && storedPeriods.length > 0) {
+        dto.value = { ...curPeriods, campaignPeriods: storedPeriods } as typeof dto.value;
+      }
+      // The lasting campaign marker (`campaignHistory`, owner 2027-01-02) — server-owned the same way: a stored `true`
+      // is carried when the key is absent; any change (sent ≠ stored) → 403; nothing stored and nothing sent (Bajaj) →
+      // no branch runs.
+      const storedHistory = isPlainObj(stored?.settingValue)
+        ? (stored!.settingValue as { campaignHistory?: unknown }).campaignHistory === true
+        : false;
+      const curHistory = dto.value as Record<string, unknown>;
+      const sentHistory = curHistory.campaignHistory;
+      if (sentHistory !== undefined && sentHistory !== null && (sentHistory === true) !== storedHistory) {
+        throw new ForbiddenException(CAMPAIGNS_SWITCH_SETTINGS_PANEL_MESSAGE);
+      }
+      if ((sentHistory === undefined || sentHistory === null) && storedHistory) {
+        dto.value = { ...curHistory, campaignHistory: true } as typeof dto.value;
       }
     }
 

@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { TenantService } from '../tenant/tenant.service';
 import {
@@ -11,10 +11,31 @@ import { visibilityReportScopeError, windowRangeUtc } from './visibility-report-
 import { Prisma } from '@prisma/client';
 import {
   VISIBILITY_KYC_DATE_FALLBACK_NOTE,
+  visibilityCampaignDueMembershipWhere,
   visibilityProgramScope,
   visibilityWindowUniverseWhere,
+  withoutCampaignScope,
 } from './visibility-scope.helper';
 import {
+  CAMPAIGN_NOT_FOUND_MESSAGE,
+  CAMPAIGNS_OFF_MESSAGE,
+  campaignRuleApplies,
+  hasCampaignScopeConfig,
+  STANDING_CAMPAIGN_FILTER,
+  STANDING_CAMPAIGN_LABEL,
+} from './campaigns/campaigns.contract';
+
+/**
+ * S9: a `campaignId` filter on a tenant whose campaigns switch is OFF is refused (400, plain words) instead of being
+ * silently ignored. Absent / empty → nothing (every existing call — Bajaj never sends it — is unchanged).
+ */
+export function assertNoCampaignFilterWhenOff(campaignId: string | null | undefined): void {
+  if (typeof campaignId === 'string' && campaignId.trim() !== '') {
+    throw new BadRequestException(CAMPAIGNS_OFF_MESSAGE);
+  }
+}
+import {
+  campaignStreamKey,
   monthCaptureWhere,
   monthWindows,
   PLAIN_STATUSES,
@@ -59,7 +80,32 @@ export interface ReportSlot {
   reviewedBy: string | null;
   reviewedOn: Date | null;
   imported: boolean;
+  /**
+   * Visibility campaigns (campaign-scope tenants ONLY — switch on or recorded periods; never set otherwise): the slot's STREAM — null = the standing
+   * stream ("Standing"), else the campaign whose live membership this slot is — and whether its capture is On hold
+   * (SUBMITTED + holdAt). A standing outlet also in a campaign that month has two slots (one per stream).
+   */
+  campaignId?: string | null;
+  campaignName?: string | null;
+  onHold?: boolean;
 }
+
+/** The report query (month / window + the campaigns-on-only campaign filter). */
+export interface ReportScopeQuery {
+  month?: string;
+  windowKey?: string;
+  /**
+   * Campaigns-on tenants only: a campaign id → that campaign's stream only; STANDING_CAMPAIGN_FILTER ('STANDING') → the
+   * standing stream only; absent → both. Accepted while the switch is on OR campaign periods are recorded
+   * (hasCampaignScopeConfig); refused (400, S9) on a tenant with neither.
+   */
+  campaignId?: string;
+}
+
+/** Campaign-name label for a visit with no campaign found (campaigns-on tenants only). */
+export const REPORT_NO_CAMPAIGN_LABEL = STANDING_CAMPAIGN_LABEL;
+/** A stamped campaign id whose campaign row can no longer be read (never a silent blank). */
+export const REPORT_CAMPAIGN_MISSING_LABEL = 'Campaign no longer on file';
 
 export interface StatusTally {
   /** Visits due (outlet × window). In an IMPORTED month: only the visits the old app recorded. */
@@ -87,9 +133,7 @@ export interface BreakdownRow extends StatusTally {
   label: string;
 }
 
-export interface ReportOutletsQuery {
-  month?: string;
-  windowKey?: string;
+export interface ReportOutletsQuery extends ReportScopeQuery {
   status?: PlainStatus;
   group?: ReportGroup;
   groupKey?: string;
@@ -229,10 +273,15 @@ export class VisibilityReportService {
    * 400 before any file for a Visibility report scope that cannot exist: a future month, or a window the programme's
    * frequency has no such period for (unless captures for that window key exist — an older frequency's window).
    */
-  async assertExportScope(clientId: string, query: { month?: string; windowKey?: string }, now = new Date()): Promise<void> {
+  async assertExportScope(clientId: string, query: ReportScopeQuery, now = new Date()): Promise<void> {
     const windowKey = query.windowKey?.trim() || undefined;
     const month = query.month?.trim() || undefined;
-    const freq = (await this.getConfig(clientId)).frequencyPerMonth ?? 1;
+    const config = await this.getConfig(clientId);
+    const freq = config.frequencyPerMonth ?? 1;
+    // Campaign-scope tenants (switch on, or off with recorded periods — same rule as buildSlots): an unknown campaign
+    // filter is a 404 before any file is queued; no campaign scope information at all → a filter is a 400 (S9).
+    if (hasCampaignScopeConfig(config)) await this.resolveCampaignFilter(clientId, query.campaignId);
+    else assertNoCampaignFilterWhenOff(query.campaignId);
     const hasCaptures = windowKey
       ? (await this.prisma.visibilityCapture.count({ where: { clientId, windowKey } })) > 0
       : false;
@@ -262,11 +311,20 @@ export class VisibilityReportService {
   }
 
   /** Build the slot table for a selection (the single source for tiles, breakdowns and lists). */
-  private async buildSlots(clientId: string, q: { month?: string; windowKey?: string }) {
+  private async buildSlots(clientId: string, q: ReportScopeQuery) {
     const config = await this.getConfig(clientId);
     const now = new Date();
     const freq = config.frequencyPerMonth;
     const sel = this.selection(q, freq, now);
+    // Visibility campaigns — the stream DISPLAY keys (campaignId / campaign / onHold, the echoed filter) and the campaign
+    // filter follow hasCampaignScopeConfig: switch on, OR switched off with recorded campaign periods (past campaign
+    // months still hold two captures per outlet-month — standing + campaign — which must stay distinguishable). Neither
+    // (Bajaj and every other tenant): `campaignsOn` is false, campaignFilter is null, and every query / payload below is
+    // exactly what it was before. (The name is kept for the callers; it means "campaign keys shown".)
+    const campaignsOn = hasCampaignScopeConfig(config);
+    // A campaign filter sent with no campaign scope information is refused in plain words (never silently ignored — S9).
+    if (!campaignsOn) assertNoCampaignFilterWhenOff(q.campaignId);
+    const campaignFilter = campaignsOn ? await this.resolveCampaignFilter(clientId, q.campaignId) : null;
     const selectedKeys = sel.selected.map((w) => w.key);
     const closedByKey = new Map(sel.selected.map((w) => [w.key, w.closed]));
     const scoped = config.outletScope.length > 0;
@@ -296,15 +354,41 @@ export class VisibilityReportService {
     // In scope PER WINDOW — THE per-window universe the Excel "Not captured" sheet uses (visibilityWindowUniverseWhere):
     // a CLOSED window counts the outlets that existed, were active and KYC-approved during it; an open window counts
     // today's in-scope outlets. Tiles, breakdowns, the outlet list and notCounted all follow it.
+    //
+    // CAPTURE STREAMS (owner 2027-01-01 — visibility-metrics "Capture STREAMS"): a tenant with campaign scope
+    // information (switch on OR recorded campaign periods) has one slot per (outlet, window, STREAM): the STANDING
+    // stream (the standing universe — withoutCampaignScope(config) — matched to captures with campaignId NULL) and one
+    // CAMPAIGN stream per live membership of the window's month (month inside a campaign period only; the outlet in the
+    // month's full universe AND a member of that campaign — matched to captures with that campaignId). An outlet in both
+    // has TWO slots (two outlet-list rows). Every tile / breakdown count is over SLOTS; `outletsInScope` stays the number
+    // of DISTINCT outlets. Tenants without any campaign key (Bajaj) keep the single-universe code below byte-for-byte.
+    const streamed = hasCampaignScopeConfig(config);
+    const campaignMonth = streamed && campaignRuleApplies(config, sel.month);
+    const windowOf = (key: string) => {
+      const w = sel.selected.find((x) => x.key === key)!;
+      return { ...windowRangeUtc(key, freq), closed: w.closed };
+    };
     const universeByKey = new Map(
-      sel.selected.map((w) => {
-        const range = windowRangeUtc(w.key, freq);
-        return [w.key, visibilityWindowUniverseWhere(clientId, config, { ...range, closed: w.closed })] as const;
-      }),
+      sel.selected.map((w) => [w.key, visibilityWindowUniverseWhere(clientId, config, windowOf(w.key))] as const),
     );
+    // Captures counted / not counted under the campaign filter belong to that stream only (a capture of ANOTHER
+    // stream is not "out of scope" of this one — it is simply not in this view).
+    const captureCampaignWhere: Prisma.VisibilityCaptureWhereInput =
+      campaignFilter === STANDING_CAMPAIGN_FILTER ? { campaignId: null } : campaignFilter ? { campaignId: campaignFilter } : {};
+    const wantStanding = campaignFilter === null || campaignFilter === STANDING_CAMPAIGN_FILTER;
+    const wantCampaigns = campaignFilter !== STANDING_CAMPAIGN_FILTER;
     type ReportOutlet = { id: string; outletCode: string; name: string; programName: string | null; programCategory: string | null };
+    const outletSelect = { id: true, outletCode: true, name: true, programName: true, programCategory: true } as const;
     const outletById = new Map<string, ReportOutlet>();
     const inScopeByKey = new Map<string, Set<string>>();
+    /** `${outletId}|${windowKey}` → the slot's streams (null = standing; else the campaign id), in slot order. */
+    const streamsBySlot = new Map<string, Array<string | null>>();
+    const addStream = (outletId: string, key: string, stream: string | null) => {
+      const k = `${outletId}|${key}`;
+      const list = streamsBySlot.get(k) ?? [];
+      if (!list.includes(stream)) list.push(stream);
+      streamsBySlot.set(k, list);
+    };
     const captureSelect = {
       id: true,
       outletId: true,
@@ -320,34 +404,103 @@ export class VisibilityReportService {
       submittedBySalesUserId: true,
       submittedBy: { select: { employeeCode: true, user: { select: { name: true } } } },
     } as const;
-    const captures: Array<Prisma.VisibilityCaptureGetPayload<{ select: typeof captureSelect }>> = [];
-    // Loud, never silent: captures in the selection we do NOT count (outlet not in that window's scope), and why.
+    // Campaign tenants: also the capture's stream (campaign) + hold marker (never selected for any other tenant).
+    const select = streamed ? { ...captureSelect, campaignId: true, holdAt: true } : captureSelect;
+    type ReportCapture = Prisma.VisibilityCaptureGetPayload<{ select: typeof captureSelect }> & { campaignId?: string | null };
+    const captures: ReportCapture[] = [];
+    // Loud, never silent: captures in the selection we do NOT count (outlet not in that window's scope / stream), and why.
     let outOfScope = 0;
-    if (!scoped) {
-      outOfScope = await this.prisma.visibilityCapture.count({ where: { clientId, windowKey: { in: selectedKeys } } });
-    }
-    for (const key of scoped ? selectedKeys : []) {
-      const where = universeByKey.get(key)!;
-      const rows = await this.prisma.outlet.findMany({
-        where,
-        select: { id: true, outletCode: true, name: true, programName: true, programCategory: true },
-        orderBy: { outletCode: 'asc' },
-      });
-      const ids = new Set<string>();
-      for (const o of rows) {
-        ids.add(o.id);
-        if (!outletById.has(o.id)) outletById.set(o.id, o);
+    if (!streamed) {
+      if (!scoped) {
+        outOfScope = await this.prisma.visibilityCapture.count({
+          where: { clientId, windowKey: { in: selectedKeys } },
+        });
       }
-      inScopeByKey.set(key, ids);
-      captures.push(
-        ...(await this.prisma.visibilityCapture.findMany({
-          where: { clientId, windowKey: { in: [key] }, outlet: where },
-          select: captureSelect,
-        })),
-      );
-      outOfScope += await this.prisma.visibilityCapture.count({
-        where: { clientId, windowKey: { in: [key] }, NOT: { outlet: where } },
-      });
+      for (const key of scoped ? selectedKeys : []) {
+        const where = universeByKey.get(key)!;
+        const rows = await this.prisma.outlet.findMany({
+          where,
+          select: outletSelect,
+          orderBy: { outletCode: 'asc' },
+        });
+        const ids = new Set<string>();
+        for (const o of rows) {
+          ids.add(o.id);
+          if (!outletById.has(o.id)) outletById.set(o.id, o);
+          addStream(o.id, key, null);
+        }
+        inScopeByKey.set(key, ids);
+        captures.push(
+          ...((await this.prisma.visibilityCapture.findMany({
+            where: { clientId, windowKey: { in: [key] }, outlet: where },
+            select,
+          })) as ReportCapture[]),
+        );
+        outOfScope += await this.prisma.visibilityCapture.count({
+          where: { clientId, windowKey: { in: [key] }, NOT: { outlet: where } },
+        });
+      }
+    } else {
+      for (const key of selectedKeys) {
+        const ids = new Set<string>();
+        // STANDING stream: the standing universe ↔ captures with campaignId NULL. (An empty outlet scope simply matches
+        // no outlet — every standing capture is then "out of scope", as before.)
+        if (wantStanding) {
+          const standing = visibilityWindowUniverseWhere(clientId, withoutCampaignScope(config), windowOf(key));
+          const rows = await this.prisma.outlet.findMany({ where: standing, select: outletSelect, orderBy: { outletCode: 'asc' } });
+          for (const o of rows) {
+            ids.add(o.id);
+            if (!outletById.has(o.id)) outletById.set(o.id, o);
+            addStream(o.id, key, null);
+          }
+          captures.push(
+            ...((await this.prisma.visibilityCapture.findMany({
+              where: { clientId, windowKey: { in: [key] }, campaignId: null, outlet: standing },
+              select,
+            })) as ReportCapture[]),
+          );
+          outOfScope += await this.prisma.visibilityCapture.count({
+            where: { clientId, windowKey: { in: [key] }, campaignId: null, NOT: { outlet: standing } },
+          });
+        }
+        // CAMPAIGN streams: one per live membership of the month (outlet in the month's full universe) ↔ captures of
+        // that campaign. A campaign capture with no such membership (outlet removed from / never in that campaign for
+        // the month, or the month is outside every campaign period) is counted loudly as "out of scope".
+        if (wantCampaigns) {
+          const memberKeys = new Set<string>();
+          if (campaignMonth) {
+            // DUE memberships (owner 2027-01-02: captured-only in a switch-off month); outlet clauses AND-ed.
+            const due = visibilityCampaignDueMembershipWhere(config, sel.month);
+            const ms = await this.prisma.visibilityCampaignOutlet.findMany({
+              where: {
+                clientId,
+                ...due,
+                ...(campaignFilter ? { campaignId: campaignFilter } : {}),
+                outlet: due.outlet
+                  ? { AND: [due.outlet as Prisma.OutletWhereInput, universeByKey.get(key)!] }
+                  : universeByKey.get(key)!,
+              },
+              select: { outletId: true, campaignId: true, outlet: { select: outletSelect } },
+              orderBy: [{ addedAt: 'asc' }, { id: 'asc' }],
+            });
+            for (const m of ms) {
+              memberKeys.add(campaignStreamKey(m.outletId, m.campaignId));
+              ids.add(m.outletId);
+              if (!outletById.has(m.outletId)) outletById.set(m.outletId, m.outlet);
+              addStream(m.outletId, key, m.campaignId);
+            }
+          }
+          const campaignCaps = (await this.prisma.visibilityCapture.findMany({
+            where: { clientId, windowKey: { in: [key] }, campaignId: campaignFilter ? campaignFilter : { not: null } },
+            select,
+          })) as ReportCapture[];
+          for (const c of campaignCaps) {
+            if (c.campaignId && memberKeys.has(campaignStreamKey(c.outletId, c.campaignId))) captures.push(c);
+            else outOfScope += 1;
+          }
+        }
+        inScopeByKey.set(key, ids);
+      }
     }
     const outlets = [...outletById.values()].sort((x, y) => (x.outletCode < y.outletCode ? -1 : x.outletCode > y.outletCode ? 1 : 0));
     const otherWindow = sel.windowKey
@@ -356,6 +509,7 @@ export class VisibilityReportService {
           where: {
             ...monthCaptureWhere(clientId, sel.month),
             windowKey: { startsWith: `${sel.month}-P`, notIn: sel.windows.map((w) => w.key) },
+            ...captureCampaignWhere,
           },
         });
 
@@ -395,60 +549,109 @@ export class VisibilityReportService {
       for (const r of rows) reviewerName.set(r.id, r.name ?? '');
     }
 
-    const capByKey = new Map(captures.map((c) => [`${c.outletId}|${c.windowKey}`, c]));
+    // Campaigns on: campaign names (one read) — the slot's stream names its campaign. Never read for any other tenant.
+    const campaignNameById = new Map<string, string>();
+    if (campaignsOn) {
+      const rows = await this.prisma.visibilityCampaign.findMany({ where: { clientId }, select: { id: true, name: true } });
+      for (const r of rows) campaignNameById.set(r.id, r.name);
+    }
+    /** Campaigns-on keys of a slot: its STREAM (null = standing) + whether its capture is On hold. */
+    const campaignOf = (stream: string | null, c: unknown): { campaignId?: string | null; campaignName?: string | null; onHold?: boolean } => {
+      if (!campaignsOn) return {};
+      const ext = (c ?? null) as { holdAt?: Date | null; status?: string } | null;
+      return {
+        campaignId: stream,
+        campaignName: stream ? campaignNameById.get(stream) ?? null : null,
+        onHold: !!ext && ext.status === 'SUBMITTED' && !!ext.holdAt,
+      };
+    };
+
+    // One capture per (outlet, window, stream) — the two partial unique indexes guarantee it. Bajaj: every capture is
+    // the standing stream (campaignId never selected → '').
+    const capKey = (outletId: string, windowKey: string, stream: string | null | undefined) => `${outletId}|${windowKey}|${stream ?? ''}`;
+    const capByKey = new Map(captures.map((c) => [capKey(c.outletId, c.windowKey, c.campaignId), c]));
     const slots: ReportSlot[] = [];
     for (const o of outlets) {
       const repId = repByOutlet.get(o.id) ?? null;
       const managerId = repId ? managerByRep.get(repId) ?? null : null;
       for (const key of selectedKeys) {
         if (!inScopeByKey.get(key)?.has(o.id)) continue; // not in scope for THIS window (e.g. approved after it closed)
-        const c = capByKey.get(`${o.id}|${key}`) ?? null;
-        const wClass = classByKey.get(key) ?? 'portal';
-        // Old-app window: only the visits the old app recorded are listed (no capture = not tracked, not a slot).
-        if (wClass === 'old' && !c) continue;
-        const rev = c ? reviewerOf.get(c.id) : undefined;
-        const imported = !!c && isImportedVisibilityCapture(c.formValues);
-        slots.push({
-          outletId: o.id,
-          outletCode: o.outletCode,
-          outletName: o.name,
-          programme: o.programName ?? null,
-          subProgramme: o.programCategory ?? null,
-          windowKey: key,
-          windowClosed: closedByKey.get(key) ?? false,
-          status: plainStatusOf(c?.status ?? null, closedByKey.get(key) ?? false, wClass === 'old', wClass === 'part-old'),
-          captureId: c?.id ?? null,
-          repId,
-          repName: repId ? people.get(repId)?.name ?? null : null,
-          repCode: repId ? people.get(repId)?.code ?? null : null,
-          managerId,
-          managerName: managerId ? people.get(managerId)?.name ?? null : null,
-          capturedBy: c
-            ? imported
-              ? IMPORTED_LABEL
-              : c.submittedBy
-                ? `${c.submittedBy.user?.name ?? 'Rep'}${c.submittedBy.employeeCode ? ` (${c.submittedBy.employeeCode})` : ''}`
-                : 'Rep (no longer on file)'
-            : null,
-          capturedOn: c ? c.capturedAt ?? c.receivedAt : null,
-          reviewedBy: rev?.userId ? reviewerName.get(rev.userId) || null : null,
-          reviewedOn: rev?.at ?? null,
-          imported,
-        });
+        // One slot per STREAM of the outlet-window (Bajaj: always exactly one — the standing stream).
+        for (const stream of streamsBySlot.get(`${o.id}|${key}`) ?? []) {
+          const c = capByKey.get(capKey(o.id, key, stream)) ?? null;
+          const wClass = classByKey.get(key) ?? 'portal';
+          // Old-app window: only the visits the old app recorded are listed (no capture = not tracked, not a slot).
+          if (wClass === 'old' && !c) continue;
+          const rev = c ? reviewerOf.get(c.id) : undefined;
+          const imported = !!c && isImportedVisibilityCapture(c.formValues);
+          slots.push({
+            outletId: o.id,
+            outletCode: o.outletCode,
+            outletName: o.name,
+            programme: o.programName ?? null,
+            subProgramme: o.programCategory ?? null,
+            windowKey: key,
+            windowClosed: closedByKey.get(key) ?? false,
+            status: plainStatusOf(c?.status ?? null, closedByKey.get(key) ?? false, wClass === 'old', wClass === 'part-old'),
+            captureId: c?.id ?? null,
+            repId,
+            repName: repId ? people.get(repId)?.name ?? null : null,
+            repCode: repId ? people.get(repId)?.code ?? null : null,
+            managerId,
+            managerName: managerId ? people.get(managerId)?.name ?? null : null,
+            capturedBy: c
+              ? imported
+                ? IMPORTED_LABEL
+                : c.submittedBy
+                  ? `${c.submittedBy.user?.name ?? 'Rep'}${c.submittedBy.employeeCode ? ` (${c.submittedBy.employeeCode})` : ''}`
+                  : 'Rep (no longer on file)'
+              : null,
+            capturedOn: c ? c.capturedAt ?? c.receivedAt : null,
+            reviewedBy: rev?.userId ? reviewerName.get(rev.userId) || null : null,
+            reviewedOn: rev?.at ?? null,
+            imported,
+            ...campaignOf(stream, c),
+          });
+        }
       }
     }
     return {
       config, sel, slots, notCounted: { outOfScope, otherWindow }, outletsInScope: outlets.length, importedMonth, goLive,
-      anyClosed: sel.selected.some((w) => w.closed),
+      anyClosed: sel.selected.some((w) => w.closed), campaignsOn, campaignFilter,
     };
   }
 
+  /**
+   * Campaigns-on tenants: the `campaignId` filter, checked against THIS tenant's campaigns (404 for an unknown / other
+   * tenant's id — never an empty report that looks like "no visits"). Absent / blank → no filter.
+   */
+  private async resolveCampaignFilter(clientId: string, campaignId: string | undefined): Promise<string | null> {
+    const id = campaignId?.trim();
+    if (!id) return null;
+    // "Standing (no campaign)" — the outlets / captures that are not in a campaign (additive model, owner 2027-01-01).
+    if (id === STANDING_CAMPAIGN_FILTER) return STANDING_CAMPAIGN_FILTER;
+    const found = await this.prisma.visibilityCampaign.findFirst({ where: { id, clientId }, select: { id: true } });
+    if (!found) throw new NotFoundException(CAMPAIGN_NOT_FOUND_MESSAGE);
+    return found.id;
+  }
+
   /** The month report: tiles + breakdowns. */
-  private async computeReport(clientId: string, q: { month?: string; windowKey?: string }) {
-    const { config, sel, slots, notCounted, outletsInScope, importedMonth, goLive, anyClosed } = await this.buildSlots(clientId, q);
+  private async computeReport(clientId: string, q: ReportScopeQuery) {
+    const { config, sel, slots, notCounted, outletsInScope, importedMonth, goLive, anyClosed, campaignsOn, campaignFilter } =
+      await this.buildSlots(clientId, q);
     const t = tallySlots(slots, !importedMonth);
     const programScope = visibilityProgramScope(config);
     const allClosed = sel.selected.length > 0 && sel.selected.every((w) => w.closed);
+    // Campaigns on ONLY: an On hold count (a subset of "waiting" — held captures stay SUBMITTED) on the summary and on
+    // every breakdown row, and the campaign filter echoed. Off → the exact payload of before (no new key).
+    const summary = campaignsOn ? { ...t, onHold: slots.filter((s) => s.onHold).length } : t;
+    const rowsOf = (group: ReportGroup) => {
+      const rows = breakdown(slots, group, !importedMonth);
+      if (!campaignsOn) return rows;
+      const held = new Map<string, number>();
+      for (const s of slots) if (s.onHold) held.set(groupKeyOf(s, group).key, (held.get(groupKeyOf(s, group).key) ?? 0) + 1);
+      return rows.map((r) => ({ ...r, onHold: held.get(r.key) ?? 0 }));
+    };
     return {
       month: sel.month,
       /** The single window selected, or null = every window of the month. */
@@ -470,13 +673,14 @@ export class VisibilityReportService {
       portalGoLive: goLive ? goLive.toISOString() : null,
       /** Present when a closed window is selected: how "in scope then" is decided (KYC date, with its fallback). */
       ...(anyClosed ? { pastWindowScopeNote: VISIBILITY_KYC_DATE_FALLBACK_NOTE } : {}),
-      summary: t,
+      summary,
       notCounted,
       breakdowns: {
-        programme: breakdown(slots, 'programme', !importedMonth),
-        rep: breakdown(slots, 'rep', !importedMonth),
-        manager: breakdown(slots, 'manager', !importedMonth),
+        programme: rowsOf('programme'),
+        rep: rowsOf('rep'),
+        manager: rowsOf('manager'),
       },
+      ...(campaignsOn ? { campaignId: campaignFilter } : {}),
     };
   }
 
@@ -486,7 +690,7 @@ export class VisibilityReportService {
       throw new BadRequestException(`status must be one of ${PLAIN_STATUSES.join(', ')}`);
     }
     if (q.group && !q.groupKey) throw new BadRequestException('groupKey is required with group.');
-    const { sel, slots } = await this.buildSlots(clientId, q);
+    const { sel, slots, campaignsOn, campaignFilter } = await this.buildSlots(clientId, q);
     const filtered = slots.filter(
       (s) => (!q.status || s.status === q.status) && (!q.group || groupKeyOf(s, q.group).key === q.groupKey),
     );
@@ -508,6 +712,15 @@ export class VisibilityReportService {
       reviewedBy: s.reviewedBy,
       reviewedOn: s.reviewedOn,
       imported: s.imported,
+      // Campaigns-on tenants only: the slot's stream — campaign name, or "Standing" for the standing stream — + On hold.
+      // An outlet in both streams has two rows, told apart by campaignId (null = Standing) / campaign.
+      ...(campaignsOn
+        ? {
+            campaignId: s.campaignId ?? null,
+            campaign: s.campaignName ?? (s.campaignId ? REPORT_CAMPAIGN_MISSING_LABEL : REPORT_NO_CAMPAIGN_LABEL),
+            onHold: s.onHold === true,
+          }
+        : {}),
     }));
     return {
       month: sel.month,
@@ -518,6 +731,7 @@ export class VisibilityReportService {
       groupLabel: q.group ? (filtered[0] ? groupKeyOf(filtered[0], q.group).label : null) : null,
       rows,
       pagination: { page, pageSize, total: filtered.length, pages: Math.max(1, Math.ceil(filtered.length / pageSize)) },
+      ...(campaignsOn ? { campaignId: campaignFilter } : {}),
     };
   }
 
@@ -527,14 +741,14 @@ export class VisibilityReportService {
   }
 
   /** GIFSY admin month report (default = current IST month, every window). */
-  async gifsyReport(user: JwtPayload, q: { month?: string; windowKey?: string } = {}) {
+  async gifsyReport(user: JwtPayload, q: ReportScopeQuery = {}) {
     this.assertGifsy(user);
     await this.assertEnabled(user.clientId);
     return this.computeReport(user.clientId, q);
   }
 
   /** CLIENT_ADMIN read-only month report (same shape as the GIFSY report). */
-  async tenantReport(user: JwtPayload, q: { month?: string; windowKey?: string } = {}) {
+  async tenantReport(user: JwtPayload, q: ReportScopeQuery = {}) {
     await this.assertEnabled(user.clientId);
     return this.computeReport(user.clientId, q);
   }

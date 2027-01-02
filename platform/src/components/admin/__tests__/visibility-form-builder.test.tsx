@@ -93,6 +93,16 @@ describe('VISFORM — VisibilityFormBuilder', () => {
     expect(await screen.findByLabelText('Upload sample image')).toBeInTheDocument();
   });
 
+  it('VISFORM3b: the tenant Form tab (no campaign source) never gets the read-only fieldset — every control editable', async () => {
+    render(<VisibilityFormBuilder />);
+    fireEvent.click(await screen.findByRole('button', { name: /add field/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Camera Rear-camera capture/i }));
+    expect(await screen.findByLabelText('Camera instruction')).toBeEnabled();
+    expect(screen.queryByTestId('form-builder-read-only-fields')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Capture GPS on submit' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: /add field/i })).toBeEnabled();
+  });
+
   it('VISFORM5: the local validator accepts a clause keyed on the reserved Outlet Sub-Program source', () => {
     const schema: VisibilityFormSchema = {
       captureGpsOnSubmit: false,
@@ -315,7 +325,8 @@ describe('VISFORM — VisibilityFormBuilder', () => {
     });
     render(<VisibilityFormBuilder />);
 
-    expect(await screen.findByTestId('geo-fence-no-gps-warning')).toBeInTheDocument();
+    // The tenant Form tab (Gifsy) keeps its wording exactly (campaign forms word the way out per role instead).
+    expect(await screen.findByTestId('geo-fence-no-gps-warning')).toHaveTextContent('(or disable the geo-fence on the Config tab)');
     const saveBtn = await screen.findByRole('button', { name: /save form/i });
     expect(saveBtn).toBeDisabled();
     fireEvent.click(saveBtn);

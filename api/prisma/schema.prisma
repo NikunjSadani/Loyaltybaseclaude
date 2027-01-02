@@ -387,6 +387,9 @@ enum VisibilityReviewAction {
   CAPTURE_APPROVED_ALL // approve-all
   CAPTURE_REJECTED_ALL // reject-all (whole capture) — reasonCode/reason set
   CHANGES_REQUESTED_RESULT // a per-photo rejection moved the capture INTO Needs re-take
+  // Visibility campaigns (VISIBILITY-CAMPAIGNS-DESIGN.md): a client Visibility Auditor put the capture on hold for head
+  // office (reason set). NOT a status change — the capture stays SUBMITTED. Added in its own migration (ALTER TYPE).
+  CAPTURE_ON_HOLD
 }
 
 enum TicketStatus {
@@ -1390,6 +1393,8 @@ model Outlet {
   kycSubmissions        KycSubmission[]
   // Visibility (POSM) photo-captures anchored to this outlet, one current row per window.
   visibilityCaptures    VisibilityCapture[]
+  // Visibility campaigns (VISIBILITY-CAMPAIGNS-DESIGN.md): campaign memberships of this outlet. Prisma-only back-relation.
+  visibilityCampaignOutlets VisibilityCampaignOutlet[]
   // Wave-0 scheme data-collection: roster rows that matched (linked to) this outlet.
   schemeRosterEntries   SchemeOutlet[]         @relation("SchemeRosterOutlet")
   // Spin-the-Wheel list entries linked to this outlet. Prisma-only back-relation, no DDL here.
@@ -2122,6 +2127,14 @@ model VisibilityCapture {
   rejectionReason        String?
   // Controlled rejection reason code (free text stays in rejectionReason).
   rejectionReasonCode    String?
+  // Visibility campaigns (VISIBILITY-CAMPAIGNS-DESIGN.md) — ALL null unless the tenant has `visibilityConfig.campaigns`
+  // on. campaignId = the VisibilityCampaign this capture was taken under (no FK: ids only, like the other audit columns).
+  // On hold is NOT a status: a held capture stays SUBMITTED with holdAt/holdByUserId/holdReason set (cleared on decide /
+  // re-take), so every existing "pending" consumer stays correct.
+  campaignId             String?
+  holdAt                 DateTime?
+  holdByUserId           String?
+  holdReason             String?
   createdAt              DateTime                @default(now())
   updatedAt              DateTime                @updatedAt
 
@@ -2131,11 +2144,18 @@ model VisibilityCapture {
   submissions VisibilityCaptureSubmission[]
   imageHashes VisibilityImageHash[]
 
-  @@unique([clientId, outletId, windowKey])
+  // ONE capture per (client, outlet, window) PER STREAM (owner 2027-01-01 — a standing outlet that is also in a live
+  // campaign is captured twice that month: a STANDING capture (campaignId null) and a CAMPAIGN capture). Enforced by two
+  // PARTIAL unique indexes Prisma cannot model (migration 20270101110000_visibility_capture_streams):
+  //   visibility_captures_standing_window_key  (clientId, outletId, windowKey)             WHERE "campaignId" IS NULL
+  //   visibility_captures_campaign_window_key  (clientId, outletId, windowKey, campaignId) WHERE "campaignId" IS NOT NULL
+  // so a tenant without campaigns (every row campaignId null — Bajaj) has exactly the old uniqueness. Look a capture up
+  // with findFirst({ clientId, outletId, windowKey, campaignId: <id> | null }).
   @@index([clientId, windowKey])
   @@index([clientId, status])
   @@index([outletId])
   @@index([submittedBySalesUserId])
+  @@index([clientId, campaignId])
   @@map("visibility_captures")
 }
 
@@ -2160,6 +2180,8 @@ model VisibilityCaptureSubmission {
   submittedBySalesUserId String?
   rejectionReason        String?
   rejectionReasonCode    String?
+  // Visibility campaigns: the campaign the version was submitted under (null unless the tenant has campaigns on).
+  campaignId             String?
   createdAt              DateTime                @default(now())
 
   capture     VisibilityCapture @relation(fields: [captureId], references: [id], onDelete: Cascade)
@@ -2193,6 +2215,9 @@ model VisibilityReviewEvent {
   reason      String?
   actorUserId String?
   actorName   String?
+  // Role of the actor at the time (e.g. GIFSY_ADMIN / CLIENT_ADMIN / MIS_USER for a Visibility Auditor). Null on every
+  // row written before visibility campaigns, and on rows from paths that do not record it.
+  actorRole   String?
   backfilled  Boolean                  @default(false)
   createdAt   DateTime                 @default(now())
 
@@ -2272,6 +2297,172 @@ model VisibilityGuideCampaign {
 
   @@index([clientId, startMonth])
   @@map("visibility_guide_campaigns")
+}
+
+// ── Visibility campaigns + client Visibility Auditor (platform/docs/plans/VISIBILITY-CAMPAIGNS-DESIGN.md) ────────────
+// DORMANT unless the tenant's `visibilityConfig.campaigns` is true (GIFSY_ADMIN-only switch). NOT the display-only
+// VisibilityGuideCampaign above — a different concept with its own tables. Contract: api/src/visibility/campaigns/campaigns.contract.ts.
+
+// A capture campaign: whole months startMonth..endMonth (inclusive, 'YYYY-MM'). Status is DERIVED (Scheduled / Live /
+// Ended / Archived) from the months + archivedAt — never stored. sampleImageKeys = up to 3 reference-image media keys.
+model VisibilityCampaign {
+  id              String    @id @default(cuid())
+  clientId        String
+  name            String
+  startMonth      String // 'YYYY-MM'
+  endMonth        String // 'YYYY-MM', inclusive
+  instructions    String?   @db.Text
+  sampleImageKeys Json      @default("[]")
+  archivedAt      DateTime?
+  createdById     String
+  createdByRole   String
+  updatedById     String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  outlets        VisibilityCampaignOutlet[]
+  form           VisibilityCampaignForm?
+  formVersions   VisibilityCampaignFormVersion[]
+  outletPreviews VisibilityCampaignOutletPreview[]
+
+  @@index([clientId, startMonth])
+  @@map("visibility_campaigns")
+}
+
+// Per-campaign photo form (owner 2026-12-31, open Q4). SEPARATE from the tenant VisibilityForm / VisibilityFormVersion
+// (those tables + every query on them are untouched). One row per campaign: the editable draft + the current published
+// version number. On campaign create the tenant's current published form is copied in as the draft AND published as v1
+// (copiedFromTenantVersion = that tenant version). Captures under a campaign validate against + store the campaign's
+// published version (resolveCampaignFormVersion in api/src/visibility/campaigns/campaign-form.helper.ts).
+model VisibilityCampaignForm {
+  id                      String   @id @default(cuid())
+  clientId                String
+  campaignId              String   @unique
+  draftSchema             Json?
+  publishedVersion        Int?
+  copiedFromTenantVersion Int?
+  updatedById             String?
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
+
+  campaign VisibilityCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@index([clientId])
+  @@map("visibility_campaign_forms")
+}
+
+// Immutable published snapshots of a campaign form (version 1, 2, … per campaign).
+model VisibilityCampaignFormVersion {
+  id            String   @id @default(cuid())
+  clientId      String
+  campaignId    String
+  version       Int
+  formSchema    Json
+  publishedById String?
+  publishedAt   DateTime @default(now())
+
+  campaign VisibilityCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@unique([campaignId, version])
+  @@index([clientId])
+  @@map("visibility_campaign_form_versions")
+}
+
+// Add-outlets PREVIEW → CONFIRM handoff (Excel upload or filter). The preview request and its classified rows are kept
+// here (not in memory) so the confirm and the refused-rows .xlsx download work on ANY API instance. id = the previewId.
+// status PREVIEWED → CONFIRMED (one-shot) | DISCARDED (a newer preview of the same campaign replaces it). The confirm
+// RE-VALIDATES every requested outlet under the campaign advisory lock — the stored rows are only what was shown.
+// input = { kind: 'FILE', rows: [{ rowNumber, outletCode }] } | { kind: 'FILTER', filter }; rows / refusedRows =
+// OutletPreviewRow[] (contract). Expires after the service's preview TTL.
+model VisibilityCampaignOutletPreview {
+  id          String    @id @default(cuid())
+  clientId    String
+  campaignId  String
+  status      String // PREVIEWED | CONFIRMED | DISCARDED
+  input       Json
+  rows        Json
+  refusedRows Json?
+  createdById String
+  createdAt   DateTime  @default(now())
+  confirmedAt DateTime?
+
+  campaign VisibilityCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@index([campaignId, status])
+  @@map("visibility_campaign_outlet_previews")
+}
+
+// Campaign × outlet membership for fromMonth..toMonth (inclusive). Removing an outlet stamps removedAt (the row is kept
+// as history). MIGRATION-ONLY constraint (Prisma cannot model it): partial unique index
+// "visibility_campaign_outlets_active_key" ON (campaignId, outletId) WHERE "removedAt" IS NULL — at most one ACTIVE
+// membership per (campaign, outlet). The cross-campaign "no overlap" rule is enforced by the service under an advisory lock.
+model VisibilityCampaignOutlet {
+  id          String    @id @default(cuid())
+  clientId    String
+  campaignId  String
+  outletId    String
+  // Copied at add time (stable for history / exports if the outlet code later changes).
+  outletCode  String
+  fromMonth   String // 'YYYY-MM'
+  toMonth     String // 'YYYY-MM', inclusive
+  addedAt     DateTime  @default(now())
+  addedById   String
+  removedAt   DateTime?
+  removedById String?
+  // Set when the outlet was taken out EARLY (remove-outlets after a capture → the membership ends before the campaign
+  // does). A later change of the campaign's end month never moves an early-ended membership's toMonth again
+  // (audit S4, 2027-01-01). Null = runs with the campaign.
+  endedEarlyAt   DateTime?
+  endedEarlyById String?
+
+  campaign VisibilityCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  outlet   Outlet             @relation(fields: [outletId], references: [id], onDelete: Cascade)
+
+  @@index([clientId, outletId])
+  @@index([campaignId])
+  @@map("visibility_campaign_outlets")
+}
+
+// Append-only campaign history (who changed what, when). Never updated or deleted by app code. action ∈ CREATED |
+// UPDATED | OUTLETS_ADDED | OUTLETS_REMOVED | ENDED | ARCHIVED | FORM_PUBLISHED (string, see the contract file).
+// changes = { field: { before, after } } or action-specific detail; outletCodes = the affected codes (outlet actions).
+model VisibilityCampaignEvent {
+  id          String   @id @default(cuid())
+  clientId    String
+  campaignId  String
+  action      String
+  changes     Json
+  outletCount Int?
+  outletCodes Json?
+  actorUserId String
+  actorName   String
+  actorRole   String
+  createdAt   DateTime @default(now())
+
+  @@index([campaignId, createdAt])
+  @@map("visibility_campaign_events")
+}
+
+/// "Visibility Auditor" — an MIS_USER of THIS tenant that head office (CLIENT_ADMIN) or an assumed Gifsy admin allowed to
+/// approve / reject / hold visibility captures (campaign tenants only). Same shape + lifecycle as ScratchApproverGrant:
+/// one row per (clientId, userId); a revoke stamps revokedAt (row kept as history; a re-grant clears it); the server
+/// auto-revokes (revokedReason USER_DEACTIVATED | USER_REMOVED | USER_NOT_MIS) when the user stops being an active MIS
+/// user, and a grant never comes back on its own. No FKs (ids only).
+model VisibilityAuditorGrant {
+  id            String    @id @default(cuid())
+  clientId      String
+  userId        String
+  grantedById   String
+  grantedAt     DateTime  @default(now())
+  revokedAt     DateTime?
+  /// Who turned it off (null when the server did it automatically — see revokedReason).
+  revokedById   String?
+  /// null = turned off by a person; else USER_DEACTIVATED | USER_REMOVED | USER_NOT_MIS.
+  revokedReason String?
+
+  @@unique([clientId, userId])
+  @@index([userId])
+  @@map("visibility_auditor_grants")
 }
 
 // ============================================================

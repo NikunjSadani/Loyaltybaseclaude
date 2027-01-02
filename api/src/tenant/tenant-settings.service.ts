@@ -242,6 +242,30 @@ export interface VisibilityConfigSettings {
    * 1–10, so every other tenant's settings / config responses stay byte-identical. Only the override uses it.
    */
   overrideGraceDays?: number;
+  /**
+   * Visibility campaigns (owner-approved 2026-12-31, PLATFORM-WIDE build, per-tenant switch — VISIBILITY-CAMPAIGNS-DESIGN.md):
+   * when true, only outlets with an active campaign membership for the window's month are capturable and the client
+   * Visibility Auditor flow is available. GIFSY_ADMIN-only to change; refused unless frequencyPerMonth === 1 (and the
+   * frequency is locked while on). Read with a strict `=== true` (use isCampaignsOn). ABSENT = OFF — the key is only
+   * present on the effective config when the tenant stored `true`, so every other tenant (Bajaj) stays byte-identical.
+   */
+  campaigns?: boolean;
+  /**
+   * The months campaigns ran (owner 2027-01-01): `[{ fromMonth, toMonth | null }]`, server-owned (PUT /visibility/config
+   * appends / reopens / closes a period when the switch changes). The campaign scope rule applies to a month iff it is
+   * inside a period (campaignRuleApplies) — regardless of the switch's current position. Present only when stored;
+   * never present for a tenant that never switched on (Bajaj).
+   */
+  campaignPeriods?: Array<{ fromMonth: string; toMonth: string | null; capturedOnlyLastMonth?: true }>;
+  /** LEGACY (an unreleased build of this branch): the first switch-on month — read as a fallback only (campaignPeriodsOf). */
+  campaignsFromMonth?: string;
+  /**
+   * Lasting marker (owner 2027-01-02): `true` once the campaigns switch was ever turned on — server-owned (PUT
+   * /visibility/config sets it and keeps it forever; the generic Settings writer refuses any change). After a switch-off
+   * the client keeps reviewing its own photos (auditor + head office; Gifsy view-only) and every report / Excel / points
+   * read stays stream-aware (hasCampaignScopeConfig). Present only when stored strictly `true`; never for Bajaj.
+   */
+  campaignHistory?: boolean;
 }
 
 /** Valid range of `visibilityConfig.overrideGraceDays` (0 = no grace). */
@@ -913,6 +937,21 @@ export class TenantSettingsService {
               (v.overrideGraceDays as number) <= OVERRIDE_GRACE_DAYS_MAX
                 ? { overrideGraceDays: v.overrideGraceDays as number }
                 : {}),
+              // Visibility campaigns: present ONLY when stored strictly `true` (absent = OFF, byte-identical).
+              ...(v.campaigns === true ? { campaigns: true } : {}),
+              // The lasting "this tenant has used campaigns" marker (owner 2027-01-02): present ONLY when stored strictly
+              // `true` — kept forever by the server once the switch was first turned on (Bajaj: never).
+              ...(v.campaignHistory === true ? { campaignHistory: true } : {}),
+              // The month campaigns were first switched on (owner 2027-01-01): present ONLY when a valid 'YYYY-MM' is
+              // stored — it is kept after a switch-off; a tenant that never switched on (Bajaj) never has it.
+              ...(typeof v.campaignsFromMonth === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(v.campaignsFromMonth)
+                ? { campaignsFromMonth: v.campaignsFromMonth }
+                : {}),
+              // The months campaigns ran: present ONLY when at least one valid period is stored (Bajaj: never).
+              ...(() => {
+                const periods = this.campaignPeriodList(v.campaignPeriods);
+                return periods.length ? { campaignPeriods: periods } : {};
+              })(),
             };
           }
           break;
@@ -996,6 +1035,29 @@ export class TenantSettingsService {
       );
     }
     return { section: section as TdsSection, methodology: methodology as TdsMethodology };
+  }
+
+  /**
+   * Stored `visibilityConfig.campaignPeriods` → the valid periods ({ fromMonth 'YYYY-MM', toMonth 'YYYY-MM' ≥ from | null }),
+   * sorted; malformed entries dropped. (Same rule as the contract's parseCampaignPeriods — kept local to avoid an
+   * import cycle: the contract imports this file's types.)
+   */
+  private campaignPeriodList(v: unknown): Array<{ fromMonth: string; toMonth: string | null; capturedOnlyLastMonth?: true }> {
+    if (!Array.isArray(v)) return [];
+    const re = /^\d{4}-(0[1-9]|1[0-2])$/;
+    const out: Array<{ fromMonth: string; toMonth: string | null; capturedOnlyLastMonth?: true }> = [];
+    for (const p of v) {
+      if (!this.isObj(p)) continue;
+      const f = p.fromMonth;
+      const t = p.toMonth;
+      if (typeof f !== 'string' || !re.test(f)) continue;
+      if (t === null || t === undefined) out.push({ fromMonth: f, toMonth: null });
+      else if (typeof t === 'string' && re.test(t) && t >= f) {
+        // Owner 2027-01-02: a period closed in its last month (only already-captured campaign outlets due that month).
+        out.push(p.capturedOnlyLastMonth === true ? { fromMonth: f, toMonth: t, capturedOnlyLastMonth: true } : { fromMonth: f, toMonth: t });
+      }
+    }
+    return out.sort((a, b) => a.fromMonth.localeCompare(b.fromMonth));
   }
 
   /**

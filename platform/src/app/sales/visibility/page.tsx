@@ -32,11 +32,20 @@ import {
   isChangesRequested,
   CAPTURE_UI_STATE_LABELS,
   actionableStateLabel,
+  salesRowCampaignId,
+  salesRowKey,
   type CaptureUiState, type SalesEligibleOutlet, type SalesEligibleResponse,
 } from '@/lib/visibility-types';
 import { useGifsySettings, useGifsySettingsReady } from '@/lib/gifsy-settings';
 import { VisibilityCaptureSheet } from './VisibilityCaptureSheet';
 import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
+import { SalesCampaignCard } from '@/components/visibility/SalesCampaignCard';
+import {
+  groupByCampaign,
+  hasCampaignRows,
+  type CampaignAwareOutlet,
+  type SalesCampaignCard as SalesCampaignCardData,
+} from '@/lib/visibility-campaign-capture';
 
 /* ─── Window-state presentation ──────────────────────────────────────────────── */
 
@@ -140,6 +149,8 @@ function SalesVisibilityContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const preselectId = searchParams.get('outletId');
+  // Campaigns tenants: a Tasks deep link to a CAMPAIGN stream row also names its campaign (absent = standing / Bajaj).
+  const preselectCampaignId = searchParams.get('campaignId') || null;
 
   const [eligible, setEligible] = useState<SalesEligibleResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -150,9 +161,13 @@ function SalesVisibilityContent() {
   const [programFilter, setProgramFilter] = useState<string>('ALL');
   // Team Member filter — a manager's direct report (value = member id; '' = all team).
   const [memberFilter, setMemberFilter] = useState<string>('');
-  // Session read-back of a fresh capture — outletId → its new window state.
+  // Session read-back of a fresh capture — row key → its new window state. Row key = `salesRowKey` (TWO CAPTURE
+  // STREAMS, owner 2027-01-01: on a campaigns tenant one outlet can have a standing row AND a campaign row, each with
+  // its own status — never keyed by outletId alone). Bajaj / every other tenant: the row key IS the outletId.
   const [captured, setCaptured] = useState<Record<string, CaptureUiState>>({});
-  const [activeOutletId, setActiveOutletId] = useState<string | null>(null);
+  const [activeRowKey, setActiveRowKey] = useState<string | null>(null);
+  // The row key the ?outletId= deep link opened (closing that sheet returns to the outlet detail).
+  const [preselectRowKey, setPreselectRowKey] = useState<string | null>(null);
   // Sales photo view: quick photo-status chip + the outlet whose photos are open (loaded on demand).
   const [photoChip, setPhotoChip] = useState<PhotoChip>('all');
   const [photosFor, setPhotosFor] = useState<{ captureId: string; outletName: string } | null>(null);
@@ -191,7 +206,7 @@ function SalesVisibilityContent() {
   // per-photo CHANGES_REQUESTED capture maps to the 'changes_requested' label (robust to
   // either backend windowState mapping, via the capture status).
   const stateOf = (o: SalesEligibleOutlet): CaptureUiState =>
-    captured[o.outletId] ?? (isChangesRequested(o) ? 'changes_requested' : o.windowState);
+    captured[salesRowKey(o)] ?? (isChangesRequested(o) ? 'changes_requested' : o.windowState);
 
   // Manager-only Team Member filter options (empty for a leaf rep → the filter is hidden).
   const members = eligible?.members ?? [];
@@ -267,7 +282,7 @@ function SalesVisibilityContent() {
       ? filteredRows.filter((o) => photoBucketOf(stateOf(o), o.status ?? null) === photoChip)
       : filteredRows;
     const actionRank = (o: SalesEligibleOutlet) =>
-      Number(isActionable(captured[o.outletId] ?? o.windowState, o.canCapture));
+      Number(isActionable(captured[salesRowKey(o)] ?? o.windowState, o.canCapture));
     return [...rows].sort((a, b) => {
       // Actionable (due/rejected/late & canCapture) first, then by name.
       const d = actionRank(b) - actionRank(a);
@@ -279,7 +294,7 @@ function SalesVisibilityContent() {
   const dueCount = useMemo(
     () =>
       (eligible?.outlets ?? []).filter((o) =>
-        isActionable(captured[o.outletId] ?? o.windowState, o.canCapture),
+        isActionable(captured[salesRowKey(o)] ?? o.windowState, o.canCapture),
       ).length,
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [eligible, captured],
@@ -288,14 +303,36 @@ function SalesVisibilityContent() {
   // Open the sheet preselected when arriving with ?outletId= (once eligible loads).
   useEffect(() => {
     if (!preselectId || !eligible) return;
-    const target = eligible.outlets.find((o) => o.outletId === preselectId);
-    if (target && isActionable(captured[target.outletId] ?? target.windowState, target.canCapture)) {
-      setActiveOutletId(preselectId);
+    // The exact stream first (?campaignId= → that campaign's row; none → the standing / Bajaj row). A link without a
+    // campaignId to an outlet that has ONLY campaign rows (campaign-only outlet) opens its first ACTIONABLE row.
+    const rowsForOutlet = eligible.outlets.filter((o) => o.outletId === preselectId);
+    const exact = rowsForOutlet.find((o) => (salesRowCampaignId(o) ?? null) === preselectCampaignId);
+    const actionableRow = (o: SalesEligibleOutlet) => isActionable(captured[salesRowKey(o)] ?? o.windowState, o.canCapture);
+    const target = exact ?? (preselectCampaignId ? undefined : rowsForOutlet.find(actionableRow));
+    if (target && actionableRow(target)) {
+      const k = salesRowKey(target);
+      setPreselectRowKey(k);
+      setActiveRowKey(k);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [preselectId, eligible]);
+  }, [preselectId, preselectCampaignId, eligible]);
 
-  const activeOutlet = eligible?.outlets.find((o) => o.outletId === activeOutletId) ?? null;
+  const activeOutlet = eligible?.outlets.find((o) => salesRowKey(o) === activeRowKey) ?? null;
+
+  // VISIBILITY CAMPAIGNS are ADDITIVE (owner 2027-01-01): standing outlets (`campaign: null`) always stay in the list;
+  // a live campaign ADDS its outlets, each group under its campaign card. Only when the loaded list has campaign rows
+  // is it grouped (campaign groups by name, then the standing outlets). Standing-only / switch off (Bajaj): one plain
+  // section — exactly the list of before.
+  const campaignList = hasCampaignRows(eligible);
+  const sections: Array<{ key: string; campaignList: boolean; campaign: SalesCampaignCardData | null; rows: SalesEligibleOutlet[] }> =
+    campaignList
+      ? groupByCampaign(outlets as CampaignAwareOutlet[]).map((g) => ({
+          key: g.campaign?.id ?? 'standing',
+          campaignList: true,
+          campaign: g.campaign,
+          rows: g.rows,
+        }))
+      : [{ key: 'all', campaignList: false, campaign: null, rows: outlets }];
 
   const header = (
     <div className="flex items-center gap-3 mb-5">
@@ -456,7 +493,9 @@ function SalesVisibilityContent() {
         <div className="flex flex-col items-center gap-2 py-12 text-center text-gray-400 bg-white rounded-2xl border border-gray-100">
           <Eye className="h-8 w-8" />
           <p className="text-sm">
-            {anyFilter ? 'No outlets match the selected filters' : 'No visibility outlets in your scope for this window'}
+            {anyFilter
+              ? 'No outlets match the selected filters'
+              : 'No visibility outlets in your scope for this window'}
           </p>
           {anyFilter && (
             <button
@@ -468,18 +507,25 @@ function SalesVisibilityContent() {
           )}
         </div>
       ) : (
-        <div className="bg-white rounded-2xl border border-gray-100 overflow-hidden shadow-sm divide-y divide-gray-50">
-          {outlets.map((o) => {
+        // Campaign outlets listed: one section per live campaign (card + its outlets), then the standing outlets under a
+        // plain heading. No campaign outlets (standing only, or any other tenant) → a single section without a card →
+        // exactly the list of before.
+        sections.map((sec) => {
+          const rowsEl = (
+        <div key={sec.key} className="bg-white rounded-2xl border border-gray-100 overflow-hidden shadow-sm divide-y divide-gray-50">
+          {sec.rows.map((o) => {
+            // Stream key (= outletId on Bajaj / standing rows): React key, test ids, the sheet + read-back target.
+            const rk = salesRowKey(o);
             const state = stateOf(o);
             const cfg = STATE_CONFIG[state];
             const actionable = isActionable(state, o.canCapture);
             // Why it was sent back (reason / flagged photos) — hidden once the rep has just re-captured it (awaiting).
             const rejectionNote = state === 'awaiting' || state === 'approved' ? null : (
-              <VisibilityRejectionNote row={o} compact testId={`vis-reason-${o.outletId}`} />
+              <VisibilityRejectionNote row={o} compact testId={`vis-reason-${rk}`} />
             );
             const captureBtn = actionable ? (
               <button
-                onClick={() => setActiveOutletId(o.outletId)}
+                onClick={() => setActiveRowKey(rk)}
                 className="shrink-0 flex items-center gap-1.5 text-[12px] font-semibold px-3 py-1.5 rounded-xl bg-[var(--brand-primary)] text-white active:opacity-90 transition-opacity"
               >
                 <Camera className="h-3.5 w-3.5" />
@@ -506,16 +552,16 @@ function SalesVisibilityContent() {
             // The caller's own capture (level not listed, A3) also gets View photos — for that capture only.
             if (photoView || o.ownCapture) {
               return (
-                <div key={o.outletId} className="flex flex-wrap sm:flex-nowrap items-center gap-x-3 gap-y-2 px-4 py-3.5" data-testid={`vis-row-${o.outletId}`}>
+                <div key={rk} className="flex flex-wrap sm:flex-nowrap items-center gap-x-3 gap-y-2 px-4 py-3.5" data-testid={`vis-row-${rk}`}>
                   <div className="p-2.5 bg-gray-50 rounded-xl shrink-0">{cfg.icon}</div>
                   {info}
                   {(captureBtn || o.captureId) && (
-                    <div className="flex w-full sm:w-auto justify-end gap-2 sm:shrink-0" data-testid={`vis-row-actions-${o.outletId}`}>
+                    <div className="flex w-full sm:w-auto justify-end gap-2 sm:shrink-0" data-testid={`vis-row-actions-${rk}`}>
                       {captureBtn}
                       {o.captureId ? (
                         <button
                           type="button"
-                          data-testid={`view-photos-${o.outletId}`}
+                          data-testid={`view-photos-${rk}`}
                           onClick={() => setPhotosFor({ captureId: o.captureId as string, outletName: o.outletName })}
                           aria-label={`View photos: ${o.outletName}`}
                           className="shrink-0 flex items-center gap-1 text-[12px] font-semibold px-3 py-1.5 min-h-[36px] rounded-xl border border-gray-200 text-gray-700 active:bg-gray-50"
@@ -530,7 +576,7 @@ function SalesVisibilityContent() {
               );
             }
             return (
-              <div key={o.outletId} className="flex items-center gap-3 px-4 py-3.5">
+              <div key={rk} className="flex items-center gap-3 px-4 py-3.5" data-testid={`vis-row-${rk}`}>
                 <div className="p-2.5 bg-gray-50 rounded-xl shrink-0">{cfg.icon}</div>
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-2">
@@ -546,7 +592,7 @@ function SalesVisibilityContent() {
                 </div>
                 {actionable ? (
                   <button
-                    onClick={() => setActiveOutletId(o.outletId)}
+                    onClick={() => setActiveRowKey(rk)}
                     className="shrink-0 flex items-center gap-1.5 text-[12px] font-semibold px-3 py-1.5 rounded-xl bg-[var(--brand-primary)] text-white active:opacity-90 transition-opacity"
                   >
                     <Camera className="h-3.5 w-3.5" />
@@ -558,6 +604,21 @@ function SalesVisibilityContent() {
             );
           })}
         </div>
+          );
+          if (!sec.campaignList) return rowsEl;
+          return (
+            <div key={sec.key} className="mb-4 space-y-2" data-testid={`campaign-section-${sec.key}`}>
+              {sec.campaign ? (
+                <SalesCampaignCard campaign={sec.campaign} compact outletCount={sec.rows.length} />
+              ) : (
+                // The standing outlets (the normal visibility list) after the campaign groups — a plain heading so
+                // they never read as part of the campaign above.
+                <p className="text-xs font-semibold text-gray-500 px-1">Standing outlets</p>
+              )}
+              {rowsEl}
+            </div>
+          );
+        })
       )}
 
       {photosFor && (
@@ -570,21 +631,24 @@ function SalesVisibilityContent() {
 
       {activeOutlet && (
         <VisibilityCaptureSheet
-          // Remount per outlet: form values, GPS readings and busy states can never carry across outlets.
-          key={activeOutlet.outletId}
+          // Remount per row (stream): form values, GPS readings and busy states can never carry across outlets — nor
+          // between an outlet's standing and campaign captures.
+          key={salesRowKey(activeOutlet)}
           outlet={activeOutlet}
-          onCaptured={(outletId, next) => {
-            setCaptured((prev) => ({ ...prev, [outletId]: next }));
+          onCaptured={(rowKey, next) => {
+            setCaptured((prev) => ({ ...prev, [rowKey]: next }));
             if (photoView) refreshQuietly();
           }}
           onClose={() => {
             // When this sheet was opened via the outlet-detail deep-link (?outletId=), return the
             // rep to that OUTLET DETAIL on close (after capture OR dismiss) instead of dropping them
             // onto the visibility LIST — they came FROM the outlet screen. A list-initiated capture
-            // (activeOutletId set by a list tap, so != preselectId) closes back to the list as before.
-            const returnOutletId = activeOutletId;
-            setActiveOutletId(null);
-            if (returnOutletId && returnOutletId === preselectId) {
+            // (a list tap on another row) closes back to the list as before.
+            const returnRowKey = activeRowKey;
+            const returnOutletId = activeOutlet.outletId;
+            setActiveRowKey(null);
+            if (returnRowKey && returnRowKey === preselectRowKey && returnOutletId === preselectId) {
+              setPreselectRowKey(null);
               router.push(`/sales/kyc/${returnOutletId}`);
             }
           }}
