@@ -86,7 +86,10 @@ describe('ensureWorkerHeap (audit L-1 / L-2)', () => {
   it('worker.main.ts loads Nest / Prisma / ExcelJS only AFTER the heap decision (dynamic imports)', () => {
     const src = jest.requireActual('fs').readFileSync(jest.requireActual('path').join(__dirname, '..', 'worker.main.ts'), 'utf8') as string;
     const staticImports = src.split('\n').filter((l) => /^import /.test(l));
-    expect(staticImports.every((l) => /node:|worker-heap|worker-stop/.test(l))).toBe(true);
+    expect(staticImports.every((l) => /node:|worker-heap|worker-stop|common\/bigint-json/.test(l))).toBe(true);
+    // bigint-json.ts is loaded before the heap decision too, so it must import nothing at all.
+    const bigintSrc = jest.requireActual('fs').readFileSync(jest.requireActual('path').join(__dirname, '..', '..', 'common', 'bigint-json.ts'), 'utf8') as string;
+    expect(bigintSrc).not.toMatch(/^import |\brequire\(/m);
     expect(src).toContain("await import('@nestjs/core')");
     // worker-stop.ts (graceful SIGTERM) is loaded before the heap decision too, so it must import nothing heavy.
     const stopSrc = jest.requireActual('fs').readFileSync(jest.requireActual('path').join(__dirname, 'worker-stop.ts'), 'utf8') as string;

@@ -149,6 +149,7 @@ describe('ReportsService', () => {
       const res = await service.tds(gifsy, {});
       const where = mockPrisma.tdsRecord.findMany.mock.calls[0][0].where;
       expect(where).toEqual({ payoutTransaction: { batch: { clientId: 'deoleo' } } });
+      expect(res.kind).toBe('json');
       if (res.kind === 'json') {
         const data = res.data as { panSummary: unknown[] };
         expect(data.panSummary).toEqual([
@@ -173,6 +174,7 @@ describe('ReportsService', () => {
       const res = await service.payoutLiability(gifsy, {});
       const where = mockPrisma.payoutTransaction.findMany.mock.calls[0][0].where;
       expect(where).toEqual({ status: 'PENDING', batch: { clientId: 'deoleo' } });
+      expect(res.kind).toBe('json');
       if (res.kind === 'json') {
         expect((res.data as { totalLiability: number }).totalLiability).toBe(100);
       }
@@ -271,6 +273,7 @@ describe('ReportsService', () => {
       expect(actWhere.userId).toEqual({ in: ['u1'] });
       expect(actWhere.clientId).toBeUndefined();
       expect(actWhere.activityDate.gte).toBeInstanceOf(Date);
+      expect(res.kind).toBe('json');
       if (res.kind === 'json') {
         const data = res.data as { rows: { activeDays: Record<string, number> }[] };
         expect(data.rows[0].activeDays[cur]).toBe(2);
@@ -284,6 +287,7 @@ describe('ReportsService', () => {
       ]);
       mockPrisma.userActivityDay.findMany.mockResolvedValue([]);
       const res = await service.sessionReport(gifsy, {});
+      expect(res.kind).toBe('json');
       if (res.kind === 'json') {
         const data = res.data as { rows: { lastLoginAt: string | null; activeDays: Record<string, number> }[] };
         expect(data.rows[0].activeDays).toEqual({});
@@ -297,6 +301,7 @@ describe('ReportsService', () => {
       ]);
       mockPrisma.userActivityDay.findMany.mockResolvedValue([]);
       const res = await service.sessionReport(gifsy, {});
+      expect(res.kind).toBe('json');
       if (res.kind === 'json') {
         const data = res.data as { rows: { lastLoginAt: string | null }[] };
         expect(data.rows[0].lastLoginAt).toBeNull();

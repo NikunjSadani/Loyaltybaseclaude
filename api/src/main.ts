@@ -6,14 +6,11 @@ import { json, urlencoded }       from 'express';
 import { Logger as PinoLogger }   from 'nestjs-pino';
 import { AppModule }              from './app.module';
 import { noStoreByDefault }       from './common/no-store-by-default.middleware';
+import { installBigIntJson }      from './common/bigint-json';
 
-// Money is stored as BigInt paise. JSON.stringify throws on BigInt by default;
-// serialise to Number (paise « Number.MAX_SAFE_INTEGER, so lossless) for all
-// API responses. This must be set before the app boots so that NestJS's
-// built-in JSON serialiser picks it up.
-(BigInt.prototype as unknown as { toJSON: () => number }).toJSON = function () {
-  return Number(this);
-};
+// BigInt paise → JSON number in all API responses. Must be set before the app
+// boots so that NestJS's built-in JSON serialiser picks it up.
+installBigIntJson();
 
 async function bootstrap() {
   const logger = new Logger('Bootstrap');

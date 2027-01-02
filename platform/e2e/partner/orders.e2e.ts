@@ -1,5 +1,5 @@
-import { test, expect } from '@playwright/test';
-import { cookieToken } from '../helpers/write';
+import { test, expect, type APIRequestContext } from '@playwright/test';
+import { cookieToken, requestAs } from '../helpers/write';
 import { expectNoFabricatedData } from '../helpers/assert';
 
 /**
@@ -59,23 +59,50 @@ test.describe('@partner orders (read)', () => {
     }
   });
 
-  test('API returns only this partner\'s orders (no cross-partner leak)', async ({ page }) => {
-    await page.goto('/partner/rewards/orders');
-    const token = await cookieToken(page);
-    const r = await page.request.get('/api/rewards/orders', {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const j = await r.json();
-    const orders = (j.data?.orders ?? []) as Array<{ partner?: { id: string } }>;
-    // Every order that carries a partner id must be for THIS partner (seed-cp-1).
-    // Orders without a partner field are also fine (scoping enforced server-side).
-    for (const order of orders) {
-      if (order.partner?.id) {
-        expect(
-          order.partner.id,
-          'order must belong to the logged-in partner (seed-cp-1), not another partner',
-        ).toBe('seed-cp-1');
+  /**
+   * Two partners of the SAME tenant each place an order, so there is always something to leak. The test fails (never
+   * skips) when either order can't be created or when a list comes back empty.
+   * Breaks if RewardsService.listOrders loses `where.partnerId = activePartnerId`, or getOrder / trackOrder lose their
+   * `order.partnerId !== activePartnerId` refusal.
+   *
+   * Writes: one PENDING order per partner (no points move before the OTP is confirmed). A partner's next redeem
+   * cancels its previous PENDING order, so these don't pile up. Each redeem sends one OTP to a seeded phone.
+   */
+  test('API returns only this partner\'s orders (no cross-partner leak)', async () => {
+    const me = await requestAs('partner'); // CP001 / seed-cp-1
+    const other = await requestAs('partnerApproved'); // CP004 / seed-cp-4
+    try {
+      const placeOrder = async (who: APIRequestContext, name: string): Promise<string> => {
+        const r = await who.post('/api/rewards/redeem', { data: { rewardId: 'seed-rk-1' } });
+        expect(r.status(), `${name} must be able to place an order: ${await r.text()}`).toBe(201);
+        const id = (await r.json()).data?.orderId as string | undefined;
+        expect(id, `${name}: the redeem reply must carry an order id`).toBeTruthy();
+        return id!;
+      };
+      const mine = await placeOrder(me, 'CP001');
+      const theirs = await placeOrder(other, 'CP004');
+
+      const listOrders = async (who: APIRequestContext) => {
+        const r = await who.get('/api/rewards/orders?limit=100');
+        expect(r.status()).toBe(200);
+        return ((await r.json()).data?.orders ?? []) as Array<{ id: string; partner?: { id: string } }>;
+      };
+      for (const [who, partnerId, own, foreign] of [
+        [me, 'seed-cp-1', mine, theirs],
+        [other, 'seed-cp-4', theirs, mine],
+      ] as const) {
+        const orders = await listOrders(who);
+        const ids = orders.map((o) => o.id);
+        expect(ids, `${partnerId} must see its own new order`).toContain(own);
+        expect(ids, `${partnerId} must not see the other partner's order`).not.toContain(foreign);
+        expect([...new Set(orders.map((o) => o.partner?.id))], 'every listed order names this partner').toEqual([partnerId]);
+        // Nor by id.
+        expect((await who.get(`/api/rewards/orders/${foreign}`)).status()).toBe(403);
+        expect((await who.get(`/api/rewards/orders/${foreign}/track`)).status()).toBe(403);
       }
+    } finally {
+      await me.dispose();
+      await other.dispose();
     }
   });
 

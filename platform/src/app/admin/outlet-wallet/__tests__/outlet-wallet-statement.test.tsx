@@ -21,6 +21,7 @@
  *   AS9  payouts 403 → permission message, NO Retry, download disabled, points still listed
  *   AS10 payouts fail on the reload after an Adjust while an older set exists → banner AND disabled
  *        download agree; the wallet section stays mounted (no "Loading wallet…" swap)
+ *   AS11 a manual CREDIT / DEBIT posts exactly the reviewed amount, direction and partner, after Confirm
  *
  * Dates are computed relative to `new Date()` (never hardcoded).
  */
@@ -393,5 +394,35 @@ describe('Admin Outlet Wallet — month-range statement', () => {
     expect(screen.queryByText('Loading wallet…')).toBeNull();
     // One statement reload for the adjust (no double fetch).
     expect(statementLoads()).toHaveLength(2);
+  });
+
+  // Fails if submitAdjust (../page.tsx) sends another amount / direction / partner than the one reviewed on screen —
+  // e.g. `amount: amountNum`, `type: adjType` or `partnerId: summary.partnerId` changed — or sends before the confirm.
+  it.each([
+    { direction: 'CREDIT', pick: null, amount: '50', sent: 50, review: /^Credit 50 points to Shop OUTB \(OUTB\)\?$/ },
+    { direction: 'DEBIT', pick: 'Debit (remove points)', amount: '35', sent: 35, review: /^Debit 35 points from Shop OUTB \(OUTB\)\?$/ },
+  ])('AS11: a manual $direction sends exactly the reviewed amount, direction and partner — once, only after Confirm', async ({ direction, pick, amount, sent, review }) => {
+    const adjustCalls = () => fetchMock.mock.calls.filter((c) => String(c[0]) === '/api/wallet/adjust');
+    render(<OutletWalletPage />);
+    await pickOutlet(CODE_B);
+    await screen.findByText('Newest credit');
+    fireEvent.click(screen.getByRole('button', { name: 'Adjust balance' }));
+    const dialog = screen.getByRole('dialog');
+    if (pick) fireEvent.click(within(dialog).getByRole('button', { name: pick })); // Credit is the default
+    fireEvent.change(screen.getByLabelText('Amount (whole points)'), { target: { value: amount } });
+    fireEvent.change(screen.getByLabelText('Reason'), { target: { value: '  stock return  ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Review' }));
+    // What the admin reads before confirming = what is sent.
+    expect(within(dialog).getByText((_t, el) => el?.tagName === 'P' && review.test(el.textContent ?? ''))).toBeInTheDocument();
+    expect(adjustCalls()).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm & submit' }));
+    expect(await within(dialog).findByText(/Balance adjusted/)).toBeInTheDocument();
+    expect(adjustCalls()).toHaveLength(1);
+    const init = adjustCalls()[0][1] as RequestInit;
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(String(init.body))).toEqual({
+      partnerId: `p-${CODE_B}`, amount: sent, type: direction, reason: 'stock return', approvedBy: 'Test Admin',
+    });
   });
 });

@@ -17,7 +17,10 @@
  *
  * Run: cd api && npx jest src/rewards/e2e-money-audit.spec.ts --no-coverage
  */
+import { readFileSync } from 'fs';
+import { join } from 'path';
 import { Test, TestingModule } from '@nestjs/testing';
+import { installBigIntJson } from '../common/bigint-json';
 import { computeFrozenValuePaise } from './gift-value.helper';
 import { backfillSellingValuePaise, isFreeAmountRow } from '../gift-catalogue/gift-backfill.service';
 import { TdsService } from '../tds/tds.service';
@@ -305,15 +308,31 @@ describe('C. compute194R Source-2 — RedemptionOrder.valuePaise cumulation', ()
 });
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// D. BigInt paise serialisation — lossless JSON for API responses (main.ts toJSON)
+// D. BigInt paise serialisation — lossless JSON for API responses (common/bigint-json.ts)
 // ═══════════════════════════════════════════════════════════════════════════════
-describe('D. BigInt.prototype.toJSON — paise serialise losslessly', () => {
-  // Mirror the bootstrap shim (main.ts) so the assertion is self-contained.
+describe('D. installBigIntJson — paise serialise losslessly', () => {
+  const proto = BigInt.prototype as unknown as { toJSON?: unknown };
+  // The REAL production function, from a clean slate (without it JSON.stringify throws on a BigInt).
   beforeAll(() => {
-    (BigInt.prototype as unknown as { toJSON?: () => number }).toJSON = function () {
-      return Number(this);
-    };
+    delete proto.toJSON;
+    expect(() => JSON.stringify({ v: 1n })).toThrow(TypeError);
+    installBigIntJson();
   });
+  afterAll(() => {
+    delete proto.toJSON;
+  });
+
+  it.each(['main.ts', 'exports/worker.main.ts', 'sales-import/worker.main.ts'])(
+    '%s installs it at start-up, before it boots',
+    (entry) => {
+      // The entrypoints boot on import, so their wiring is read from source: a top-level call, ahead of the boot function.
+      const src = readFileSync(join(__dirname, '..', entry), 'utf8');
+      expect(src).toMatch(/^import \{ installBigIntJson \} +from '\.{1,2}\/common\/bigint-json';$/m);
+      const call = src.search(/^installBigIntJson\(\);$/m);
+      expect(call).toBeGreaterThan(-1);
+      expect(call).toBeLessThan(src.search(/^async function (bootstrap|main)\(/m));
+    },
+  );
 
   it('a frozen valuePaise serialises to a plain number (no throw, no "n" suffix)', () => {
     const v = computeFrozenValuePaise({
@@ -324,7 +343,7 @@ describe('D. BigInt.prototype.toJSON — paise serialise losslessly', () => {
   });
 
   it('a large-but-realistic paise value (₹90 crore) is lossless through JSON', () => {
-    const v = 9_000_000_000n; // ₹9,00,00,000 in paise
-    expect(JSON.parse(JSON.stringify({ v })).v).toBe(9_000_000_000);
+    const v = 90_000_000_001n; // ₹90,00,00,000.01 in paise
+    expect(JSON.stringify({ v })).toBe('{"v":90000000001}');
   });
 });

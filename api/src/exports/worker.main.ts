@@ -14,11 +14,10 @@ import { spawn } from 'node:child_process';
 import * as v8 from 'node:v8';
 import { ensureWorkerHeap } from '../sales-import/ingest/worker-heap';
 import { WORKER_STOP_EXIT_CODE, WorkerStop, drainImports, installWorkerSignals } from '../sales-import/ingest/worker-stop';
+import { installBigIntJson } from '../common/bigint-json';
 
 // Same BigInt JSON rule as main.ts.
-(BigInt.prototype as unknown as { toJSON: () => number }).toJSON = function () {
-  return Number(this);
-};
+installBigIntJson();
 
 async function main(): Promise<void> {
   const run = ensureWorkerHeap({
