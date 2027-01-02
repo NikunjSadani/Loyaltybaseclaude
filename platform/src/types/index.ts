@@ -746,6 +746,8 @@ export interface HierarchyZonalPanel {
   rows: HierarchyZonalRow[];
   /** IDs of removed zonal admins — the chain upload refuses them ("use a new ID"). */
   removedCodes?: string[];
+  /** What the role is used for; sent only when Spin the Wheel is on (absent = scratch cards, the original wording). */
+  usedFor?: Array<'SCRATCH_CARDS' | 'SPIN_WHEEL'>;
 }
 
 /** Raw row parsed from the hierarchy upload Excel */

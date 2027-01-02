@@ -142,8 +142,8 @@ describe('Feature Flags editor (real PATCH persistence)', () => {
   });
 
   // F5 (owner-approved platform-wide 2026-11-30): the module toggles are exactly the pre-existing 17, in the same
-  // order, followed by the two new scratch switches — both OFF for a tenant whose blob lacks the keys.
-  it('FF4: existing tenant renders the same module toggles in the same order + the two scratch switches OFF at the end', async () => {
+  // order, followed by the two scratch switches and the two wheel switches — all OFF for a tenant whose blob lacks the keys.
+  it('FF4: existing tenant renders the same module toggles in the same order + the scratch and wheel switches OFF at the end', async () => {
     vi.stubGlobal('fetch', mockFetch(() => ({ status: 200, ok: true, json: async () => ({ success: true, data: {} }) })));
     await renderPage();
     await screen.findByRole('switch', { name: 'Enable Hubble Voucher Auto-Issue' });
@@ -159,6 +159,7 @@ describe('Feature Flags editor (real PATCH persistence)', () => {
       'Enable Partner Dashboard V2 (Trade)', 'Enable Capture bank/UPI at redemption', 'Enable Help & videos',
       'Enable Wallet: "Incl. Activation" (wholesalers)', "Enable This month's offers", 'Enable Sales Import (DMS file)',
       'Enable Scratch cards module', 'Enable Scratch-only client',
+      'Enable Spin the Wheel module', 'Enable Wheel-only client',
     ]);
     expect(screen.getByRole('switch', { name: 'Enable Scratch cards module' })).toHaveAttribute('aria-checked', 'false');
     expect(screen.getByRole('switch', { name: 'Enable Scratch-only client' })).toHaveAttribute('aria-checked', 'false');
@@ -190,6 +191,53 @@ describe('Feature Flags editor (real PATCH persistence)', () => {
       expect(screen.getByTestId('feature-flags-error')).toHaveTextContent(MSG);
     });
     expect(screen.getByRole('switch', { name: 'Enable Scratch-only client' })).toHaveAttribute('aria-checked', 'false');
+  });
+
+  describe('Spin the Wheel switches', () => {
+    const patching = (patchSpy: ReturnType<typeof vi.fn>, reply?: { status: number; error: string }) =>
+      mockFetch((url, init) => {
+        const body = JSON.parse(init.body as string);
+        patchSpy(url, body);
+        if (reply) return { status: reply.status, ok: false, json: async () => ({ success: false, error: reply.error }) };
+        return { status: 200, ok: true, json: async () => ({ success: true, data: { id: '1', internalName: CONFIG.internalName, status: 'ACTIVE', features: body.features } }) };
+      });
+
+    it('module ON saves at once with exactly { features: { spinWheel: true } }', async () => {
+      const patchSpy = vi.fn();
+      vi.stubGlobal('fetch', patching(patchSpy));
+      await renderPage();
+      fireEvent.click(await screen.findByRole('switch', { name: 'Enable Spin the Wheel module' }));
+      await waitFor(() => expect(patchSpy).toHaveBeenCalledTimes(1));
+      expect(patchSpy.mock.calls[0][1]).toEqual({ features: { spinWheel: true } });
+      expect(await screen.findByRole('switch', { name: 'Disable Spin the Wheel module' })).toHaveAttribute('aria-checked', 'true');
+    });
+
+    it('wheel-only ON asks first: Cancel saves nothing, confirm saves exactly { features: { spinOnly: true } }', async () => {
+      const patchSpy = vi.fn();
+      vi.stubGlobal('fetch', patching(patchSpy));
+      await renderPage();
+      const sw = await screen.findByRole('switch', { name: 'Enable Wheel-only client' });
+      fireEvent.click(sw);
+      expect(await screen.findByTestId('spin-only-confirm')).toHaveTextContent('Wheel-only blocks every screen and API except Spin the Wheel');
+      expect(screen.queryByTestId('scratch-only-confirm')).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      await waitFor(() => expect(screen.queryByTestId('spin-only-confirm')).not.toBeInTheDocument());
+      expect(patchSpy).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('switch', { name: 'Enable Wheel-only client' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Turn on wheel-only' }));
+      await waitFor(() => expect(patchSpy).toHaveBeenCalledTimes(1));
+      expect(patchSpy.mock.calls[0][1]).toEqual({ features: { spinOnly: true } });
+    });
+
+    it('a refusal from the server is shown and the switch stays OFF', async () => {
+      const MSG = 'Wheel-only refused.';
+      vi.stubGlobal('fetch', patching(vi.fn(), { status: 400, error: MSG }));
+      await renderPage();
+      fireEvent.click(await screen.findByRole('switch', { name: 'Enable Wheel-only client' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Turn on wheel-only' }));
+      await waitFor(() => expect(screen.getByTestId('feature-flags-error')).toHaveTextContent(MSG));
+      expect(screen.getByRole('switch', { name: 'Enable Wheel-only client' })).toHaveAttribute('aria-checked', 'false');
+    });
   });
 
   // Audit 2026-12-09 (lane 2): switching scratch-only ON now also blocks the brand's staff at the API (ScratchOnlyGuard) —

@@ -42,6 +42,7 @@ import {
   FolderDown,
   PiggyBank,
   HandCoins,
+  LoaderPinwheel,
 } from 'lucide-react';
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { appDisplayName } from '@/lib/platform/app-display-name';
@@ -70,6 +71,7 @@ import {
   showMixedScratchBackLink,
   SCRATCH_PORTAL_HOME,
 } from '@/lib/scratch-landing';
+import { BackToWheel, WHEEL_PORTAL_PATH, WheelOnlyAdminPageContext, WheelRedirecting } from '@/lib/wheel-landing';
 
 // All possible nav items — feature flags control which are visible
 const ALL_NAV_ITEMS = [
@@ -79,6 +81,10 @@ const ALL_NAV_ITEMS = [
   // the JWT tenant = the assumed one) — no extra request. Not assumed / flag off / read failed → no item. GIFSY_STAFF is
   // left out on purpose: the /scratch portal refuses GIFSY_STAFF (PORTAL_ROLES.scratch, OQ-4), so it would be a dead link.
   { href: SCRATCH_PORTAL_HOME, label: 'Scratch cards', icon: Ticket, featureFlag: 'scratchCards' as const, gifsyScratchLink: true },
+  // Spin the Wheel portal link (SPIN-WHEEL-MODULE-PLAN §9 P5) — only when the client's `spinWheel` switch is on, read from
+  // answers this layout already has: the landing check for CLIENT_ADMIN / MIS_USER, the features read for an assumed
+  // GIFSY_ADMIN (who makes no landing request). Never GIFSY_STAFF: /wheel refuses them.
+  { href: WHEEL_PORTAL_PATH, label: 'Spin the Wheel', icon: LoaderPinwheel, featureFlag: null, wheelLink: true },
   {
     href: '/admin/dashboards',
     label: 'Dashboards',
@@ -359,8 +365,18 @@ function AdminShell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (mustRedirectToScratch) router.replace(SCRATCH_PORTAL_HOME);
   }, [mustRedirectToScratch, router]);
-  // Scratch-only staff never get the loyalty menus — on the allowed page either.
-  const menusAllowed = landing.status === 'ready' && !landing.redirectToScratch;
+  // Wheel-only client (SPIN-WHEEL-MODULE-PLAN §14.6): the same rule with /wheel — its CLIENT_ADMIN may still open the same
+  // two /admin pages, without the loyalty menus and with a way back to the wheel portal.
+  const wheelOnly = landing.redirectToWheel === true;
+  const wheelOnlyPage = wheelOnly ? scratchOnlyAdminPage(pathname, getStoredUser()?.role) : null;
+  const mustRedirectToWheel = wheelOnly && !wheelOnlyPage;
+  useEffect(() => {
+    if (mustRedirectToWheel) router.replace(WHEEL_PORTAL_PATH);
+  }, [mustRedirectToWheel, router]);
+  const onlyPage = scratchOnlyPage ?? wheelOnlyPage;
+  // Scratch-only / wheel-only staff never get the loyalty menus — on the allowed page either.
+  const menusAllowed = landing.status === 'ready' && !landing.redirectToScratch && !wheelOnly;
+  const landingSpinWheel = landing.status === 'ready' && landing.spinWheel === true;
 
   function handleLogout() {
     if (typeof window !== 'undefined') {
@@ -377,6 +393,11 @@ function AdminShell({ children }: { children: React.ReactNode }) {
       !menusAllowed ? [] : ALL_NAV_ITEMS.filter((item) => {
         // Scratch cards link — GIFSY_ADMIN while assumed only (the featureFlag check below needs scratchCards on).
         if ((item as { gifsyScratchLink?: boolean }).gifsyScratchLink && !(adminSession.role === 'GIFSY_ADMIN' && assumed)) return false;
+        // Spin the Wheel link — see the item's comment for where each role's answer comes from.
+        if ((item as { wheelLink?: boolean }).wheelLink) {
+          if (adminSession.role === 'GIFSY_ADMIN') return assumed && features.spinWheel === true;
+          return (adminSession.role === 'CLIENT_ADMIN' || adminSession.role === 'MIS_USER') && landingSpinWheel;
+        }
         // gifsyOnly items (e.g. Scheme Management) are hidden from CLIENT_ADMIN
         if ((item as { gifsyOnly?: boolean }).gifsyOnly && !adminSession.canManageSchemes) return false;
         // gifsyAdminOnly items (WhatsApp Broadcasts) are owner-only — hidden from GIFSY_STAFF
@@ -419,7 +440,7 @@ function AdminShell({ children }: { children: React.ReactNode }) {
         if (!item.featureFlag) return true;
         return !!(features as unknown as Record<string, boolean>)[item.featureFlag];
       }),
-    [menusAllowed, features, adminSession.canManageSchemes, adminSession.role, visibilityEnabled, offPortalNavVisible, assumed],
+    [menusAllowed, features, adminSession.canManageSchemes, adminSession.role, visibilityEnabled, offPortalNavVisible, assumed, landingSpinWheel],
   );
 
   // Auto-expand the parent whose child matches the current path. Scans ALL_NAV_ITEMS (not the
@@ -454,8 +475,8 @@ function AdminShell({ children }: { children: React.ReactNode }) {
         <OperatorBanner />
       </div>
       <div className="flex flex-1 min-h-0 overflow-hidden print:overflow-visible print:min-h-0 print:block">
-      {/* Sidebar — not rendered at all on the one /admin page a scratch-only user may open (no loyalty menus). */}
-      {!scratchOnlyPage && (
+      {/* Sidebar — not rendered at all on the few /admin pages a scratch-only or wheel-only user may open (no loyalty menus). */}
+      {!onlyPage && (
       <aside
         className={`flex flex-col bg-[#1A1A2E] text-slate-200 transition-all duration-300 ${
           collapsed ? 'w-16' : 'w-64'
@@ -596,7 +617,7 @@ function AdminShell({ children }: { children: React.ReactNode }) {
           <div>
             <h1 className="text-lg font-semibold text-gray-900">
               {(() => {
-                if (scratchOnlyPage) return scratchOnlyPage.label;
+                if (onlyPage) return onlyPage.label;
                 for (const n of navItems) {
                   if (n.children) {
                     const child = n.children.find((c) => pathname === c.href || pathname.startsWith(c.href + '/'));
@@ -617,7 +638,7 @@ function AdminShell({ children }: { children: React.ReactNode }) {
           <div className="flex items-center gap-3">
             {/* In-app bell (shared notifications module). Admin rows today: support-ticket
                 assign / escalate / client-remarks events (SUPPORT-TICKETS.md). */}
-            <NotificationBell tone="light" fallbackUrl={scratchOnlyPage ? SCRATCH_PORTAL_HOME : '/admin/dashboard'} />
+            <NotificationBell tone="light" fallbackUrl={scratchOnlyPage ? SCRATCH_PORTAL_HOME : wheelOnlyPage ? WHEEL_PORTAL_PATH : '/admin/dashboard'} />
 
             {/* User menu */}
             <div className="relative">
@@ -658,8 +679,8 @@ function AdminShell({ children }: { children: React.ReactNode }) {
         <main className="flex-1 overflow-y-auto p-6 print:overflow-visible print:p-0">
           {/* No silent fallback (owner rule): when the flags read FAILS (network / 5xx) the nav is built from
               defaults, so say so. A 403 (a role that may not read the flags, e.g. MIS_USER) stays quiet. */}
-          {/* Not on the scratch-only page: it has no loyalty menu for this banner to talk about. */}
-          {featuresFailure === 'unavailable' && !scratchOnlyPage && (
+          {/* Not on the scratch-only / wheel-only page: it has no loyalty menu for this banner to talk about. */}
+          {featuresFailure === 'unavailable' && !onlyPage && (
             <div
               role="alert"
               data-testid="admin-features-error"
@@ -682,13 +703,18 @@ function AdminShell({ children }: { children: React.ReactNode }) {
             <ScratchLandingPending />
           ) : mustRedirectToScratch ? (
             <ScratchRedirecting />
+          ) : mustRedirectToWheel ? (
+            <WheelRedirecting />
           ) : (
             /* RBAC Option-X P6: a GIFSY_STAFF landing on a route their role lacks sees a
                clear AccessDenied message instead of a raw 403. INERT for every other role. */
             <>
               {(scratchOnlyPage || mixedBackLink) && <BackToScratchCards />}
+              {wheelOnlyPage && <BackToWheel />}
               <ScratchOnlyAdminPageContext.Provider value={!!scratchOnlyPage}>
-                <AdminRouteGuard>{children}</AdminRouteGuard>
+                <WheelOnlyAdminPageContext.Provider value={!!wheelOnlyPage}>
+                  <AdminRouteGuard>{children}</AdminRouteGuard>
+                </WheelOnlyAdminPageContext.Provider>
               </ScratchOnlyAdminPageContext.Provider>
             </>
           )}

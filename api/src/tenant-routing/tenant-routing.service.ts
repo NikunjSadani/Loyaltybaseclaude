@@ -33,10 +33,12 @@ export interface PublicTenantRoute {
   /**
    * Present (and `true`) ONLY for a scratch-only tenant (`features.scratchOnly === true`), so the
    * pre-login sign-in screen can show scratch-card wording instead of loyalty copy. Omitted for every
-   * other tenant → their entry is byte-identical to before. This boolean is the ONLY value ever read
+   * other tenant → their entry is byte-identical to before. This boolean and `spinOnly` are the ONLY values ever read
    * from `Client.features` here — the features blob itself is never exposed.
    */
   scratchOnly?: true;
+  /** Same rule for a wheel-only tenant (`features.spinOnly === true`): sign-in wording only; omitted for everyone else. */
+  spinOnly?: true;
 }
 
 export interface TenantRoutingResponse {
@@ -48,13 +50,13 @@ const SLUG_SET_TTL_MS = 60_000;
 /** An unknown slug triggers one re-query only if the set is at least this old. */
 const SLUG_SET_MISS_REQUERY_MS = 5_000;
 
-/** Strict `features.scratchOnly === true` (a string/number/missing value is NOT scratch-only). */
-function isScratchOnly(features: unknown): boolean {
+/** Strict `features[key] === true` (a string/number/missing value does NOT count). */
+function isFlagOn(features: unknown, key: 'scratchOnly' | 'spinOnly'): boolean {
   return (
     !!features &&
     typeof features === 'object' &&
     !Array.isArray(features) &&
-    (features as Record<string, unknown>).scratchOnly === true
+    (features as Record<string, unknown>)[key] === true
   );
 }
 
@@ -154,7 +156,8 @@ export class TenantRoutingService {
           domains: sortedDomainsFor(c.id),
           branding: this.pickPublicBranding(c.branding),
         };
-        if (isScratchOnly(c.features)) route.scratchOnly = true;
+        if (isFlagOn(c.features, 'scratchOnly')) route.scratchOnly = true;
+        if (isFlagOn(c.features, 'spinOnly')) route.spinOnly = true;
         return route;
       })
       // Stable, deterministic (cacheable) ordering of the tenants themselves.

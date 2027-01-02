@@ -66,6 +66,8 @@ const DEFAULT_FEATURES: Record<FeatureKey, boolean> = {
   scratchOutletMapping:    false,
   scratchOneRedemptionPerOutlet: false,
   scratchFreeOutletName: false,
+  spinWheel: false,
+  spinOnly: false,
 };
 
 /** Scratch sub-switches are set on the client page (shown only while the scratch module is on) — not at creation. */
@@ -93,6 +95,8 @@ const FEATURE_META: Record<CreateFeatureKey, { label: string; description: strin
   helpVideos:               { label: 'Help & videos', description: 'Show a "Help & videos" entry on the sales and partner Profile: short how-to videos with numbered steps. Manage the guides from the Help & videos link at the top of the client page. When off, no entry is shown and the help endpoints refuse.' },
   scratchCards:             { label: 'Scratch cards module', description: 'Turns on the scratch-card module for this client: staff scratch-card pages and the outlet scratch links. When off, the scratch pages are not available and outlet links stop working.' },
   scratchOnly:              { label: 'Scratch-only client', description: 'Staff can use only scratch cards; every other screen and API is blocked (Gifsy is never blocked). Needs the Scratch cards module ON as well.' },
+  spinWheel:                { label: 'Spin the Wheel module', description: 'Turns on Spin the Wheel for this client: the staff wheel pages, the partner app page and the campaign links. When off, none of them work.' },
+  spinOnly:                 { label: 'Wheel-only client', description: 'Staff can use only Spin the Wheel; every other screen and API is blocked (Gifsy is never blocked). Needs the Spin the Wheel module ON, and Scratch cards and Scratch-only OFF.' },
 };
 
 const STEPS: { key: Step; label: string }[] = [

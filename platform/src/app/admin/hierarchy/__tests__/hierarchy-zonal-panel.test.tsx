@@ -123,6 +123,51 @@ describe('Employee Hierarchy — zonal admin panel', () => {
     expect(screen.getByTestId('stat-total')).toHaveTextContent('4');
   });
 
+  const introText = () => screen.getByTestId('zonal-panel').querySelector('p')!.textContent;
+  const CARDS_ON = "A ZTMSE looks after one ZNM's zone (the ZNM and everyone under them) for scratch cards: gives cards from their own stock, takes unused cards back, and sees the zone's reports. They never redeem or approve. They are not part of the chain file.";
+  const CARDS_OFF = 'A zonal admin looks after one zone for scratch cards. Turn the role on and give it the name your team uses (for example “ZTMSE”).';
+
+  it('HZ9: scratch-card client (no usedFor) → the original wording and the Cards held column, word for word', async () => {
+    installFetch({ enabled: true, label: 'ZTMSE', rows: [ROW] });
+    const { unmount } = render(<HierarchyPage />);
+    await screen.findByTestId('zonal-row-ZT1');
+    expect(introText()).toBe(CARDS_ON);
+    expect(screen.getByRole('columnheader', { name: 'Cards held' })).toBeInTheDocument();
+    unmount();
+    installFetch({ enabled: false, label: 'Zonal admin', rows: [] });
+    render(<HierarchyPage />);
+    await screen.findByTestId('zonal-panel');
+    expect(introText()).toBe(CARDS_OFF);
+  });
+
+  it('HZ10: wheel without scratch cards → wheel wording, no cards anywhere, edit row still spans the table', async () => {
+    installFetch({ enabled: true, label: 'ZTMSE', rows: [{ ...ROW, cardsHeld: 0 }], usedFor: ['SPIN_WHEEL'] });
+    const { unmount } = render(<HierarchyPage />);
+    await screen.findByTestId('zonal-row-ZT1');
+    expect(introText()).toMatch(/for Spin the Wheel: sees the zone's wheel results\. They can only view\./);
+    expect(screen.getByTestId('zonal-panel')).not.toHaveTextContent(/card/i);
+    await userEvent.click(screen.getByTestId('zonal-change-zone-ZT1'));
+    const columns = within(screen.getByTestId('zonal-table')).getAllByRole('columnheader').length;
+    expect(within(screen.getByTestId('zonal-edit-row-ZT1')).getByRole('cell')).toHaveAttribute('colspan', String(columns));
+    unmount();
+    installFetch({ enabled: false, label: 'Zonal admin', rows: [], usedFor: ['SPIN_WHEEL'] });
+    render(<HierarchyPage />);
+    await screen.findByTestId('zonal-panel');
+    expect(introText()).toBe(CARDS_OFF.replace('scratch cards', 'Spin the Wheel'));
+  });
+
+  it('HZ11: both modules → names both; cards left over after scratch cards were switched off still show', async () => {
+    installFetch({ enabled: true, label: 'ZTMSE', rows: [ROW], usedFor: ['SCRATCH_CARDS', 'SPIN_WHEEL'] });
+    const { unmount } = render(<HierarchyPage />);
+    await screen.findByTestId('zonal-row-ZT1');
+    expect(introText()).toMatch(/for scratch cards and Spin the Wheel: gives cards .* card reports and wheel results/);
+    expect(screen.getByRole('columnheader', { name: 'Cards held' })).toBeInTheDocument();
+    unmount();
+    installFetch({ enabled: true, label: 'ZTMSE', rows: [ROW], usedFor: ['SPIN_WHEEL'] });
+    render(<HierarchyPage />);
+    expect(within(await screen.findByTestId('zonal-row-ZT1')).getByText('12')).toBeInTheDocument();
+  });
+
   it('HZ4: Change zone previews first, shows the warning, and saves only on confirm', async () => {
     const W = '3 cards they gave are still with people in the old zone.';
     const { calls } = installFetch({ enabled: true, label: 'ZTMSE', rows: [ROW] }, (url, init) =>

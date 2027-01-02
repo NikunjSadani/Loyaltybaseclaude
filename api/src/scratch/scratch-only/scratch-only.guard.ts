@@ -1,6 +1,15 @@
 import { CanActivate, ExecutionContext, ForbiddenException, Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
+import {
+  SPIN_ONLY_BLOCKED_CODE,
+  SPIN_ONLY_BLOCKED_MESSAGE,
+  SPIN_PORTAL_ONLY_ROLE_MESSAGE,
+  SPIN_ZONAL_READ_ONLY_MESSAGE,
+} from '../../spin/access/spin-access.constants';
+import { SPIN_ZONAL_READ_KEY } from '../../spin/access/spin-zonal-read.decorator';
+import { SpinModule } from '../../spin/spin.module';
+import { ScratchLandingController } from '../landing.controller';
 import { ScratchModule } from '../scratch.module';
 import { SCRATCH_ONLY_ALLOWED_KEY } from './scratch-only-allowed.decorator';
 import { SCRATCH_ONLY_CLOCK, ScratchOnlyClientsService } from './scratch-only-clients.service';
@@ -57,6 +66,16 @@ export function collectModuleControllers(root: unknown): Set<unknown> {
 }
 
 export const SCRATCH_MODULE_CONTROLLERS: ReadonlySet<unknown> = collectModuleControllers(ScratchModule);
+/** Every Spin-the-Wheel controller, collected the same way (spin-roles.pin.spec.ts pins their paths). */
+export const SPIN_MODULE_CONTROLLERS: ReadonlySet<unknown> = collectModuleControllers(SpinModule);
+
+/** `brand` is only the word used in the WARN line. */
+type Refusal = { message: string; code: string; brand: 'scratch-only' | 'wheel-only' | 'wheel' };
+const SCRATCH_ONLY_REFUSAL: Refusal = { message: SCRATCH_ONLY_BLOCKED_MESSAGE, code: SCRATCH_ONLY_BLOCKED_CODE, brand: 'scratch-only' };
+const SCRATCH_PORTAL_ROLE_REFUSAL: Refusal = { message: SCRATCH_PORTAL_ONLY_ROLE_MESSAGE, code: SCRATCH_ONLY_BLOCKED_CODE, brand: 'scratch-only' };
+const WHEEL_ONLY_REFUSAL: Refusal = { message: SPIN_ONLY_BLOCKED_MESSAGE, code: SPIN_ONLY_BLOCKED_CODE, brand: 'wheel-only' };
+const WHEEL_PORTAL_ROLE_REFUSAL: Refusal = { message: SPIN_PORTAL_ONLY_ROLE_MESSAGE, code: SPIN_ONLY_BLOCKED_CODE, brand: 'wheel-only' };
+const WHEEL_ZONAL_REFUSAL: Refusal = { message: SPIN_ZONAL_READ_ONLY_MESSAGE, code: SPIN_ONLY_BLOCKED_CODE, brand: 'wheel' };
 
 /**
  * ScratchOnlyGuard — ⚠️ PLATFORM-WIDE global guard (owner-approved + re-confirmed 2026-12-09).
@@ -81,6 +100,14 @@ export const SCRATCH_MODULE_CONTROLLERS: ReadonlySet<unknown> = collectModuleCon
  *
  * Every other brand (Deoleo, Bajaj, …) is never in the set → always passes (no ZONAL_ADMIN login exists there). The allowed-route check is metadata only
  * and runs first, so an allowed route never even consults the set.
+ *
+ * SPIN THE WHEEL (⚠️ PLATFORM-WIDE, SPIN-WHEEL-MODULE-PLAN.md §14.6). Both "only" switches come from the same in-memory
+ * list, so an ordinary brand still costs no extra query:
+ *   | Brand          | scratch routes | wheel routes        | shared allow-list | everything else              |
+ *   | neither switch | as before      | SpinFeatureGuard    | as before         | as before                    |
+ *   | scratchOnly    | yes            | only if `spinWheel` | yes               | 403 SCRATCH_ONLY_BLOCKED     |
+ *   | spinOnly       | landing only   | yes                 | yes               | 403 SPIN_ONLY_BLOCKED        |
+ * ZONAL_ADMIN reaches only the wheel handlers marked @SpinZonalRead(), on every brand, and only with GET.
  *
  * SHARED ALLOW-LIST (@ScratchOnlyAllowed — each entry is called by the scratch portal, the two /admin pages a
  * scratch-only CLIENT_ADMIN may open, or a layout those render; the pinned list + call sites live in
@@ -126,21 +153,45 @@ export class ScratchOnlyGuard implements CanActivate {
     const user = req.user;
     if (!user || typeof user.clientId !== 'string' || user.clientId === '') return true;
     if (SCRATCH_ONLY_EXEMPT_ROLES.includes(user.role)) return true;
-    if (this.isAllowedRoute(context)) return true;
-    const portalOnlyRole = SCRATCH_PORTAL_ONLY_ROLES.includes(user.role);
-    if (!portalOnlyRole && !(await this.clients.isScratchOnly(user.clientId))) return true;
 
-    this.warnRefusal(context, req, user);
-    throw new ForbiddenException({
-      message: portalOnlyRole ? SCRATCH_PORTAL_ONLY_ROLE_MESSAGE : SCRATCH_ONLY_BLOCKED_MESSAGE,
-      details: { code: SCRATCH_ONLY_BLOCKED_CODE },
-    });
+    const refusal = await this.refusalFor(context, user, req.method);
+    if (!refusal) return true;
+    this.warnRefusal(context, req, user, refusal);
+    throw new ForbiddenException({ message: refusal.message, details: { code: refusal.code } });
+  }
+
+  /** The §14.6 table. null = let the request through (each module's own feature guard is the second check). */
+  private async refusalFor(context: ExecutionContext, user: JwtPayload, method: string | undefined): Promise<Refusal | null> {
+    const portalOnlyRole = SCRATCH_PORTAL_ONLY_ROLES.includes(user.role);
+
+    if (this.isAllowedRoute(context)) {
+      // Scratch routes other than the landing read: closed to a wheel-only brand. `peek` never waits, so a scratch-only
+      // or ordinary brand's scratch request is exactly as fast as before; before the first load ScratchFeatureGuard refuses.
+      const scratchRoute = SCRATCH_MODULE_CONTROLLERS.has(context.getClass()) && context.getClass() !== ScratchLandingController;
+      return scratchRoute && this.clients.peek(user.clientId).spinOnly ? WHEEL_ONLY_REFUSAL : null;
+    }
+
+    if (SPIN_MODULE_CONTROLLERS.has(context.getClass())) {
+      // Zonal admin: individually marked reads only (never a whole controller, never a write).
+      if (portalOnlyRole) {
+        const read = method === 'GET' || method === 'HEAD';
+        if (!read || this.reflector.get<boolean>(SPIN_ZONAL_READ_KEY, context.getHandler()) !== true) return WHEEL_ZONAL_REFUSAL;
+      }
+      const scratchOnly = await this.clients.isScratchOnly(user.clientId);
+      return scratchOnly && !this.clients.peek(user.clientId).spinWheel ? SCRATCH_ONLY_REFUSAL : null;
+    }
+
+    if (portalOnlyRole) return this.clients.peek(user.clientId).spinOnly ? WHEEL_PORTAL_ROLE_REFUSAL : SCRATCH_PORTAL_ROLE_REFUSAL;
+    if (await this.clients.isScratchOnly(user.clientId)) return SCRATCH_ONLY_REFUSAL;
+    // Same loaded list as the line above (which waited for the first load), so this never costs a query or a wait.
+    return this.clients.peek(user.clientId).spinOnly ? WHEEL_ONLY_REFUSAL : null;
   }
 
   private warnRefusal(
     context: ExecutionContext,
     req: { method?: string; route?: { path?: string }; originalUrl?: string },
     user: JwtPayload,
+    refusal: Refusal,
   ): void {
     const handlerKey = `${context.getClass().name}.${context.getHandler().name}`;
     const key = `${user.clientId}|${handlerKey}`;
@@ -154,7 +205,7 @@ export class ScratchOnlyGuard implements CanActivate {
     this.warnedAt.set(key, t);
     const route = `${req.method ?? '?'} ${req.route?.path ?? (req.originalUrl ?? '?').split('?')[0]}`;
     this.logger.warn(
-      `Refused (${SCRATCH_ONLY_BLOCKED_CODE}): scratch-only brand clientId=${user.clientId} role=${user.role} → ${route} (${handlerKey}). Further refusals for this brand+route are not logged for ${SCRATCH_ONLY_WARN_EVERY_MS / 1000}s.`,
+      `Refused (${refusal.code}): ${refusal.brand} brand clientId=${user.clientId} role=${user.role} → ${route} (${handlerKey}). Further refusals for this brand+route are not logged for ${SCRATCH_ONLY_WARN_EVERY_MS / 1000}s.`,
     );
   }
 }

@@ -1071,6 +1071,79 @@ describe('GifsyService', () => {
         ).rejects.toBeInstanceOf(BadRequestException);
         expect(mockPrisma.client.create).not.toHaveBeenCalled();
       });
+
+      // Spin the Wheel (SPIN-WHEEL-MODULE-PLAN.md §14.6): judged on the MERGED result, on update and on create.
+      describe('spinWheel / spinOnly', () => {
+        const on = (...keys: string[]) => Object.fromEntries(keys.map((k) => [k, true]));
+        const ALL = ['scratchCards', 'scratchOnly', 'spinWheel', 'spinOnly'];
+        const combos = Array.from({ length: 16 }, (_, i) => ALL.filter((_k, b) => i & (1 << b)));
+        const allowed = (c: string[]) =>
+          (!c.includes('scratchOnly') || c.includes('scratchCards')) &&
+          (!c.includes('spinOnly') || (c.includes('spinWheel') && !c.includes('scratchCards') && !c.includes('scratchOnly')));
+
+        it.each(combos.map((c) => [c.join(' + ') || 'all off', c] as const))('update, all four sent together: %s', async (_l, c) => {
+          mockTenant({});
+          const features = { ...Object.fromEntries(ALL.map((k) => [k, false])), ...on(...c) };
+          const p = service.updateClient(gifsy, 'acme', { features } as never);
+          if (allowed(c)) {
+            expect((await p).features).toMatchObject(features);
+          } else {
+            await expect(p).rejects.toBeInstanceOf(BadRequestException);
+            expect(mockPrisma.client.update).not.toHaveBeenCalled();
+          }
+        });
+
+        it.each(combos.filter((c) => !allowed(c)).map((c) => [c.join(' + '), c] as const))('create refuses %s', async (_l, c) => {
+          await expect(
+            service.createClient(gifsy, { slug: 'newco', internalName: 'N', features: on(...c) } as never),
+          ).rejects.toBeInstanceOf(BadRequestException);
+          expect(mockPrisma.client.create).not.toHaveBeenCalled();
+        });
+
+        it.each([
+          ['wheel-only without the module', {}, on('spinOnly'), /Spin the Wheel module/],
+          ['module off while wheel-only is on', on('spinWheel', 'spinOnly'), { spinWheel: false }, /Spin the Wheel module/],
+          ['scratch cards on for a wheel-only client', on('spinWheel', 'spinOnly'), on('scratchCards'), /cannot be combined/],
+          ['wheel-only on for a scratch client', on('scratchCards', 'spinWheel'), on('spinOnly'), /cannot be combined/],
+          ['wheel-only on for a scratch-only client', on('scratchCards', 'scratchOnly', 'spinWheel'), on('spinOnly'), /cannot be combined/],
+        ])('merged result: %s → 400 with a clear message, nothing written', async (_l, stored, patch, message) => {
+          mockTenant(stored);
+          await expect(service.updateClient(gifsy, 'acme', { features: patch } as never)).rejects.toThrow(message);
+          expect(mockPrisma.client.update).not.toHaveBeenCalled();
+        });
+
+        it('scratch-only client + the wheel: one key merged, others survive, the API block learns it at once', async () => {
+          mockTenant(on('scratchCards', 'scratchOnly'));
+          mockScratchOnly.invalidate.mockClear();
+          const res = await service.updateClient(gifsy, 'acme', { features: { spinWheel: true } } as never);
+          expect(mockPrisma.client.update.mock.calls[0][0].data.features).toEqual(on('scratchCards', 'scratchOnly', 'spinWheel'));
+          expect(res.features).toMatchObject({ spinWheel: true, spinOnly: false });
+          expect(mockScratchOnly.invalidate).toHaveBeenCalledWith('acme', true, { spinWheel: true, spinOnly: false });
+        });
+
+        it('wheel-only client: the API block learns it at once; switching both off clears it', async () => {
+          mockTenant({});
+          await service.updateClient(gifsy, 'acme', { features: on('spinWheel', 'spinOnly') } as never);
+          expect(mockScratchOnly.invalidate).toHaveBeenLastCalledWith('acme', false, { spinWheel: true, spinOnly: true });
+          mockTenant(on('spinWheel', 'spinOnly'));
+          await service.updateClient(gifsy, 'acme', { features: { spinWheel: false, spinOnly: false } } as never);
+          expect(mockScratchOnly.invalidate).toHaveBeenLastCalledWith('acme', false);
+        });
+
+        it('existing client: both echo OFF, nothing stored; an unrelated PATCH is never blocked; non-booleans → 400', async () => {
+          mockTenant({ walletModule: true });
+          const res = await service.updateClient(gifsy, 'acme', { status: 'ACTIVE' });
+          expect(res.features).toMatchObject({ spinWheel: false, spinOnly: false });
+          expect(mockPrisma.client.update.mock.calls[0][0].data.features).toBeUndefined();
+          mockTenant(on('spinOnly')); // inconsistent by a direct DB edit
+          await service.updateClient(gifsy, 'acme', { features: { walletModule: false } });
+          for (const k of ['spinWheel', 'spinOnly']) {
+            for (const v of ['true', 1, null]) {
+              await expect(service.updateClient(gifsy, 'acme', { features: { [k]: v } } as never)).rejects.toBeInstanceOf(BadRequestException);
+            }
+          }
+        });
+      });
     });
 
     it('requireLocation (location gate): PATCH merges + echoes it; absent → ON (default since 2026-11-21); explicit false → OFF; non-boolean → 400', async () => {

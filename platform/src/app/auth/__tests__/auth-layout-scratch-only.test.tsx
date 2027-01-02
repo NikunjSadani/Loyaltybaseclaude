@@ -15,9 +15,11 @@ import { DEFAULT_CLIENT_CONFIG } from '@/lib/platform/default-client-config';
 
 let tenantConfig: ClientConfig = DEOLEO_CONFIG;
 let scratchOnly = false;
+let spinOnly = false;
 vi.mock('@/lib/platform/server', () => ({
   getTenantConfig: async () => tenantConfig,
   isScratchOnlyTenant: async () => scratchOnly,
+  isSpinOnlyTenant: async () => spinOnly,
   getBrandStyle: () => '',
 }));
 vi.mock('@/components/layout/site-footer', () => ({ SiteFooter: () => null }));
@@ -46,6 +48,23 @@ async function markup(): Promise<string> {
 beforeEach(() => {
   tenantConfig = DEOLEO_CONFIG;
   scratchOnly = false;
+  spinOnly = false;
+});
+
+describe('sign-in layout — wheel-only tenant', () => {
+  it('shows Spin the Wheel wording, and no loyalty or scratch copy', async () => {
+    tenantConfig = FLAGLESS;
+    spinOnly = true;
+    const html = await markup();
+    expect(html).toContain('Spin the Wheel');
+    expect(html).toContain('Spin &amp; win gifts');
+    expect(html).toContain('Staff sign-in · outlets open the link sent to them');
+    for (const other of ['Scratch', 'Trade Loyalty', 'Earn rewards every', '₹2Cr+', 'Sign in to continue']) {
+      expect(html).not.toContain(other);
+    }
+    expect(html).toContain('Acme Foods');
+    expect(html).toContain('data-testid="form"');
+  });
 });
 
 describe('sign-in layout — non-scratch tenants are byte-identical to before', () => {

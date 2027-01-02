@@ -1,6 +1,6 @@
 import type { Metadata } from 'next';
 import { SiteFooter } from '@/components/layout/site-footer';
-import { getTenantConfig, isScratchOnlyTenant } from '@/lib/platform/server';
+import { getTenantConfig, isScratchOnlyTenant, isSpinOnlyTenant } from '@/lib/platform/server';
 import { appDisplayName } from '@/lib/platform/app-display-name';
 
 export const metadata: Metadata = {
@@ -21,7 +21,9 @@ export default async function AuthLayout({ children }: { children: React.ReactNo
   // wording and no loyalty stats. Every other tenant renders exactly the legacy loyalty copy below.
   // Called after getTenantConfig() so this instance's routing snapshot is warm/fresh.
   const scratchOnly = await isScratchOnlyTenant();
-  const tagline = scratchOnly ? 'Scratch Cards' : 'Trade Loyalty';
+  // Wheel-only tenants (features.spinOnly) get the same treatment with Spin the Wheel wording.
+  const spinOnly = !scratchOnly && (await isSpinOnlyTenant());
+  const tagline = scratchOnly ? 'Scratch Cards' : spinOnly ? 'Spin the Wheel' : 'Trade Loyalty';
 
   return (
     <div className="min-h-screen flex flex-col lg:flex-row">
@@ -54,6 +56,16 @@ export default async function AuthLayout({ children }: { children: React.ReactNo
             <>
               <h1 className="text-3xl font-bold text-white mb-4 leading-snug">
                 Scratch &amp; win cash rewards
+              </h1>
+              <p className="text-white text-lg font-semibold mb-2">Staff sign-in</p>
+              <p className="text-white/60 text-base">
+                For sales teams and admins. Outlets don&apos;t sign in here — they open the link sent to them.
+              </p>
+            </>
+          ) : spinOnly ? (
+            <>
+              <h1 className="text-3xl font-bold text-white mb-4 leading-snug">
+                Spin &amp; win gifts
               </h1>
               <p className="text-white text-lg font-semibold mb-2">Staff sign-in</p>
               <p className="text-white/60 text-base">
@@ -104,7 +116,7 @@ export default async function AuthLayout({ children }: { children: React.ReactNo
         <div className="border-l border-white/20 pl-3">
           <p className="text-white/70 text-xs font-medium">{tagline}</p>
           <p className="text-white/50 text-xs">
-            {scratchOnly ? 'Staff sign-in · outlets open the link sent to them' : 'Sign in to continue'}
+            {scratchOnly || spinOnly ? 'Staff sign-in · outlets open the link sent to them' : 'Sign in to continue'}
           </p>
         </div>
       </div>

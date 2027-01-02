@@ -33,6 +33,15 @@ export function scratchFlagsOf(features: unknown): { scratchCards: boolean; scra
   return { scratchCards: f.scratchCards === true, scratchOnly: f.scratchOnly === true };
 }
 
+/**
+ * Reads the two Spin-the-Wheel flags (SPIN-WHEEL-MODULE-PLAN.md §9 P1) with the same strict rule. Kept separate from
+ * `scratchFlagsOf` so everything that reads the scratch flags is unchanged.
+ */
+export function spinFlagsOf(features: unknown): { spinWheel: boolean; spinOnly: boolean } {
+  const f = features && typeof features === 'object' && !Array.isArray(features) ? (features as Record<string, unknown>) : {};
+  return { spinWheel: f.spinWheel === true, spinOnly: f.spinOnly === true };
+}
+
 export function campaignLiveState(
   campaign: CampaignLiveFields,
   features: unknown,

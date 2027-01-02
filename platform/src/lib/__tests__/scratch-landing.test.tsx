@@ -140,6 +140,46 @@ describe('useScratchLanding', () => {
   });
 });
 
+describe('Spin the Wheel values in the landing answer', () => {
+  function WheelProbe() {
+    const s = useScratchLanding();
+    return <p data-testid="wheel">{s.status === 'ready' ? [s.spinWheel, s.spinOnly, s.redirectToScratch, s.redirectToWheel].join() : s.status}</p>;
+  }
+  it.each([
+    // [reply, "spinWheel,spinOnly,redirectToScratch,redirectToWheel"]
+    [{ scratchCards: false, scratchOnly: false }, 'false,false,false,false'], // an older API: still a good answer
+    [{ scratchCards: true, scratchOnly: true }, 'false,false,true,false'],
+    [{ scratchCards: false, scratchOnly: false, spinWheel: 'true', spinOnly: 1 }, 'false,false,false,false'],
+    [{ scratchCards: false, scratchOnly: false, spinWheel: true, spinOnly: false }, 'true,false,false,false'],
+    [{ scratchCards: true, scratchOnly: false, spinWheel: true, spinOnly: false }, 'true,false,false,false'],
+    [{ scratchCards: true, scratchOnly: true, spinWheel: true, spinOnly: false }, 'true,false,true,false'],
+    [{ scratchCards: false, scratchOnly: false, spinWheel: true, spinOnly: true }, 'true,true,false,true'],
+    // Refused by the console; if it were ever stored, scratch-only wins (never two redirects).
+    [{ scratchCards: true, scratchOnly: true, spinWheel: true, spinOnly: true }, 'true,true,true,false'],
+  ])('%j → %s', async (reply, expected) => {
+    apiGet.mockImplementation(() => ok(reply));
+    render(<WheelProbe />);
+    await flush();
+    expect(screen.getByTestId('wheel').textContent).toBe(expected);
+    expect(apiGet).toHaveBeenCalledTimes(1);
+  });
+
+  it('wheel values never rescue an answer without the two scratch values (still strict)', async () => {
+    apiGet.mockImplementation(() => ok({ spinWheel: true, spinOnly: true }));
+    render(<WheelProbe />);
+    await flush();
+    expect(screen.getByTestId('wheel').textContent).toBe('failed');
+  });
+
+  it.each(['GIFSY_ADMIN', 'GIFSY_STAFF'])('%s (exempt): all false, no request', async (role) => {
+    userRef.current = { role };
+    render(<WheelProbe />);
+    await flush();
+    expect(screen.getByTestId('wheel').textContent).toBe('false,false,false,false');
+    expect(apiGet).not.toHaveBeenCalled();
+  });
+});
+
 describe('ScratchLandingPending + portal home', () => {
   it('a neutral status placeholder (no page content) while the check has not answered', () => {
     render(<ScratchLandingPending />);

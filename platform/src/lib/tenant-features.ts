@@ -96,6 +96,9 @@ export function normalizeFeatures(raw: unknown): FeatureFlags {
     scratchOneRedemptionPerOutlet: f.scratchOneRedemptionPerOutlet === true,
     // Strict, default OFF: only a real boolean true makes the scratch outlet name free text (owner 2026-12-16).
     scratchFreeOutletName: f.scratchFreeOutletName === true,
+    // Spin the Wheel: strict, default OFF.
+    spinWheel: f.spinWheel === true,
+    spinOnly: f.spinOnly === true,
     partnerApp: {
       showSchemes:     bool(pa.showSchemes,     d.partnerApp.showSchemes),
       showInvoices:    bool(pa.showInvoices,    d.partnerApp.showInvoices),
