@@ -56,6 +56,12 @@ async function subs(partnerId: string, rows: Sub[]) {
     );
   }
 }
+/** An approval creates the owner's wallet when there is none yet (kyc.service applyBridgeOutcome). */
+const wallet = (partnerId: string, created: Date) =>
+  q(`INSERT INTO wallets (id,"partnerId","createdAt","updatedAt") VALUES ($1,$2,$3,now())`, [`w-${partnerId}`, partnerId, created]);
+let hist = 0;
+const history = (submissionId: string, from: string, to: string, at: Date) =>
+  q(`INSERT INTO kyc_status_history (id,"kycSubmissionId","fromStatus","toStatus","createdAt") VALUES ($1,$2,$3,$4,$5)`, [`h${++hist}`, submissionId, from, to, at]);
 /** One owner + one outlet (same code) + its submissions. */
 async function shop(code: string, rows: Sub[], o: Parameters<typeof outlet>[3] = {}, clientId = 'bajaj') {
   await owner(code, clientId);
@@ -73,7 +79,10 @@ beforeAll(async () => {
   await q(`INSERT INTO outlet_types (id,code,name,"updatedAt") VALUES ('ot-r','RETAIL','Retail',now()),('ot-w','WHOLESALER','Wholesale',now())`);
 
   // First-time, approved one minute past midnight IST on the 1st (still the previous day in UTC).
+  // The approval's own history entry and wallet (a few ms after it) do not make it a re-KYC / "not known".
   await shop('FIRST', [{ status: 'APPROVED', created: s(-2 * DAY), approved: s(MIN) }]);
+  await history('k-FIRST-1', 'PENDING_GIFSY', 'APPROVED', s(MIN + 5));
+  await wallet('FIRST', s(MIN + 5));
   // One minute before that midnight → the month before; exactly the next month's midnight → the next month.
   await shop('EDGE-BEFORE', [{ status: 'APPROVED', created: s(-2 * DAY), approved: s(-MIN) }]);
   await shop('EDGE-AFTER', [{ status: 'APPROVED', created: s(DAY), approved: endExclusive }]);
@@ -82,6 +91,21 @@ beforeAll(async () => {
   await shop('IMPORTED', [{ status: 'APPROVED', created: LONG_AGO, approved: null }, { status: 'APPROVED', created: s(DAY), approved: s(4 * DAY), proposed: true }]);
   // Rejected once, filed again (proposedPartner set), never approved before → first-time.
   await shop('REFILED', [{ status: 'REJECTED', created: s(-5 * DAY) }, { status: 'APPROVED', created: s(DAY), approved: s(5 * DAY), proposed: true }], { type: 'ot-w' });
+  // Its wallet is newer than the first filing (though older than the second) → says nothing about an earlier life.
+  await wallet('REFILED', s(-3 * DAY));
+  // Approved in the month, since flagged by the bulk re-KYC upload (only Outlet.reKycFlags) → still counted. Its own
+  // history entry sits a few ms BEFORE approvedAt (clock difference) and is still not an earlier approval.
+  await shop('FLAGGED', [{ status: 'APPROVED', created: s(DAY), approved: s(9 * DAY) }]);
+  await q(`UPDATE outlets SET "reKycFlags"='{"panNumber":true}' WHERE id='FLAGGED'`);
+  await history('k-FLAGGED-1', 'PENDING_GIFSY', 'APPROVED', s(9 * DAY - 5));
+  // The SAME row approved twice: approved, moved back to DRAFT (PATCH), approved again (approvedAt overwritten).
+  await shop('TWICE', [{ status: 'APPROVED', created: LONG_AGO, approved: s(10 * DAY) }]);
+  await history('k-TWICE-1', 'PENDING_GIFSY', 'APPROVED', s(-100 * DAY));
+  await history('k-TWICE-1', 'DRAFT', 'PENDING_GIFSY', s(9 * DAY));
+  await history('k-TWICE-1', 'PENDING_GIFSY', 'APPROVED', s(10 * DAY + 5));
+  // Live before its first KYC; a rejected filing and an abandoned draft in between do not hide that.
+  await shop('OLD-WALLET', [{ status: 'REJECTED', created: s(-5 * DAY) }, { status: 'DRAFT', created: s(-4 * DAY) }, { status: 'APPROVED', created: s(DAY), approved: s(11 * DAY) }]);
+  await wallet('OLD-WALLET', LONG_AGO);
   // Approved in the month, since sent for re-KYC / re-filed and pending → no longer approved, not counted.
   await shop('SENT-BACK', [{ status: 'RE_KYC_REQUIRED', created: s(DAY), approved: s(2 * DAY) }]);
   await shop('PENDING-AGAIN', [{ status: 'APPROVED', created: s(DAY), approved: s(2 * DAY) }, { status: 'PENDING_GIFSY', created: s(6 * DAY) }]);
@@ -92,9 +116,10 @@ beforeAll(async () => {
   await outlet('TWO-A', 'bajaj', 'TWO');
   await outlet('TWO-B', 'bajaj', 'TWO');
   await subs('TWO', [{ status: 'APPROVED', created: LONG_AGO, approved: LONG_AGO, outlet: 'TWO-A' }, { status: 'APPROVED', created: s(DAY), approved: s(6 * DAY), outlet: 'TWO-B' }]);
+  await wallet('TWO', LONG_AGO); // created by TWO-A's approval
   // Live before its only KYC (wallet already there), nothing on record about an approval.
   await shop('LIVE-BEFORE', [{ status: 'APPROVED', created: s(DAY), approved: s(7 * DAY) }]);
-  await q(`INSERT INTO wallets (id,"partnerId","createdAt","updatedAt") VALUES ('w1','LIVE-BEFORE',$1,now())`, [LONG_AGO]);
+  await wallet('LIVE-BEFORE', LONG_AGO);
   // An older KYC with a LATER approval date (bad imported data).
   await shop('ODD-DATES', [{ status: 'APPROVED', created: LONG_AGO, approved: s(20 * DAY) }, { status: 'APPROVED', created: s(DAY), approved: s(8 * DAY) }]);
   // Another client, same month.
@@ -115,6 +140,9 @@ beforeAll(async () => {
 afterAll(async () => db?.close());
 
 const EXPECTED: Record<string, [string, string | null]> = {
+  'OLD-WALLET': ['UNKNOWN', UNKNOWN_LIVE_BEFORE],
+  TWICE: ['RE_KYC', null],
+  FLAGGED: ['FIRST_TIME', null],
   'ODD-DATES': ['UNKNOWN', UNKNOWN_LATER_DATE],
   'LIVE-BEFORE': ['UNKNOWN', UNKNOWN_LIVE_BEFORE],
   'TWO-A': ['UNKNOWN', UNKNOWN_OTHER_OUTLET],
@@ -128,15 +156,15 @@ const EXPECTED: Record<string, [string, string | null]> = {
 it('the list = the month’s outlets, newest first, each first-time / re-KYC / unknown', async () => {
   const list = await svc.kycApprovedOutlets(user('bajaj'), { month: MONTH });
   expect(list.rows.map((r) => [r.outletCode, [r.kind, r.note]])).toEqual(Object.entries(EXPECTED));
-  expect(list).toMatchObject({ month: MONTH, total: 8, split: { firstTime: 3, reKyc: 2, unknown: 3 } });
-  expect(list.rows[7]).toEqual({
+  expect(list).toMatchObject({ month: MONTH, total: 11, split: { firstTime: 4, reKyc: 3, unknown: 4 } });
+  expect(list.rows[10]).toEqual({
     outletCode: 'FIRST', outletName: 'Shop FIRST', outletType: 'RETAIL', kind: 'FIRST_TIME', note: null, approvedAt: s(MIN).toISOString(),
   });
 });
 
 it.each([
-  ['no filter', undefined, undefined, 8],
-  ['program', 'Gold', undefined, 7],
+  ['no filter', undefined, undefined, 11],
+  ['program', 'Gold', undefined, 10],
   ['outlet type', undefined, 'WHOLESALER', 2],
   ['program + outlet type', 'Silver', 'WHOLESALER', 1],
   ['nothing matches', 'Silver', 'RETAIL', 0],
@@ -161,7 +189,7 @@ it('IST month edges: 00:01 on the 1st is this month, 23:59 the day before is the
 
 it('changing the month changes the approvals, not the "today" figures; All time has no figure and no list', async () => {
   const [a, b, all] = [await svc.kycDashboard(user('bajaj'), undefined, MONTH), await svc.kycDashboard(user('bajaj'), undefined, BEFORE), await svc.kycDashboard(user('bajaj'), undefined, 'all')];
-  expect([a.approvedInMonth, b.approvedInMonth, all.approvedInMonth]).toEqual([8, 1, null]);
+  expect([a.approvedInMonth, b.approvedInMonth, all.approvedInMonth]).toEqual([11, 1, null]);
   expect(all.approvedInMonthSplit).toBeNull();
   expect(b.headline).toEqual(a.headline);
   expect(b.universe).toEqual(a.universe);
@@ -180,9 +208,9 @@ it('a client sees only its own approvals', async () => {
 
 it('pages add up to the whole list; a page past the end shows the last one; bad values → 400', async () => {
   const page = (p: number) => svc.kycApprovedOutlets(user('bajaj'), { month: MONTH, page: String(p), pageSize: '3' });
-  const pages = [await page(1), await page(2), await page(3)];
-  expect(pages.map((p) => p.rows.length)).toEqual([3, 3, 2]);
+  const pages = [await page(1), await page(2), await page(3), await page(4)];
+  expect(pages.map((p) => p.rows.length)).toEqual([3, 3, 3, 2]);
   expect(pages.flatMap((p) => p.rows.map((r) => r.outletCode))).toEqual(Object.keys(EXPECTED));
-  expect((await page(99)).page).toBe(3);
+  expect((await page(99)).page).toBe(4);
   await expect(svc.kycApprovedOutlets(user('bajaj'), { month: MONTH, page: '0' })).rejects.toThrow(/page/);
 });

@@ -171,7 +171,10 @@ function ApprovedOutletsModal({
     outletType ? `Outlet type: ${outletTypeLabel(outletType, outletType)}` : null,
   ].filter(Boolean);
   const th = 'text-left font-semibold px-3 py-2';
-  const pagerCls = 'inline-flex items-center gap-1 rounded-md border border-gray-200 px-2 py-1 text-xs disabled:opacity-50';
+  const pagerCls = 'inline-flex items-center gap-1 rounded-md border border-gray-200 px-2 py-1 text-xs aria-disabled:opacity-50 aria-disabled:cursor-not-allowed';
+  // aria-disabled, not disabled: a disabled button would drop keyboard focus while the next page loads.
+  const noPrev = loading || shownPage <= 1;
+  const noNext = loading || shownPage >= pages;
 
   return (
     <Modal
@@ -180,7 +183,7 @@ function ApprovedOutletsModal({
       title={`KYC approved in ${monthLabel}`}
       description={[
         ...filterBits,
-        'Outlets whose latest KYC was approved in this month. One sent for re-KYC since then is not counted until it is approved again.',
+        'Outlets whose latest KYC was approved in this month. If a KYC is sent back for re-KYC, its outlet is not counted until it is approved again. An outlet only flagged in a bulk re-KYC upload stays counted until its KYC is filed again.',
       ].join(' · ')}
       className="max-w-[calc(100vw-1rem)] sm:max-w-3xl p-4 sm:p-6"
     >
@@ -247,11 +250,11 @@ function ApprovedOutletsModal({
         )}
         {result && pages > 1 && (
           <div className="flex items-center justify-end gap-2">
-            <button type="button" className={pagerCls} disabled={loading || shownPage <= 1} onClick={() => setPage(shownPage - 1)}>
+            <button type="button" className={pagerCls} aria-disabled={noPrev} onClick={() => { if (!noPrev) setPage(shownPage - 1); }}>
               <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" /> Previous
             </button>
             <span className="text-xs text-gray-500">Page {shownPage} of {pages}</span>
-            <button type="button" className={pagerCls} disabled={loading || shownPage >= pages} onClick={() => setPage(shownPage + 1)}>
+            <button type="button" className={pagerCls} aria-disabled={noNext} onClick={() => { if (!noNext) setPage(shownPage + 1); }}>
               Next <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
             </button>
           </div>
