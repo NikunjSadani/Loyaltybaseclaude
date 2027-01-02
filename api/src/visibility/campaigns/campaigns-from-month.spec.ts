@@ -17,8 +17,10 @@ import { TenantService } from '../../tenant/tenant.service';
 import { TenantSettingsService } from '../../tenant/tenant-settings.service';
 import { JwtPayload } from '../../common/decorators/current-user.decorator';
 import {
+  campaignCapturedOnlyMonth,
   campaignPeriodsOf,
   campaignRuleApplies,
+  CAMPAIGNS_HISTORY_FREQUENCY_LOCKED_MESSAGE,
   currentIstMonth,
   hasCampaignScopeConfig,
   nextCampaignPeriods,
@@ -30,6 +32,8 @@ import {
   campaignMonthOpts,
   liveCaptureScopeConfig,
   outOfScopeReasonSelect,
+  visibilityCampaignDueMembershipWhere,
+  visibilityCampaignMembershipWhere,
   visibilityOutOfScopeReason,
   visibilityUniverseWhere,
   visibilityWindowUniverseWhere,
@@ -80,8 +84,13 @@ describe('nextCampaignPeriods — the switch transitions (server-owned)', () => 
     ]);
   });
   it('S2: switch-off with a campaign capture this month (keepCurrentMonth) closes at THIS month; same-month → { M, M }', () => {
-    expect(nextCampaignPeriods([{ fromMonth: cur, toMonth: null }], true, false, cur, true)).toEqual([{ fromMonth: cur, toMonth: cur }]);
-    expect(nextCampaignPeriods([{ fromMonth: M(-3), toMonth: null }], true, false, cur, true)).toEqual([{ fromMonth: M(-3), toMonth: cur }]);
+    // (+ the captured-only mark — owner 2027-01-02: only already-captured campaign outlets are due that month)
+    expect(nextCampaignPeriods([{ fromMonth: cur, toMonth: null }], true, false, cur, true)).toEqual([
+      { fromMonth: cur, toMonth: cur, capturedOnlyLastMonth: true },
+    ]);
+    expect(nextCampaignPeriods([{ fromMonth: M(-3), toMonth: null }], true, false, cur, true)).toEqual([
+      { fromMonth: M(-3), toMonth: cur, capturedOnlyLastMonth: true },
+    ]);
     // Without a capture: exactly as before (closed at the previous month / same-month dropped).
     expect(nextCampaignPeriods([{ fromMonth: cur, toMonth: null }], true, false, cur, false)).toEqual([]);
     expect(nextCampaignPeriods([{ fromMonth: M(-3), toMonth: null }], true, false, cur, false)).toEqual([{ fromMonth: M(-3), toMonth: M(-1) }]);
@@ -96,6 +105,40 @@ describe('nextCampaignPeriods — the switch transitions (server-owned)', () => 
     const p = [{ fromMonth: M(-2), toMonth: null }];
     expect(nextCampaignPeriods(p, true, true, cur)).toEqual(p);
     expect(nextCampaignPeriods([], false, false, cur)).toEqual([]);
+  });
+});
+
+describe('owner 2027-01-02 — the switch-off month kept as a campaign month counts only ALREADY-CAPTURED campaign outlets', () => {
+  it('closing in the month with captures marks the period captured-only; reopening clears the mark', () => {
+    const closed = nextCampaignPeriods([{ fromMonth: M(-2), toMonth: null }], true, false, cur, true);
+    expect(closed).toEqual([{ fromMonth: M(-2), toMonth: cur, capturedOnlyLastMonth: true }]);
+    expect(campaignCapturedOnlyMonth({ campaignPeriods: closed }, cur)).toBe(true);
+    expect(campaignCapturedOnlyMonth({ campaignPeriods: closed }, M(-1))).toBe(false); // earlier months: every member due
+    const reopened = nextCampaignPeriods(closed, false, true, cur);
+    expect(reopened).toEqual([{ fromMonth: M(-2), toMonth: null }]);
+    // no captures in the month → closes at the previous month, no mark
+    expect(nextCampaignPeriods([{ fromMonth: M(-2), toMonth: null }], true, false, cur, false)).toEqual([{ fromMonth: M(-2), toMonth: M(-1) }]);
+  });
+
+  it('the DUE membership adds "the outlet has a campaign capture that month" ONLY in the captured-only month', () => {
+    const cfg = { campaignPeriods: [{ fromMonth: M(-2), toMonth: cur, capturedOnlyLastMonth: true as const }] };
+    expect(visibilityCampaignDueMembershipWhere(cfg, M(-1))).toEqual(visibilityCampaignMembershipWhere(M(-1)));
+    expect(visibilityCampaignDueMembershipWhere(cfg, cur)).toEqual({
+      ...visibilityCampaignMembershipWhere(cur),
+      outlet: { visibilityCaptures: { some: { windowKey: { startsWith: `${cur}-` }, campaignId: { not: null } } } },
+    });
+    // the scope's campaign branch (report / Excel / dashboards universe) uses it
+    expect(JSON.stringify(withVisibilityProgramWhere(base, cfg, { month: cur }))).toContain('"visibilityCaptures"');
+    expect(JSON.stringify(withVisibilityProgramWhere(base, cfg, { month: M(-1) }))).not.toContain('"visibilityCaptures"');
+    // Bajaj: nothing
+    expect(visibilityCampaignDueMembershipWhere({}, cur)).toEqual(visibilityCampaignMembershipWhere(cur));
+  });
+
+  it('the mark survives the stored round-trip (parse)', () => {
+    expect(parseCampaignPeriods([{ fromMonth: M(-2), toMonth: cur, capturedOnlyLastMonth: true }, { fromMonth: M(-6), toMonth: M(-4), capturedOnlyLastMonth: 'x' }])).toEqual([
+      { fromMonth: M(-6), toMonth: M(-4) },
+      { fromMonth: M(-2), toMonth: cur, capturedOnlyLastMonth: true },
+    ]);
   });
 });
 
@@ -284,6 +327,17 @@ describe('PUT /visibility/config — campaignPeriods are server-owned', () => {
     expect(stored()).not.toHaveProperty('campaignsFromMonth');
   });
 
+  it('owner 2027-01-02: the frequency stays locked at 1 after a switch-off (campaign history); Bajaj can change it', async () => {
+    storedIs({ ...oneAMonth, campaignHistory: true, campaignPeriods: [{ fromMonth: M(-3), toMonth: M(-1) }] });
+    await expect(service.setConfig(owner, { ...oneAMonth, frequencyPerMonth: 2 } as never)).rejects.toThrow(
+      CAMPAIGNS_HISTORY_FREQUENCY_LOCKED_MESSAGE,
+    );
+    expect(mockPrisma.programSetting.upsert).not.toHaveBeenCalled();
+    storedIs(oneAMonth);
+    await service.setConfig(owner, { ...oneAMonth, frequencyPerMonth: 2 } as never);
+    expect(stored().frequencyPerMonth).toBe(2);
+  });
+
   it('a tenant that never switches on (Bajaj-shaped) never gets the key', async () => {
     await service.setConfig(owner, oneAMonth as never);
     expect(stored()).not.toHaveProperty('campaignPeriods');
@@ -326,7 +380,7 @@ describe('PUT /visibility/config — campaignPeriods are server-owned', () => {
     expect(mockPrisma.visibilityCapture.count).toHaveBeenCalledWith({
       where: { clientId: 't1', campaignId: { not: null }, windowKey: { startsWith: `${cur}-` } },
     });
-    expect(stored().campaignPeriods).toEqual([{ fromMonth: cur, toMonth: cur }]);
+    expect(stored().campaignPeriods).toEqual([{ fromMonth: cur, toMonth: cur, capturedOnlyLastMonth: true }]);
     expect(switchRow()).toMatchObject({ before: true, after: false, keptSwitchOffMonth: cur });
   });
 
@@ -345,7 +399,7 @@ describe('PUT /visibility/config — campaignPeriods are server-owned', () => {
     storedIs({ ...oneAMonth, campaigns: true, campaignPeriods: [{ fromMonth: M(-2), toMonth: null }] });
     mockPrisma.visibilityCapture.count.mockResolvedValue(1);
     await service.setConfig(owner, { ...oneAMonth, campaigns: false } as never);
-    expect(stored().campaignPeriods).toEqual([{ fromMonth: M(-2), toMonth: cur }]);
+    expect(stored().campaignPeriods).toEqual([{ fromMonth: M(-2), toMonth: cur, capturedOnlyLastMonth: true }]);
   });
 
   it('S3: switched on before periods existed → seeded from the earliest switch-on audit row (IST month)', async () => {

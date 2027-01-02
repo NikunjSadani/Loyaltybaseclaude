@@ -19,11 +19,13 @@ import { resolveSalesPhotoViewLevels, tenantSalesLevels } from './visibility-pho
 import {
   CAMPAIGNS_AUDIT_KEY,
   CAMPAIGNS_FREQUENCY_LOCKED_MESSAGE,
+  CAMPAIGNS_HISTORY_FREQUENCY_LOCKED_MESSAGE,
   CAMPAIGNS_NEED_FREQUENCY_ONE_MESSAGE,
   CAMPAIGNS_REQUIRED_FREQUENCY,
   CAMPAIGNS_SWITCH_OWNER_ONLY_MESSAGE,
   campaignPeriodsOf,
   currentIstMonth,
+  hasCampaignScopeConfig,
   isCampaignMonth,
   isCampaignsOn,
   nextCampaignPeriods,
@@ -156,6 +158,11 @@ export class VisibilityAdminService {
       throw new BadRequestException(
         campaignsBefore ? CAMPAIGNS_FREQUENCY_LOCKED_MESSAGE : CAMPAIGNS_NEED_FREQUENCY_ONE_MESSAGE,
       );
+    }
+    // Owner 2027-01-02: the one-capture-per-month rule holds for a tenant that EVER ran campaigns (the lasting marker),
+    // also after a switch-off — its campaign months' window keys stay valid for review and reports.
+    if (!campaigns && hasCampaignScopeConfig(current.visibilityConfig) && dto.frequencyPerMonth !== CAMPAIGNS_REQUIRED_FREQUENCY) {
+      throw new BadRequestException(CAMPAIGNS_HISTORY_FREQUENCY_LOCKED_MESSAGE);
     }
     // Owner decision 2027-01-01: the months campaigns ran, as periods — SERVER-OWNED (never from the request). A switch
     // change appends / reopens / closes a period at the current IST month (nextCampaignPeriods); otherwise carried

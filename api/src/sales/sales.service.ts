@@ -32,7 +32,7 @@ import { TenantSettingsService } from '../tenant/tenant-settings.service';
 // pseudo-KPI's "current window" MUST use the same formula the capture/notify services use.
 import { currentWindowKey } from '../visibility/visibility-window.helper';
 import {
-  visibilityCampaignMembershipWhere,
+  visibilityCampaignDueMembershipWhere,
   visibilityUniverseWhere,
   withoutCampaignScope,
 } from '../visibility/visibility-scope.helper';
@@ -2518,12 +2518,16 @@ export class SalesService {
         for (const r of rows) addDue(r.id, null);
       }
       if (campaignMonth) {
+        // DUE memberships (owner 2027-01-02: captured-only in a switch-off month); outlet clauses AND-ed.
+        const due = visibilityCampaignDueMembershipWhere(cfg, month);
         const ms = await this.prisma.visibilityCampaignOutlet.findMany({
           where: {
             clientId,
-            ...visibilityCampaignMembershipWhere(month),
+            ...due,
             outletId: { in: part },
-            outlet: visibilityUniverseWhere(clientId, cfg, { month }),
+            outlet: due.outlet
+              ? { AND: [due.outlet as Prisma.OutletWhereInput, visibilityUniverseWhere(clientId, cfg, { month })] }
+              : visibilityUniverseWhere(clientId, cfg, { month }),
           },
           select: { outletId: true, campaignId: true },
         });

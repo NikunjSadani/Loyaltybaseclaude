@@ -191,6 +191,9 @@ function matchMembership(db: Db, m: Db['memberships'][number], w: any): boolean 
     if (k === 'campaign') {
       const c = db.campaigns.find((x) => x.id === m.campaignId)!;
       if (!cmpScalar(c.archivedAt, cond.archivedAt)) return false;
+    } else if (k === 'outlet') {
+      // The DUE membership's "outlet already has a campaign capture that month" (owner 2027-01-02).
+      if (!matchOutletWithCampaigns(db, db.outlets.find((o) => o.id === m.outletId)!, cond)) return false;
     } else if (!cmpScalar((m as any)[k], cond)) return false;
   }
   return true;
@@ -201,8 +204,13 @@ export function matchOutletWithCampaigns(db: Db, o: Outlet, w: any): boolean {
   if (!w) return true;
   // AND / OR / NOT are evaluated HERE (their branches may hold the membership clause — the additive scope is
   // `{ OR: [standing, { AND: [guards, membership] }] }`); every other key goes to the real scope matcher.
-  const { AND, OR, NOT, visibilityCampaignOutlets, ...rest } = w;
+  const { AND, OR, NOT, visibilityCampaignOutlets, visibilityCaptures, ...rest } = w;
   const list = (v: any): any[] => (Array.isArray(v) ? v : [v]);
+  if (visibilityCaptures) {
+    const some = visibilityCaptures.some;
+    if (!some || Object.keys(visibilityCaptures).length !== 1) throw new Error('campaigns testkit: unsupported captures filter');
+    if (!db.captures.some((c) => c.outletId === o.id && matchCapture(db, c, some))) return false;
+  }
   if (visibilityCampaignOutlets) {
     const some = visibilityCampaignOutlets.some;
     if (!some || Object.keys(visibilityCampaignOutlets).length !== 1) throw new Error('campaigns testkit: unsupported membership filter');

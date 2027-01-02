@@ -247,7 +247,7 @@ export interface VisibilityConfigSettings {
    * inside a period (campaignRuleApplies) — regardless of the switch's current position. Present only when stored;
    * never present for a tenant that never switched on (Bajaj).
    */
-  campaignPeriods?: Array<{ fromMonth: string; toMonth: string | null }>;
+  campaignPeriods?: Array<{ fromMonth: string; toMonth: string | null; capturedOnlyLastMonth?: true }>;
   /** LEGACY (an unreleased build of this branch): the first switch-on month — read as a fallback only (campaignPeriodsOf). */
   campaignsFromMonth?: string;
   /**
@@ -1021,17 +1021,20 @@ export class TenantSettingsService {
    * sorted; malformed entries dropped. (Same rule as the contract's parseCampaignPeriods — kept local to avoid an
    * import cycle: the contract imports this file's types.)
    */
-  private campaignPeriodList(v: unknown): Array<{ fromMonth: string; toMonth: string | null }> {
+  private campaignPeriodList(v: unknown): Array<{ fromMonth: string; toMonth: string | null; capturedOnlyLastMonth?: true }> {
     if (!Array.isArray(v)) return [];
     const re = /^\d{4}-(0[1-9]|1[0-2])$/;
-    const out: Array<{ fromMonth: string; toMonth: string | null }> = [];
+    const out: Array<{ fromMonth: string; toMonth: string | null; capturedOnlyLastMonth?: true }> = [];
     for (const p of v) {
       if (!this.isObj(p)) continue;
       const f = p.fromMonth;
       const t = p.toMonth;
       if (typeof f !== 'string' || !re.test(f)) continue;
       if (t === null || t === undefined) out.push({ fromMonth: f, toMonth: null });
-      else if (typeof t === 'string' && re.test(t) && t >= f) out.push({ fromMonth: f, toMonth: t });
+      else if (typeof t === 'string' && re.test(t) && t >= f) {
+        // Owner 2027-01-02: a period closed in its last month (only already-captured campaign outlets due that month).
+        out.push(p.capturedOnlyLastMonth === true ? { fromMonth: f, toMonth: t, capturedOnlyLastMonth: true } : { fromMonth: f, toMonth: t });
+      }
     }
     return out.sort((a, b) => a.fromMonth.localeCompare(b.fromMonth));
   }

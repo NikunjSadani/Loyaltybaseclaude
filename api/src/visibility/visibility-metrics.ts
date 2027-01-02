@@ -17,7 +17,7 @@ import { Prisma, VisibilityCaptureStatus } from '@prisma/client';
 import { istDateKey, istMonthKey } from '../common/ist-date';
 import { isWindowClosed, windowsForMonth } from './visibility-window.helper';
 import {
-  visibilityCampaignMembershipWhere,
+  visibilityCampaignDueMembershipWhere,
   visibilityUniverseBase,
   visibilityUniverseWhere,
   VisibilityProgramScopeLike,
@@ -178,14 +178,20 @@ export async function loadCampaignStreamKeys(
   prisma: Pick<MetricsPrisma, 'visibilityCampaignOutlet'>,
   clientId: string,
   month: string,
-  opts: { outlet?: Prisma.OutletWhereInput; campaignId?: string } = {},
+  opts: { outlet?: Prisma.OutletWhereInput; campaignId?: string; cfg?: { campaignPeriods?: unknown } | null } = {},
 ): Promise<Set<string>> {
+  // The DUE memberships (owner 2027-01-02: captured-only in a switch-off month); the outlet clauses are AND-ed.
+  const due = visibilityCampaignDueMembershipWhere(opts.cfg, month);
+  const outletClauses = [
+    ...(due.outlet ? [due.outlet as Prisma.OutletWhereInput] : []),
+    ...(opts.outlet ? [opts.outlet] : []),
+  ];
   const rows = await prisma.visibilityCampaignOutlet.findMany({
     where: {
       clientId,
-      ...visibilityCampaignMembershipWhere(month),
+      ...due,
       ...(opts.campaignId ? { campaignId: opts.campaignId } : {}),
-      ...(opts.outlet ? { outlet: opts.outlet } : {}),
+      ...(outletClauses.length === 0 ? {} : outletClauses.length === 1 ? { outlet: outletClauses[0] } : { outlet: { AND: outletClauses } }),
     },
     select: { outletId: true, campaignId: true },
   });
@@ -350,7 +356,7 @@ async function loadStreamMonthStatusCounts(
   });
   let campaignRows: StatusWindowRow[] = [];
   if (campaignRuleApplies(config, month)) {
-    const streams = await loadCampaignStreamKeys(prisma, clientId, month);
+    const streams = await loadCampaignStreamKeys(prisma, clientId, month, { cfg: config });
     if (streams.size > 0) {
       const rows = (await prisma.visibilityCapture.groupBy({
         by: ['status', 'windowKey', 'outletId', 'campaignId'],
@@ -411,7 +417,7 @@ export async function loadMonthStreamParticipation(
   });
   const participatingOutlets = new Set((standingCaptured ?? []).map((c) => c.outletId));
   if (campaignMonth) {
-    const streams = await loadCampaignStreamKeys(prisma, clientId, month, { outlet: full });
+    const streams = await loadCampaignStreamKeys(prisma, clientId, month, { outlet: full, cfg: config });
     if (streams.size > 0) {
       const caps = await prisma.visibilityCapture.findMany({
         where: { ...monthCaptureWhere(clientId, month), campaignId: { not: null }, outlet: full },

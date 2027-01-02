@@ -12,7 +12,7 @@ import { GroupVisibilityQueryDto } from './dto/group.dto';
 import { istMonthKey, istDateKey } from '../common/ist-date';
 import { currentWindowKey, windowBoundsForKey } from '../visibility/visibility-window.helper';
 import {
-  visibilityCampaignMembershipWhere,
+  visibilityCampaignDueMembershipWhere,
   visibilityUniverseWhere,
   withoutCampaignScope,
 } from '../visibility/visibility-scope.helper';
@@ -659,12 +659,20 @@ export class GroupService {
         })
       : [];
     const standingSet = new Set(standingRows.map((o) => o.id));
+    // DUE memberships (owner 2027-01-02: captured-only in a switch-off month); its outlet clause is AND-ed, not replaced.
+    const due = visibilityCampaignDueMembershipWhere(config, month);
     const memberships = campaignRuleApplies(config, month)
       ? await this.prisma.visibilityCampaignOutlet.findMany({
           where: {
             clientId,
-            ...visibilityCampaignMembershipWhere(month),
-            outlet: { AND: [visibilityUniverseWhere(clientId, config, { month }), { parentId }] },
+            ...due,
+            outlet: {
+              AND: [
+                ...(due.outlet ? [due.outlet as Prisma.OutletWhereInput] : []),
+                visibilityUniverseWhere(clientId, config, { month }),
+                { parentId },
+              ],
+            },
           },
           select: { outletId: true, campaignId: true, campaign: { select: { name: true } } },
           orderBy: [{ addedAt: 'asc' }, { id: 'asc' }],

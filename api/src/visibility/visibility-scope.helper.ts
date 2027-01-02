@@ -15,7 +15,7 @@ import type { PrismaService } from '../prisma/prisma.service';
 import { AppliesTo, AppliesToOutletFacets, appliesToOutlet, isUnscoped, normalizeAppliesTo } from '../common/applies-to/applies-to';
 import { appliesToOutletWhere } from '../common/applies-to/applies-to.prisma';
 import { istMonthKey } from '../common/ist-date';
-import { campaignRuleApplies, hasCampaignScopeConfig } from './campaigns/campaigns.contract';
+import { campaignCapturedOnlyMonth, campaignRuleApplies, hasCampaignScopeConfig } from './campaigns/campaigns.contract';
 
 /** The config slice these helpers read (programs/subPrograms tolerated absent on legacy rows). */
 export interface VisibilityProgramScopeLike {
@@ -31,7 +31,7 @@ export interface VisibilityProgramScopeLike {
    * The months campaigns ran (owner 2027-01-01): the campaign clause applies to a month iff it is inside a period
    * (campaignRuleApplies) — regardless of the switch. Absent with the switch on → every month (pre-decision behaviour).
    */
-  campaignPeriods?: ReadonlyArray<{ fromMonth: string; toMonth: string | null }> | null;
+  campaignPeriods?: ReadonlyArray<{ fromMonth: string; toMonth: string | null; capturedOnlyLastMonth?: true }> | null;
   /** LEGACY first switch-on month (read as a fallback only — campaignPeriodsOf). */
   campaignsFromMonth?: string;
   /** Lasting "campaigns were ever used" marker (owner 2027-01-02) — hasCampaignScopeConfig. */
@@ -59,6 +59,25 @@ export function visibilityCampaignMembershipWhere(month: string): Prisma.Visibil
 /** The Outlet clause "in a live campaign for `month`" (campaigns-on tenants only). */
 export function visibilityCampaignOutletWhere(month: string): Prisma.OutletWhereInput {
   return { visibilityCampaignOutlets: { some: visibilityCampaignMembershipWhere(month) } };
+}
+
+/**
+ * The membership a campaign VISIT is DUE on (report, Excel, dashboards, team view, group roll-up, reminders). Normally =
+ * visibilityCampaignMembershipWhere. Owner 2027-01-02: in the month campaigns were switched OFF with captures already
+ * taken (the period's `capturedOnlyLastMonth`), only members whose outlet ALREADY HAS a campaign capture that month stay
+ * due — uncaptured campaign outlets are dropped (standing outlets unchanged). "A campaign capture" (any campaignId) is
+ * exact here: an outlet is in at most one live campaign at a time (the no-overlap rule).
+ */
+export function visibilityCampaignDueMembershipWhere(
+  cfg: { campaignPeriods?: unknown } | null | undefined,
+  month: string,
+): Prisma.VisibilityCampaignOutletWhereInput {
+  const base = visibilityCampaignMembershipWhere(month);
+  if (!campaignCapturedOnlyMonth(cfg, month)) return base;
+  return {
+    ...base,
+    outlet: { visibilityCaptures: { some: { windowKey: { startsWith: `${month}-` }, campaignId: { not: null } } } },
+  };
 }
 
 /** The month the campaign clause uses: the explicit one, else the current IST month. */
@@ -147,17 +166,22 @@ export function withVisibilityProgramWhere(
   const standing: Prisma.OutletWhereInput = isUnscoped(scope) ? base : { AND: [base, appliesToOutletWhere(scope)] };
   const month = scopeMonth(opts);
   if (!campaignRuleApplies(cfg, month)) return standing;
-  return { OR: [standing, visibilityCampaignBranchWhere(base, month)] };
+  return { OR: [standing, visibilityCampaignBranchWhere(base, month, cfg)] };
 }
 
 /**
- * The CAMPAIGN branch of the additive scope: `base` minus its outlet-type facet, AND a live membership for `month`.
+ * The CAMPAIGN branch of the additive scope: `base` minus its outlet-type facet, AND a live membership for `month`
+ * (with `cfg`: the DUE membership — visibilityCampaignDueMembershipWhere, captured-only in a switch-off month).
  * (Exported for specs and the reason helper; every caller goes through withVisibilityProgramWhere.)
  */
-export function visibilityCampaignBranchWhere(base: Prisma.OutletWhereInput, month: string): Prisma.OutletWhereInput {
+export function visibilityCampaignBranchWhere(
+  base: Prisma.OutletWhereInput,
+  month: string,
+  cfg?: { campaignPeriods?: unknown } | null,
+): Prisma.OutletWhereInput {
   const { outletType: _type, ...guards } = base;
   void _type;
-  return { AND: [guards, visibilityCampaignOutletWhere(month)] };
+  return { AND: [guards, { visibilityCampaignOutlets: { some: visibilityCampaignDueMembershipWhere(cfg, month) } }] };
 }
 
 /**

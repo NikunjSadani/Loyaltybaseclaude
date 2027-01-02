@@ -62,7 +62,7 @@ import {
 import {
   VISIBILITY_KYC_DATE_FALLBACK_NOTE,
   VISIBILITY_NO_KYC_DATE_WHERE,
-  visibilityCampaignMembershipWhere,
+  visibilityCampaignDueMembershipWhere,
   visibilityWindowUniverseWhere,
   withoutCampaignScope,
 } from '../../../visibility/visibility-scope.helper';
@@ -1237,7 +1237,7 @@ async function runVisibilityCaptures(
             where: {
               clientId,
               outletId: { in: ids },
-              ...visibilityCampaignMembershipWhere(windowMonth),
+              ...visibilityCampaignDueMembershipWhere(cfg, windowMonth),
               ...(campaignFilter ? { campaignId: campaignFilter } : {}),
             },
             select: { outletId: true, campaignId: true },
@@ -1344,7 +1344,8 @@ async function runVisibilityCaptures(
                 universe,
                 {
                   visibilityCampaignOutlets: {
-                    some: { ...visibilityCampaignMembershipWhere(windowMonth), ...(campaignFilter ? { campaignId: campaignFilter } : {}) },
+                    // DUE memberships (captured-only in a switch-off month — owner 2027-01-02).
+                    some: { ...visibilityCampaignDueMembershipWhere(cfg, windowMonth), ...(campaignFilter ? { campaignId: campaignFilter } : {}) },
                   },
                 },
               ],

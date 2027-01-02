@@ -168,8 +168,10 @@ import { resolveVisibilityProgramLists } from '../visibility/visibility-scope.he
 import { resolveSalesPhotoViewLevels } from '../visibility/visibility-photo-levels';
 import {
   CAMPAIGNS_FREQUENCY_LOCKED_MESSAGE,
+  CAMPAIGNS_HISTORY_FREQUENCY_LOCKED_MESSAGE,
   CAMPAIGNS_REQUIRED_FREQUENCY,
   CAMPAIGNS_SWITCH_SETTINGS_PANEL_MESSAGE,
+  hasCampaignScopeConfig,
 } from '../visibility/campaigns/campaigns.contract';
 import { loadMonthStatusCounts } from '../visibility/visibility-metrics';
 import { effectiveMonth, monthEcho, monthRange, toDashboardMonth } from './dashboards/dashboard-month';
@@ -2177,6 +2179,12 @@ export class AdminCoreService {
         }
         if (sentCampaigns === undefined || sentCampaigns === null) {
           dto.value = { ...curCampaigns, campaigns: true } as typeof dto.value;
+        }
+      } else if (isPlainObj(stored?.settingValue) && hasCampaignScopeConfig(stored!.settingValue as Record<string, unknown>)) {
+        // Owner 2027-01-02: a tenant that EVER ran campaigns (lasting marker / periods) keeps one capture a month.
+        const f = curCampaigns.frequencyPerMonth;
+        if (f !== undefined && f !== null && Number(f) !== CAMPAIGNS_REQUIRED_FREQUENCY) {
+          throw new BadRequestException(CAMPAIGNS_HISTORY_FREQUENCY_LOCKED_MESSAGE);
         }
       }
       // The month campaigns were first switched on (owner 2027-01-01) is SERVER-SET on PUT /visibility/config only:

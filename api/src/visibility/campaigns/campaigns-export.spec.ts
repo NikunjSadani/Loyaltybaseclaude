@@ -17,6 +17,7 @@ import { TenantSettingsService } from '../../tenant/tenant-settings.service';
 import { clearVisibilityGoLiveCache } from '../visibility-portal-go-live';
 import {
   NO_CAMPAIGN_CELL,
+  VISIBILITY_CAMPAIGN_HEADER,
   duplicateCellWithSources,
   VISIBILITY_CAPTURES_KIND,
   VISIBILITY_NOT_CAPTURED_HEADERS,
@@ -234,6 +235,27 @@ describe('visibility campaigns — Excel, campaign periods (owner 2027-01-01)', 
     expect(nc.slice(1).map((r) => [r[0], r[ci]])).toEqual(
       ['A001', 'A002', 'A003', 'A005', 'A006'].map((c) => [c, NO_CAMPAIGN_CELL]),
     );
+  });
+});
+
+describe('visibility campaigns — Excel, switch-off month kept as a campaign month (owner 2027-01-02)', () => {
+  it('Not captured lists no campaign outlet that was never captured that month; standing rows unchanged', async () => {
+    const extra = (marked: boolean) => ({
+      campaignHistory: true,
+      campaignPeriods: [{ fromMonth: '2026-10', toMonth: '2026-11', ...(marked ? { capturedOnlyLastMonth: true } : {}) }],
+    });
+    const all = await run(undefined, { month: '2026-11' }, extra(false));
+    const kept = await run(undefined, { month: '2026-11' }, extra(true));
+    const campIdx = (h: unknown[]) => h.indexOf(VISIBILITY_CAMPAIGN_HEADER);
+    const nc = (s: typeof all) => {
+      const rows = s.sheet('Not captured');
+      const i = campIdx(rows[0] as unknown[]);
+      return rows.slice(1).map((r) => [r[0], i >= 0 ? r[i] : null]);
+    };
+    const campaignRows = (s: typeof all) => nc(s).filter(([, c]) => c && c !== NO_CAMPAIGN_CELL);
+    expect(campaignRows(all).length).toBeGreaterThan(0);
+    expect(campaignRows(kept)).toEqual([]);
+    expect(nc(kept).filter(([, c]) => c === NO_CAMPAIGN_CELL)).toEqual(nc(all).filter(([, c]) => c === NO_CAMPAIGN_CELL));
   });
 });
 

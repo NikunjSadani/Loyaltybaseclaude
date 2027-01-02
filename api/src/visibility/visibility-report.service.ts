@@ -11,7 +11,7 @@ import { visibilityReportScopeError, windowRangeUtc } from './visibility-report-
 import { Prisma } from '@prisma/client';
 import {
   VISIBILITY_KYC_DATE_FALLBACK_NOTE,
-  visibilityCampaignMembershipWhere,
+  visibilityCampaignDueMembershipWhere,
   visibilityProgramScope,
   visibilityWindowUniverseWhere,
   withoutCampaignScope,
@@ -469,12 +469,16 @@ export class VisibilityReportService {
         if (wantCampaigns) {
           const memberKeys = new Set<string>();
           if (campaignMonth) {
+            // DUE memberships (owner 2027-01-02: captured-only in a switch-off month); outlet clauses AND-ed.
+            const due = visibilityCampaignDueMembershipWhere(config, sel.month);
             const ms = await this.prisma.visibilityCampaignOutlet.findMany({
               where: {
                 clientId,
-                ...visibilityCampaignMembershipWhere(sel.month),
+                ...due,
                 ...(campaignFilter ? { campaignId: campaignFilter } : {}),
-                outlet: universeByKey.get(key)!,
+                outlet: due.outlet
+                  ? { AND: [due.outlet as Prisma.OutletWhereInput, universeByKey.get(key)!] }
+                  : universeByKey.get(key)!,
               },
               select: { outletId: true, campaignId: true, outlet: { select: outletSelect } },
               orderBy: [{ addedAt: 'asc' }, { id: 'asc' }],

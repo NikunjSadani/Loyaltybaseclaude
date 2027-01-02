@@ -40,6 +40,17 @@ export const CAMPAIGNS_FROM_MONTH_KEY = 'campaignsFromMonth' as const;
 export interface CampaignPeriod {
   fromMonth: string;
   toMonth: string | null;
+  /**
+   * Owner 2027-01-02: the period was closed IN its last month (switched off mid-month with campaign captures already
+   * taken) — in that last month only the campaign outlets ALREADY CAPTURED count as due (report, Excel, dashboards, team
+   * view, group roll-up, reminders); uncaptured campaign outlets are dropped. Absent = every member was due.
+   */
+  capturedOnlyLastMonth?: true;
+}
+
+/** True when `month` is the captured-only last month of a recorded period (see CampaignPeriod.capturedOnlyLastMonth). */
+export function campaignCapturedOnlyMonth(cfg: { campaignPeriods?: unknown } | null | undefined, month: string): boolean {
+  return parseCampaignPeriods(cfg?.campaignPeriods).some((p) => p.capturedOnlyLastMonth === true && p.toMonth === month);
 }
 
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
@@ -53,7 +64,10 @@ export function parseCampaignPeriods(raw: unknown): CampaignPeriod[] {
     const t = (p as { toMonth?: unknown } | null)?.toMonth;
     if (typeof f !== 'string' || !MONTH_RE.test(f)) continue;
     if (t === null || t === undefined) out.push({ fromMonth: f, toMonth: null });
-    else if (typeof t === 'string' && MONTH_RE.test(t) && t >= f) out.push({ fromMonth: f, toMonth: t });
+    else if (typeof t === 'string' && MONTH_RE.test(t) && t >= f) {
+      const capturedOnly = (p as { capturedOnlyLastMonth?: unknown }).capturedOnlyLastMonth === true;
+      out.push(capturedOnly ? { fromMonth: f, toMonth: t, capturedOnlyLastMonth: true } : { fromMonth: f, toMonth: t });
+    }
   }
   return out.sort((a, b) => a.fromMonth.localeCompare(b.fromMonth));
 }
@@ -141,6 +155,7 @@ export function nextCampaignPeriods(
     if (last && last.toMonth === null) return periods;
     if (last && last.toMonth !== null && last.toMonth >= prev) {
       last.toMonth = null;
+      delete last.capturedOnlyLastMonth; // reopened: the month runs as a normal campaign month again
       return periods;
     }
     return [...periods, { fromMonth: cur, toMonth: null }];
@@ -148,6 +163,8 @@ export function nextCampaignPeriods(
   if (!last || last.toMonth !== null) return periods;
   if (keepCurrentMonth && last.fromMonth <= cur) {
     last.toMonth = cur;
+    // Owner 2027-01-02: in this switch-off month only the campaign outlets already captured stay due.
+    last.capturedOnlyLastMonth = true;
     return periods;
   }
   if (last.fromMonth > prev) return periods.slice(0, -1);
@@ -176,6 +193,9 @@ export const CAMPAIGNS_NEED_FREQUENCY_ONE_MESSAGE =
   'Campaigns need one capture a month. Set Capture frequency to 1 first.';
 /** 400 — changing frequencyPerMonth away from 1 while campaigns are on. */
 export const CAMPAIGNS_FREQUENCY_LOCKED_MESSAGE = 'Turn off campaigns before changing the capture frequency.';
+/** 400 — changing frequencyPerMonth away from 1 on a tenant that has run campaigns (lasting marker), switch off. */
+export const CAMPAIGNS_HISTORY_FREQUENCY_LOCKED_MESSAGE =
+  'This client has run visibility campaigns, so the capture frequency stays at once a month. Nothing was changed.';
 
 /** 'YYYY-MM' → 'January 2027' (reuses the IST helper's month formatting; a malformed value is returned as-is). */
 export function formatCampaignMonth(month: string): string {

@@ -284,7 +284,13 @@ doesn't rewrite campaign months either."
     AT M (a period opened in M becomes `{M, M}`) so those captures stay inside a campaign month; otherwise it closes at
     M−1 (a period opened in M is dropped). Either way reps stop getting campaign outlets at once: the live capture
     paths (rep list, outlet status, submit, reminders) drop the campaign keys while the switch is off
-    (`liveCaptureScopeConfig`). Report / Excel / dashboards / team view still count M's campaign visits when M was kept.
+    (`liveCaptureScopeConfig` — owner OK'd 2027-01-02). Owner 2027-01-02: in that kept switch-off month only campaign
+    outlets ALREADY CAPTURED that month stay DUE — the period is stored with `capturedOnlyLastMonth: true` and every
+    due-count (report, Excel Not captured, ops dashboard, team-view score, group roll-up; reminders are off anyway) uses
+    `visibilityCampaignDueMembershipWhere` (membership AND the outlet has a campaign capture that month); uncaptured
+    campaign outlets are dropped; standing outlets unchanged. Switching on again reopens the period and clears the mark.
+  - Frequency: locked at 1 capture a month for any tenant with campaign history (switch on OR the lasting marker /
+    periods) — `CAMPAIGNS_HISTORY_FREQUENCY_LOCKED_MESSAGE` on PUT /visibility/config and the generic Settings writer.
   - The lasting marker `campaignHistory: true` (server-owned, set the first time the switch turns on, never removed;
     generic writer refuses changes; Bajaj never gets it) keeps `hasCampaignScopeConfig` true after any switch-off.
   - The generic Gifsy Settings writer carries the stored periods and refuses any change (403). The settings reader

@@ -132,6 +132,27 @@ describe('visibility report — campaign periods (owner 2027-01-01)', () => {
   });
 });
 
+describe('visibility report — switch-off month kept as a campaign month (owner 2027-01-02)', () => {
+  const periods = (marked: boolean) => ({
+    campaignHistory: true,
+    campaignPeriods: [{ fromMonth: '2026-10', toMonth: '2026-11', ...(marked ? { capturedOnlyLastMonth: true } : {}) }],
+  });
+  it('only campaign outlets ALREADY captured that month stay due; uncaptured ones are dropped; standing unchanged', async () => {
+    const all: any = await svc(undefined, periods(false)).service.gifsyOutlets(gifsy, { month: '2026-11' });
+    const kept: any = await svc(undefined, periods(true)).service.gifsyOutlets(gifsy, { month: '2026-11' });
+    const uncaptured = (rows: any[]) => rows.filter((r) => r.campaignId && r.status === 'NOT_CAPTURED').map((r) => r.outletCode);
+    const captured = (rows: any[]) => rows.filter((r) => r.campaignId && r.status !== 'NOT_CAPTURED').map((r) => `${r.outletCode}:${r.campaignId}`);
+    const standing = (rows: any[]) => rows.filter((r) => !r.campaignId).map((r) => `${r.outletCode}:${r.status}`);
+    expect(uncaptured(all.rows).length).toBeGreaterThan(0);
+    expect(uncaptured(kept.rows)).toEqual([]);
+    expect(captured(kept.rows)).toEqual(captured(all.rows));
+    expect(standing(kept.rows)).toEqual(standing(all.rows));
+    const a: any = await svc(undefined, periods(false)).service.gifsyReport(gifsy, { month: '2026-11' });
+    const b: any = await svc(undefined, periods(true)).service.gifsyReport(gifsy, { month: '2026-11' });
+    expect(b.summary.notCaptured).toBe(a.summary.notCaptured - uncaptured(all.rows).length);
+  });
+});
+
 describe('visibility report — campaigns switch ON (two capture streams)', () => {
   it('slots = standing outlets + live memberships; a capture counts only in its own stream; onHold on summary + breakdowns', async () => {
     const { service } = svc(true);

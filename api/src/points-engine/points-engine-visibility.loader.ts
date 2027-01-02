@@ -158,7 +158,7 @@ interface VisibilityConfigLike {
   /** Visibility campaigns switch — only `=== true` is on (isCampaignsOn). */
   campaigns?: boolean;
   /** The months campaigns ran — the campaign rule applies to a month inside one (campaignRuleApplies). */
-  campaignPeriods?: Array<{ fromMonth: string; toMonth: string | null }> | null;
+  campaignPeriods?: Array<{ fromMonth: string; toMonth: string | null; capturedOnlyLastMonth?: true }> | null;
   /** LEGACY first switch-on month (fallback read only). */
   campaignsFromMonth?: string;
   /** Lasting "campaigns were ever used" marker (owner 2027-01-02) — standing-only stays on after a switch-off. */
