@@ -31,6 +31,10 @@ old version does not read them.
 `spin_*` table exists, then, with the owner's OK, run `prisma migrate resolve --rolled-back 20261225100100_spin_wheel_core`
 through the production migration job and release again.
 
+**GitHub database tests 2027-01-02:** the first run on the branch failed. Cause: `api/test/scratch-only-guard.e2e-spec.ts` still expected the
+landing answer without the two wheel values. Test corrected, no product code changed; all suites then passed on the laptop (the
+parallel cases of the non-wheel suites run only on GitHub). Needs a new run on the branch.
+
 **Review 2027-01-02:** independent audit of the whole difference to production: nothing breaks or changes for clients without the wheel.
 Known, can wait: `InstallBeacon.tsx` does not skip `/spin/`, so an installed app there makes a few refused background calls
 (shared file, needs its own OK).
