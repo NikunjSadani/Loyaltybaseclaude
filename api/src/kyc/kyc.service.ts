@@ -257,6 +257,44 @@ import {
   substockistPanIssueOnFile,
   substockistSubmissionError,
 } from './substockist-kyc.helper';
+import {
+  ASM_DECL_FILE_NAME,
+  type AsmDeclarationFields,
+  approverDesignationFor,
+  asmDeclarationApplies,
+  asmDeclarationHash,
+  asmDeclarationMissing,
+  asmDeclarationMissingMessage,
+  asmDeclarationPlainText,
+  buildAsmDeclarationDocument,
+  composeDeclAddress,
+  ddmmyyyyHhmmIst,
+  ddmmyyyyIst,
+  maskPhone,
+  type MissingDeclField,
+  normalizeTypedPlace,
+} from './asm-declaration';
+import { buildAsmDeclarationPdf, signatureImageKind } from './asm-declaration-pdf';
+import { BAJAJ_SLUG } from '../common/hierarchy-labels';
+import { isUsableFix, resolvePlaceCity } from './approver-place';
+
+// ── Bajaj Sub-D ASM declaration — messages (platform/docs/plans/SUBSTOCKIST-KYC.md §5) ─────────────────────────────
+export const ASM_DECL_DOC_REFUSED_MESSAGE = 'The ASM declaration can only be attached at approval.';
+export const ASM_DECL_NOT_NEEDED_MESSAGE = 'No declaration is needed at this approval step.';
+export const ASM_DECL_MISSING_PARTS_MESSAGE = 'Sign the declaration and verify the OTP sent to your mobile to approve.';
+export const ASM_DECL_SIGNATURE_IMAGE_MESSAGE = 'The signature must be a PNG or JPEG image.';
+export const ASM_DECL_PDF_STORE_FAILED_MESSAGE = 'Could not save the signed declaration — please try again.';
+export const ASM_DECL_INVALID_REF_MESSAGE = 'Invalid declaration document reference';
+export const ASM_DECL_CHANGED_MESSAGE = 'The declaration text changed — reload it, then sign and verify again.';
+export const ASM_DECL_NOT_FIELD_STAGE_MESSAGE = 'This KYC is not waiting for a manager approval.';
+export const ASM_DECL_NO_PHONE_MESSAGE = 'Your profile has no mobile number — ask your client admin to add it in Employee Hierarchy.';
+export const ASM_DECL_PLACE_REQUIRED_MESSAGE =
+  'Your location could not be used to find your city — type the Place (your current city) to sign.';
+
+/** The stored ASM-declaration snapshot as an object (null when absent / malformed). */
+function asDeclSnapshot(v: unknown): Record<string, unknown> & { signedAt?: string } | null {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown> & { signedAt?: string }) : null;
+}
 
 // ─── KycFieldKey → ReKYCFlags map (reconcile §6 SHOULD-FIX #3) ──────────────
 // Proposed map from the spec; drives which boolean flags are set on the
@@ -1497,6 +1535,28 @@ export class KycService {
   }
 
   /**
+   * Bajaj Sub-D ASM declaration — whether the caller's export scope holds a Bajaj outlet type under the SUBSTOCKIST
+   * policy (→ the trailing "ASM Declaration" column). Tenant-pinned caller → their tenant must be Bajaj; an un-assumed
+   * Gifsy → the Bajaj tenant. ONE query. A Deoleo-pinned scope never queries (false). On a read ERROR it fails OPEN
+   * (true): the scope already includes Bajaj, an extra column is harmless, while hiding the declaration would be a
+   * silent pass-through.
+   */
+  async asmDeclarationInScope(user: JwtPayload): Promise<boolean> {
+    const clientId = platformWide(user) ? BAJAJ_SLUG : user.clientId;
+    if (!asmDeclarationApplies(clientId, SUBSTOCKIST_POLICY)) return false;
+    try {
+      const cfg = await this.prisma.outletTypeClientConfig.findFirst({
+        where: { clientId, kycPolicy: SUBSTOCKIST_POLICY },
+        select: { id: true },
+      });
+      return !!cfg;
+    } catch (e) {
+      this.logger.warn(`ASM declaration scope check failed (${clientId}); showing the column. ${e instanceof Error ? e.message : String(e)}`);
+      return true;
+    }
+  }
+
+  /**
    * D2 — whether ANY tenant in this caller's KYC read scope has `gifsyRejectFastTrack` ON, i.e. whether KYC read
    * responses / exports carry the `fastTrack` marker (+ the export "Routing" column) at all. Flag-off scopes (Deoleo)
    * get byte-identical JSON/files: no key, no column, and the marker loader never runs.
@@ -1633,10 +1693,13 @@ export class KycService {
    */
   private async resolveGifsyRejectFastTrack(
     user: JwtPayload,
-    submission: { id: string; partnerId: string | null; kycVariant?: string | null },
+    submission: { id: string; partnerId: string | null; kycVariant?: string | null; kycPolicy?: string | null },
     routedStatus: string,
   ): Promise<{ previousSubmissionId: string; previousRejectedAt: Date } | null> {
     if (submission.kycVariant === 'SO_DECLARATION') return null;
+    // Bajaj Sub-D (SUBSTOCKIST-KYC.md §5.1): never skip the managers — every submission (a resubmission after a Gifsy
+    // rejection included) must get a NEW ASM declaration at the approver step.
+    if (asmDeclarationApplies(user.clientId, submission.kycPolicy)) return null;
     if (!submission.partnerId) return null;
     if (!/^PENDING_[A-Z]+_APPROVAL$/.test(routedStatus)) return null; // B2
     const clientId = user.clientId;
@@ -2611,6 +2674,10 @@ export class KycService {
   }
 
   async create(user: JwtPayload, dto: CreateKycDto) {
+    // ── ASM declaration documents are created ONLY by the approval step (SUBSTOCKIST-KYC.md §5, every tenant) ──
+    if ((dto.documents ?? []).some((d) => d?.type === 'ASM_DECLARATION')) {
+      throw new BadRequestException(ASM_DECL_DOC_REFUSED_MESSAGE);
+    }
     // ── SUB-STOCKIST KYC POLICY (per client × outlet type; SUBSTOCKIST-KYC.md §4) ──────────────────────────────────
     // Resolved UNCACHED from the outlet's OutletTypeClientConfig (default STANDARD → every other tenant / type, incl.
     // LIVE Deoleo, takes none of the branches below). Runs BEFORE the Bajaj manager gate so a manager / admin filing a
@@ -4174,6 +4241,8 @@ export class KycService {
       const chequeSent = (dto.documents ?? []).some((x) => x.type === 'CANCELLED_CHEQUE');
       for (const d of priorForCarry?.documents ?? []) {
         if (d.documentType === 'SIGNATURE') continue; // signature is always re-collected below
+        // The ASM declaration belongs to ITS submission's approval — never carried to a new KYC (a fresh one is signed).
+        if (d.documentType === 'ASM_DECLARATION') continue;
         // A UPI submission clears the bank rail at approval → its cheque is never carried (money path above).
         if (d.documentType === 'CANCELLED_CHEQUE' && chequeExcluded) continue;
         // Kept only when the bank account is UNCHANGED (a changed one was refused above without a new cheque).
@@ -4703,9 +4772,18 @@ export class KycService {
       const removedSalesId = removedSalesIdByUserId?.get(s.userId);
       const chain = s.submitterManagerChain ?? [];
       const filingBranchKeys = removedSalesId && chain.length > 0 ? [...chain, removedSalesId] : null;
+      // Bajaj Sub-D ASM declaration (SUBSTOCKIST-KYC.md §5.7): the list never ships the raw snapshot (text, storage
+      // keys) — only `{ signed, signedAt }` on a Sub-D row; every other row carries no key at all (JSON unchanged).
+      const { approverDeclaration: rawDecl, ...restNoDecl } = rest;
+      const declSnap = asDeclSnapshot(rawDecl);
+      const declSummary =
+        isSubstockistPolicy(s.kycPolicy) && (declSnap || asmDeclarationApplies(user.clientId, s.kycPolicy))
+          ? { approverDeclaration: { signed: !!declSnap?.signedAt, signedAt: declSnap?.signedAt ?? null } }
+          : {};
       // FIX 2: never ship the internal payoutCarried bookkeeping (it may hold a hidden live value).
       return {
-        ...rest,
+        ...restNoDecl,
+        ...declSummary,
         proposedPartner: stripPayoutCarried(rest.proposedPartner),
         status,
         gifsyEnteredAt,
@@ -5133,6 +5211,25 @@ export class KycService {
       ? (await this.liveApprovalsFor(user, [{ ...submission, clientId: detailTenant }])).get(submission.id)
       : undefined;
     const detailCallerSu = detailLive ? await this.callerSalesUserId(user) : null;
+    // Bajaj Sub-D ASM declaration: does the CALLER's step need it? Only the live approver can be at it; the same
+    // approvalStep computation firstApprove uses (a refusal here just means "not your step").
+    const declTenant = submission.partner?.clientId ?? detailTenant ?? user.clientId;
+    let declRequiredAtThisStep = false;
+    if (
+      asmDeclarationApplies(declTenant, submission.kycPolicy) &&
+      detailLive?.approverSalesUserId &&
+      detailCallerSu === detailLive.approverSalesUserId
+    ) {
+      try {
+        declRequiredAtThisStep = (await this.approvalStep(user, submission)).nextStatus === 'PENDING_GIFSY';
+      } catch {
+        declRequiredAtThisStep = false;
+      }
+    }
+    const approverDeclaration = this.approverDeclarationView(declTenant, submission, declRequiredAtThisStep);
+    // The raw snapshot column never ships as-is (storage keys); a Sub-D detail gets the view above, every other detail
+    // gets no key at all (JSON unchanged).
+    const { approverDeclaration: _rawDecl, ...submissionNoDecl } = submission;
 
     let outletPendingKyc: PendingKycInfo | null = null;
     const pendingClientId = submission.partner?.clientId ?? null;
@@ -5188,7 +5285,8 @@ export class KycService {
 
     return {
       submission: {
-        ...submission,
+        ...submissionNoDecl,
+        ...(approverDeclaration ? { approverDeclaration } : {}),
         ...(detailLive ? { status: detailLive.effectiveStatus as typeof submission.status } : {}),
         ...this.liveApprovalView(detailLive, detailCanSeeNames, detailCallerSu),
         partner,
@@ -5567,6 +5665,302 @@ export class KycService {
     return cfg?.kycPolicy === SUBSTOCKIST_POLICY ? SUBSTOCKIST_POLICY : 'STANDARD';
   }
 
+  // ─── Bajaj Sub-D ASM declaration (platform/docs/plans/SUBSTOCKIST-KYC.md §5) ──────────────────────────────────
+
+  /**
+   * The manager step a field-stage KYC is at, for the LIVE approver (the caller — 403 otherwise): the live approval,
+   * the level actually acting, and where an approval sends it. The SINGLE computation shared by firstApprove and the
+   * declaration endpoints, so "is this the declaration step?" can never disagree between them.
+   *  - Multi-stage (Bajaj `multiLevelApproval`): an SO-level approval CLIMBS to the next active manager (ASM, or RSM
+   *    when the ASM is vacant); every other approval goes to Gifsy.
+   *  - Single-stage tenants: one manager step → Gifsy.
+   * Decided on the level ACTUALLY acting (live hierarchy), not the stored one.
+   */
+  private async approvalStep(
+    user: JwtPayload,
+    submission: { id: string; status: string; userId: string; submitterManagerChain?: string[] | null },
+  ): Promise<{ live: LiveApproval; effectiveStatus: string; nextStatus: string }> {
+    const live = await this.assertLiveApprover(user, submission);
+    const effectiveStatus = live.effectiveStatus;
+    let nextStatus = nextStatusAfterFirstApprove(effectiveStatus);
+    if (effectiveStatus === 'PENDING_SO_APPROVAL' && (await this.isMultiLevelApproval(user.clientId))) {
+      const nextLevel = await this.resolveNextActiveManagerLevel(user.sub, user.clientId);
+      if (nextLevel) nextStatus = statusForApproverCode(nextLevel);
+    }
+    return { live, effectiveStatus, nextStatus };
+  }
+
+  /**
+   * Render the declaration for THIS submission + live approver from current data (SUBSTOCKIST-KYC.md §5.3). Never
+   * writes. `placeInput` = the approver's GPS fix (→ city from the outlet master) or, when no city can be taken from it,
+   * the typed place. `now` = the approval moment (approval date = market-visit date, owner 2027-01-02).
+   */
+  private async buildApproverDeclaration(
+    clientId: string,
+    submissionId: string,
+    live: LiveApproval,
+    placeInput: { lat?: number | null; lng?: number | null; place?: string | null },
+    now: Date,
+  ) {
+    const sub = await this.prisma.kycSubmission.findFirst({
+      where: { id: submissionId },
+      select: {
+        submittedAt: true,
+        proposedPartner: true,
+        userId: true,
+        user: { select: { name: true } },
+        outlet: {
+          select: {
+            name: true,
+            outletCode: true,
+            distributorName: true,
+            distributorCode: true,
+            addressLine1: true,
+            addressLine2: true,
+            city: true,
+            state: true,
+            pincode: true,
+          },
+        },
+      },
+    });
+    const approverRow = live.approverSalesUserId
+      ? await this.prisma.salesUser.findFirst({
+          where: { id: live.approverSalesUserId, clientId },
+          select: {
+            employeeCode: true,
+            user: { select: { name: true, phone: true } },
+            hierarchyLevel: { select: { name: true, code: true } },
+          },
+        })
+      : null;
+    const submitterRow = sub?.userId
+      ? await this.prisma.salesUser.findFirst({
+          where: { userId: sub.userId, clientId },
+          orderBy: [{ deletedAt: { sort: 'asc', nulls: 'first' } }, { createdAt: 'desc' }],
+          select: { hierarchyLevel: { select: { name: true, code: true } } },
+        })
+      : null;
+    const proposed =
+      sub?.proposedPartner && typeof sub.proposedPartner === 'object' && !Array.isArray(sub.proposedPartner)
+        ? (sub.proposedPartner as Record<string, unknown>)
+        : {};
+    const t = (x: unknown): string => (typeof x === 'string' ? x.trim() : '');
+    // A staged re-KYC address value wins (stage-at-approval); else the outlet's KYC-captured address.
+    const pick = (key: string, liveVal: string | null | undefined): string => t(key in proposed ? proposed[key] : liveVal);
+    const o = sub?.outlet;
+    const outletAddress = composeDeclAddress({
+      addressLine1: pick('addressLine1', o?.addressLine1),
+      addressLine2: t(o?.addressLine2),
+      city: pick('city', o?.city),
+      state: pick('state', o?.state),
+      pincode: pick('pincode', o?.pincode),
+    });
+
+    // Place: the GPS city (outlet-master consensus), else the typed value, else missing (required text box).
+    let place = '';
+    let placeSource: 'GPS' | 'TYPED' | null = null;
+    const gpsGiven = isUsableFix(placeInput.lat, placeInput.lng);
+    const gpsCity = gpsGiven ? await resolvePlaceCity(this.prisma, clientId, placeInput.lat as number, placeInput.lng as number) : null;
+    if (gpsCity) {
+      place = gpsCity;
+      placeSource = 'GPS';
+    } else {
+      const typed = normalizeTypedPlace(placeInput.place);
+      if (typed) {
+        place = typed;
+        placeSource = 'TYPED';
+      }
+    }
+
+    const approverName = t(approverRow?.user?.name ?? live.approverName);
+    const fields: AsmDeclarationFields = {
+      outletName: t(o?.name),
+      outletCode: t(o?.outletCode),
+      distributorName: t(o?.distributorName),
+      distributorCode: t(o?.distributorCode),
+      outletAddress,
+      approverName,
+      approverDesignation: approverDesignationFor(
+        approverRow?.hierarchyLevel?.code ?? live.approverLevelCode,
+        approverRow?.hierarchyLevel?.name ?? live.approverLevelName,
+      ),
+      approverEmployeeCode: t(approverRow?.employeeCode),
+      kycDate: sub?.submittedAt ? ddmmyyyyIst(sub.submittedAt) : '',
+      submitterName: t(sub?.user?.name),
+      submitterDesignation: t(submitterRow?.hierarchyLevel?.name) || t(submitterRow?.hierarchyLevel?.code),
+      approvalDate: ddmmyyyyIst(now),
+      place,
+    };
+    const missing: MissingDeclField[] = asmDeclarationMissing(fields);
+    const document = buildAsmDeclarationDocument(fields);
+    const text = asmDeclarationPlainText(document);
+    const phone10 = this.phoneLast10(approverRow?.user?.phone ?? '');
+    return {
+      fields,
+      missing,
+      placeSource,
+      placeRequired: !place,
+      /** A GPS fix was sent but no outlet-master city is within reach → the typed box is needed. */
+      gpsCityNotFound: gpsGiven && !gpsCity,
+      document,
+      text,
+      textHash: asmDeclarationHash(text),
+      approver: {
+        userId: live.approverUserId,
+        salesUserId: live.approverSalesUserId,
+        name: approverName || null,
+        designation: fields.approverDesignation || null,
+        levelCode: approverRow?.hierarchyLevel?.code ?? live.approverLevelCode ?? null,
+        employeeCode: fields.approverEmployeeCode || null,
+        phone: /^\d{10}$/.test(phone10) ? phone10 : null,
+      },
+    };
+  }
+
+  /** Load a submission for the declaration endpoints (tenant-scoped), refusing a non-field-stage KYC. */
+  private async loadForDeclaration(user: JwtPayload, id: string) {
+    const submission = await this.prisma.kycSubmission.findFirst({
+      where: { id, ...this.kycTenantFilter(user) },
+      select: { id: true, status: true, userId: true, submitterManagerChain: true, kycPolicy: true },
+    });
+    if (!submission) throw new NotFoundException('KYC submission not found');
+    if (!isFieldApprovalStatus(submission.status)) throw new ConflictException(ASM_DECL_NOT_FIELD_STAGE_MESSAGE);
+    return submission;
+  }
+
+  /** GET /v1/kyc/:id/approver-declaration — the live approver's view of the declaration (§5.2). */
+  async getApproverDeclaration(
+    user: JwtPayload,
+    id: string,
+    q: { lat?: number; lng?: number; place?: string } = {},
+  ) {
+    const submission = await this.loadForDeclaration(user, id);
+    const step = await this.approvalStep(user, submission);
+    if (!asmDeclarationApplies(user.clientId, submission.kycPolicy) || step.nextStatus !== 'PENDING_GIFSY') {
+      return { kycPolicy: submission.kycPolicy, requiredAtThisStep: false };
+    }
+    const d = await this.buildApproverDeclaration(user.clientId, submission.id, step.live, q, new Date());
+    const hasPhone = !!d.approver.phone;
+    return {
+      kycPolicy: submission.kycPolicy,
+      requiredAtThisStep: true,
+      // Everything needed to sign is present (the OTP is sent separately).
+      ready: d.missing.length === 0 && !d.placeRequired && hasPhone,
+      missing: d.missing,
+      missingMessage: d.missing.length ? asmDeclarationMissingMessage(d.missing) : null,
+      placeRequired: d.placeRequired,
+      placeSource: d.placeSource,
+      gpsCityNotFound: d.gpsCityNotFound,
+      document: d.document,
+      text: d.text,
+      textHash: d.textHash,
+      approver: {
+        name: d.approver.name,
+        designation: d.approver.designation,
+        employeeCode: d.approver.employeeCode,
+        phoneMasked: maskPhone(d.approver.phone),
+        hasPhone,
+      },
+    };
+  }
+
+  /**
+   * POST /v1/kyc/:id/approver-declaration/otp — OTP to the APPROVER'S OWN registered phone (§5.4). Purpose
+   * KYC_APPROVER_DECLARATION, bound to the submission. Same cap / supersede / advisory-lock pattern as the consent OTP;
+   * caps skipped only under the dev/staging FIXED_OTP bypass. Per-tenant template `otpTemplates.kycApproverDeclaration`
+   * (empty → the global MSG91 template).
+   */
+  async sendApproverDeclarationOtp(
+    user: JwtPayload,
+    id: string,
+  ): Promise<{ success: boolean; expiresIn: number; phoneMasked: string | null }> {
+    const submission = await this.loadForDeclaration(user, id);
+    const step = await this.approvalStep(user, submission);
+    if (!asmDeclarationApplies(user.clientId, submission.kycPolicy) || step.nextStatus !== 'PENDING_GIFSY') {
+      throw new BadRequestException(ASM_DECL_NOT_NEEDED_MESSAGE);
+    }
+    const d = await this.buildApproverDeclaration(user.clientId, submission.id, step.live, {}, new Date());
+    if (d.missing.length) throw new BadRequestException(asmDeclarationMissingMessage(d.missing));
+    const phone = d.approver.phone;
+    if (!phone) throw new BadRequestException(ASM_DECL_NO_PHONE_MESSAGE);
+
+    const fixedOtpActive = isFixedOtpAllowed() && !!process.env.FIXED_OTP;
+    const otp = this.generateOtpCode();
+    const windowStart = new Date(Date.now() - KYC_CONSENT_OTP_WINDOW_HOURS * 60 * 60 * 1000);
+    const otpRow = await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`kyc-approver-decl-otp-phone:${phone}`}, 0))`;
+      if (!fixedOtpActive) {
+        const perSubmission = await tx.otpCode.count({
+          where: { phone, purpose: 'KYC_APPROVER_DECLARATION', referenceId: submission.id, createdAt: { gte: windowStart } },
+        });
+        const perPhone = await tx.otpCode.count({
+          where: { phone, purpose: 'KYC_APPROVER_DECLARATION', createdAt: { gte: windowStart } },
+        });
+        if (perSubmission >= KYC_CONSENT_OTP_MAX_PER_WINDOW || perPhone >= KYC_CONSENT_OTP_MAX_PER_PHONE_WINDOW) {
+          this.logger.warn(
+            `[kyc-approver-decl-otp-send-cap] ${JSON.stringify({ event: 'kyc_approver_decl_otp.send_cap', phone: maskPhone(phone), submissionId: submission.id, perSubmission, perPhone })}`,
+          );
+          throw new HttpException('Too many OTPs sent to this number. Please try again later.', HttpStatus.TOO_MANY_REQUESTS);
+        }
+      }
+      // One active declaration OTP per (approver phone, submission): supersede (expire) the earlier unverified ones.
+      await tx.otpCode.updateMany({
+        where: { phone, purpose: 'KYC_APPROVER_DECLARATION', referenceId: submission.id, verifiedAt: null, expiresAt: { gt: new Date() } },
+        data: { expiresAt: new Date() },
+      });
+      return tx.otpCode.create({
+        data: {
+          phone,
+          code: otp,
+          purpose: 'KYC_APPROVER_DECLARATION',
+          referenceId: submission.id,
+          expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+          maxAttempts: 3,
+        },
+      });
+    });
+    const tpl = await this.tenantSettings.getOtpTemplateId(user.clientId, 'kycApproverDeclaration');
+    const sendRes = await this.msg91.sendOtp(phone, otp, 'SMS', tpl);
+    await captureOtpDeliveryHandle(this.prisma, otpRow.id, sendRes);
+    return { success: true, expiresIn: 600, phoneMasked: maskPhone(phone) };
+  }
+
+  /**
+   * The detail-view `approverDeclaration` block (§5.7); null (key omitted) for anything but a Bajaj Sub-D KYC. Shown to
+   * everyone who can open the KYC (owner 2027-01-02: the PDF link is on the admin AND sales detail pages); the PDF is
+   * the ASM_DECLARATION entry of `documents[]` (its viewUrl). `passedWithoutDeclaration` = this KYC reached Gifsy with
+   * no declaration (it passed the approver step before the declaration was required) — said loudly on screen.
+   */
+  private approverDeclarationView(
+    tenantId: string | null | undefined,
+    submission: {
+      kycPolicy?: string | null;
+      approverDeclaration?: Prisma.JsonValue | null;
+      statusHistory?: Array<{ toStatus: string }>;
+    },
+    requiredAtThisStep: boolean,
+  ): Record<string, unknown> | null {
+    const snap = asDeclSnapshot(submission.approverDeclaration);
+    if (!snap && !asmDeclarationApplies(tenantId, submission.kycPolicy)) return null;
+    return {
+      required: true,
+      signed: !!snap?.signedAt,
+      requiredAtThisStep,
+      passedWithoutDeclaration: !snap && (submission.statusHistory ?? []).some((h) => h.toStatus === 'PENDING_GIFSY'),
+      signedAt: snap?.signedAt ?? null,
+      approverName: snap?.approverName ?? null,
+      approverDesignation: snap?.approverDesignation ?? null,
+      approverEmployeeCode: snap?.approverEmployeeCode ?? null,
+      place: snap?.place ?? null,
+      placeSource: snap?.placeSource ?? null,
+      otpVerifiedAt: snap?.otpVerifiedAt ?? null,
+      textHash: snap?.textHash ?? null,
+      document: snap?.document ?? null,
+      pdfDocumentId: snap?.pdfDocumentId ?? null,
+    };
+  }
+
   // ─── POST /v1/kyc/:id/first-approve ──────────────────────────────────────────
   async firstApprove(user: JwtPayload, id: string, dto: FirstApproveKycDto) {
     const { remarks } = dto;
@@ -5590,9 +5984,9 @@ export class KycService {
     // …and only by its LIVE approver ("follow the live hierarchy", owner 2026-12-22): the person the reporting chain
     // points to NOW. The stored level no longer vetoes them (canFirstApprove is not applied to the stored status); a
     // same-level manager in another branch, a peer or a manager above the live approver is still rejected.
-    const live = await this.assertLiveApprover(user, submission);
-    // The level that is ACTUALLY acting (stored when it differs from the routed one).
-    const effectiveStatus = live.effectiveStatus;
+    // The level that is ACTUALLY acting (stored when it differs from the routed one) + where this approval sends it
+    // (multi-stage climb — see approvalStep; the SAME computation the declaration endpoints use).
+    const { live, effectiveStatus, nextStatus } = await this.approvalStep(user, submission);
 
     // ── SO Declaration variant (Bajaj) — the ASM signs the declaration at first-approve ──
     // Gated on the submission's variant so STANDARD first-approve is byte-identical. Require
@@ -5624,11 +6018,111 @@ export class KycService {
     // Live hierarchy (2026-12-22): decided on the level ACTUALLY acting (`effectiveStatus`), not the stored one — an
     // ASM acting on a KYC stored at PENDING_SO_APPROVAL (its SO left / is a vacant login) is the ASM stage → Gifsy,
     // exactly as if it had been routed to the ASM; an SO acting on a KYC routed to the ASM while the SO post was vacant
-    // (now filled) is the SO stage → climbs to the ASM.
-    let nextStatus = nextStatusAfterFirstApprove(effectiveStatus);
-    if (effectiveStatus === 'PENDING_SO_APPROVAL' && (await this.isMultiLevelApproval(user.clientId))) {
-      const nextLevel = await this.resolveNextActiveManagerLevel(user.sub, user.clientId);
-      if (nextLevel) nextStatus = statusForApproverCode(nextLevel);
+    // (now filled) is the SO stage → climbs to the ASM. (Computed in approvalStep above.)
+
+    // ── Bajaj Sub-D ASM declaration (SUBSTOCKIST-KYC.md §5.4) ──
+    // Required ONLY on the manager step that hands a Bajaj Sub-D KYC to Gifsy (nextStatus PENDING_GIFSY). Every other
+    // step — incl. the SO step of an XSR's KYC, and every other tenant / policy — ignores the declaration fields
+    // (byte-identical). All checks run BEFORE any write; the OTP is claimed here and marked used in the transaction.
+    let approverSnapshot: Record<string, unknown> | null = null;
+    let approverOtpId: string | null = null;
+    let serverPdfKey: string | null = null;
+    let approverPdfSize: number | null = null;
+    if (asmDeclarationApplies(user.clientId, submission.kycPolicy) && nextStatus === 'PENDING_GIFSY') {
+      const now = new Date();
+      const decl = await this.buildApproverDeclaration(
+        user.clientId,
+        submission.id,
+        live,
+        { lat: dto.declarationLat, lng: dto.declarationLng, place: dto.declarationPlace },
+        now,
+      );
+      // No silent pass-through: a blank that cannot be filled blocks, naming the field and who can fix it.
+      if (decl.missing.length) throw new BadRequestException(asmDeclarationMissingMessage(decl.missing));
+      if (decl.placeRequired || !decl.placeSource) throw new BadRequestException(ASM_DECL_PLACE_REQUIRED_MESSAGE);
+      const sigKey = dto.approverSignatureFileKey?.trim();
+      const otp = dto.declarationOtp?.trim();
+      if (!sigKey || !otp || !dto.declarationTextHash?.trim()) {
+        throw new BadRequestException(ASM_DECL_MISSING_PARTS_MESSAGE);
+      }
+      // An object uploaded via POST /v1/kyc/documents (tenant-foldered kyc/<clientId>/…) — refuse a foreign key.
+      if (!sigKey.startsWith(`kyc/${user.clientId}/`)) throw new BadRequestException(ASM_DECL_INVALID_REF_MESSAGE);
+      // The approver must have signed EXACTLY the text the server renders now (a data change, the place, or the IST
+      // date rolling over since they loaded it → re-read and sign again).
+      if (dto.declarationTextHash.trim() !== decl.textHash) throw new ConflictException(ASM_DECL_CHANGED_MESSAGE);
+      const phone = decl.approver.phone;
+      if (!phone) throw new BadRequestException(ASM_DECL_NO_PHONE_MESSAGE);
+      // The signature image is read + checked BEFORE the OTP is claimed (a bad upload never burns an attempt).
+      const sig = await this.storage.downloadBytes(sigKey, 2 * 1024 * 1024);
+      const sigKind = signatureImageKind(sig?.bytes);
+      if (!sig || !sigKind) throw new BadRequestException(ASM_DECL_SIGNATURE_IMAGE_MESSAGE);
+      // OTP — sent to the approver's OWN phone for THIS submission (sendApproverDeclarationOtp). Claim-before-compare.
+      const otpRecord = await this.prisma.otpCode.findFirst({
+        where: { phone, purpose: 'KYC_APPROVER_DECLARATION', referenceId: submission.id, verifiedAt: null, expiresAt: { gt: new Date() } },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (!otpRecord) throw new UnauthorizedOtp('OTP not found or expired');
+      if (otpRecord.attempts >= otpRecord.maxAttempts) {
+        throw new HttpException('OTP locked due to too many attempts. Request a new OTP.', HttpStatus.TOO_MANY_REQUESTS);
+      }
+      const claimed = await claimOtpAttempt(this.prisma, otpRecord);
+      if (claimed === null) {
+        const why = await whyOtpClaimRefused(this.prisma, otpRecord.id);
+        if (why !== 'SPENT') throw new UnauthorizedOtp('OTP not found or expired');
+        throw new HttpException('OTP locked due to too many attempts. Request a new OTP.', HttpStatus.TOO_MANY_REQUESTS);
+      }
+      const fixedOtp = isFixedOtpAllowed() ? process.env.FIXED_OTP : undefined;
+      if (!(otpRecord.code === otp || (!!fixedOtp && otp === fixedOtp))) {
+        throw new UnauthorizedOtp(`Invalid OTP. ${Math.max(0, otpRecord.maxAttempts - claimed)} attempt(s) remaining.`);
+      }
+      approverOtpId = otpRecord.id;
+      const nowIso = now.toISOString();
+      // Server-built PDF from the snapshot (uploaded BEFORE the transaction — storage is not transactional; deleted
+      // again if the guarded transition below loses). A render failure → 400 (re-sign), an upload failure → 503.
+      let pdfBytes: Uint8Array;
+      try {
+        pdfBytes = await buildAsmDeclarationPdf({
+          document: decl.document,
+          textHash: decl.textHash,
+          signature: { bytes: sig.bytes, kind: sigKind },
+          audit: { signedAtIst: ddmmyyyyHhmmIst(now), otpPhoneMasked: maskPhone(phone), placeSource: decl.placeSource },
+        });
+      } catch (e) {
+        this.logger.error(`[asm-declaration-pdf] render failed for ${submission.id}: ${e instanceof Error ? e.message : String(e)}`);
+        throw new BadRequestException(ASM_DECL_SIGNATURE_IMAGE_MESSAGE);
+      }
+      const pdfKey = this.storage.generateKey(`kyc/${user.clientId}`, ASM_DECL_FILE_NAME);
+      try {
+        await this.storage.uploadFile(Buffer.from(pdfBytes), pdfKey, 'application/pdf');
+      } catch (e) {
+        this.logger.error(`[asm-declaration-pdf] upload failed for ${submission.id}: ${e instanceof Error ? e.message : String(e)}`);
+        throw new ServiceUnavailableException(ASM_DECL_PDF_STORE_FAILED_MESSAGE);
+      }
+      serverPdfKey = pdfKey;
+      approverPdfSize = pdfBytes.length;
+      approverSnapshot = {
+        text: decl.text,
+        textHash: decl.textHash,
+        document: decl.document,
+        fields: decl.fields,
+        approverUserId: decl.approver.userId ?? user.sub,
+        approverSalesUserId: decl.approver.salesUserId,
+        approverName: decl.approver.name,
+        approverDesignation: decl.approver.designation,
+        approverLevelCode: decl.approver.levelCode,
+        approverEmployeeCode: decl.approver.employeeCode,
+        actedAtStatus: effectiveStatus,
+        place: decl.fields.place,
+        placeSource: decl.placeSource,
+        // The fix itself is kept whenever one was sent (also when no city could be taken from it → typed place).
+        placeLat: isUsableFix(dto.declarationLat, dto.declarationLng) ? dto.declarationLat : null,
+        placeLng: isUsableFix(dto.declarationLat, dto.declarationLng) ? dto.declarationLng : null,
+        otpPhoneMasked: maskPhone(phone),
+        otpVerifiedAt: nowIso,
+        signedAt: nowIso,
+        signatureKey: sigKey,
+        pdfKey,
+      };
     }
 
     // SO Declaration: capture the approver's ACTUAL designation (sales hierarchy level name) so the
@@ -5644,6 +6138,7 @@ export class KycService {
       asmDesignation = approver?.hierarchyLevel?.name ?? null;
     }
 
+    try {
     await this.prisma.$transaction(async (tx) => {
       // Guarded write (2026-12-22): only while the submission is STILL in the status this request read — two approvers
       // racing (or a double tap) can't both write: the loser gets a 409 and no second history row / declaration doc.
@@ -5670,6 +6165,29 @@ export class KycService {
         },
       });
       if (guarded.count !== 1) throw new ConflictException(KYC_JUST_ACTED_MESSAGE);
+
+      // Bajaj Sub-D: consume the approver's OTP (one OTP → one approval), attach the signed PDF as an ASM_DECLARATION
+      // document, and write the IMMUTABLE snapshot — only here, inside the guarded transition, so never twice.
+      if (approverSnapshot && approverOtpId) {
+        if (!(await markOtpUsed(tx, approverOtpId))) throw new UnauthorizedOtp('OTP not found or expired');
+        const declPdfKey = approverSnapshot.pdfKey as string;
+        const pdfDoc = await tx.kycDocument.create({
+          data: {
+            kycSubmissionId: id,
+            documentType: 'ASM_DECLARATION',
+            fileKey: declPdfKey,
+            fileUrl: this.storage.publicUrl(declPdfKey),
+            fileName: ASM_DECL_FILE_NAME,
+            mimeType: 'application/pdf',
+            fileSizeBytes: approverPdfSize,
+            status: 'PENDING',
+          },
+        });
+        await tx.kycSubmission.update({
+          where: { id },
+          data: { approverDeclaration: { ...approverSnapshot, pdfDocumentId: pdfDoc.id } as Prisma.InputJsonValue },
+        });
+      }
 
       // SO Declaration: attach the final dual-signed PDF as a reviewable KycDocument so Gifsy
       // sees it via the existing getOne() viewUrl (type SO_DECLARATION, linked to this submission).
@@ -5702,6 +6220,7 @@ export class KycService {
             stage: 'FIRST_APPROVER',
             approverRole: user.role,
             ...(effectiveStatus !== submission.status ? { routedStatus: submission.status } : {}),
+            ...(approverSnapshot ? { approverDeclaration: true } : {}),
           },
         },
       });
@@ -5719,10 +6238,23 @@ export class KycService {
             approverRole: user.role,
             remarks,
             ...(effectiveStatus !== submission.status ? { actedAtLevel: effectiveStatus } : {}),
+            ...(approverSnapshot ? { approverDeclaration: true, declarationTextHash: String(approverSnapshot.textHash) } : {}),
           },
         },
       });
     });
+    } catch (e) {
+      // Bajaj Sub-D: the server-built PDF was uploaded before the transaction — remove it when nothing committed
+      // (best-effort; an orphan object is only a storage cost, never a visible document).
+      if (serverPdfKey) {
+        try {
+          await this.storage.deleteFile(serverPdfKey);
+        } catch {
+          /* best-effort */
+        }
+      }
+      throw e;
+    }
 
     await this.notify({
       userId: submission.userId,
@@ -9195,6 +9727,11 @@ export class KycService {
     user: JwtPayload,
     after: KycExportCursor | null,
     take: number,
+    /**
+     * Bajaj Sub-D ASM declaration column (set by the export kind only when it is in scope): the API origin for its
+     * view-token link. `undefined` → no `asmDeclaration` key on any entry (the established file).
+     */
+    asmDeclOrigin?: string | null,
   ): Promise<{ entries: KycReviewDumpEntry[]; next: KycExportCursor | null }> {
     if (!isGifsyOperator(user)) throw new ForbiddenException('Forbidden - Gifsy Admin only');
 
@@ -9323,10 +9860,29 @@ export class KycService {
         fields: this.dumpFieldStates(s.verificationItems),
         ...(fastTrackById ? { fastTrack: fastTrackById.get(s.id) ?? null } : {}),
         ...(govRegByRow ? { govRegistration: govRegByRow.get(s.id) ?? null } : {}),
+        ...(asmDeclOrigin !== undefined ? { asmDeclaration: this.asmDeclarationExportCell(s, asmDeclOrigin) } : {}),
       });
     }
 
     return { entries, next: kycExportNext(submissions, take) };
+  }
+
+  /**
+   * The review-dump "ASM Declaration" cell of one row: null for a non-Sub-D row; `{ signed:false }` for a Bajaj Sub-D
+   * KYC with no declaration on file; `{ signed:true, url }` = the PDF's 30-day view-token link (the same token the
+   * Outlet Master export uses), `url` absent only when no API origin is known (the cell then says so).
+   */
+  private asmDeclarationExportCell(
+    s: { kycPolicy?: string | null; approverDeclaration?: Prisma.JsonValue | null; user: { clientId: string } },
+    origin: string | null,
+  ): { signed: boolean; url?: string } | null {
+    const snap = asDeclSnapshot(s.approverDeclaration);
+    if (!snap && !asmDeclarationApplies(s.user.clientId, s.kycPolicy)) return null;
+    if (!snap?.signedAt) return { signed: false };
+    const docId = typeof snap.pdfDocumentId === 'string' ? snap.pdfDocumentId : null;
+    return docId && origin
+      ? { signed: true, url: `${origin}/v1/kyc/documents/view?token=${this.signDocViewToken(docId, s.user.clientId)}` }
+      : { signed: true };
   }
 
   // ─── GET /v1/kyc/rejected-export (export kind `kyc-rejected`) ────────────────

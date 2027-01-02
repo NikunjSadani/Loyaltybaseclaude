@@ -62,6 +62,9 @@ enum OtpPurpose {
   // Spin-the-Wheel (P6, owner-approved platform-wide 2026-12-25): OTP to a listed mobile at the wheel's link door.
   // Isolated migration 20261225100000_otp_purpose_spin_outlet (ADD VALUE alone). See SPIN-WHEEL-MODULE-PLAN.md §9.
   SPIN_OUTLET
+  // Bajaj Sub-D ASM declaration (SUBSTOCKIST-KYC.md §5): OTP to the signing approver's OWN registered mobile.
+  // OtpCode.referenceId = the KycSubmission id. Isolated migration 20270102100000 (ADD VALUE alone).
+  KYC_APPROVER_DECLARATION
 }
 
 enum AuditAction {
@@ -150,6 +153,9 @@ enum KycDocumentType {
   GOVREG_TRADE_LICENSE
   GOVREG_SHOP_ESTABLISHMENT
   GOVREG_OTHER
+  // Bajaj Sub-D ASM declaration: the server-built PDF signed by the live approver at the step that hands the KYC to
+  // Gifsy (SUBSTOCKIST-KYC.md §5). Isolated migration 20270102100100 (ADD VALUE alone). Created ONLY by first-approve.
+  ASM_DECLARATION
 }
 
 enum KycDocumentStatus {
@@ -1069,6 +1075,10 @@ model KycSubmission {
   // ── Sub-Stockist KYC policy (additive; STANDARD keeps every tenant byte-identical) ──
   // The outlet type's policy AT CREATE (never re-read), so a switch flip never changes an in-flight KYC.
   kycPolicy           OutletKycPolicy @default(STANDARD)
+  // Bajaj Sub-D ASM declaration (SUBSTOCKIST-KYC.md §5): the IMMUTABLE signed snapshot, written once inside the guarded
+  // first-approve transition { text, textHash, document, fields, approver*, place*, otp*, signedAt, signatureKey, pdfKey,
+  // pdfDocumentId }. NULL for every other KYC (and for a Sub-D KYC that passed the approver step before go-live).
+  approverDeclaration Json?
 
   // Shop-board name vs address-proof name mismatch, declared by the submitting rep.
   // When true, the tenant's `kycAddressProofWaiver` feature waives the Address Proof

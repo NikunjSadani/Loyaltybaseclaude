@@ -2025,14 +2025,15 @@ describe('AdminCoreService', () => {
           where: { clientId_settingKey: { clientId: 'deoleo', settingKey: 'otpTemplates' } },
           select: { settingValue: true },
         });
-        expect(res).toEqual({ clientId: 'deoleo', templates: DEOLEO_ROW, stored: true });
+        // Deoleo's stored row has no Sub-D ASM-declaration purpose → it reads as '' (the global template).
+        expect(res).toEqual({ clientId: 'deoleo', templates: { ...DEOLEO_ROW, kycApproverDeclaration: '' }, stored: true });
       });
 
       it('M3: GET with no row → all empty, stored:false; a DB read error PROPAGATES (never a silent empty map)', async () => {
         mockPrisma.programSetting.findUnique.mockResolvedValueOnce(null);
         expect(await service.getOtpTemplates(assumed)).toEqual({
           clientId: 'deoleo',
-          templates: { login: '', redemptionSelf: '', kycConsent: '', redemptionSales: '' },
+          templates: { login: '', redemptionSelf: '', kycConsent: '', redemptionSales: '', kycApproverDeclaration: '' },
           stored: false,
         });
         mockPrisma.programSetting.findUnique.mockRejectedValueOnce(new Error('db down'));
@@ -2043,7 +2044,7 @@ describe('AdminCoreService', () => {
         mockPrisma.programSetting.findUnique.mockResolvedValue({ settingValue: DEOLEO_ROW });
         await service.saveOtpTemplates(assumed, { clientId: 'deoleo', changes: { redemptionSales: ` ${NEW} ` } });
         const call = mockPrisma.programSetting.upsert.mock.calls[0][0];
-        const expected = { ...DEOLEO_ROW, redemptionSales: NEW };
+        const expected = { ...DEOLEO_ROW, redemptionSales: NEW, kycApproverDeclaration: '' };
         expect(call.where).toEqual({ clientId_settingKey: { clientId: 'deoleo', settingKey: 'otpTemplates' } });
         expect(call.update.settingValue).toEqual(expected);
         expect(call.update.settingValue.login).toBe(HEX_A);
@@ -2057,7 +2058,7 @@ describe('AdminCoreService', () => {
         mockPrisma.programSetting.findUnique.mockResolvedValue(null);
         await service.saveOtpTemplates(assumed, { clientId: 'deoleo', changes: { login: NEW } });
         expect(mockPrisma.programSetting.upsert.mock.calls[0][0].update.settingValue).toEqual({
-          login: NEW, redemptionSelf: '', kycConsent: '', redemptionSales: '',
+          login: NEW, redemptionSelf: '', kycConsent: '', redemptionSales: '', kycApproverDeclaration: '',
         });
       });
 

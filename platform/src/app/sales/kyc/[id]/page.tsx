@@ -32,6 +32,9 @@ import {
 } from '@/lib/rekyc-fields';
 import { SignaturePad, SignatureClearButton, type SignaturePadHandle } from '@/components/signature-pad';
 import { SoDeclarationView } from '@/components/so-declaration-view';
+import { ApproverDeclarationPanel } from '@/components/kyc/approver-declaration-panel';
+import { ApproverDeclarationRecord } from '@/components/kyc/approver-declaration-record';
+import { parseApproverDeclarationRecord, type ApproverDeclarationRecordView } from '@/lib/asm-declaration';
 import { renderSoDeclarationPdf, type SoDeclarationData } from '@/lib/so-declaration';
 import { getStoredUser } from '@/lib/auth-client';
 import { pctBg, pctBarColor, getPrimaryParam } from '@/lib/targets';
@@ -143,6 +146,10 @@ interface KYCDetail {
   canAct?: boolean;
   // Government Registration Document summary — present ONLY for a kycGovRegistrationDoc tenant (null → not rendered).
   govRegistration?: GovRegistrationView | null;
+  // Bajaj Sub-D ASM declaration (SUBSTOCKIST-KYC.md §5.7) — null for every other KYC (the key is absent).
+  approverDeclaration?: ApproverDeclarationRecordView | null;
+  /** View URL of the signed ASM_DECLARATION PDF (null = none / not viewable). */
+  asmDeclarationPdfUrl?: string | null;
 }
 
 /** The declaration snapshot persisted at submission (SO_DECLARATION only). */
@@ -184,6 +191,7 @@ const DOC_LABELS: Record<string, string> = {
   SIGNATURE: 'Signature',
   STORE_BOARD_PHOTO: 'Store Board Photo',
   SELF_DECLARATION: 'Self Declaration',
+  ASM_DECLARATION: 'ASM Declaration (signed PDF)',
   OTHER: 'Other Document',
 };
 function docLabel(type: string): string {
@@ -1440,6 +1448,9 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
   const asmSigRef = useRef<SignaturePadHandle>(null);
   const [asmHasSigned, setAsmHasSigned] = useState(false);
   const [asmConfirmed, setAsmConfirmed] = useState(false);
+  // Bajaj Sub-D: the approver-declaration GET said no declaration at this step after all → normal Approve card.
+  const [declNotRequired, setDeclNotRequired] = useState(false);
+  const onDeclNotRequired = useCallback(() => setDeclNotRequired(true), []);
   const [role,              setRoleState]         = useState<string>('SO');
   const [detailsOpen,       setDetailsOpen]       = useState(false);
   // SO Declaration collapse (approved outlets only — it becomes reference material, tucked
@@ -1576,6 +1587,11 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
           noActiveApproverMessage: s.noActiveApprover === true ? (s.awaitingMessage || NO_ACTIVE_APPROVER_TEXT) : null,
           // Government Registration Document (flag-ON tenants only; absent key → null → today's rendering).
           govRegistration: parseGovRegistration(s.govRegistration),
+          // Bajaj Sub-D ASM declaration (absent key → null → nothing rendered).
+          approverDeclaration: parseApproverDeclarationRecord(s.approverDeclaration),
+          asmDeclarationPdfUrl:
+            ((s.documents ?? []) as Array<{ documentType: string; viewUrl?: string | null }>)
+              .find((d) => d.documentType === 'ASM_DECLARATION')?.viewUrl ?? null,
         });
       }
     } catch {
@@ -1627,6 +1643,8 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
   // check the approve / reject endpoints apply — so an escalated approver at ANY level (incl. an NSM / SALES_HO) gets
   // the buttons and a non-live manager never does. No role-vs-status guess on the client.
   const canApprove = kyc.canAct === true;
+  // Bajaj Sub-D: THIS caller's step needs the read-confirm-sign-OTP ASM declaration (server verdict, §5.7).
+  const needsApproverDecl = canApprove && kyc.approverDeclaration?.requiredAtThisStep === true && !declNotRequired;
   /* Audit #2 (owner 2027-01-01): the "no payout method" warning — ONLY inside the approve/reject cards, which render
    * only for the live approver (canApprove). The server sends the key only for a KYC awaiting review and never to the
    * submitting rep. */
@@ -2003,8 +2021,20 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
         </Card>
       )}
 
+      {/* Bajaj Sub-D: the ASM-step read + confirm + sign + OTP + approve (replaces the plain card at this step only). */}
+      {needsApproverDecl && (
+        <ApproverDeclarationPanel
+          kycId={id}
+          onApproved={loadKyc}
+          onReject={() => setShowRejectModal(true)}
+          onNotRequired={onDeclNotRequired}
+          parentBusy={approving}
+          warning={payoutMissingWarning}
+        />
+      )}
+
       {/* Approve / Reject actions for SO and ASM */}
-      {canApprove && !isSoDecl && (
+      {canApprove && !isSoDecl && !needsApproverDecl && (
         <Card className="border-amber-200 bg-amber-50">
           <CardContent className="pt-4 pb-4">
             <p className="text-xs text-amber-700 font-medium mb-3">
@@ -2097,6 +2127,12 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
             </div>
           </CardContent>
         </Card>
+      )}
+
+      {/* Bajaj Sub-D: the ASM declaration record (signed → who / when / where + the PDF; else its loud state). Not shown
+          to the approver at the signing step (the panel above is the declaration). */}
+      {kyc.approverDeclaration && !needsApproverDecl && (
+        <ApproverDeclarationRecord decl={kyc.approverDeclaration} pdfUrl={kyc.asmDeclarationPdfUrl ?? null} />
       )}
 
       {/* Live hierarchy (2026-12-22): nobody live is left above the submitting rep — said LOUDLY (nobody in the field

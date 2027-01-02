@@ -1603,12 +1603,13 @@ export class AdminCoreService {
     'slaTargetHours',
   ]);
 
-  /** The four OTP purposes a tenant can map to its own MSG91 template (mirrors OtpTemplatePurpose). */
+  /** The OTP purposes a tenant can map to its own MSG91 template (mirrors OtpTemplatePurpose). */
   private static readonly OTP_TEMPLATE_PURPOSES: readonly OtpTemplatePurpose[] = [
     'login',
     'redemptionSelf',
     'kycConsent',
     'redemptionSales',
+    'kycApproverDeclaration',
   ];
 
   /** A MSG91 template id is a 24-character hex string (e.g. Deoleo's `6a391d46…`). */

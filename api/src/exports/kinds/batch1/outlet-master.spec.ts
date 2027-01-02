@@ -56,7 +56,7 @@ interface OutletRec {
 }
 interface FakeData {
   features: Record<string, Record<string, unknown>>;
-  typeConfigs: { clientId: string; displayName: string | null; outletType: { code: string } }[];
+  typeConfigs: { clientId: string; displayName: string | null; outletType: { code: string }; kycPolicy?: string }[];
   outlets: OutletRec[];
   salesUsers: SalesUserRec[];
   assignments: { id: string; outletId: string; salesUserId: string; assignedAt: Date; unassignedAt: Date | null }[];
@@ -105,8 +105,12 @@ function fakePrisma(db: FakeData) {
       },
     },
     outletTypeClientConfig: {
-      findMany: async (a: { where: { clientId: string } }) => {
+      findMany: async (a: { where: { clientId: string; kycPolicy?: string } }) => {
         log('outletTypeClientConfig.findMany', a);
+        // The Bajaj Sub-D ASM-declaration column reads the SUBSTOCKIST rows; every other read is the display-name one.
+        if (a.where.kycPolicy) {
+          return db.typeConfigs.filter((t) => t.clientId === a.where.clientId && t.kycPolicy === a.where.kycPolicy);
+        }
         return db.typeConfigs.filter((t) => t.clientId === a.where.clientId && t.displayName !== null);
       },
     },
@@ -704,6 +708,51 @@ describe('outlet-master export kind', () => {
     const claims = new JwtService({}).verify(link.split('token=')[1], { secret: SECRET, ignoreExpiration: false });
     expect(claims).toMatchObject({ sub: 'docGST', clientId: 'deoleo', typ: 'docview' });
     expect(claims.exp - claims.iat).toBe(30 * 24 * 3600);
+  });
+
+  it('Bajaj Sub-D: "ASM Declaration" column right after Self-Declaration — link / Not signed yet / Not on file / blank', async () => {
+    const db = emptyDb();
+    db.typeConfigs.push({ clientId: 'bajaj', displayName: null, outletType: { code: 'SUB_STOCKIST' }, kycPolicy: 'SUBSTOCKIST' });
+    db.users.push({ id: 'u1', clientId: 'bajaj', name: 'Enroller', phone: '6' });
+    const ss = { name: 'Sub-D', code: 'SUB_STOCKIST' };
+    db.outlets.push(outletRec('bajaj', 'o1', 'A001', { partnerId: 'p1', outletType: ss }));
+    db.outlets.push(outletRec('bajaj', 'o2', 'A002', { partnerId: 'p2', outletType: ss }));
+    db.outlets.push(outletRec('bajaj', 'o3', 'A003', { partnerId: 'p3', outletType: ss }));
+    db.outlets.push(outletRec('bajaj', 'o4', 'A004', { partnerId: 'p4', outletType: { name: 'Retailer', code: 'SSS' } }));
+    const sub = (id: string, partnerId: string, status: string, documents: SubRec['documents'] = []): SubRec => ({
+      id, partnerId, userId: 'u1', status, submittedAt: null, createdAt: new Date('2027-01-02T00:00:00Z'), approvedAt: null,
+      rejectionReason: null, reviewerNotes: null, boardPhotoLat: null, boardPhotoLng: null, paymentLat: null, paymentLng: null,
+      documents, statusHistory: [],
+    });
+    db.submissions.push(sub('s1', 'p1', 'PENDING_GIFSY', [{ id: 'docASM', documentType: 'ASM_DECLARATION', createdAt: new Date('2027-01-02T00:00:00Z') }]));
+    db.submissions.push(sub('s2', 'p2', 'PENDING_ASM_APPROVAL'));
+    db.submissions.push(sub('s3', 'p3', 'APPROVED'));
+    db.submissions.push(sub('s4', 'p4', 'APPROVED'));
+    const prisma = fakePrisma(db);
+    const res = await runKindToBuffer(OUTLET_MASTER_KIND, { requestOrigin: ORIGIN }, { prisma, moduleRef: configRef(), user: user('bajaj') });
+    const rows = readBack(res.buffer).rows['Outlet Master'];
+    const h = rows[0] as string[];
+    const col = h.indexOf('ASM Declaration');
+    expect(col).toBe(h.indexOf('Self-Declaration') + 1);
+    const link = String(rows[1][col]);
+    expect(link.startsWith(`${ORIGIN}/v1/kyc/documents/view?token=`)).toBe(true);
+    expect(new JwtService({}).verify(link.split('token=')[1], { secret: SECRET })).toMatchObject({ sub: 'docASM', clientId: 'bajaj' });
+    expect(rows[2][col]).toBe('Not signed yet');
+    expect(rows[3][col]).toBe('Not on file');
+    expect(rows[4][col]).toBe('');
+  });
+
+  it('no SUBSTOCKIST type (or not Bajaj) → no ASM Declaration column, no extra query', async () => {
+    for (const clientId of ['bajaj', 'deoleo']) {
+      const db = emptyDb();
+      if (clientId === 'deoleo') db.typeConfigs.push({ clientId, displayName: null, outletType: { code: 'X' }, kycPolicy: 'SUBSTOCKIST' });
+      db.outlets.push(outletRec(clientId, 'o1', 'A001'));
+      const prisma = fakePrisma(db);
+      const res = await runKindToBuffer(OUTLET_MASTER_KIND, { requestOrigin: ORIGIN }, { prisma, moduleRef: configRef(), user: user(clientId) });
+      expect(readBack(res.buffer).rows['Outlet Master'][0]).not.toContain('ASM Declaration');
+      const cfgCalls = (prisma.calls['outletTypeClientConfig.findMany'] ?? []) as Array<{ where: Record<string, unknown> }>;
+      expect(cfgCalls.some((c) => 'kycPolicy' in c.where)).toBe(clientId === 'bajaj');
+    }
   });
 
   it.each([

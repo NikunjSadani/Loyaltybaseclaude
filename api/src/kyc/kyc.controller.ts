@@ -17,7 +17,7 @@ import { timingSafeEqual } from 'crypto';
 import type { Response } from 'express';
 import { streamObjectResponse } from '../common/stream-object';
 import { LimitedFileInterceptor, MEDIA_UPLOAD_MAX_BYTES, SPREADSHEET_UPLOAD_MAX_BYTES } from '../common/upload-limits';
-import { SkipThrottle } from '@nestjs/throttler';
+import { SkipThrottle, Throttle } from '@nestjs/throttler';
 import { KycService } from './kyc.service';
 import { ExportsService } from '../exports/exports.service';
 import { CurrentUser, JwtPayload } from '../common/decorators/current-user.decorator';
@@ -25,6 +25,7 @@ import { Public, Roles } from '../common/decorators/roles.decorator';
 import { RequirePermission } from '../common/decorators/require-permission.decorator';
 import { StatementQueryDto } from '../wallet/dto/wallet.dto';
 import {
+  ApproverDeclarationQueryDto,
   BulkVerifyQueryDto,
   ConsentKycDto,
   CreateKycDto,
@@ -281,6 +282,34 @@ export class KycController {
     @Body() dto: FirstApproveKycDto,
   ) {
     return this.kyc.firstApprove(user, id, dto);
+  }
+
+  /**
+   * GET /v1/kyc/:id/approver-declaration?lat=&lng=&place= — the LIVE approver's rendered Bajaj Sub-D ASM declaration
+   * for the step they are at (SUBSTOCKIST-KYC.md §5.2). Same roles/permission as first-approve; the service enforces
+   * live-approver-only.
+   */
+  @Get(':id/approver-declaration')
+  @Roles('SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN')
+  @RequirePermission('kyc:approve')
+  approverDeclaration(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Query() query: ApproverDeclarationQueryDto,
+  ) {
+    return this.kyc.getApproverDeclaration(user, id, query);
+  }
+
+  /**
+   * POST /v1/kyc/:id/approver-declaration/otp — OTP to the approver's OWN registered phone (SUBSTOCKIST-KYC.md §5.3).
+   * Tighter than the global bucket on top of the service's DB send caps.
+   */
+  @Post(':id/approver-declaration/otp')
+  @Roles('SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN')
+  @RequirePermission('kyc:approve')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  approverDeclarationOtp(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
+    return this.kyc.sendApproverDeclarationOtp(user, id);
   }
 
   /**

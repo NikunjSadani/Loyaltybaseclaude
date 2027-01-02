@@ -50,7 +50,7 @@ export class UpsertSettingDto {
  *              caller's current (assumed) tenant with 409, so a save can never land on a brand that was
  *              switched in another tab after the card loaded.
  *   changes  — ONLY the purposes the operator edited ({ login?, redemptionSelf?, kycConsent?,
- *              redemptionSales? }); merged server-side onto the freshly-read STORED row, so untouched
+ *              redemptionSales?, kycApproverDeclaration? }); merged server-side onto the freshly-read STORED row, so untouched
  *              purposes can never be blanked. Values are strictly validated in the service.
  */
 export class SaveOtpTemplatesDto {
