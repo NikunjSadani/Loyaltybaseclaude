@@ -91,11 +91,11 @@ export interface OpenTdsCredit {
   createdAt: Date;
 }
 
-/** Credits with something left on the given PANs / sections in one FY, oldest first (FIFO use). A payout run MUST pass
- *  `clientId`: a credit is used only by the client that raised it (merge decision 2026-11-19). */
+/** Credits with something left on the given PANs / sections in one FY, oldest first (FIFO use). `clientId`
+ *  is required: a credit is used only by the client that raised it (merge decision 2026-11-19). */
 export async function loadOpenTdsCredits(
   db: Prisma.TransactionClient,
-  q: { pans: string[]; sections: TdsSection[]; fyLabel: string; clientId?: string },
+  q: { pans: string[]; sections: TdsSection[]; fyLabel: string; clientId: string },
 ): Promise<OpenTdsCredit[]> {
   if (q.pans.length === 0 || q.sections.length === 0) return [];
   const rows = await db.tdsCredit.findMany({
@@ -120,7 +120,7 @@ export interface CreditDraw {
   tdsCreditId: string;
   payoutEntryId: string;
   amountPaise: bigint;
-  /** The credit was raised by another programme (194C only — D4). */
+  /** The credit was raised by another client. Always false on a real payout run: only the client's own credits are loaded (2026-11-19). */
   otherProgramme: boolean;
 }
 
@@ -133,7 +133,7 @@ export interface DeductWithCreditsResult {
   /** New cash actually withheld this event = dueThisPaise − handBackPaise − creditAppliedPaise. */
   withheldThisPaise: bigint;
   creditAppliedPaise: bigint;
-  /** Of creditAppliedPaise: credits raised by another programme (194C — D4). */
+  /** Of creditAppliedPaise: credits raised by another client. Always 0 on a real payout run (see CreditDraw.otherProgramme). */
   otherProgrammePaise: bigint;
   /**
    * D3: TDS already deposited this FY on the PAN beyond what the prior base still owes and beyond the explicit
@@ -148,8 +148,8 @@ export interface DeductWithCreditsResult {
 
 /**
  * PURE — one DEDUCT (PAN, section, methodology) group of a download.
- * `priorDeductedPaise` = Σ ledger in the deductor scope; `credits` = the open credits in the deductor scope (the
- * caller filters: 194C any tenant, 194R this tenant) — all usable, oldest first. `priorDuePaise` = the TDS due on
+ * `priorDeductedPaise` = Σ ledger in the deductor scope; `credits` = this client's own open credits (the
+ * caller filters with loadOpenTdsCredits, 194C and 194R alike) — all usable, oldest first. `priorDuePaise` = the TDS due on
  * the prior base alone (threshold on the prior combined base) — given to compute the hand-back call-out (D3).
  * The withholding is ALWAYS computeDeduction(prior = ledger) split pro-rata — i.e. with no credits it is bit-for-bit
  * the pre-round-B computation; credits and hand-back only explain how it is lower than the TDS due on this payout.
@@ -215,7 +215,7 @@ export function deductWithCredits(input: {
   );
   const creditBy = split(applied, afterHb);
 
-  // FIFO draw of the usable credits (oldest first, any programme in the deductor scope), entry by entry.
+  // FIFO draw of the usable credits (oldest first; the caller passes only this client's own), entry by entry.
   const draws: CreditDraw[] = [];
   const left = usable.map((c) => ({ id: c.id, other: c.clientId !== input.clientId, left: outstanding(c) }));
   const otherBy = new Map<string, bigint>();

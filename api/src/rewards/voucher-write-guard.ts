@@ -287,6 +287,21 @@ export function isHubbleNeverPlaced(order: {
 }
 
 /**
+ * Read-only flags for the Gifsy order page: would `manualTransitionRefusal` refuse a forward / a refund move
+ * because of Hubble? Built from the same predicates it uses, and carrying no code, provider or metadata.
+ */
+export function hubbleTransitionFlags(order: {
+  voucherCode?: string | null;
+  voucherProvider?: string | null;
+  metadata?: Prisma.JsonValue | null;
+}): { hubbleForwardBlocked: boolean; hubbleRefundBlocked: boolean } {
+  return {
+    hubbleForwardBlocked: isHubbleHandedOff(order) && norm(order.voucherCode) === null,
+    hubbleRefundBlocked: hasHubbleMarkers(order) && !isHubbleNeverPlaced(order),
+  };
+}
+
+/**
  * The stored code was ISSUED BY HUBBLE (a real Amazon voucher Hubble can't claw back) — as opposed
  * to a manual code sitting on an order whose only Hubble trace is an ops flag.
  */

@@ -1,24 +1,29 @@
 // @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
- * The console's NEXT_STATUS must equal the backend's guarded edge-map in
- * RewardsService.transitionOrder (api/src/rewards/rewards.service.ts — the `allowed` table).
- * If the backend table changes, update BOTH and this literal.
+ * The console's NEXT_STATUS must equal the server's own edge map, imported here (not a copy). The steps per
+ * order type are compared with the server's real refusal function in api/src/rewards/gift-order-steps.contract.spec.ts.
  */
 import { describe, it, expect } from 'vitest';
 import { NEXT_STATUS, nextStatusOptions } from '../redemption-order-transitions';
+import { MANUAL_ORDER_STATUS_EDGES } from '../../../../api/src/rewards/order-status-edges';
 
-const BACKEND_ALLOWED = {
-  PENDING: ['CANCELLED'],
-  CONFIRMED: ['PROCESSING', 'CANCELLED', 'RETURNED'],
-  PROCESSING: ['DISPATCHED', 'FAILED', 'CANCELLED'],
-  DISPATCHED: ['DELIVERED', 'RETURNED'],
-  DELIVERED: ['RETURNED'],
-};
+/** Statuses with at least one way out. */
+const OPEN_STATUSES = Object.keys(MANUAL_ORDER_STATUS_EDGES).filter((s) => MANUAL_ORDER_STATUS_EDGES[s].length > 0);
 
 describe('redemption-order transitions', () => {
-  it('NEXT_STATUS matches the backend allowed-transition table exactly', () => {
-    expect(NEXT_STATUS).toEqual(BACKEND_ALLOWED);
+  it("NEXT_STATUS equals the server's map for every status", () => {
+    expect(OPEN_STATUSES).toContain('CONFIRMED');
+    for (const s of new Set([...Object.keys(NEXT_STATUS), ...Object.keys(MANUAL_ORDER_STATUS_EDGES)])) {
+      expect({ s, next: [...(NEXT_STATUS[s] ?? [])].sort() }).toEqual({ s, next: [...(MANUAL_ORDER_STATUS_EDGES[s] ?? [])].sort() });
+    }
+  });
+
+  it("the server's own Hubble verdict wins over the guess from provider / reconcile fields", () => {
+    const o = { status: 'CONFIRMED', redemptionMode: 'GIFT_CARD' };
+    expect(nextStatusOptions({ ...o, hubbleForwardBlocked: true, hubbleRefundBlocked: true })).toEqual([]);
+    expect(nextStatusOptions({ ...o, hubbleForwardBlocked: false, hubbleRefundBlocked: true })).toEqual(['PROCESSING']);
+    expect(nextStatusOptions({ ...o, voucherProvider: 'Hubble', hubbleForwardBlocked: false, hubbleRefundBlocked: true })).toEqual(['PROCESSING']);
   });
 
   it('PENDING never offers CONFIRMED (the member OTP confirms, not the console)', () => {
@@ -33,7 +38,7 @@ describe('redemption-order transitions', () => {
 
   it('cash orders (UPI / BANK_TRANSFER) offer no manual moves — backend blocks refund + forward-dispatch targets', () => {
     for (const mode of ['UPI', 'BANK_TRANSFER']) {
-      for (const status of Object.keys(BACKEND_ALLOWED)) {
+      for (const status of OPEN_STATUSES) {
         expect(nextStatusOptions({ status, redemptionMode: mode })).toEqual([]);
       }
     }
@@ -47,7 +52,7 @@ describe('redemption-order transitions', () => {
   });
 
   it('ANY issued voucher code hides every refund target (owner rule, all providers)', () => {
-    for (const status of Object.keys(BACKEND_ALLOWED)) {
+    for (const status of OPEN_STATUSES) {
       const opts = nextStatusOptions({ status, redemptionMode: 'GIFT_CARD', voucherProvider: 'Gifsy', voucherCode: '••••WXYZ' });
       expect(opts.filter((s) => ['CANCELLED', 'RETURNED', 'FAILED'].includes(s))).toEqual([]);
     }

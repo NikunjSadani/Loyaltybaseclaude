@@ -301,7 +301,7 @@ export function willResubmitForApproval(
  * items' orders (§1 decision 13) but may ONLY move an order forward through the fulfilment
  * lane — PROCESSING → DISPATCHED → DELIVERED. Every wallet-/value-touching edge
  * (CANCELLED / RETURNED / FAILED / REVERSED → refund) is Gifsy-only (§12) and is NEVER
- * offered here. Compare with CONSOLE_NEXT_STATUS in gift-orders.ts (the Gifsy superset).
+ * offered here. Compare with NEXT_STATUS in redemption-order-transitions.ts (the Gifsy superset).
  */
 export const VENDOR_NEXT_STATUS: Record<string, GiftOrderStatus[]> = {
   PENDING: ['PROCESSING'],

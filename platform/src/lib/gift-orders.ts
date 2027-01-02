@@ -16,6 +16,13 @@
  * ─────────────────────────────────────────────────────────────────────────── */
 
 import { formatISTDateTime } from './ist-date';
+import { CASH_REDEMPTION_MODES } from './redemption-mode';
+import {
+  NEXT_STATUS,
+  hasIssuedVoucher,
+  nextStatusOptions,
+  type TransitionableOrder,
+} from './redemption-order-transitions';
 
 // ─── Status + channel enums ───────────────────────────────────────────────────
 
@@ -87,40 +94,60 @@ export function isVoucherChannel(channel?: string | null): boolean {
   return channel === 'DIGITAL_VOUCHER';
 }
 
-// ─── Transition edge-map (Gifsy ops console — sees + acts on ALL tenants) ──────
+// ─── Status steps (Gifsy ops console — sees + acts on ALL tenants) ─────────────
+
+/** No step leads out of this status, whatever the order type (Cancelled / Returned / Failed / Reversed). */
+export function isTerminalStatus(status?: string | null): boolean {
+  return (NEXT_STATUS[status ?? ''] ?? []).length === 0;
+}
 
 /**
- * Guarded next-status options keyed by current status — EXACTLY the server's manual edge map
- * (`api/src/rewards/order-status-edges.ts`); a test fails if the two drift apart. A Pending order has no
- * "Confirmed" step: only the member's redemption OTP confirms an order (and takes the points).
- * The Gifsy ops console is the
- * platform-wide oversight surface, so it owns EVERY edge including the wallet-touching
- * ones (CANCELLED / FAILED refund) and the Gifsy-only value-reversal DELIVERED→RETURNED
- * (§12: zeroes valuePaise + refunds points so 194R + the disbursal report don't over-count).
- * A vendor-facing surface (out of scope here) would use a RESTRICTED subset with no
- * wallet-touching edge — see the design doc.
+ * The steps the order page offers, and why some or all are missing. The rules are the shared
+ * `nextStatusOptions` (status map + cash / issued voucher / Hubble), which mirrors the server's
+ * `manualTransitionRefusal`. One more server rule applies here because this page's confirm box takes no voucher
+ * code: a digital voucher cannot be marked Delivered before its code is saved (`digitalVoucherDeliveryRefusal`).
  */
-export const CONSOLE_NEXT_STATUS: Record<string, GiftOrderStatus[]> = {
-  PENDING: ['CANCELLED'],
-  CONFIRMED: ['PROCESSING', 'CANCELLED', 'RETURNED'],
-  PROCESSING: ['DISPATCHED', 'FAILED', 'CANCELLED'],
-  DISPATCHED: ['DELIVERED', 'RETURNED'],
-  DELIVERED: ['RETURNED'],
-  // CANCELLED / RETURNED / FAILED / REVERSED are terminal → no outgoing edges.
-};
+export function giftOrderSteps(
+  order: TransitionableOrder & { fulfilmentChannel?: string | null },
+): { steps: string[]; note: string | null } {
+  const issued = hasIssuedVoucher(order.voucherCode) || order.voucherIssued === true;
+  const allowed = nextStatusOptions(order);
+  const needsCode = allowed.includes('DELIVERED') && isVoucherChannel(order.fulfilmentChannel) && !issued;
+  const steps = needsCode ? allowed.filter((s) => s !== 'DELIVERED') : allowed;
+  if (needsCode) {
+    return { steps, note: 'To mark this order Delivered, first save its voucher code in Fulfilment details above.' };
+  }
+  if (steps.length > 0 || isTerminalStatus(order.status)) return { steps, note: null };
 
-export function nextStatusOptions(status?: string | null): GiftOrderStatus[] {
-  if (!status) return [];
-  return CONSOLE_NEXT_STATUS[status] ?? [];
-}
-
-export function isTerminalStatus(status?: string | null): boolean {
-  return nextStatusOptions(status).length === 0;
-}
-
-/** True when a transition can be legally made from `from` to `to`. */
-export function canTransition(from: string, to: string): boolean {
-  return nextStatusOptions(from).includes(to as GiftOrderStatus);
+  if (CASH_REDEMPTION_MODES.has(order.redemptionMode ?? '')) {
+    return {
+      steps,
+      note: 'This is a cash redemption. It is settled through the bank payout, so its status cannot be changed here.',
+    };
+  }
+  if (order.hubbleForwardBlocked && (order.status === 'CONFIRMED' || order.status === 'PROCESSING')) {
+    return {
+      steps,
+      note:
+        'This voucher is with Hubble and no code has come back yet, so the order cannot be moved or refunded by hand. ' +
+        'A Gifsy admin can use "Retry with Hubble" or "Fulfil manually" in Gift Catalogue → Fulfilment.',
+    };
+  }
+  if (order.hubbleRefundBlocked) {
+    return {
+      steps,
+      note: 'This order was sent to Hubble, so a voucher may already exist. It cannot be cancelled or returned by hand.',
+    };
+  }
+  if (issued) {
+    return {
+      steps,
+      note:
+        'A voucher code was issued for this order, so its points cannot be refunded yet. A Gifsy admin must first record ' +
+        '"Voucher cancelled with vendor" in Gift Catalogue → Fulfilment.',
+    };
+  }
+  return { steps, note: 'No status change is available for this order right now.' };
 }
 
 /**
@@ -186,7 +213,7 @@ export function confirmCopyFor(from: string, to: string): ConfirmCopy {
     return {
       title: 'Mark this order failed?',
       description:
-        "Marking the order failed refunds the member's points per policy. This cannot be undone.",
+        "Marking the order Failed refunds all the points taken for it to the member's wallet. The member is not sent a message. This cannot be undone.",
       danger: true,
       confirmLabel: 'Mark failed',
     };
@@ -450,6 +477,11 @@ export interface GiftOrderDetail extends GiftOrderSummary {
    * never written back; the PIN is then "••••" when one is stored.
    */
   voucherCodeMasked?: boolean;
+  /** Server: a code is stored (sent when the viewer does not receive the full code). */
+  voucherIssued?: boolean;
+  /** Server: Hubble blocks forward / refund steps on this order (see TransitionableOrder). */
+  hubbleForwardBlocked?: boolean;
+  hubbleRefundBlocked?: boolean;
   voucherProvider?: string | null;
   /**
    * Server-computed: a set-once PIN / provider may still be added to the STORED code (paid, on an

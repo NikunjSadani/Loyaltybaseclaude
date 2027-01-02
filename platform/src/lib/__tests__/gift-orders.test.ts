@@ -3,15 +3,13 @@
 /**
  * Gift dispatch — pure logic (lib/gift-orders).
  *
- * Covers the transition edge-map guard (incl. the Gifsy-only DELIVERED→RETURNED
- * reversal), the confirm-copy for wallet/value-touching edges, the list-filter query
+ * Covers the order page's status steps and the reason shown when there are none, the confirm-copy for wallet/value-touching edges, the list-filter query
  * builder, the fulfilment-payload builder, and the status-timeline derivation.
  */
 import { describe, it, expect } from 'vitest';
 import {
-  nextStatusOptions,
+  giftOrderSteps,
   isTerminalStatus,
-  canTransition,
   isReversal,
   isWalletTouching,
   confirmCopyFor,
@@ -27,43 +25,45 @@ import {
   channelLabel,
   buildTimeline,
   type GiftOrderDetail,
-  GIFT_ORDER_STATUS_LABEL,
 } from '../gift-orders';
-// The server's own map — no copy — so the page can never offer a step the server refuses, or hide one it accepts.
-import { MANUAL_ORDER_STATUS_EDGES } from '../../../../api/src/rewards/order-status-edges';
 
-describe('transition edge-map', () => {
-  it('offers exactly the next steps the server accepts, for every status', () => {
-    const server = MANUAL_ORDER_STATUS_EDGES as Record<string, readonly string[]>;
-    expect(Object.keys(server).length).toBeGreaterThan(0);
-    for (const s of new Set([...Object.keys(GIFT_ORDER_STATUS_LABEL), ...Object.keys(server)])) {
-      expect({ status: s, next: [...nextStatusOptions(s)].sort() }).toEqual({ status: s, next: [...(server[s] ?? [])].sort() });
-    }
-  });
+// The steps for every order type are compared with the server's real rules in
+// api/src/rewards/gift-order-steps.contract.spec.ts; here: the explanations, and the two rules this page adds.
+describe('giftOrderSteps', () => {
+  const physical = { redemptionMode: 'PHYSICAL_GIFT' };
 
-  it('offers forward + cancel / return edges from live states', () => {
-    expect(nextStatusOptions('PENDING')).toEqual(['CANCELLED']);
-    expect(nextStatusOptions('CONFIRMED')).toEqual(['PROCESSING', 'CANCELLED', 'RETURNED']);
-    expect(nextStatusOptions('PROCESSING')).toEqual(['DISPATCHED', 'FAILED', 'CANCELLED']);
-    expect(nextStatusOptions('DISPATCHED')).toEqual(['DELIVERED', 'RETURNED']);
-  });
-
-  it('allows the Gifsy-only DELIVERED→RETURNED reversal edge', () => {
-    expect(nextStatusOptions('DELIVERED')).toEqual(['RETURNED']);
-    expect(canTransition('DELIVERED', 'RETURNED')).toBe(true);
+  it('a plain order gets every step of its status and no note', () => {
+    expect(giftOrderSteps({ status: 'CONFIRMED', ...physical })).toEqual({ steps: ['PROCESSING', 'CANCELLED', 'RETURNED'], note: null });
+    expect(giftOrderSteps({ status: 'DELIVERED', ...physical })).toEqual({ steps: ['RETURNED'], note: null });
     expect(isReversal('DELIVERED', 'RETURNED')).toBe(true);
   });
 
-  it('treats terminal states as having no outgoing edges', () => {
+  it('closed orders are terminal: no steps, no note; open ones are not terminal', () => {
     for (const s of ['CANCELLED', 'RETURNED', 'FAILED', 'REVERSED']) {
-      expect(nextStatusOptions(s)).toEqual([]);
       expect(isTerminalStatus(s)).toBe(true);
+      expect(giftOrderSteps({ status: s, ...physical })).toEqual({ steps: [], note: null });
     }
+    expect(isTerminalStatus('DELIVERED')).toBe(false);
   });
 
-  it('rejects an illegal transition', () => {
-    expect(canTransition('PENDING', 'DELIVERED')).toBe(false);
-    expect(canTransition('DELIVERED', 'DISPATCHED')).toBe(false);
+  it('a digital voucher with no saved code: Delivered is hidden and the note says to save the code first', () => {
+    const o = { status: 'DISPATCHED', redemptionMode: 'GIFT_CARD', fulfilmentChannel: 'DIGITAL_VOUCHER' };
+    const r = giftOrderSteps(o);
+    expect(r.steps).toEqual(['RETURNED']);
+    expect(r.note).toMatch(/first save its voucher code/i);
+    expect(giftOrderSteps({ ...o, voucherCode: '••••' })).toEqual({ steps: ['DELIVERED'], note: null });
+    expect(giftOrderSteps({ ...o, fulfilmentChannel: 'GIFSY_WAREHOUSE' }).steps).toContain('DELIVERED');
+  });
+
+  it.each([
+    ['cash', { status: 'CONFIRMED', redemptionMode: 'UPI' }, /settled through the bank payout/i],
+    ['issued code', { status: 'DELIVERED', redemptionMode: 'GIFT_CARD', voucherCode: 'X' }, /Voucher cancelled with vendor/],
+    ['with Hubble, no code', { status: 'PROCESSING', redemptionMode: 'GIFT_CARD', hubbleForwardBlocked: true, hubbleRefundBlocked: true }, /Retry with Hubble/],
+    ['issued by Hubble', { status: 'DELIVERED', redemptionMode: 'GIFT_CARD', voucherCode: 'X', hubbleForwardBlocked: false, hubbleRefundBlocked: true }, /voucher may already exist/i],
+  ])('no step available (%s): says why', (_name, order, why) => {
+    const r = giftOrderSteps(order);
+    expect(r.steps).toEqual([]);
+    expect(r.note).toMatch(why);
   });
 });
 
@@ -92,6 +92,13 @@ describe('confirm copy', () => {
   it('flags CANCELLED / FAILED as dangerous (points refund)', () => {
     expect(confirmCopyFor('PENDING', 'CANCELLED').danger).toBe(true);
     expect(confirmCopyFor('PROCESSING', 'FAILED').danger).toBe(true);
+  });
+
+  it('FAILED says what the server does: all points refunded, no message to the member', () => {
+    const d = confirmCopyFor('PROCESSING', 'FAILED').description;
+    expect(d).toMatch(/refunds all the points taken/i);
+    expect(d).toMatch(/not sent a message/i);
+    expect(d).not.toMatch(/policy/i);
   });
 
   it('treats a routine forward step as non-dangerous', () => {

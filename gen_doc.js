@@ -237,7 +237,7 @@ function buildSection1() {
     ]),
     numbered([
       t("Feature flags: set by GIFSY_ADMIN only. "), code("CLIENT_ADMIN"),
-      t(" cannot change feature flags. Always use "), code("applyFeatureFlagUpdate()"), t(" with role check."),
+      t(" cannot change feature flags. The API enforces this on "), code("PATCH /v1/gifsy/clients/:slug"), t("."),
     ]),
     numbered([
       t("194C TDS: calculated internally only. "), t("Never shown in partner-facing UI or on invoices", { bold: true }),
@@ -371,7 +371,6 @@ function buildSection3() {
       [
         [para([code("ClientConfig")], { spacing: { after: 0 } }), "TypeScript type — the single source of truth for per-client configuration. Contains branding, featureFlags, and operational settings."],
         [para([code("FeatureFlags")], { spacing: { after: 0 } }), "Interface defining all 9+ boolean feature flags plus partnerApp visibility flags. Each flag controls whether a feature is available for a given client."],
-        [para([code("applyFeatureFlagUpdate(config, key, value, callerRole)")], { spacing: { after: 0 } }), "CRITICAL: Throws an error if callerRole !== 'GIFSY_ADMIN'. Use this for ALL feature flag mutations — never update flags directly."],
         [para([code("isFeatureEnabled(config, key)")], { spacing: { after: 0 } }), "Safe feature flag check with null-safe access. Returns boolean."],
         ["When to edit", "Adding a new feature flag: add to FeatureFlags interface + set default value in CLIENT_REGISTRY default config."],
       ],
@@ -419,9 +418,8 @@ function buildSection3() {
     makeTable(
       ["Export", "Description"],
       [
-        [para([code("buildClientSummary(config)")], { spacing: { after: 0 } }), "Aggregates client statistics for the GIFSY overview dashboard — active features count, branding status, etc."],
         [para([code("validateNewClientSlug(slug, registry)")], { spacing: { after: 0 } }), "Validates slug uniqueness and format when creating a new client in the GIFSY wizard."],
-        ["When to edit", "Adding new summary fields to the GIFSY overview, or changing slug validation rules."],
+        ["When to edit", "Changing slug or tenant domain validation rules."],
       ],
       [3000, 6360]
     ),
@@ -684,7 +682,7 @@ function buildSection9() {
         ["/gifsy", "Platform overview: total clients, active clients count, feature distribution, recent platform activity log"],
         ["/gifsy/clients", "All clients list showing status, enabled features count, client slug, and last modified date"],
         ["/gifsy/clients/new", "4-step new client creation wizard: Identity (slug, name) → Branding (colors, logo) → Features (feature flags) → Review & Create"],
-        ["/gifsy/clients/[slug]", "Full client config editor. All sections editable. Feature flags updated via applyFeatureFlagUpdate(). MSG91 key shown masked as ••••••••. sellerLegalName field is locked to 'Tech Gifsy Solutions Limited' and cannot be edited."],
+        ["/gifsy/clients/[slug]", "Full client config editor. All sections editable. Feature flags are saved through PATCH /v1/gifsy/clients/:slug. MSG91 key shown masked as ••••••••. sellerLegalName field is locked to 'Tech Gifsy Solutions Limited' and cannot be edited."],
         ["/gifsy/users", "Platform users management — GIFSY_ADMIN, CLIENT_ADMIN, and MIS_USER accounts"],
         ["/gifsy/settings", "Platform-level settings: JWT expiry, OTP retry limits, data retention policies"],
       ],
@@ -694,7 +692,7 @@ function buildSection9() {
     h2("Security Notes for GIFSY Portal"),
     bullet([t("The "), code("sellerLegalName"), t(" field in the client config editor is "), t("read-only", { bold: true }), t(" — it always shows "), code("Tech Gifsy Solutions Limited"), t(" and cannot be changed via UI or API.")]),
     bullet([t("MSG91 key is displayed as "), code("••••••••"), t(" in the config editor. It can be updated (write-only) but never read back.")]),
-    bullet([t("Feature flag changes call "), code("applyFeatureFlagUpdate(config, key, value, 'GIFSY_ADMIN')"), t(" — this function throws if callerRole is not GIFSY_ADMIN.")]),
+    bullet([t("Feature flag changes go through "), code("PATCH /v1/gifsy/clients/:slug"), t(" — the API allows only GIFSY_ADMIN with the "), code("tenancy:write"), t(" permission.")]),
     emptyPara(),
   ];
 }
@@ -1077,12 +1075,12 @@ function buildSection13() {
         ],
         [
           para([code("src/lib/platform/__tests__/client-config.test.ts")], { spacing: { after: 0 } }),
-          "Feature flag enforcement: CLIENT_ADMIN cannot change flags, GIFSY_ADMIN can, applyFeatureFlagUpdate() throws on wrong role",
+          "Registry fallback config, isFeatureEnabled() on/off/unknown flag, buildCssVariables() output and colour sanitising",
           para([code("npx vitest run src/lib/platform/__tests__/client-config.test.ts")], { spacing: { after: 0 } }),
         ],
         [
           para([code("src/lib/platform/__tests__/platform-admin.test.ts")], { spacing: { after: 0 } }),
-          "buildClientSummary() output shape, validateNewClientSlug() uniqueness and format rules",
+          "validateNewClientSlug() uniqueness and format rules, tenant domain validation, staging host check and tenant site links",
           para([code("npx vitest run src/lib/platform/__tests__/platform-admin.test.ts")], { spacing: { after: 0 } }),
         ],
         [
@@ -1136,8 +1134,8 @@ function buildSection14() {
       "};",
     ]),
     numbered([
-      t("Feature flags must be set via "), code("applyFeatureFlagUpdate()"),
-      t(" with "), code("GIFSY_ADMIN"), t(" role — never mutate directly."),
+      t("Set feature flags from the GIFSY client editor ("), code("PATCH /v1/gifsy/clients/:slug"),
+      t(", "), code("GIFSY_ADMIN"), t(" only)."),
     ]),
     numbered([t("Run a DB migration to create seed rows with the new clientId. All root model records need "), code("clientId = 'newclient'"), t(".")]),
     numbered([t("(Phase 3) Add entry to the DB "), code("ClientConfig"), t(" table to replace the in-memory registry.")]),
@@ -1232,11 +1230,10 @@ function buildSection15() {
     bullet([t("GIFSY admin UI masks the key as "), code("••••••••"), t(" — it is write-only from the UI perspective.")]),
     bullet([t("Verify: no "), code("MSG91_AUTH_KEY"), t(" values appear in any "), code("NEXT_PUBLIC_"), t(" env var.")]),
     emptyPara(),
-    h2("Rule 4 — Feature Flags via applyFeatureFlagUpdate() Only"),
-    bullet([t("All feature flag mutations must call "), code("applyFeatureFlagUpdate(config, key, value, callerRole)"), t(".")]),
-    bullet([t("This function throws if "), code("callerRole !== 'GIFSY_ADMIN'"), t(".")]),
-    bullet([t("Never directly mutate "), code("clientConfig.featureFlags"), t(" without going through this function.")]),
-    bullet([code("CLIENT_ADMIN"), t(" users cannot change any feature flags — this is enforced by the function, not just by UI.")]),
+    h2("Rule 4 — Feature Flags Change Only Through the GIFSY API"),
+    bullet([t("Feature flags are changed through "), code("PATCH /v1/gifsy/clients/:slug"), t(" (set at creation by "), code("POST /v1/gifsy/clients"), t(").")]),
+    bullet([t("Both endpoints allow only "), code("GIFSY_ADMIN"), t(" with the "), code("tenancy:write"), t(" permission.")]),
+    bullet([code("CLIENT_ADMIN"), t(" users cannot change any feature flags — the API enforces this, not just the UI.")]),
     emptyPara(),
     h2("Rule 5 — Cross-Tenant Data Access"),
     bullet([t("Every API route must scope Prisma queries with "), code("clientId"), t(" obtained from "), code("getClientIdFromRequest(req)"), t(".")]),

@@ -340,6 +340,25 @@ describe('Gift order detail', () => {
     expect(post.mock.calls[0]).toEqual(['/api/admin/gift-orders/o1/transition', { toStatus: 'RETURNED' }]);
   });
 
+  it.each([
+    ['cash', { status: 'CONFIRMED', redemptionMode: 'BANK_TRANSFER' }, /settled through the bank payout/i],
+    ['voucher code issued', { status: 'DELIVERED', redemptionMode: 'GIFT_CARD', voucherCode: '••••2222', voucherCodeMasked: true, voucherIssued: true, hubbleForwardBlocked: false, hubbleRefundBlocked: false }, /Voucher cancelled with vendor/],
+    ['sent to Hubble, no code', { status: 'PROCESSING', redemptionMode: 'GIFT_CARD', hubbleForwardBlocked: true, hubbleRefundBlocked: true }, /Retry with Hubble/],
+  ])('OD11: an open order with no step (%s) says why and shows no step button', async (_name, overrides, why) => {
+    get.mockResolvedValue({ success: true, data: orderWith(overrides) });
+    render(<GiftOrderDetailPage />);
+    expect(await screen.findByTestId('steps-note')).toHaveTextContent(why);
+    expect(screen.queryByText('Advance status')).not.toBeInTheDocument();
+    expect(screen.queryAllByTestId(/^transition-[A-Z]+$/)).toEqual([]);
+  });
+
+  it('OD12: a confirmed order with an issued code offers Processing but no refund step', async () => {
+    get.mockResolvedValue({ success: true, data: orderWith({ status: 'CONFIRMED', redemptionMode: 'GIFT_CARD', voucherCode: 'VC-1' }) });
+    render(<GiftOrderDetailPage />);
+    expect(await screen.findByTestId('transition-PROCESSING')).toBeInTheDocument();
+    expect(screen.queryAllByTestId(/^transition-[A-Z]+$/)).toHaveLength(1);
+  });
+
   it('OD5: a terminal order offers no transitions', async () => {
     get.mockResolvedValue({ success: true, data: orderWith({ status: 'CANCELLED' }) });
     render(<GiftOrderDetailPage />);

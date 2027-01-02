@@ -44,7 +44,7 @@ import {
   buildFulfilmentPayload,
   resetNonApplicableFields,
   validateFulfilment,
-  nextStatusOptions,
+  giftOrderSteps,
   isTerminalStatus,
   confirmCopyFor,
   isVoucherChannel,
@@ -475,7 +475,7 @@ function StatusActions({
   onDone: (m: string) => void;
   onError: (m: string) => void;
 }) {
-  const options = nextStatusOptions(order.status);
+  const { steps, note: stepsNote } = giftOrderSteps(order);
   const [pending, setPending] = useState<string | null>(null);
   const [note, setNote] = useState('');
   const [acting, setActing] = useState(false);
@@ -518,9 +518,10 @@ function StatusActions({
 
   return (
     <div className="bg-white border border-gray-200 rounded-xl p-5 space-y-3">
-      <p className="text-xs font-semibold text-gray-700">Advance status</p>
+      <p className="text-xs font-semibold text-gray-700">{steps.length > 0 ? 'Advance status' : 'Status'}</p>
+      {stepsNote && <p className="text-xs text-gray-500" data-testid="steps-note">{stepsNote}</p>}
       <div className="flex flex-wrap items-center gap-2">
-        {options.map((to) => {
+        {steps.map((to) => {
           const danger = confirmCopyFor(order.status, to).danger;
           return (
             <button

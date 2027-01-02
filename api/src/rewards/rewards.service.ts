@@ -47,6 +47,7 @@ import {
   combineGuards,
   hasHubbleMarkers,
   hashVoucherCode,
+  hubbleTransitionFlags,
   isHubbleHandedOff,
   HUBBLE_FORWARD_BLOCK_MESSAGE,
   assertVoucherCodeReusableInTx,
@@ -4490,6 +4491,8 @@ export class RewardsService {
       // The server would accept a set-once PIN / provider on the stored code (F4 — one rule; the
       // console offers the "Add the PIN…" box only then).
       voucherFillable: canFillStoredVoucher(order),
+      // Which status steps Hubble blocks (the page offers only what manualTransitionRefusal accepts).
+      ...hubbleTransitionFlags(order),
       fulfilledByVendorId: order.fulfilledByVendorId,
       // The route requires rewards:manage_orders. Full card number + PIN only with the reserved
       // rewards:view_voucher_code (or GIFSY_ADMIN); otherwise masked (last 4 / "••••"). Defence in

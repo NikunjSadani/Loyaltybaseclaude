@@ -1,14 +1,15 @@
 /**
- * Admin "Advance" options for a redemption order — a MIRROR of the backend's guarded edge-map
- * in `RewardsService.transitionOrder` (api/src/rewards/rewards.service.ts, the `allowed` table)
- * plus its per-order mode guards. The backend is the authority (it 400s anything else); this only
- * stops the console offering moves that can never succeed.
+ * Admin status steps for a redemption order (/admin/gifts and /admin/gift-orders/[id]) — a MIRROR of the
+ * backend's edge map (api/src/rewards/order-status-edges.ts) plus its per-order guards
+ * (`manualTransitionRefusal` in api/src/rewards/rewards.service.ts). The backend is the authority (it 400s
+ * anything else); this only stops the console offering moves that can never succeed.
  *
- * Keep NEXT_STATUS identical to the backend table — pinned by
- * src/lib/__tests__/redemption-order-transitions.test.ts.
+ * NEXT_STATUS is pinned to the server's map by src/lib/__tests__/redemption-order-transitions.test.ts; the steps
+ * per order type are pinned to the server's real refusal function by
+ * api/src/rewards/gift-order-steps.contract.spec.ts (which imports this file, so keep its imports relative).
  */
 
-import { CASH_REDEMPTION_MODES } from '@/lib/redemption-mode';
+import { CASH_REDEMPTION_MODES } from './redemption-mode';
 
 export const NEXT_STATUS: Readonly<Record<string, readonly string[]>> = {
   // PENDING only cancels: confirmation happens via the member's OTP confirm, never the console.
@@ -39,6 +40,12 @@ export interface TransitionableOrder {
   hubbleReconcileReason?: string | null;
   /** Server (operator view): handed to Hubble and still open (CONFIRMED / PROCESSING, no code). */
   hubbleHanded?: boolean;
+  /**
+   * Server's own verdict (order detail only): Hubble blocks forward / refund moves. When present they replace
+   * the guess made from the provider and reconcile fields, which cannot see every Hubble marker.
+   */
+  hubbleForwardBlocked?: boolean;
+  hubbleRefundBlocked?: boolean;
 }
 
 /** Mirrors backend HUBBLE_NEVER_PLACED_REASONS: set before any Hubble order was placed. */
@@ -76,14 +83,17 @@ export function nextStatusOptions(order: TransitionableOrder): string[] {
   const isCash = CASH_REDEMPTION_MODES.has(order.redemptionMode ?? '');
   const isHubble = isApiFulfillerProvider(order.voucherProvider);
   const voucherIssued = hasIssuedVoucher(order.voucherCode) || order.voucherIssued === true;
-  const hubbleWithoutCode = (order.hubbleHanded === true || isHubble) && !voucherIssued;
+  const hubbleBlocksForward =
+    order.hubbleForwardBlocked ?? ((order.hubbleHanded === true || isHubble) && !voucherIssued);
+  const hubbleBlocksRefund =
+    order.hubbleRefundBlocked ??
+    (isHubble ||
+      (order.hubbleNeedsReconcile === true &&
+        !(HUBBLE_NEVER_PLACED_REASONS.has(order.hubbleReconcileReason ?? '') && !voucherIssued)));
   return edges.filter((to) => {
     if (isCash && (REFUND_TARGETS.has(to) || FORWARD_DISPATCH_TARGETS.has(to))) return false;
-    if (hubbleWithoutCode && FORWARD_DISPATCH_TARGETS.has(to)) return false;
-    const hubbleBlocksRefund =
-      order.hubbleNeedsReconcile === true &&
-      !(HUBBLE_NEVER_PLACED_REASONS.has(order.hubbleReconcileReason ?? '') && !voucherIssued && !isHubble);
-    if ((isHubble || voucherIssued || hubbleBlocksRefund) && REFUND_TARGETS.has(to)) return false;
+    if (hubbleBlocksForward && FORWARD_DISPATCH_TARGETS.has(to)) return false;
+    if ((voucherIssued || hubbleBlocksRefund) && REFUND_TARGETS.has(to)) return false;
     return true;
   });
 }

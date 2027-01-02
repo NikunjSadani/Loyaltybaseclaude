@@ -326,7 +326,7 @@ export interface TdsCreditAppliedLine {
   /** Integer paise. TDS due on the entry = creditPaise + handBackPaise + withheldPaise. */
   duePaise: number;
   creditPaise: number;
-  /** Of creditPaise: credit raised by another programme (194C — owner D4). */
+  /** Of creditPaise: credit raised by another client. Always 0: a credit is used only by the client that raised it (2026-11-19). */
   otherProgrammePaise: number;
   withheldPaise: number;
   panMasked: string;
