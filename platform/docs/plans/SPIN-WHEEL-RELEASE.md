@@ -69,3 +69,8 @@ does not name another purpose. Otherwise a new DLT template:
 > Hello {{1}}, your gift {{2}} from {{3}} has been sent. Courier: {{4}}. Tracking number: {{5}}. Please keep your phone reachable for the delivery.
 
 Samples for the approval form: Sharma Stores; Mixer Grinder; New Year Wheel; The PAN photo is not clear; Blue Dart; 1234567890
+
+**Used by the earlier Firebase wheel** (read from its code 2027-01-02; the approved wording is only in MSG91): OTP SMS template
+`6958cb025f2dc41a5e337363`, can be reused if its wording fits. WhatsApp `spin_spl_submission` (English, 1 value: the winner's name), sent
+after the claim. It cannot be used for "claim submitted", which sends 3 values. It had no message for sent back or gift sent. Same
+WhatsApp sender number as Loyaltybase production.
