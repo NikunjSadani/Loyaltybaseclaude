@@ -18,6 +18,7 @@ import { SalesNotificationsService } from '../../notifications/sales-notificatio
 import { JwtPayload } from '../../common/decorators/current-user.decorator';
 import {
   CAMPAIGNS_FREQUENCY_LOCKED_MESSAGE,
+  CAMPAIGNS_HISTORY_FREQUENCY_LOCKED_MESSAGE,
   CAMPAIGNS_NEED_FREQUENCY_ONE_MESSAGE,
   CAMPAIGNS_SWITCH_OWNER_ONLY_MESSAGE,
   CAMPAIGNS_SWITCH_SETTINGS_PANEL_MESSAGE,
@@ -195,10 +196,15 @@ describe('visibilityConfig.campaigns — PUT /visibility/config (VisibilityAdmin
     expect(mockPrisma.programSetting.upsert).not.toHaveBeenCalled();
   });
 
-  it('turning OFF and changing the frequency in the same save is allowed', async () => {
+  it('owner 2027-01-02: turning OFF and changing the frequency in the same save is refused — it stays at once a month; turning OFF alone works', async () => {
     storedIs({ ...oneAMonth, campaigns: true });
-    await service.setConfig(owner, { ...oneAMonth, frequencyPerMonth: 2, campaigns: false } as never);
-    expect(stored()).toEqual(expect.objectContaining({ frequencyPerMonth: 2 }));
+    await expect(
+      service.setConfig(owner, { ...oneAMonth, frequencyPerMonth: 2, campaigns: false } as never),
+    ).rejects.toThrow(new BadRequestException(CAMPAIGNS_HISTORY_FREQUENCY_LOCKED_MESSAGE));
+    expect(mockPrisma.programSetting.upsert).not.toHaveBeenCalled();
+
+    await service.setConfig(owner, { ...oneAMonth, campaigns: false } as never);
+    expect(stored()).toEqual(expect.objectContaining({ frequencyPerMonth: 1 }));
     expect(stored()).not.toHaveProperty('campaigns');
   });
 

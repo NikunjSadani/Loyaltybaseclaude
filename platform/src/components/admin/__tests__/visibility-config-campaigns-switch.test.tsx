@@ -89,11 +89,11 @@ describe('VCS — campaigns switch', () => {
 
   it('VCS3b: stored on → loads pressed; changing frequency surfaces the lock refusal', async () => {
     v.getConfig.mockResolvedValue({ success: true, data: { ...BASE, campaigns: true } });
-    v.setConfig.mockResolvedValue({ success: false, error: 'Turn off campaigns before changing the capture frequency.' });
+    v.setConfig.mockResolvedValue({ success: false, error: 'This client runs visibility campaigns, so the capture frequency stays at once a month. Nothing was changed.' });
     expect(await toggle()).toHaveAttribute('aria-pressed', 'true');
     fireEvent.change(screen.getByLabelText('Captures per month'), { target: { value: '2' } });
     save();
-    expect(await screen.findByRole('alert')).toHaveTextContent('Turn off campaigns before changing the capture frequency.');
+    expect(await screen.findByRole('alert')).toHaveTextContent('This client runs visibility campaigns, so the capture frequency stays at once a month. Nothing was changed.');
     expect(v.setConfig.mock.calls[0][0]).not.toHaveProperty('campaigns');
   });
 

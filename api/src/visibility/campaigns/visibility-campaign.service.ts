@@ -118,6 +118,11 @@ type CampaignRow = Prisma.VisibilityCampaignGetPayload<Record<string, never>>;
 
 /** Postgres bind-parameter headroom for `in` lists. */
 const IN_CHUNK = 5000;
+/**
+ * Writes that first take the tenant's campaign lock. A large outlet add / remove can hold that lock for up to 60 s, so
+ * Prisma's default 5 s limit would fail a create or edit that was only waiting its turn (seen as a timeout in tests).
+ */
+const LOCKED_TX_OPTS = { timeout: 70_000, maxWait: 15_000 };
 
 /** Current-month capture progress of a campaign (list screen). Not in the Phase 1 contract — an additive field. */
 export interface CampaignProgress {
@@ -653,7 +658,7 @@ export class VisibilityCampaignService {
         copiedFromTenantVersion: tenantForm.version,
       });
       return created;
-    });
+    }, LOCKED_TX_OPTS);
     return { campaign: await this.toDto(this.prisma, c) };
   }
 
@@ -711,7 +716,7 @@ export class VisibilityCampaignService {
       });
       await this.writeEvent(tx, user, clientId, before.id, 'UPDATED', changes);
       return updated;
-    });
+    }, LOCKED_TX_OPTS);
     return { campaign: await this.toDto(this.prisma, c) };
   }
 
@@ -728,7 +733,7 @@ export class VisibilityCampaignService {
       const updated = await tx.visibilityCampaign.update({ where: { id: before.id }, data: { endMonth: cur, updatedById: user.sub } });
       await this.writeEvent(tx, user, clientId, before.id, 'ENDED', { endMonth: { before: before.endMonth, after: cur } });
       return updated;
-    });
+    }, LOCKED_TX_OPTS);
     return { campaign: await this.toDto(this.prisma, c) };
   }
 
@@ -745,7 +750,7 @@ export class VisibilityCampaignService {
       const updated = await tx.visibilityCampaign.update({ where: { id: before.id }, data: { archivedAt: now, updatedById: user.sub } });
       await this.writeEvent(tx, user, clientId, before.id, 'ARCHIVED', { archived: { before: false, after: true } });
       return updated;
-    });
+    }, LOCKED_TX_OPTS);
     return { campaign: await this.toDto(this.prisma, c) };
   }
 
@@ -766,7 +771,7 @@ export class VisibilityCampaignService {
       const updated = await tx.visibilityCampaign.update({ where: { id: before.id }, data: { archivedAt: null, updatedById: user.sub } });
       await this.writeEvent(tx, user, clientId, before.id, 'UPDATED', { archived: { before: true, after: false } });
       return updated;
-    });
+    }, LOCKED_TX_OPTS);
     return { campaign: await this.toDto(this.prisma, c) };
   }
 
@@ -1337,7 +1342,7 @@ export class VisibilityCampaignService {
       });
       await tx.visibilityCampaignForm.update({ where: { id: form.id }, data: { publishedVersion: version } });
       await this.writeEvent(tx, user, clientId, c.id, 'FORM_PUBLISHED', { version: { before: form.publishedVersion ?? null, after: version } });
-    });
+    }, LOCKED_TX_OPTS);
     return this.formResponse(this.prisma, clientId, id);
   }
 }

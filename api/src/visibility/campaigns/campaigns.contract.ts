@@ -192,7 +192,7 @@ export const CAMPAIGNS_SWITCH_SETTINGS_PANEL_MESSAGE =
 export const CAMPAIGNS_NEED_FREQUENCY_ONE_MESSAGE =
   'Campaigns need one capture a month. Set Capture frequency to 1 first.';
 /** 400 — changing frequencyPerMonth away from 1 while campaigns are on. */
-export const CAMPAIGNS_FREQUENCY_LOCKED_MESSAGE = 'Turn off campaigns before changing the capture frequency.';
+export const CAMPAIGNS_FREQUENCY_LOCKED_MESSAGE = 'This client runs visibility campaigns, so the capture frequency stays at once a month. Nothing was changed.';
 /** 400 — changing frequencyPerMonth away from 1 on a tenant that has run campaigns (lasting marker), switch off. */
 export const CAMPAIGNS_HISTORY_FREQUENCY_LOCKED_MESSAGE =
   'This client has run visibility campaigns, so the capture frequency stays at once a month. Nothing was changed.';
