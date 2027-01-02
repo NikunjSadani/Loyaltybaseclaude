@@ -67,6 +67,7 @@ interface H {
 }
 function install(opts: {
   decl?: Json | Json[]; approve?: (n: number) => Promise<unknown>; read?: (n: number) => Promise<unknown> | null;
+  otp?: () => Promise<unknown>;
 } = {}): H {
   const h: H = { calls: [], approves: [], uploads: [], gets: [], otps: [] };
   const decls = Array.isArray(opts.decl) ? [...opts.decl] : [opts.decl ?? DECL];
@@ -83,6 +84,7 @@ function install(opts: {
     }
     if (u === '/api/kyc/K1/approver-declaration/otp') {
       h.otps.push(JSON.parse(String(init?.body ?? '{}')));
+      if (opts.otp) return opts.otp();
       return res(200, { success: true, data: { success: true, expiresIn: 600, phoneMasked: '******3210' } });
     }
     if (u === '/api/kyc/documents') {
@@ -267,6 +269,62 @@ describe('ADP — ASM declaration panel', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /retry/i })); });
     await waitFor(() => expect(screen.queryByTestId('approver-decl-reload-failed')).toBeNull(), { timeout: 4000 });
     expect(screen.getByTestId('approver-decl-confirm')).toBeInTheDocument();
+  });
+
+  it('ADP10b: Retry after a failed "Use this place" re-sends the NEWLY typed place', async () => {
+    const h = install({
+      decl: [DECL, { ...DECL, placeSource: 'TYPED', gpsCity: 'Pune', textHash: 'hash-p' }],
+      read: (n) => (n === 2 ? res(500, { success: false, error: 'Server busy.' }) : null),
+    });
+    await ready();
+    fireEvent.click(screen.getByTestId('approver-decl-place-change'));
+    fireEvent.change(screen.getByTestId('approver-decl-place-input'), { target: { value: 'Pimpri' } });
+    await act(async () => { fireEvent.click(screen.getByTestId('approver-decl-place-apply')); });
+    await screen.findByTestId('approver-decl-reload-failed', {}, { timeout: 4000 });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /retry/i })); });
+    await waitFor(() => expect(h.gets).toHaveLength(3), { timeout: 4000 });
+    expect(h.gets[2]).toEqual({ lat: 18.52, lng: 73.85, place: 'Pimpri' });
+  });
+
+  it('ADP5b: after a 409 "text changed", a FAILED reload says so and keeps signing blocked', async () => {
+    install({
+      approve: () => res(409, { success: false, error: 'The declaration text changed — reload it, then sign and verify again.' }),
+      read: (n) => (n === 2 ? res(500, { success: false, error: 'Server busy.' }) : null),
+    });
+    await ready();
+    await confirmSignSendType();
+    await act(async () => { fireEvent.click(screen.getByTestId('approver-decl-approve')); });
+    expect(await screen.findByTestId('approver-decl-reload-failed', {}, { timeout: 4000 })).toHaveTextContent('Signing is paused');
+    expect(screen.queryByTestId('approver-decl-confirm')).not.toBeInTheDocument();
+    expect(screen.getByTestId('approver-decl-approve')).toBeDisabled();
+  });
+
+  it('ADP14: Send OTP finding a changed text → re-reads it and CLEARS the "I have read this" tick', async () => {
+    const h = install({
+      decl: [DECL, { ...DECL, textHash: 'hash-new' }],
+      otp: () => res(200, { success: true, data: { success: true, expiresIn: 600, phoneMasked: '******3210', textHash: 'hash-new' } }),
+    });
+    await ready();
+    fireEvent.click(screen.getByTestId('approver-decl-confirm'));
+    expect(screen.getByTestId('approver-decl-confirm')).toBeChecked();
+    await act(async () => { fireEvent.click(screen.getByTestId('approver-decl-send-otp')); });
+    expect(await screen.findByTestId('approver-decl-otp-error', {}, { timeout: 4000 })).toHaveTextContent('The declaration changed');
+    expect(h.gets).toHaveLength(2);
+    expect(screen.getByTestId('approver-decl-confirm')).not.toBeChecked();
+    expect(screen.queryByTestId('approver-decl-otp-input')).not.toBeInTheDocument(); // the old OTP is dropped
+  });
+
+  it('ADP15: a failed PDF save keeps the OTP in the box (the message says the same OTP works)', async () => {
+    const msg = 'The signed declaration could not be saved, so the KYC was NOT approved. Tap Approve & Sign again (the same OTP works until it expires).';
+    const h = install({ approve: (n) => (n === 1 ? res(503, { success: false, error: msg }) : res(200, { success: true, data: {} })) });
+    const onApproved = await ready();
+    await confirmSignSendType('482913');
+    await act(async () => { fireEvent.click(screen.getByTestId('approver-decl-approve')); });
+    expect(await screen.findByTestId('approver-decl-action-error', {}, { timeout: 4000 })).toHaveTextContent('could not be saved');
+    expect(screen.getByTestId('approver-decl-otp-input')).toHaveValue('482913');
+    await act(async () => { fireEvent.click(screen.getByTestId('approver-decl-approve')); });
+    await waitFor(() => expect(onApproved).toHaveBeenCalled(), { timeout: 4000 });
+    expect(h.approves.map((a) => a.declarationOtp)).toEqual(['482913', '482913']);
   });
 
   it('ADP11: Reject is available while locating and after a failed first load', async () => {

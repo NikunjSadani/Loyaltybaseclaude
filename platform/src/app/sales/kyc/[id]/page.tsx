@@ -1399,7 +1399,7 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
   const asmSigRef = useRef<SignaturePadHandle>(null);
   const [asmHasSigned, setAsmHasSigned] = useState(false);
   const [asmConfirmed, setAsmConfirmed] = useState(false);
-  // Bajaj Sub-D: the approver-declaration GET said no declaration at this step after all → normal Approve card.
+  // Bajaj Sub-D: the approver-declaration read said no declaration at this step after all → normal Approve card.
   const [declNotRequired, setDeclNotRequired] = useState(false);
   const onDeclNotRequired = useCallback(() => setDeclNotRequired(true), []);
   const [role,              setRoleState]         = useState<string>('SO');

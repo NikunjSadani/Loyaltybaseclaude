@@ -113,11 +113,15 @@ export function ApproverDeclarationPanel({ kycId, onApproved, onReject, onNotReq
     return { ...(fix ? { lat: fix.lat, lng: fix.lng } : {}), ...(place ? { place } : {}) };
   };
 
+  /** The place of the LAST read attempted — Retry re-sends exactly that (e.g. a newly typed place whose read failed). */
+  const lastAttemptPlaceRef = useRef<string | null>(null);
+
   const load = useCallback(
     async (opts?: { afterChange?: boolean; place?: string | null }) => {
       setLoadState('loading');
       setLoadError(null);
       const place = opts?.place ?? null;
+      lastAttemptPlaceRef.current = place;
       try {
         const fix = fixRef.current;
         const r = await fetch(`/api/kyc/${kycId}/approver-declaration`, {
@@ -230,7 +234,9 @@ export function ApproverDeclarationPanel({ kycId, onApproved, onReject, onNotReq
       }
       const d = unwrap<{ phoneMasked?: string | null; textHash?: string }>(body);
       if (d?.textHash && decl?.textHash && d.textHash !== decl.textHash) {
-        // The server rendered a different text than the one on screen (data / date changed) → re-read first.
+        // The server rendered a different text than the one on screen (data / date changed) → re-read first; the
+        // "I have read this" tick was for the old text, so it is cleared like every other reload path.
+        setConfirmed(false);
         setOtpError('The declaration changed — read the updated text below, then request the OTP again.');
         await load({ afterChange: true, place: placeApplied });
         return;
@@ -298,7 +304,9 @@ export function ApproverDeclarationPanel({ kycId, onApproved, onReject, onNotReq
           await load({ afterChange: true, place: placeApplied });
           return;
         }
-        if (/OTP/i.test(msg)) setOtp('');
+        // Clear the box only when the OTP itself was refused (wrong / expired / locked) — a failed PDF save says the
+        // same OTP still works, so it is kept for the retry.
+        if (/^(Invalid OTP|OTP not found|OTP locked)/i.test(msg)) setOtp('');
         setActionError(msg);
         return;
       }
@@ -324,7 +332,7 @@ export function ApproverDeclarationPanel({ kycId, onApproved, onReject, onNotReq
         {loadState === 'failed' ? (
           <div role="alert" data-testid="approver-decl-load-failed" className="space-y-2">
             <p className="text-sm text-red-700">{loadError}</p>
-            <Button variant="outline" size="sm" onClick={() => void load({ place: placeApplied })}>
+            <Button variant="outline" size="sm" onClick={() => void load({ place: lastAttemptPlaceRef.current })}>
               <RefreshCw className="h-3.5 w-3.5" aria-hidden /> Retry
             </Button>
           </div>
@@ -352,7 +360,7 @@ export function ApproverDeclarationPanel({ kycId, onApproved, onReject, onNotReq
       {loadState === 'failed' && (
         <div role="alert" data-testid="approver-decl-reload-failed" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 space-y-2">
           <p className="text-sm text-red-700">{loadError} Signing is paused until the declaration reloads.</p>
-          <Button variant="outline" size="sm" onClick={() => void load({ place: placeApplied })}>
+          <Button variant="outline" size="sm" onClick={() => void load({ place: lastAttemptPlaceRef.current })}>
             <RefreshCw className="h-3.5 w-3.5" aria-hidden /> Retry
           </Button>
         </div>

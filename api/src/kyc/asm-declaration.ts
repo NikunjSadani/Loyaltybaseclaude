@@ -88,7 +88,8 @@ export const ASM_DECL_REQUIRED: ReadonlyArray<{ key: keyof AsmDeclarationFields;
   {
     key: 'outletAddress',
     label: 'Sub-D address (street, city, state and pincode)',
-    fixBy: 'the rep — reject this KYC with a note so the address is captured again',
+    // A field-flagged re-KYC pins the stored address (applyReKycTextLock), so a rejection alone can't change it.
+    fixBy: 'the rep — reject this KYC with a note so the address is captured again, or ask Gifsy to flag the address for re-KYC',
   },
   { key: 'approverName', label: 'Your name', fixBy: 'your client admin (Employee Hierarchy)' },
   { key: 'approverDesignation', label: 'Your designation (hierarchy level)', fixBy: 'your client admin (Employee Hierarchy)' },
@@ -124,6 +125,15 @@ export function asmDeclarationMissingMessage(missing: MissingDeclField[]): strin
     missing.map((m) => `${m.label} (fix: ${m.fixBy})`).join('; ') +
     '.'
   );
+}
+
+/**
+ * A blank's value as printed: zero-width / BOM characters removed, line breaks, tabs and repeated whitespace collapsed
+ * to one space, trimmed — so e.g. a wrapped Excel cell (outlet master) never blocks signing as "unprintable".
+ */
+export function cleanDeclValue(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\u200B-\u200D\u2060\uFEFF\u00AD]/g, '').replace(/\s+/g, ' ').trim();
 }
 
 // ── Printability (the PDF font is the standard Helvetica = WinAnsi) ─────────────────────────────────────────────
@@ -169,7 +179,7 @@ export function composeDeclAddress(p: {
   state?: string | null;
   pincode?: string | null;
 }): string {
-  const t = (s: string | null | undefined) => (typeof s === 'string' ? s.trim() : '');
+  const t = cleanDeclValue;
   const line1 = t(p.addressLine1);
   const city = t(p.city);
   const state = t(p.state);
@@ -284,8 +294,7 @@ export const asmDeclarationHash = (text: string): string => createHash('sha256')
 
 /** A typed Place: trimmed, inner whitespace collapsed, 2–80 characters; null when unusable. */
 export function normalizeTypedPlace(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const p = raw.replace(/\s+/g, ' ').trim();
+  const p = cleanDeclValue(raw);
   return p.length >= 2 && p.length <= 80 ? p : null;
 }
 

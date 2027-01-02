@@ -351,7 +351,7 @@ export class FirstApproveKycDto {
   @MaxLength(512)
   approverSignatureFileKey?: string;
 
-  // SHA-256 hex of the declaration text from GET /v1/kyc/:id/approver-declaration (proves what was signed).
+  // SHA-256 hex of the declaration text from POST /v1/kyc/:id/approver-declaration (proves what was signed).
   @IsOptional()
   @IsString()
   @MaxLength(128)
@@ -363,7 +363,8 @@ export class FirstApproveKycDto {
   @MaxLength(12)
   declarationOtp?: string;
 
-  // The approver's GPS fix at approval (→ Place = city). Omitted when location is unavailable / denied.
+  // The approver's GPS fix at approval (→ the suggested Place = city; always recorded when sent). Omitted when location
+  // is unavailable / denied.
   @IsOptional()
   @IsNumber()
   @Min(-90)
@@ -376,7 +377,8 @@ export class FirstApproveKycDto {
   @Max(180)
   declarationLng?: number;
 
-  // The typed Place — used ONLY when no city can be taken from the GPS fix (required then).
+  // The typed Place — WINS over the GPS city when sent (the approver corrected it; the fix is kept with it), and is
+  // required when no city can be taken from the fix.
   @IsOptional()
   @IsString()
   @MaxLength(80)

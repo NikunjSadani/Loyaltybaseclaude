@@ -23,7 +23,7 @@ export interface MissingDeclField {
   fixBy: string;
 }
 
-/** GET /v1/kyc/:id/approver-declaration (§5.2). */
+/** POST /v1/kyc/:id/approver-declaration (a read; body { lat?, lng?, place? }) (§5.2). */
 export interface ApproverDeclarationResponse {
   kycPolicy: string;
   requiredAtThisStep: boolean;

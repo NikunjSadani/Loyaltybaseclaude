@@ -12,6 +12,7 @@ import {
   asmDeclarationPlainText,
   asmDeclarationUnprintable,
   buildAsmDeclarationDocument,
+  cleanDeclValue,
   isWinAnsiPrintable,
   composeDeclAddress,
   ddmmyyyyIst,
@@ -108,6 +109,17 @@ describe('asm-declaration (pure)', () => {
       'place',
     ]);
     expect(asmDeclarationUnprintable(FIELDS)).toEqual([]);
+  });
+
+  it('cleanDeclValue: zero-width / soft hyphen removed, line breaks + repeated spaces collapsed, trimmed', () => {
+    expect(cleanDeclValue('  Shree\u200B Traders\r\n\tPune\uFEFF ')).toBe('Shree Traders Pune');
+    expect(cleanDeclValue(null)).toBe('');
+    expect(isWinAnsiPrintable(cleanDeclValue('Main\u200D Road'))).toBe(true);
+  });
+
+  it('the address fix names the Gifsy re-KYC flag (a field-flagged re-KYC pins the stored address)', () => {
+    const [m] = asmDeclarationMissing({ ...FIELDS, outletAddress: '' });
+    expect(m.fixBy).toContain('or ask Gifsy to flag the address for re-KYC');
   });
 
   it('typed place: trimmed, collapsed, 2–80 chars', () => {

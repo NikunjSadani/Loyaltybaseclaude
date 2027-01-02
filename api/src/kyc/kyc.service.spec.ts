@@ -3112,6 +3112,24 @@ describe('KycService', () => {
       const panCards = () =>
         mockPrisma.kycDocument.create.mock.calls.map((c) => c[0].data).filter((d) => d.documentType === 'PAN_CARD');
 
+      // Bajaj Sub-D: the address is printed on the ASM declaration PDF → refused at filing ONLY where the rep can edit it.
+      const bSo: JwtPayload = { ...so, clientId: 'bajaj' };
+      it('Bajaj: a LOCKED (unflagged) stored address the PDF cannot print never blocks the re-KYC', async () => {
+        ssPolicy();
+        primeReentry({ gstNumber: true }, [GST_PRIOR, PAN_PRIOR], { addressLine1: 'श्री मार्ग' });
+        await expect(service.create(bSo, {
+          ...baseDto, address: 'अ', documents: [{ type: 'GST_CERTIFICATE', fileKey: 'kyc/bajaj/2026-12/gst.pdf' }],
+        } as never)).resolves.toMatchObject({ submissionId: 'sub-1' });
+      });
+
+      it('Bajaj: a FLAGGED address typed in a script the PDF cannot print → a clear 400 naming the field', async () => {
+        ssPolicy();
+        primeReentry({ streetAddress: true }, [GST_PRIOR, PAN_PRIOR]);
+        await expect(service.create(bSo, { ...baseDto, address: 'श्री मार्ग' } as never))
+          .rejects.toThrow("Address has characters that can't be printed on the ASM declaration — type it in English letters.");
+        expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+      });
+
       it('GSTIN flagged + cleared, no PAN card on file → the PAN card upload is ACCEPTED (no deadlock)', async () => {
         ssPolicy();
         primeReentry({ gstNumber: true }, [GST_PRIOR]);
@@ -12008,6 +12026,37 @@ describe('KycService', () => {
         const r = await service.cleanupStaleKycDrafts();
         expect(r.deletedDrafts).toBe(0);
         expect(mockTx.kycSubmission.delete).not.toHaveBeenCalled();
+        // …and the sweep's own query never lists such a row.
+        expect(mockPrisma.kycSubmission.findMany.mock.calls[0][0].where).toEqual({
+          status: 'DRAFT', createdAt: { lt: expect.any(Date) }, approverDeclaration: { equals: Prisma.DbNull },
+        });
+      });
+
+      it('PATCH to DRAFT is a guarded write on "no snapshot": a signing that lands after the read → 409, nothing changed', async () => {
+        const gAdmin: JwtPayload = { sub: 'g1', role: 'GIFSY_ADMIN', clientId: 'bajaj', phone: '', name: '' };
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(ssSub({ status: 'PENDING_GIFSY', approverDeclaration: null }));
+        mockTx.kycSubmission.updateMany.mockResolvedValueOnce({ count: 0 }); // the signature committed meanwhile
+        await expect(service.update(gAdmin, 's1', { status: 'DRAFT' } as never)).rejects.toThrow('cannot be sent back to draft');
+        expect(mockTx.kycSubmission.updateMany).toHaveBeenCalledWith({
+          where: { id: 's1', approverDeclaration: { equals: Prisma.DbNull } },
+          data: { status: 'DRAFT' },
+        });
+        expect(mockTx.kycSubmission.update).not.toHaveBeenCalled();
+        // No snapshot → the DRAFT move goes through as before.
+        mockTx.kycSubmission.updateMany.mockResolvedValueOnce({ count: 1 });
+        mockTx.kycSubmission.update.mockResolvedValueOnce({ id: 's1', status: 'DRAFT', proposedPartner: null, approverDeclaration: null });
+        await expect(service.update(gAdmin, 's1', { status: 'DRAFT' } as never)).resolves.toMatchObject({ submission: { status: 'DRAFT' } });
+      });
+
+      it('blanks are cleaned: a wrapped Excel cell / zero-width characters never block signing', async () => {
+        soApproved();
+        mockPrisma.kycSubmission.findFirst.mockResolvedValue(
+          ssSub({ status: 'PENDING_ASM_APPROVAL', outlet: { ...OUTLET, name: 'SS\u200B One\r\n', distributorName: 'Dist\n  Co' } }),
+        );
+        const v = await decl(bAsm);
+        expect(v).toMatchObject({ ready: true, unprintable: [] });
+        expect(v.text).toContain('Sub-D M/s SS One (Sub-D DMS Code SS-001)');
+        expect(v.text).toContain('Distributor M/s Dist Co bearing');
       });
 
       it('an error after an AMBIGUOUS commit keeps the PDF when the row holds it; a known rollback deletes it', async () => {

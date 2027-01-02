@@ -270,7 +270,9 @@ import {
   asmDeclarationUnprintable,
   asmDeclarationUnprintableMessage,
   buildAsmDeclarationDocument,
+  cleanDeclValue,
   composeDeclAddress,
+  isWinAnsiPrintable,
   ddmmyyyyHhmmIst,
   ddmmyyyyIst,
   maskPhone,
@@ -278,7 +280,7 @@ import {
   normalizeTypedPlace,
 } from './asm-declaration';
 import { buildAsmDeclarationPdf, signatureImageKind } from './asm-declaration-pdf';
-import { BAJAJ_SLUG } from '../common/hierarchy-labels';
+import { BAJAJ_SLUG, isBajajTenant } from '../common/hierarchy-labels';
 import { isUsableFix, resolvePlaceCity } from './approver-place';
 
 // ── Bajaj Sub-D ASM declaration — messages (platform/docs/plans/SUBSTOCKIST-KYC.md §5) ─────────────────────────────
@@ -286,6 +288,18 @@ export const ASM_DECL_DOC_REFUSED_MESSAGE = 'The ASM declaration can only be att
 export const ASM_DECL_NOT_NEEDED_MESSAGE = 'No declaration is needed at this approval step.';
 export const ASM_DECL_MISSING_PARTS_MESSAGE = 'Sign the declaration and verify the OTP sent to your mobile to approve.';
 export const ASM_DECL_SIGNATURE_IMAGE_MESSAGE = 'The signature must be a PNG or JPEG image.';
+/**
+ * The Sub-D address fields printed on the ASM declaration (create-time printability check): [dto field, rep-facing
+ * label, re-KYC flag key].
+ */
+const SS_ADDRESS_PRINT_FIELDS: ReadonlyArray<readonly [string, string, string]> = [
+  ['address', 'Address', 'streetAddress'],
+  ['city', 'City', 'city'],
+  ['state', 'State', 'state'],
+  ['pincode', 'Pincode', 'pincode'],
+];
+export const ssUnprintableAddressMessage = (labels: string[]): string =>
+  `${labels.join(', ')} ${labels.length > 1 ? 'have' : 'has'} characters that can't be printed on the ASM declaration — type ${labels.length > 1 ? 'them' : 'it'} in English letters.`;
 export const ASM_DECL_OTP_TEXT_CHANGED_MESSAGE =
   'The declaration changed after your OTP was sent — request a new OTP for the declaration shown now.';
 export const ASM_DECL_SIGNED_NO_DRAFT_MESSAGE =
@@ -3746,6 +3760,18 @@ export class KycService {
         hasPanCard: willHaveDoc('PAN_CARD'),
       });
       if (ssError) throw new BadRequestException(ssError);
+      // Bajaj Sub-D: the address is printed on the ASM declaration PDF (Helvetica/WinAnsi). Refuse text it cannot print
+      // NOW, while the rep can still fix it — only for fields the rep can edit on THIS submission (a locked re-KYC field
+      // is the stored value and is never demanded; its fix is a Gifsy re-KYC flag, as the approver is told).
+      if (isBajajTenant(user.clientId)) {
+        // Editable = first submit / blanket re-KYC, the field's re-KYC flag (flag keys ≠ dto fields: streetAddress →
+        // address), or opened by the "nothing on file" rule.
+        const bad = SS_ADDRESS_PRINT_FIELDS.filter(
+          ([f, , flagKey]) =>
+            (canProvide(flagKey) || openedTextFields.includes(f)) && !isWinAnsiPrintable(cleanDeclValue(text[f])),
+        ).map(([, label]) => label);
+        if (bad.length) throw new BadRequestException(ssUnprintableAddressMessage(bad));
+      }
     }
 
     // §5.2 rule 10 (new partner): a non-GST registration document defaults the GST Registration Type to UNREGISTERED
@@ -4509,7 +4535,9 @@ export class KycService {
     // an infinite loop if a whole page fails to process (they'd otherwise be re-fetched forever).
     for (;;) {
       const page = await this.prisma.kycSubmission.findMany({
-        where: { status: 'DRAFT', createdAt: { lt: cutoff } },
+        // A row carrying a signed ASM declaration (Bajaj Sub-D) is never listed — it is audit evidence (and can't fill
+        // the page and stall the sweep); cleanupOneStaleDraft re-checks inside its transaction.
+        where: { status: 'DRAFT', createdAt: { lt: cutoff }, approverDeclaration: { equals: Prisma.DbNull } },
         select: { id: true },
         take: PAGE,
       });
@@ -5631,6 +5659,15 @@ export class KycService {
     const updated = await this.prisma.$transaction(async (tx) => {
       // (status=APPROVED never reaches here — refused at the top of update(); the old in-tx
       // classification gate for a PATCH approval is therefore gone.)
+      // Back to DRAFT only while NO ASM declaration is stored — a guarded write (row-locked for the rest of this
+      // transaction), so a signing that commits after the check above can't be overwritten / swept as a draft.
+      if (status === 'DRAFT') {
+        const g = await tx.kycSubmission.updateMany({
+          where: { id, approverDeclaration: { equals: Prisma.DbNull } },
+          data: { status: 'DRAFT' },
+        });
+        if (g.count !== 1) throw new ConflictException(ASM_DECL_SIGNED_NO_DRAFT_MESSAGE);
+      }
       const result = await tx.kycSubmission.update({
         where: { id },
         data: {
@@ -5724,8 +5761,10 @@ export class KycService {
 
   /**
    * Render the declaration for THIS submission + live approver from current data (SUBSTOCKIST-KYC.md §5.3). Never
-   * writes. `placeInput` = the approver's GPS fix (→ city from the outlet master) or, when no city can be taken from it,
-   * the typed place. `now` = the approval moment (approval date = market-visit date, owner 2027-01-02).
+   * writes. `placeInput` = the approver's GPS fix (→ the suggested city from the outlet master) and/or a typed place —
+   * a typed place WINS (a correction; the fix is still recorded), the GPS city is used otherwise, and with neither the
+   * place is required. Every value is cleaned (cleanDeclValue) and checked for printability. `now` = the approval
+   * moment (approval date = market-visit date, owner 2027-01-02).
    */
   private async buildApproverDeclaration(
     clientId: string,
@@ -5777,7 +5816,8 @@ export class KycService {
       sub?.proposedPartner && typeof sub.proposedPartner === 'object' && !Array.isArray(sub.proposedPartner)
         ? (sub.proposedPartner as Record<string, unknown>)
         : {};
-    const t = (x: unknown): string => (typeof x === 'string' ? x.trim() : '');
+    // Every blank is cleaned the same way (zero-width removed, line breaks / repeated spaces collapsed, trimmed).
+    const t = cleanDeclValue;
     // A staged re-KYC address value wins (stage-at-approval); else the outlet's KYC-captured address.
     const pick = (key: string, liveVal: string | null | undefined): string => t(key in proposed ? proposed[key] : liveVal);
     const o = sub?.outlet;
@@ -5895,7 +5935,7 @@ export class KycService {
     return submission;
   }
 
-  /** GET /v1/kyc/:id/approver-declaration — the live approver's view of the declaration (§5.2). */
+  /** POST /v1/kyc/:id/approver-declaration (a read; the place inputs in the body) — the live approver's view (§5.2). */
   async getApproverDeclaration(
     user: JwtPayload,
     id: string,
