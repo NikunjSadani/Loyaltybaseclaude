@@ -576,10 +576,9 @@ describe('GET reversal-engine/wallets-in-debt (audit item 9 + fix rounds 3/4 + o
 
   describe('Bajaj October points correction (in-place one-off, reason from its audit rows)', () => {
     const corrAt = new Date('2026-12-31T10:00:00Z');
-    const octCreditAt = new Date('2026-11-05T06:00:00Z');
-    type CorrOpts = { delta?: number; restored?: number; owed?: number; holdings?: number; repaid?: number; seq?: number | null; creditAt?: Date | null; runId?: string; id?: string; at?: Date; keys?: boolean };
+    type CorrOpts = { delta?: number; restored?: number; owed?: number; holdings?: number; repaid?: number; runId?: string; id?: string; at?: Date; keys?: boolean };
     // The script's per-outlet audit row: metadata { runId, batchId, outletCode, walletId, delta, debtRestored,
-    // takenFromHoldings, owedAsDebt, debtRepaid, … }; the query joins the credit tx for its seq / time.
+    // takenFromHoldings, owedAsDebt, debtRepaid, … }; createdAt = when the correction was applied.
     const corr = (walletId: string, o: CorrOpts = {}) => {
       const restored = o.restored ?? 0;
       const owed = o.owed ?? 0;
@@ -589,9 +588,6 @@ describe('GET reversal-engine/wallets-in-debt (audit item 9 + fix rounds 3/4 + o
         id: o.id ?? `octfix_${walletId}_${o.runId ?? 'r564557c37277'}`,
         creditTxId: `tx_${walletId}`,
         createdAt: o.at ?? corrAt,
-        creditSeq: o.seq === undefined ? 8 : o.seq,
-        creditAt: o.creditAt === undefined ? octCreditAt : o.creditAt,
-        oldValues: { creditTx: { id: `tx_${walletId}`, points: 2000, seq: o.seq === undefined ? 8 : o.seq } },
         metadata: {
           runId: o.runId ?? 'r564557c37277', reason: 'Owner-requested …', batchId: 'CB-2026-10-001', outletCode: 'O1', walletId,
           delta: o.delta ?? -(restored + owed + holdings),
@@ -606,7 +602,6 @@ describe('GET reversal-engine/wallets-in-debt (audit item 9 + fix rounds 3/4 + o
       const q = calls['$queryRaw.corrections'][0];
       expect(q.values).toEqual(['OCT_POINTS_CORRECTION', ['w1', 'w2'], 'OCT_POINTS_CORRECTION_INVERSE']);
       expect(q.sql).toMatch(/metadata->>'walletId' = ANY\(/);
-      expect(q.sql).toMatch(/LEFT JOIN wallet_transactions t ON t\.id = a\."entityId"/);
       expect(q.sql).toMatch(/NOT EXISTS \(SELECT 1 FROM audit_logs i WHERE i\."entityType" = \?/);
       expect(q.sql).toMatch(/i\.metadata->>'runId' = a\.metadata->>'runId'/);
       expect(res.wallets[1]).toMatchObject({
@@ -623,22 +618,24 @@ describe('GET reversal-engine/wallets-in-debt (audit item 9 + fix rounds 3/4 + o
       expect(res.wallets[1]).toMatchObject({ walletId: 'w2', sources: [], note: expect.stringMatching(/imported/) });
     });
 
-    it('only behind the CURRENT debt: credit tx seq at/before the last ≥ 0 row → not a reason; after it → a reason (sequenced wallet)', async () => {
-      const before = harness([], [{ walletId: 'w1', _max: { seq: 8, createdAt: null } }], [], false, [corr('w1', { owed: 100, seq: 8 })]);
-      expect((await before.svc.walletsInDebt('bajaj')).wallets[0].sources).toEqual([]);
-      const after = harness([], [{ walletId: 'w1', _max: { seq: 7, createdAt: null } }], [], false, [corr('w1', { owed: 100, seq: 8 })]);
-      expect((await after.svc.walletsInDebt('bajaj')).wallets[0].sources).toMatchObject([{ kind: 'OCT_POINTS_CORRECTION', debtAddedPoints: 100 }]);
-      // credit tx not found by the join → its seq from the audit row's oldValues.creditTx.seq
-      const viaOld = harness([], [{ walletId: 'w1', _max: { seq: 8, createdAt: null } }], [], false, [{ ...corr('w1', { owed: 100, seq: 8 }), creditSeq: null }]);
-      expect((await viaOld.svc.walletsInDebt('bajaj')).wallets[0].sources).toEqual([]);
+    // Prod 2027-01-02: every corrected wallet's last ≥ 0 row is the October credit itself or a later row, all BEFORE the
+    // correction was applied. Both the sequenced (w1) and the unsequenced (w2) wallet must show the reason.
+    it('last ≥ 0 row is before the correction was APPLIED → a reason, wherever the October credit sits in the passbook', async () => {
+      const lastOk = new Date(corrAt.getTime() - 86_400_000);
+      const { svc } = harness(
+        [],
+        [{ walletId: 'w1', _max: { seq: 22, createdAt: lastOk } }, { walletId: 'w2', _max: { seq: null, createdAt: lastOk } }],
+        [], false, [corr('w1', { owed: 100 }), corr('w2', { owed: 30 })],
+      );
+      const res = await svc.walletsInDebt('bajaj');
+      expect(res.wallets[0]).toMatchObject({ walletId: 'w1', note: null, sources: [{ kind: 'OCT_POINTS_CORRECTION', debtAddedPoints: 100 }] });
+      expect(res.wallets[1]).toMatchObject({ walletId: 'w2', note: null, sources: [{ kind: 'OCT_POINTS_CORRECTION', debtAddedPoints: 30 }] });
     });
 
-    it('unsequenced wallet falls back to TIME, like the other reasons', async () => {
-      // w2 has movementSeq 0 → the seq boundary is not used
-      const stale = harness([], [{ walletId: 'w2', _max: { seq: 50, createdAt: new Date('2026-11-10T00:00:00Z') } }], [], false, [corr('w2', { owed: 30, seq: 1 })]);
-      expect((await stale.svc.walletsInDebt('bajaj')).wallets[1].sources).toEqual([]); // credit (5 Nov) before the last ≥ 0 row (10 Nov)
-      const current = harness([], [{ walletId: 'w2', _max: { seq: 50, createdAt: new Date('2026-11-01T00:00:00Z') } }], [], false, [corr('w2', { owed: 30, seq: 1 })]);
-      expect((await current.svc.walletsInDebt('bajaj')).wallets[1].sources).toMatchObject([{ debtAddedPoints: 30 }]);
+    it('the wallet came back to zero or above AFTER the correction, then went negative again → not a reason', async () => {
+      const recovered = new Date(corrAt.getTime() + 86_400_000);
+      const { svc } = harness([], [{ walletId: 'w1', _max: { seq: 30, createdAt: recovered } }], [], false, [corr('w1', { owed: 100 })]);
+      expect((await svc.walletsInDebt('bajaj')).wallets[0]).toMatchObject({ sources: [], note: expect.stringMatching(/imported/) });
     });
 
     it('keeps existing reasons — a reversal AND the correction are both listed, oldest first', async () => {
